@@ -164,8 +164,11 @@ class DepotMetadataMixin:
         if not self.missing_hubcap_depots:
             return
 
-        from core.manifest_provider import active_provider_supports, Capability
-        if not active_provider_supports(Capability.CONTENTS):
+        from core.manifest_provider import providers_with, Capability
+        # Ask the registry, not the configured id: `auto` resolves to the bundle
+        # provider, which may have no /contents endpoint even though the facade
+        # would happily answer from another one (or from the cached ZIP).
+        if not providers_with(Capability.CONTENTS):
             return
 
         self._is_checking_missing_contents = True
@@ -181,9 +184,13 @@ class DepotMetadataMixin:
             recovered = {}
             key_states: Dict[str, str] = {}
             try:
-                from core import morrenus_api
+                from core.manifest_provider import (
+                    download_manifest as provider_download_manifest,
+                    get_hubcap_depot_keys,
+                    get_manifest_contents,
+                )
                 logger.debug(f"[DepotSelection] Checking /contents for App {app_id_str} in background...")
-                contents_data = morrenus_api.get_manifest_contents(app_id_str, branch=branch_str)
+                contents_data = get_manifest_contents(app_id_str, branch=branch_str)
                 if isinstance(contents_data, dict) and "error" not in contents_data:
                     hubcap_depot_ids = contents_data.get("depot_ids", set())
                     manifest_map = contents_data.get("manifest_map") or {}
@@ -196,16 +203,16 @@ class DepotMetadataMixin:
 
                     from managers.depot_key_manager import DepotKeyManager
                     cached_keys = DepotKeyManager().get_depot_keys(app_id_str) or {}
-                    hubcap_key_index = morrenus_api.get_hubcap_depot_keys(allow_network=True)
+                    hubcap_key_index = get_hubcap_depot_keys(allow_network=True)
                     existing_key_dids = hubcap_key_index.get("existing_depot_ids", set()) if isinstance(hubcap_key_index, dict) else set()
                     pending_key_dids = hubcap_key_index.get("pending_depot_ids", set()) if isinstance(hubcap_key_index, dict) else set()
 
-                    # What does Hubcap know about each missing depot?
-                    #   available - Hubcap holds a decryption key for it
-                    #   pending   - Hubcap knows the depot, the key is not out yet
-                    #   unknown   - Hubcap has not indexed the depot at all
+                    # What does the active key index know about each missing depot?
+                    #   available - it holds a decryption key for the depot
+                    #   pending   - it knows the depot, the key is not out yet
+                    #   unknown   - it has not indexed the depot at all
                     # The three must not be collapsed: "no key yet" and
-                    # "Hubcap does not know it" lead to different actions.
+                    # "index does not know it" lead to different actions.
                     key_states: Dict[str, str] = {}
                     for did in target_dids:
                         did_str = str(did)
@@ -216,19 +223,20 @@ class DepotMetadataMixin:
                         else:
                             key_states[did_str] = "unknown"
 
-                    # 1. Check if any missing depots lacking keys now have keys in Hubcap
+                    # 1. Check if any missing depots lacking keys now have keys in the index
                     needs_bundle_refetch = False
                     for did in target_dids:
                         did_str = str(did)
                         if did_str in existing_key_dids and not cached_keys.get(did_str):
-                            logger.info(f"[DepotSelection] Missing depot {did_str} now has an AES decryption key on Hubcap!")
+                            logger.info(f"[DepotSelection] Missing depot {did_str} now has an AES decryption key in the provider key index!")
                             needs_bundle_refetch = True
                             break
 
-                    # If Hubcap has added keys, refetch the fresh manifest zip to extract Lua keys and manifests
+                    # If the index has the key but the bundle did not, refetch it to
+                    # pick up the Lua keys and manifests.
                     if needs_bundle_refetch:
                         logger.info(f"[DepotSelection] Refetching fresh manifest bundle for App {app_id_str} to extract new keys...")
-                        fresh_zip, _ = morrenus_api.download_manifest(app_id_str, branch=branch_str, force_update=True)
+                        fresh_zip, _ = provider_download_manifest(app_id_str, branch=branch_str, force_update=True)
                         if fresh_zip and Path(fresh_zip).exists():
                             try:
                                 from core.tasks.process_zip_task import ProcessZipTask
@@ -290,8 +298,8 @@ class DepotMetadataMixin:
         if hasattr(self, "_spinner_timer") and self._spinner_timer.isActive():
             self._spinner_timer.stop()
 
-        # The payload carries the depots that came back and what Hubcap knows
-        # about the ones that did not.
+        # The payload carries the depots that came back and what the provider
+        # key index knows about the ones that did not.
         if isinstance(payload, dict) and ("recovered" in payload or "key_states" in payload):
             recovered = payload.get("recovered") or {}
             key_states = payload.get("key_states") or {}

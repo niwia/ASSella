@@ -158,6 +158,10 @@ class WudrmMRCFetcher:
     def _init_db(self) -> None:
         try:
             with sqlite3.connect(str(self._db_path)) as conn:
+                # The manifest fetch path writes this cache from several worker
+                # threads at once; WAL lets readers and the writer coexist
+                # instead of one of them timing out and dropping a row.
+                conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS mrc_cache ("
                     "manifest_id TEXT PRIMARY KEY, "
@@ -185,7 +189,7 @@ class WudrmMRCFetcher:
 
     def _save_cached_mrc(self, manifest_id_str: str, mrc: str) -> None:
         try:
-            with sqlite3.connect(str(self._db_path), timeout=2) as conn:
+            with sqlite3.connect(str(self._db_path), timeout=10) as conn:
                 conn.execute(
                     "INSERT OR REPLACE INTO mrc_cache (manifest_id, mrc, created_at) VALUES (?, ?, ?)",
                     (manifest_id_str, mrc, time.time())
@@ -199,7 +203,7 @@ class WudrmMRCFetcher:
         clean_id = str(manifest_id_str).strip()
         self._memory_cache.pop(clean_id, None)
         try:
-            with sqlite3.connect(str(self._db_path), timeout=2) as conn:
+            with sqlite3.connect(str(self._db_path), timeout=10) as conn:
                 conn.execute("DELETE FROM mrc_cache WHERE manifest_id = ?", (clean_id,))
                 conn.commit()
             logger.info(f"[at0-m] [MRC Cache] Invalidated stale cache for {clean_id}")

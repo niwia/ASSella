@@ -32,6 +32,27 @@ except Exception:
 logger = logging.getLogger(__name__)
 
 
+def build_available_depots(filtered_depots, manifests) -> Dict[str, str]:
+    """Depot baseline handed to check_hubcap_vs_steam_depots.
+
+    A depot counts as "already available" only when the bundle actually knows
+    its manifest GID. Lua-only bundles carry those GIDs without shipping
+    .manifest files, so keying the baseline on file presence produced a false
+    "missing" verdict for every depot and re-downloaded manifests the bundle
+    already described. Depots with no GID must stay out of the map:
+    check_hubcap_vs_steam_depots treats any present key (even None) as
+    "we have it" and would stop reporting them as missing at all.
+    """
+    if not isinstance(manifests, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for did in filtered_depots:
+        gid = manifests.get(str(did))
+        if gid:
+            out[str(did)] = str(gid)
+    return out
+
+
 class ProcessZipTask:
     @staticmethod
     def _parse_lua(content, game_data):
@@ -784,10 +805,9 @@ class ProcessZipTask:
                             )
                         else:
                             from utils.depot_utils import check_hubcap_vs_steam_depots
-                            available_depots = {
-                                str(did): game_data.get("manifests", {}).get(str(did))
-                                for did in filtered_depots
-                            }
+                            available_depots = build_available_depots(
+                                filtered_depots, game_data.get("manifests")
+                            )
                             depot_comp = check_hubcap_vs_steam_depots(
                                 available_depots,
                                 api_details,
@@ -971,6 +991,12 @@ class ProcessZipTask:
                                                 logger.debug(f"[ProcessZipTask] could not cache the manifest in {s_dir}: {e}")
                                         logger.info(
                                             f"[ProcessZipTask] at0-m successfully fetched missing manifest {m_did}_{actual_mid}"
+                                        )
+                                    elif g_err and "aborted" in str(g_err).lower():
+                                        # Not a depot-specific failure: the breaker fired
+                                        # because the network was already gone.
+                                        logger.info(
+                                            f"[ProcessZipTask] depot {m_did} skipped after the fetch breaker opened"
                                         )
                                     else:
                                         logger.warning(

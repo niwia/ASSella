@@ -145,6 +145,7 @@ class FetchManifestDialog(QDialog):
             self.accent_color = self.settings.value("accent_color", "#a1c9fd")
             self.background_color = self.settings.value("background_color", "#111318")
 
+        self._closing = False
         self.task_runner = TaskRunner()
         self.search_task_runner = TaskRunner()
         self.status_task_runner = TaskRunner()
@@ -645,6 +646,19 @@ class FetchManifestDialog(QDialog):
             QApplication.processEvents()
         except Exception as e:
             logger.debug(f"[FetchManifest] Could not show loading overlay: {e}")
+
+    def _on_zip_progress_ui(self, done: int, total: int) -> None:
+        """Main-thread handler for ProcessZipTask manifest-fetch progress."""
+        if getattr(self, "_closing", False) or not self.isVisible():
+            return
+        overlay = getattr(self, "_loading_overlay", None)
+        if overlay is None or not overlay.isVisible():
+            # The parse overlay is raised before the thread starts; if it is
+            # gone the dialog is being torn down, so do not resurrect it.
+            return
+        label = f"Fetching manifests ({done}/{total})..."
+        overlay.set_label(label)
+        QApplication.processEvents()
 
     def _update_loading_overlay(self, label: str) -> None:
         """Update status text of existing loading overlay, or create if missing."""
@@ -1848,8 +1862,10 @@ class FetchManifestDialog(QDialog):
                 from utils.main_thread import post_to_main_thread
 
                 def _on_zip_progress(done: int, total: int):
+                    if getattr(self, "_closing", False):
+                        return
                     post_to_main_thread(
-                        lambda d=done, t=total: self._update_loading_overlay(f"Fetching manifests ({d}/{t})...")
+                        lambda d=done, t=total: self._on_zip_progress_ui(d, t)
                     )
 
                 zip_task = ProcessZipTask()
@@ -2389,6 +2405,10 @@ class FetchManifestDialog(QDialog):
     def closeEvent(self, event):
         from core.ratings import unsubscribe_ratings
         unsubscribe_ratings(self._on_rating_updated)
+        # The parse thread is stopped cooperatively, so it can still emit
+        # progress ticks after the dialog is gone. Mark it closed so those
+        # callbacks never rebuild the overlay we just dismissed.
+        self._closing = True
         self._dismiss_loading_overlay()
         if hasattr(self, "_origins_movie") and self._origins_movie:
             self._origins_movie.stop()

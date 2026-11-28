@@ -134,6 +134,35 @@ def main() -> int:
         comp = check_hubcap_vs_steam_depots(lua_avail, steam_api_data, app_id="99901", branch="public")
         check(comp.get("missing_for_fetch") == [], "lua-only bundle with matching GID yields missing_for_fetch == []")
         check(comp.get("is_up_to_date") is True, "lua-only bundle with matching GID is up_to_date")
+
+        # 5. The ProcessZipTask baseline itself: GIDs count, missing GIDs stay missing.
+        #    This is the seam that produced the 82s fetch storm: a .lua-only bundle
+        #    has no .manifest files, so a file-presence baseline reports every depot
+        #    as "missing" even though the LUA already knew each GID.
+        from core.tasks.process_zip_task import build_available_depots
+
+        filtered = [999011, 999012, 999013]
+        baseline = build_available_depots(filtered, {'999011': '51404006191264455', '999013': 42})
+        check(baseline == {'999011': '51404006191264455', '999013': '42'},
+              'build_available_depots keeps GIDs and drops depots without one')
+        check('999012' not in baseline, 'depot without a LUA GID is not treated as available')
+
+        steam_two = {
+            '999011': steam_api_data['999011'],
+            '999012': {
+                "name": "Missing Content",
+                "manifest_id": "900000000000000001",
+                "manifests": {"public": {"gid": "900000000000000001"}},
+                "is_dlc": True,
+            },
+        }
+        comp2 = check_hubcap_vs_steam_depots(
+            build_available_depots([999011, 999012], {'999011': '51404006191264455'}),
+            steam_two, app_id='99901', branch='public',
+        )
+        missing_ids = [str(m[0]) for m in comp2.get('missing_for_fetch') or []]
+        check(missing_ids == ['999012'],
+              'a depot the bundle has no GID for is still reported as missing')
     finally:
         manifest_fetcher.get_base_path = orig_get_base
         morrenus_api.download_manifest = orig_dl

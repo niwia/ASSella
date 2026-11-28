@@ -411,20 +411,21 @@ class GameManagerUpdatesMixin:
         logger.info(f"Single update check started for appid {appid}")
 
     def _check_hubcap_status_async(self, appid: str) -> None:
-        """Fetch Hubcap status asynchronously and update game dict/UI."""
-        from core.manifest_provider import active_provider_id
-        if active_provider_id() != "hubcap":
-            return
+        """Fetch provider manifest status asynchronously and update game dict/UI."""
+        from core.manifest_provider import Capability, get_manifest_status, providers_with
 
-        from core import morrenus_api
+        # Provider-agnostic: ask whether any provider exposes a status endpoint
+        # instead of assuming the configured bundle provider is the status one.
+        if not providers_with(Capability.CONTENTS):
+            return
 
         runner = TaskRunner()
 
         def _fetch_status():
             try:
-                return morrenus_api.get_manifest_status(appid)
+                return get_manifest_status(appid)
             except Exception as e:
-                logger.error(f"Error fetching Hubcap status for {appid}: {e}")
+                logger.error(f"Error fetching manifest status for {appid}: {e}")
                 return {"error": str(e)}
 
         worker = runner.run(_fetch_status)
@@ -436,7 +437,7 @@ class GameManagerUpdatesMixin:
                 return
             if not result or "error" in result:
                 logger.warning(
-                    f"Failed to get Hubcap status for {appid}: {result.get('error') if result else 'empty'}"
+                    f"Failed to get manifest status for {appid}: {result.get('error') if result else 'empty'}"
                 )
                 return
 
