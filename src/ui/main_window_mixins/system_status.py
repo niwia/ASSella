@@ -105,17 +105,33 @@ class MainWindowSystemStatusMixin:
                 from utils.kuroko import (
                     StealthPoolManager,
                     get_stealth_fallback_info,
+                    get_stealth_status,
                     get_stealth_warmup_state,
                 )
                 warm_state = get_stealth_warmup_state()
+                stealth_status = get_stealth_status()
                 if warm_state == "warming":
                     self.stealth_status_value.setText("Warming...")
                     self.stealth_status_value.setStyleSheet(self._get_status_style("warning"))
                     self.stealth_status_value.setToolTip("Stealth proxy is warming up in the background...")
+                elif stealth_status.get("backoff_remaining", 0) > 0:
+                    remaining = int(stealth_status["backoff_remaining"]) + 1
+                    self.stealth_status_value.setText("Bypassing")
+                    self.stealth_status_value.setStyleSheet(self._get_status_style("error"))
+                    tip = (
+                        f"Stealth proxy failed; requests go direct for the next {remaining}s "
+                        "before retrying the tunnel."
+                    )
+                    if stealth_status.get("last_error"):
+                        tip += f"\nLast error: {stealth_status['last_error']}"
+                    self.stealth_status_value.setToolTip(tip)
                 elif warm_state == "offline":
                     self.stealth_status_value.setText("Offline")
                     self.stealth_status_value.setStyleSheet(self._get_status_style("error"))
-                    self.stealth_status_value.setToolTip("Stealth proxy failed to connect. Requests will fall back to direct.")
+                    tip = "Stealth proxy failed to connect. Requests will fall back to direct."
+                    if stealth_status.get("last_error"):
+                        tip += f"\nLast error: {stealth_status['last_error']}"
+                    self.stealth_status_value.setToolTip(tip)
                 else:
                     rotation = st_settings.value("stealth_rotation_enabled", False, type=bool)
                     if rotation:

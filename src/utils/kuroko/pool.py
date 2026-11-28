@@ -328,7 +328,7 @@ class StealthPoolManager:
                     cfg = warp_cfg_fn()
                     if not shared.start(cfg, port=0):
                         raise RuntimeError("Failed to start wireproxy for Cloudflare WARP.")
-                    if not shared.probe_alive(shared.proxy_url):
+                    if not _probe_with_retry(shared.probe_alive, shared.proxy_url):
                         shared.stop()
                         raise RuntimeError("Cloudflare WARP endpoint failed live peer connectivity probe.")
                     shared.endpoint_id = "warp"
@@ -337,7 +337,7 @@ class StealthPoolManager:
                 cfg = warp_cfg_fn()
                 if not manager.start(cfg, port=0):
                     raise RuntimeError("Failed to start wireproxy for Cloudflare WARP.")
-                if not manager.probe_alive(manager.proxy_url):
+                if not _probe_with_retry(manager.probe_alive, manager.proxy_url):
                     manager.stop()
                     raise RuntimeError("Cloudflare WARP endpoint failed live peer connectivity probe.")
                 return manager.proxy_url, manager, "warp"
@@ -367,7 +367,7 @@ class StealthPoolManager:
                         return shared.proxy_url, _SharedKurokoHandle(shared), wg_id
                     if not shared.start(conf_path, port=0):
                         raise RuntimeError("Failed to start wireproxy with WireGuard config.")
-                    if not shared.probe_alive(shared.proxy_url):
+                    if not _probe_with_retry(shared.probe_alive, shared.proxy_url):
                         shared.stop()
                         raise RuntimeError(
                             f"WireGuard profile '{Path(conf_path).stem}' failed live peer connectivity probe."
@@ -377,7 +377,7 @@ class StealthPoolManager:
                 manager = kuroko_cls()
                 if not manager.start(conf_path, port=0):
                     raise RuntimeError("Failed to start wireproxy with WireGuard config.")
-                if not manager.probe_alive(manager.proxy_url):
+                if not _probe_with_retry(manager.probe_alive, manager.proxy_url):
                     manager.stop()
                     raise RuntimeError(
                         f"WireGuard profile '{Path(conf_path).stem}' failed live peer connectivity probe."
@@ -390,7 +390,7 @@ class StealthPoolManager:
                 )
                 if not custom_url:
                     raise RuntimeError("Custom proxy mode is enabled, but no proxy URL was specified.")
-                if not kuroko_cls.probe_alive(custom_url):
+                if not _probe_with_retry(kuroko_cls.probe_alive, custom_url):
                     raise RuntimeError(
                         f"Custom proxy at '{custom_url}' failed live connectivity probe."
                     )
@@ -427,7 +427,7 @@ class StealthPoolManager:
                         mark_cd_fn(c_id)
                         last_error = "WARP wireproxy start failed"
                         continue
-                    if not manager.probe_alive(manager.proxy_url):
+                    if not _probe_with_retry(manager.probe_alive, manager.proxy_url):
                         logger.warning(f"[Kuroko] Candidate '{c_id}' failed dead peer probe; rotating.")
                         mark_cd_fn(c_id)
                         manager.stop()
@@ -445,7 +445,7 @@ class StealthPoolManager:
                         mark_cd_fn(c_id)
                         last_error = f"WireGuard start failed for {cand['name']}"
                         continue
-                    if not manager.probe_alive(manager.proxy_url):
+                    if not _probe_with_retry(manager.probe_alive, manager.proxy_url):
                         logger.warning(f"[Kuroko] Candidate '{c_id}' failed dead peer probe; rotating.")
                         mark_cd_fn(c_id)
                         manager.stop()
@@ -618,6 +618,7 @@ def prompt_stealth_fallback(error_message: str) -> StealthChoice:
 
 
 _stealth_warmup_state: str = "idle"  # "idle" | "warming" | "ready" | "offline"
+_stealth_last_error: str = ""
 
 # Holds the tunnel opened by the warm-up. Without a strong reference the manager
 # is garbage-collected while its wireproxy subprocess keeps running, which
@@ -627,7 +628,19 @@ _warm_tunnel_holder: List[Any] = []
 # Requests that were meant to go through the proxy but went out direct instead.
 # A green "Stealth active" badge must not hide them, so they are counted.
 _stealth_fallbacks: Dict[str, Any] = {"count": 0, "last_error": "", "last_time": 0.0}
-_stealth_http_cooldown_until: float = 0.0
+
+# Consecutive proxy failures drive an exponential backoff. A blanket 60s mute
+# after a single timeout sent every request in that window out direct, which is
+# exactly when a session's first calls happen.
+_stealth_failures: int = 0
+_stealth_backoff_until: float = 0.0
+
+# One tunnel build at a time: concurrent callers used to each start their own
+# wireproxy process and then tear down the others' while it was still converging.
+_stealth_start_thread: Optional[threading.Thread] = None
+_stealth_start_lock = threading.Lock()
+_stealth_start_done = threading.Event()
+_stealth_rearm_scheduled = False
 
 
 def get_stealth_fallback_info() -> Dict[str, Any]:
@@ -635,23 +648,60 @@ def get_stealth_fallback_info() -> Dict[str, Any]:
     return dict(_stealth_fallbacks)
 
 
+def get_stealth_status() -> Dict[str, Any]:
+    """Snapshot for the status visor: state, last error and remaining backoff."""
+    now = time.time()
+    return {
+        "state": get_stealth_warmup_state(),
+        "warm_proxy": bool(_get_warm_proxy_url()),
+        "last_error": _stealth_last_error,
+        "failures": _stealth_failures,
+        "backoff_remaining": max(0.0, _stealth_backoff_until - now),
+        "fallbacks": dict(_stealth_fallbacks),
+    }
+
+
 def _safe_url(url: str) -> str:
     """Strip query/fragment: signed download URLs carry tokens that must not be logged."""
     return url.split("?", 1)[0].split("#", 1)[0]
 
 
-def _note_direct_fallback(url: str, reason: str, cooldown_sec: float = 60.0) -> None:
-    global _stealth_http_cooldown_until
+def _note_direct_fallback(url: str, reason: str, proxy_failure: bool = True) -> None:
+    """Record a request that bypassed the proxy and arm a short backoff.
+
+    ``proxy_failure`` is False for cold starts and non-network errors: those are
+    reported but must not push the tunnel further into a bypass window.
+    """
+    global _stealth_failures, _stealth_backoff_until, _stealth_last_error
     safe = _safe_url(url)
-    _stealth_fallbacks["count"] += 1
-    _stealth_fallbacks["last_error"] = f"{reason} ({safe})"
     now = time.time()
+    _stealth_fallbacks["count"] += 1
     _stealth_fallbacks["last_time"] = now
-    if cooldown_sec > 0:
-        _stealth_http_cooldown_until = max(_stealth_http_cooldown_until, now + cooldown_sec)
-    logger.warning(
-        f"[Stealth] Proxy request for {safe} failed ({reason}); using a direct connection."
-    )
+    if proxy_failure:
+        _stealth_failures += 1
+        delay = min(60.0, 2.0 ** min(_stealth_failures - 1, 6))
+        _stealth_backoff_until = max(_stealth_backoff_until, now + delay)
+        # Only a real proxy failure replaces the "why" the visor shows.
+        _stealth_fallbacks["last_error"] = f"{reason} ({safe})"
+        _stealth_last_error = f"{reason} ({safe})"
+        logger.warning(
+            f"[Stealth] Proxy request for {safe} failed ({reason}); using a direct connection."
+        )
+    else:
+        # Keep a real failure as the headline; a cold start only fills the gap.
+        if not _stealth_fallbacks["last_error"]:
+            _stealth_fallbacks["last_error"] = f"{reason} ({safe})"
+        logger.debug(f"[Stealth] Request for {safe} went direct: {reason}")
+
+
+def _note_proxy_success() -> None:
+    """Reset the failure streak after a request actually completed through the tunnel."""
+    global _stealth_failures, _stealth_backoff_until, _stealth_last_error
+    if _stealth_failures or _stealth_backoff_until:
+        logger.info("[Stealth] Proxy request succeeded; clearing bypass backoff.")
+    _stealth_failures = 0
+    _stealth_backoff_until = 0.0
+    _stealth_last_error = ""
 
 
 def _get_warm_proxy_url() -> Optional[str]:
@@ -690,6 +740,97 @@ def _replace_warm_tunnel(mgr) -> None:
             logger.debug(f"[Stealth] Could not stop replaced tunnel: {e}")
 
 
+def _probe_with_retry(probe_fn, proxy_url: str, attempts: int = 2, delay: float = 1.5) -> bool:
+    """Probe a freshly started tunnel, giving WARP a moment to converge.
+
+    A cold WARP handshake can take well over ten seconds. A single short probe
+    used to kill the tunnel immediately, so several wireproxy processes were
+    born in a row and none of them was ever allowed to become usable.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            if probe_fn(proxy_url):
+                return True
+        except Exception as e:
+            logger.debug(f"[Stealth] Probe attempt {attempt} failed: {e}")
+        if attempt < attempts:
+            time.sleep(delay)
+    return False
+
+
+def _start_stealth_worker() -> None:
+    """Build the tunnel once and publish the result for waiters."""
+    global _stealth_warmup_state, _stealth_backoff_until, _stealth_last_error
+    try:
+        url, mgr = resolve_stealth_proxy_url()
+        if url:
+            if mgr is not None:
+                _replace_warm_tunnel(mgr)
+            _stealth_warmup_state = "ready"
+            _stealth_backoff_until = 0.0
+            _stealth_last_error = ""
+            logger.info(f"[Stealth] Pre-warmed stealth proxy at {url}")
+        else:
+            _stealth_warmup_state = "offline"
+            _stealth_last_error = "no stealth endpoint available"
+    except Exception as e:
+        _stealth_warmup_state = "offline"
+        _stealth_last_error = str(e)
+        logger.info(f"[Stealth] Pre-warm skipped or failed: {e}")
+    finally:
+        _stealth_start_done.set()
+
+
+def _ensure_stealth_started(timeout=None):
+    """Return a warm proxy URL, starting at most one tunnel build across threads.
+
+    The timeout bounds how long a caller waits for an in-flight build. None waits
+    for it to finish (warm-up thread); 0 only kicks it off, because requests must
+    never stall on tunnel construction.
+    """
+    url = _get_warm_proxy_url()
+    if url:
+        return url
+    global _stealth_start_thread, _stealth_warmup_state
+    with _stealth_start_lock:
+        thread = _stealth_start_thread
+        if thread is None or not thread.is_alive():
+            _stealth_warmup_state = "warming"
+            _stealth_start_done.clear()
+            thread = threading.Thread(
+                target=_start_stealth_worker, name="kuroko-start", daemon=True
+            )
+            _stealth_start_thread = thread
+            thread.start()
+    if timeout is None:
+        _stealth_start_done.wait()
+    elif timeout > 0:
+        _stealth_start_done.wait(timeout)
+    return _get_warm_proxy_url()
+
+
+def _schedule_stealth_rearm(delay: float = 45.0) -> None:
+    """Retry a failed warm-up once after the delay instead of staying offline."""
+    global _stealth_rearm_scheduled
+    with _stealth_start_lock:
+        if _stealth_rearm_scheduled:
+            return
+        _stealth_rearm_scheduled = True
+
+    def _rearm():
+        global _stealth_rearm_scheduled
+        try:
+            time.sleep(delay)
+            _stealth_rearm_scheduled = False
+            logger.info("[Stealth] Retrying pre-warm after a failed attempt.")
+            _ensure_stealth_started(timeout=None)
+        except Exception as e:
+            _stealth_rearm_scheduled = False
+            logger.debug(f"[Stealth] Re-arm attempt failed: {e}")
+
+    threading.Thread(target=_rearm, name="kuroko-rearm", daemon=True).start()
+
+
 def warmup_stealth_proxy_async(on_state_changed=None) -> None:
     """Pre-warm the Stealth proxy (WARP / WireGuard / Custom) on startup if enabled."""
     global _stealth_warmup_state
@@ -718,22 +859,16 @@ def warmup_stealth_proxy_async(on_state_changed=None) -> None:
                 logger.debug(f"[Stealth] State callback dispatch error: {e}")
 
     def _warmup():
-        global _stealth_warmup_state, _stealth_http_cooldown_until
         try:
-            url, mgr = resolve_stealth_proxy_url()
-            if mgr is not None:
-                _replace_warm_tunnel(mgr)
-            if url:
-                _stealth_warmup_state = "ready"
-                _stealth_http_cooldown_until = 0.0
-                logger.info(f"[Stealth] Pre-warmed stealth proxy at {url}")
-            else:
-                _stealth_warmup_state = "offline"
+            url = _ensure_stealth_started(timeout=None)
         except Exception as e:
-            _stealth_warmup_state = "offline"
-            logger.debug(f"[Stealth] Pre-warm skipped or failed: {e}")
-        finally:
-            _notify()
+            url = None
+            logger.debug(f"[Stealth] Pre-warm failed: {e}")
+        if not url:
+            # Stay offline for now, but do not stay offline forever: a transient
+            # failure at launch used to disable Stealth for the whole session.
+            _schedule_stealth_rearm()
+        _notify()
 
     threading.Thread(target=_warmup, name="kuroko-warmup", daemon=True).start()
 
@@ -778,22 +913,22 @@ def stealth_http_request(
     import requests as _requests
 
     proxy_enabled = False
-    in_cooldown = False
+    in_backoff = False
     proxy_url = None
     try:
         from utils.settings import get_settings
         s = get_settings()
         if s.value("enable_stealth_proxy", False, type=bool):
             proxy_enabled = True
-            if time.time() < _stealth_http_cooldown_until:
-                in_cooldown = True
-                proxy_url = None
+            if time.time() < _stealth_backoff_until:
+                in_backoff = True
             else:
                 proxy_url = _get_warm_proxy_url()
                 if not proxy_url:
-                    proxy_url, mgr = resolve_stealth_proxy_url(s)
-                    if mgr is not None:
-                        _replace_warm_tunnel(mgr)
+                    # Kick off (or join) exactly one background build and keep
+                    # the request moving; a tunnel takes seconds to come up and
+                    # stalling here used to time the request out anyway.
+                    proxy_url = _ensure_stealth_started(timeout=0.0)
     except Exception as e:
         logger.debug(f"[Stealth] Could not resolve stealth proxy: {e}")
 
@@ -805,7 +940,7 @@ def stealth_http_request(
         try:
             if proxy_url.lower().startswith("socks"):
                 from curl_cffi import requests as _cffi_requests
-                return _cffi_requests.request(
+                response = _cffi_requests.request(
                     method,
                     url,
                     headers=headers,
@@ -814,20 +949,36 @@ def stealth_http_request(
                     stream=stream,
                     timeout=timeout,
                 )
-            req_fn = session.request if session is not None else _requests.request
-            return req_fn(
-                method,
-                url,
-                headers=headers,
-                params=params,
-                proxies=proxies,
-                stream=stream,
-                timeout=timeout,
-            )
+            else:
+                req_fn = session.request if session is not None else _requests.request
+                response = req_fn(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    proxies=proxies,
+                    stream=stream,
+                    timeout=timeout,
+                )
+            _note_proxy_success()
+            return response
         except Exception as proxy_err:
-            _note_direct_fallback(url, str(proxy_err))
-    elif proxy_enabled and not in_cooldown:
-        _note_direct_fallback(url, "no stealth endpoint available", cooldown_sec=60.0)
+            # Only transport-shaped errors mean the tunnel is unhealthy; a
+            # provider-side failure must not deepen the bypass window.
+            _note_direct_fallback(
+                url,
+                str(proxy_err),
+                proxy_failure=is_network_or_proxy_error(str(proxy_err)),
+            )
+    elif proxy_enabled:
+        # Cold start or an armed backoff: the request goes direct, and that is
+        # counted so the visor cannot claim the tunnel is carrying traffic.
+        reason = (
+            "stealth backoff after a proxy failure"
+            if in_backoff
+            else "stealth tunnel is still starting"
+        )
+        _note_direct_fallback(url, reason, proxy_failure=False)
 
     req_fn = session.request if session is not None else _requests.request
     return req_fn(
@@ -849,6 +1000,7 @@ __all__ = [
     "resolve_stealth_proxy_url",
     "get_stealth_warmup_state",
     "get_stealth_fallback_info",
+    "get_stealth_status",
     "stealth_http_request",
     "warmup_stealth_proxy_async",
 ]
