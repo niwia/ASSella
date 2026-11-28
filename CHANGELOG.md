@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Unified Manifest Provider Registry & Stealth Integration**: Consolidated Hubcap, Ryuu's Manifests, and LuaTools behind a shared provider registry with capability flags (`CONTENTS`, `STATS`, `AUTH`), bundle provenance tracking, soft-fallback prompts gated on Hubcap API key availability, and Stealth proxy pre-warming / live status reporting in Visor.
+- **Parallel Missing-Manifest Fetching**: Bounded 4-worker parallel missing-manifest fetching with a network-error circuit breaker, thread-local HTTP sessions (`WudrmMRCFetcher`, `SteamCDNDownloader`), and live `x/y` progress reporting in the Fetch Manifest dialog.
+
+### Fixed
+- **Lua-Only Bundle Cache Redundancy**: Dropped the `.manifest`-file-only filter in `ProcessZipTask`'s `available_depots` baseline so valid `.lua`-only bundles use their already-parsed GIDs instead of re-fetching every depot sequentially.
+- **Provider-Agnostic Missing-Key Status & Checks**: Replaced Hubcap-only `"Awaiting Hubcap Key"` labels and tooltips with provider-agnostic `"Missing Key"` wording and gated `/contents` background checks on `Capability.CONTENTS`.
+
+### Changed
+- **Depot Selection & ProtonDB UI Polish**:
+  - Replaced multi-button storage selectors and `Remember choice` toggles in Single- and Multi-Depot selection dialogs with a unified `ModernComboBox` storage dropdown including `Custom folder...`.
+  - Made left-pane Content categories (`DLC`, `Soundtracks`, `Extras`) collapsible/expandable with tri-state checkboxes, removed the redundant bottom-bar summary label, and wired `Filter content...` to filter both Content groups and Depots simultaneously.
+  - Styled ProtonDB library badges as clean, borderless Title Case text (`Platinum`, `Gold`, `Silver`, `Bronze`, `Borked`, `Native`).
+
 ## [3.2.0beta1] - 2026-11-22
 
 ### Added

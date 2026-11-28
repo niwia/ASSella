@@ -160,8 +160,12 @@ class DepotMetadataMixin:
             self.table_widget.viewport().update()
 
     def _check_missing_contents_async(self):
-        """Asynchronously checks Hubcap /contents (0-quota) in the background to see if missing depots are now available."""
+        """Asynchronously checks provider /contents (0-quota) in the background to see if missing depots are now available."""
         if not self.missing_hubcap_depots:
+            return
+
+        from core.manifest_provider import active_provider_supports, Capability
+        if not active_provider_supports(Capability.CONTENTS):
             return
 
         self._is_checking_missing_contents = True

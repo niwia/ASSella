@@ -27,6 +27,7 @@ import zipfile
 import hashlib
 import binascii
 import logging
+import threading
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Union, List
 
@@ -125,16 +126,23 @@ class WudrmMRCFetcher:
         self.max_tries = max_tries
         self.timeout = timeout
         self.base_url = "https://gmrc.wudrm.com/manifest/"
-        # Plain requests session — used for Tier 1 (fast path)
-        self.session = requests.Session()
-        self.session.headers.update({
-            "User-Agent": "curl/7.88.1",
-            "Accept": "*/*",
-        })
+        self._thread_local = threading.local()
         self._memory_cache: Dict[str, str] = {}
         self._db_path = _get_mrc_db_path()
         self._init_db()
         self._probe_cffi()
+
+    @property
+    def session(self) -> requests.Session:
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update({
+                "User-Agent": "curl/7.88.1",
+                "Accept": "*/*",
+            })
+            self._thread_local.session = sess
+        return sess
 
     def _probe_cffi(self) -> None:
         """Check once at startup whether curl_cffi Chrome impersonation is available."""
@@ -540,13 +548,21 @@ class SteamCDNDownloader:
     ]
 
     def __init__(self, cache_ttl_seconds: int = 3600):
-        self.session = requests.Session()
-        self.session.headers.update({
-            "User-Agent": "Valve/Steam HTTP Client 1.0",
-        })
+        self._thread_local = threading.local()
         self._servers: List[Dict] = []
         self._servers_expire: float = 0.0
         self._cache_ttl = cache_ttl_seconds
+
+    @property
+    def session(self) -> requests.Session:
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update({
+                "User-Agent": "Valve/Steam HTTP Client 1.0",
+            })
+            self._thread_local.session = sess
+        return sess
 
     def get_content_servers(self, force_refresh: bool = False) -> List[Dict]:
         """Retrieves active Steam content servers, refreshing if expired."""

@@ -588,217 +588,126 @@ class SingleDepotSelectionDialog(QDialog):
             self.selected_storage_path = _locked_target
             return
 
-        from utils.color_utils import get_best_foreground_color
-        text_hex = get_best_foreground_color(self.accent_color, dark_color="#111318", light_color="#FFFFFF")
-        btn_style = f"""
-            QPushButton {{
-                background-color: transparent;
-                color: rgba(255, 255, 255, 0.7);
-                border: 1px solid rgba(255, 255, 255, 0.15);
-                border-radius: 4px;
-                padding: 4px 8px;
-                font-size: 8.5pt;
-                font-weight: 500;
-            }}
-            QPushButton:hover {{
-                border-color: {self.accent_color};
-                color: {self.accent_color};
-            }}
-            QPushButton:checked {{
-                background-color: {self.accent_color} !important;
-                color: {text_hex} !important;
-                border: 1px solid {self.accent_color} !important;
-                font-weight: bold;
-            }}
-        """
+        from ui.widgets.modern_dropdown import ModernComboBox
+        from core.steam_helpers import is_path_in_steam_library
 
-        total_storages = len(storage_paths)
-        if total_storages <= 3:
-            direct_paths = storage_paths
-            overflow_paths = []
-        else:
-            direct_paths = storage_paths[:3]
-            overflow_paths = storage_paths[3:]
+        combo = ModernComboBox()
+        combo.setFixedHeight(30)
+        combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        combo.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        # Direct expanding storage buttons
-        for i, spath in enumerate(direct_paths):
+        for spath in storage_paths:
             target = storage_targets.describe(spath)
-            # When 1 or 2 storages, display free space on button; when 3+, display clean label with info in tooltip
-            btn_text = f"{target.label} ({target.free})" if (total_storages <= 2 and target.free) else target.label
-            btn = QPushButton(btn_text)
-            btn.setFixedHeight(28)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            btn.setCheckable(True)
-            btn.setToolTip(target.tooltip)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(btn_style)
+            label = target.label or str(spath)
+            sub = f"{target.free} free · {spath}" if target.free else str(spath)
+            combo.add_item(label, spath, subtitle=sub)
+            combo.setItemData(combo.count() - 1, target.tooltip or sub, Qt.ItemDataRole.ToolTipRole)
 
-            def _make_handler(target_path):
-                def _handler():
-                    self.selected_storage_path = target_path
-                    if hasattr(self, "_custom_storage_btn") and self._custom_storage_btn:
-                        self._custom_storage_btn.setChecked(False)
-                    if self._storage_overflow_combo:
-                        self._storage_overflow_combo.blockSignals(True)
-                        self._storage_overflow_combo.setCurrentIndex(0)
-                        self._storage_overflow_combo.blockSignals(False)
-                        self._set_overflow_combo_active(False)
-                    logger.info(f"[SingleDepot] Storage library selected: {target_path}")
-                return _handler
-
-            btn.clicked.connect(_make_handler(spath))
-            self._storage_btn_group.addButton(btn, i)
-            layout.addWidget(btn, 1)
-
-        # Dropdown combo box for 4+ storages
-        if overflow_paths:
-            combo = ModernComboBox()
-            combo.setFixedHeight(28)
-            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            combo.setCursor(Qt.CursorShape.PointingHandCursor)
-            combo.addItem("More...", None)
-
-            for spath in overflow_paths:
-                target = storage_targets.describe(spath)
-                item_text = f"{target.label} ({target.free})" if target.free else target.label
-                combo.addItem(item_text, spath)
-
-            def _on_overflow_selected(index):
-                if index <= 0:
-                    return
-                target_path = combo.itemData(index)
-                if target_path:
-                    self.selected_storage_path = target_path
-                    if hasattr(self, "_custom_storage_btn") and self._custom_storage_btn:
-                        self._custom_storage_btn.setChecked(False)
-                    self._storage_btn_group.setExclusive(False)
-                    for b in self._storage_btn_group.buttons():
-                        b.setChecked(False)
-                    self._storage_btn_group.setExclusive(True)
-                    self._set_overflow_combo_active(True)
-                    logger.info(f"[SingleDepot] Storage library selected via dropdown: {target_path}")
-
-            combo.currentIndexChanged.connect(_on_overflow_selected)
-            self._storage_overflow_combo = combo
-            layout.addWidget(combo, 1)
-
-        # Custom directory selection button
-        self._custom_storage_btn = QPushButton("Custom...")
-        self._custom_storage_btn.setCheckable(True)
-        self._custom_storage_btn.setFixedHeight(28)
-        self._custom_storage_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._custom_storage_btn.setToolTip("Select a custom directory or external drive")
-        self._custom_storage_btn.setStyleSheet(btn_style)
-        self.selected_is_standalone = False
-
-        def _on_custom_clicked():
-            from ui.dialogs.themed_file_dialog import ThemedFileDialog
-            from ui.dialogs.themed_message_box import ThemedMessageBox
-            from utils.paths import is_valid_download_directory
-            from core.steam_helpers import is_path_in_steam_library
-
-            chosen_dir = ThemedFileDialog.getExistingDirectory(self, "Select Installation Directory / Steam Library")
-            if not chosen_dir:
-                if self._custom_storage_path and self.selected_storage_path == self._custom_storage_path:
-                    self._custom_storage_btn.setChecked(True)
-                else:
-                    self._custom_storage_btn.setChecked(False)
-                    if self.selected_storage_path in direct_paths:
-                        idx = direct_paths.index(self.selected_storage_path)
-                        b = self._storage_btn_group.button(idx)
-                        if b:
-                            b.setChecked(True)
-                return
-
-            real_p = os.path.realpath(os.path.expanduser(chosen_dir))
-            if not is_valid_download_directory(real_p):
-                ThemedMessageBox.warning(
-                    self,
-                    "Invalid Location",
-                    "System temporary directories (/tmp, AppImage mounts, etc.) cannot be used as a download location.",
-                )
-                self._custom_storage_btn.setChecked(bool(self._custom_storage_path and self.selected_storage_path == self._custom_storage_path))
-                return
-
-            self._custom_storage_path = real_p
-            self.selected_storage_path = real_p
-            is_in_steam = is_path_in_steam_library(real_p)
-            self.selected_is_standalone = not is_in_steam
-
-            if is_in_steam:
-                target = storage_targets.describe(real_p)
-                btn_text = f"{target.label} ({target.free})" if target.free else target.label
-                self._custom_storage_btn.setToolTip(target.tooltip)
-            else:
-                folder_name = os.path.basename(real_p) or "Folder"
-                btn_text = f"{folder_name} (Standalone)"
-                self._custom_storage_btn.setToolTip(f"Standalone custom folder: {real_p}")
-
-            self._custom_storage_btn.setText(btn_text)
-            self._custom_storage_btn.setChecked(True)
-
-            self._storage_btn_group.setExclusive(False)
-            for b in self._storage_btn_group.buttons():
-                b.setChecked(False)
-            self._storage_btn_group.setExclusive(True)
-
-            if self._storage_overflow_combo:
-                self._storage_overflow_combo.blockSignals(True)
-                self._storage_overflow_combo.setCurrentIndex(0)
-                self._storage_overflow_combo.blockSignals(False)
-                self._set_overflow_combo_active(False)
-
-            logger.info(f"[SingleDepot] Custom storage library selected: {real_p}")
-
-        self._custom_storage_btn.clicked.connect(_on_custom_clicked)
-        layout.addWidget(self._custom_storage_btn, 1)
-
-        self.remember_storage_chk = QCheckBox("Remember choice")
-        self.remember_storage_chk.setChecked(False)
-        self.remember_storage_chk.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.remember_storage_chk.setToolTip("Use this library from now on without asking.\nChange it in Settings -> Downloads.")
-        self.remember_storage_chk.setStyleSheet("""
-            QCheckBox {
-                font-size: 8pt;
-                color: rgba(255, 255, 255, 0.7);
-                spacing: 5px;
-                border: none;
-                background: transparent;
-            }
-            QCheckBox:focus {
-                border: none;
-                outline: none;
-            }
-        """)
-        layout.addWidget(self.remember_storage_chk)
-
-        # Pre-select priority: preferred -> default -> first
         default_target = storage_targets.preselect(
             storage_paths, self.preferred_library_path, def_dir
         )
-
         self.selected_storage_path = default_target
-        if default_target in direct_paths:
-            idx = direct_paths.index(default_target)
-            btn = self._storage_btn_group.button(idx)
-            if btn:
-                btn.setChecked(True)
-            if self._storage_overflow_combo:
-                self._set_overflow_combo_active(False)
-        elif self._storage_overflow_combo and default_target in overflow_paths:
-            c_idx = self._storage_overflow_combo.findData(default_target)
-            if c_idx > 0:
-                self._storage_overflow_combo.blockSignals(True)
-                self._storage_overflow_combo.setCurrentIndex(c_idx)
-                self._storage_overflow_combo.blockSignals(False)
-                self._set_overflow_combo_active(True)
-        elif default_target and getattr(self, "_custom_storage_btn", None):
+
+        if default_target and default_target not in storage_paths:
             self._custom_storage_path = default_target
-            target = storage_targets.describe(default_target)
-            btn_text = f"{target.label} ({target.free})" if target.free else target.label
-            self._custom_storage_btn.setText(btn_text)
-            self._custom_storage_btn.setToolTip(target.tooltip)
-            self._custom_storage_btn.setChecked(True)
+            is_in_steam = is_path_in_steam_library(default_target)
+            self.selected_is_standalone = not is_in_steam
+            if is_in_steam:
+                target = storage_targets.describe(default_target)
+                c_label = target.label or str(default_target)
+                c_sub = f"{target.free} free · {default_target}" if target.free else str(default_target)
+            else:
+                c_label = f"{os.path.basename(default_target) or 'Folder'} (Standalone)"
+                c_sub = str(default_target)
+            combo.add_item(c_label, default_target, subtitle=c_sub)
+            combo.setItemData(combo.count() - 1, c_sub, Qt.ItemDataRole.ToolTipRole)
+        else:
+            self.selected_is_standalone = bool(
+                default_target and not is_path_in_steam_library(default_target)
+            )
+
+        combo.add_item(
+            "Custom folder...",
+            "__custom__",
+            subtitle="Select a custom directory or external drive",
+        )
+
+        sel_idx = combo.findData(default_target) if default_target else 0
+        if sel_idx < 0:
+            sel_idx = 0
+        combo.setCurrentIndex(sel_idx)
+        self._prev_storage_idx = sel_idx
+        self._storage_combo = combo
+
+        def _on_storage_changed(index: int) -> None:
+            data = combo.itemData(index)
+            if data == "__custom__":
+                from ui.dialogs.themed_file_dialog import ThemedFileDialog
+                from ui.dialogs.themed_message_box import ThemedMessageBox
+                from utils.paths import is_valid_download_directory
+
+                chosen_dir = ThemedFileDialog.getExistingDirectory(
+                    self, "Select Installation Directory / Steam Library"
+                )
+                if not chosen_dir:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(self._prev_storage_idx)
+                    combo.blockSignals(False)
+                    return
+
+                real_p = os.path.realpath(os.path.expanduser(chosen_dir))
+                if not is_valid_download_directory(real_p):
+                    ThemedMessageBox.warning(
+                        self,
+                        "Invalid Location",
+                        "System temporary directories (/tmp, AppImage mounts, etc.) cannot be used as a download location.",
+                    )
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(self._prev_storage_idx)
+                    combo.blockSignals(False)
+                    return
+
+                self._custom_storage_path = real_p
+                self.selected_storage_path = real_p
+                is_in_steam = is_path_in_steam_library(real_p)
+                self.selected_is_standalone = not is_in_steam
+
+                if is_in_steam:
+                    target = storage_targets.describe(real_p)
+                    c_label = target.label or str(real_p)
+                    c_sub = f"{target.free} free · {real_p}" if target.free else str(real_p)
+                    c_tip = target.tooltip or c_sub
+                else:
+                    folder_name = os.path.basename(real_p) or "Folder"
+                    c_label = f"{folder_name} (Standalone)"
+                    c_sub = real_p
+                    c_tip = f"Standalone custom folder: {real_p}"
+
+                combo.blockSignals(True)
+                existing_idx = combo.findData(real_p)
+                if existing_idx >= 0:
+                    combo.setCurrentIndex(existing_idx)
+                    self._prev_storage_idx = existing_idx
+                else:
+                    custom_sentinel_idx = combo.findData("__custom__")
+                    insert_at = custom_sentinel_idx if custom_sentinel_idx >= 0 else combo.count()
+                    combo.insertItem(insert_at, c_label, real_p)
+                    combo.setItemData(insert_at, c_sub, Qt.ItemDataRole.UserRole + 1)
+                    combo.setItemData(insert_at, c_tip, Qt.ItemDataRole.ToolTipRole)
+                    combo.setCurrentIndex(insert_at)
+                    self._prev_storage_idx = insert_at
+                combo.blockSignals(False)
+                logger.info(f"[SingleDepot] Custom storage library selected: {real_p}")
+                return
+
+            if data:
+                self.selected_storage_path = data
+                self.selected_is_standalone = not is_path_in_steam_library(data)
+                self._prev_storage_idx = index
+                logger.info(f"[SingleDepot] Storage library selected: {data}")
+
+        combo.currentIndexChanged.connect(_on_storage_changed)
+        layout.addWidget(combo, 1)
 
     def _set_overflow_combo_active(self, active: bool) -> None:
         if not self._storage_overflow_combo:
@@ -992,8 +901,8 @@ class SingleDepotSelectionDialog(QDialog):
         self.accept()
 
     def should_remember_storage(self) -> bool:
-        """Whether the user checked the 'Remember choice' toggle for storage."""
-        return bool(getattr(self, "remember_storage_chk", None) and self.remember_storage_chk.isChecked())
+        """Legacy hook kept for callers; storage choice is configured in Settings -> Downloads."""
+        return False
 
     def is_standalone_storage_selected(self) -> bool:
         """Whether the user selected a standalone custom folder."""

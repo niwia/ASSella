@@ -470,7 +470,7 @@ class GameItemWidget(QWidget):
                     text = "AT0-M: Keys Ready"
                     self.workshop_badge.hide()
                 elif is_at0m_game and update_status == "key_pending":
-                    text = "AT0-M: Awaiting Hubcap Key"
+                    text = "AT0-M: Missing Key"
                     if ws_key_missing:
                         self.workshop_badge.setText("No workshop key")
                         self.workshop_badge.setStyleSheet(amber_badge_style)
@@ -725,7 +725,7 @@ class GameItemWidget(QWidget):
                 if hasattr(self, "workshop_badge"):
                     self.workshop_badge.hide()
             elif is_at0m_game and update_status == "key_pending":
-                text = "AT0-M: Awaiting Hubcap Key"
+                text = "AT0-M: Missing Key"
                 if hasattr(self, "workshop_badge"):
                     if ws_key_missing:
                         self.workshop_badge.setText("No workshop key")
@@ -831,12 +831,12 @@ class GameItemWidget(QWidget):
             return
 
         _tier_text_map = {
-            "platinum": "PLATINUM",
-            "gold":     "GOLD",
-            "silver":   "SILVER",
-            "bronze":   "BRONZE",
-            "borked":   "BORKED",
-            "native":   "NATIVE",
+            "platinum": "Platinum",
+            "gold":     "Gold",
+            "silver":   "Silver",
+            "bronze":   "Bronze",
+            "borked":   "Borked",
+            "native":   "Native",
         }
 
         text = _tier_text_map.get(tier)

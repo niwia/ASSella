@@ -119,6 +119,21 @@ def main() -> int:
         dl_calls.clear()
         res, _, _ = manifest_fetcher.verify_or_download_manifest("99901", branch="public")
         check(len(dl_calls) == 1 and res[0] == str(cache_zip), "corrupt cached zip triggered fresh download")
+
+        # 4. Lua-only bundle whose GIDs match Steam must yield missing_for_fetch == []
+        from utils.depot_utils import check_hubcap_vs_steam_depots
+        lua_avail = {"999011": "51404006191264455"}
+        steam_api_data = {
+            "999011": {
+                "name": "Base Content",
+                "manifest_id": "51404006191264455",
+                "manifests": {"public": {"gid": "51404006191264455"}},
+                "is_dlc": False,
+            }
+        }
+        comp = check_hubcap_vs_steam_depots(lua_avail, steam_api_data, app_id="99901", branch="public")
+        check(comp.get("missing_for_fetch") == [], "lua-only bundle with matching GID yields missing_for_fetch == []")
+        check(comp.get("is_up_to_date") is True, "lua-only bundle with matching GID is up_to_date")
     finally:
         manifest_fetcher.get_base_path = orig_get_base
         morrenus_api.download_manifest = orig_dl

@@ -708,17 +708,17 @@ class DepotTableMixin:
                 tip = unreleased_tooltip(str(did))
             elif getattr(self, "_is_checking_missing_contents", False):
                 tag = "[Checking]"
-                tip = f"Checking Hubcap for depot {did}..."
+                tip = f"Checking provider for depot {did}..."
             elif hubcap_status == "missing_key" and h_state == STATE_PENDING:
                 tag = "[Awaiting Key]"
-                tip = f"Depot {did} is released on Steam, but its AES key is still pending on Hubcap."
+                tip = f"Depot {did} is released on Steam, but its AES key is still pending."
             elif hubcap_status == "missing_key":
                 tag = "[No Key]"
-                tip = f"Depot {did} has no AES decryption key on Hubcap. It cannot be downloaded or injected."
+                tip = f"Depot {did} has no AES decryption key. It cannot be downloaded or injected."
             else:
                 tag = "[Missing]"
                 tip = (
-                    f"Depot {did} has a key on Hubcap, but its manifest is not in the Hubcap bundle yet."
+                    f"Depot {did} has a key, but its manifest is not in the bundle yet."
                 )
 
             base_mcfg = self._build_config_text(did, minfo)

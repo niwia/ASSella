@@ -204,7 +204,7 @@ class DepotsTablesMixin:
                 id_item.setFont(font_id)
                 id_item.setToolTip(
                     item.get("missing_tooltip")
-                    or f"Depot {did} key is missing / awaiting Hubcap."
+                    or f"Depot {did} key is missing."
                 )
 
             desc_text = item["desc"]

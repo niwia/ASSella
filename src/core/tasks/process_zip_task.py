@@ -4,6 +4,7 @@ import os
 import sys
 import logging
 import tempfile
+from typing import Dict, Optional, Tuple
 
 from ui.assets import DEPOT_BLACKLIST
 from core.ini_parser import parse_depots_ini
@@ -210,7 +211,7 @@ class ProcessZipTask:
             logger.error(f"Failed to extract/configure app token: {e}", exc_info=True)
             return None
 
-    def run(self, zip_path, metadata=None):
+    def run(self, zip_path, metadata=None, *, progress=None):
         logger.info(f"Starting zip processing task for: {zip_path}")
         metadata = metadata or {}
 
@@ -786,7 +787,6 @@ class ProcessZipTask:
                             available_depots = {
                                 str(did): game_data.get("manifests", {}).get(str(did))
                                 for did in filtered_depots
-                                if any(f.startswith(f"{did}_") for f in manifest_files)
                             }
                             depot_comp = check_hubcap_vs_steam_depots(
                                 available_depots,
@@ -843,7 +843,11 @@ class ProcessZipTask:
 
                             # Discover any missing depots that already have a manifest on disk, or fetch via at0-m
                             refetched_depots = list(game_data.get("refetched_depots") or [])
-                            for m_did, m_mid, m_name in depot_comp.get("missing_for_fetch", []):
+                            missing_list = list(depot_comp.get("missing_for_fetch", []))
+                            resolved_from_disk: Dict[str, Tuple[Optional[str], bytes]] = {}
+                            to_fetch: list = []
+
+                            for m_did, m_mid, m_name in missing_list:
                                 found_manifest = None
                                 actual_mid = str(m_mid) if m_mid else None
 
@@ -875,39 +879,102 @@ class ProcessZipTask:
                                     if found_manifest:
                                         break
 
-                                # Immediate at0-m fallback if not cached locally
-                                if not found_manifest and actual_mid:
+                                if found_manifest and actual_mid:
+                                    resolved_from_disk[str(m_did)] = (actual_mid, found_manifest)
+                                elif actual_mid:
+                                    depot_key = (game_data.get("depots", {}).get(str(m_did)) or {}).get("key")
+                                    to_fetch.append((m_did, actual_mid, m_name, depot_key))
+                                else:
+                                    resolved_from_disk[str(m_did)] = (None, b"")
+
+                            # Map/reduce bounded parallel fetch for genuinely missing depots
+                            fetched_results: Dict[str, Tuple[Optional[str], Optional[bytes], Optional[str]]] = {}
+                            if to_fetch:
+                                import concurrent.futures
+                                import threading
+                                from core import morrenus_api
+
+                                total_to_fetch = len(to_fetch)
+                                done_count = 0
+                                net_fail_count = 0
+                                ok_count = 0
+                                count_lock = threading.Lock()
+                                stop_ev = threading.Event()
+
+                                if callable(progress):
                                     try:
-                                        from core import morrenus_api
-                                        depot_key = (game_data.get("depots", {}).get(str(m_did)) or {}).get("key")
+                                        progress(0, total_to_fetch)
+                                    except Exception as e:
+                                        logger.debug(f"[ProcessZipTask] progress callback error: {e}")
+
+                                def _fetch_one(item):
+                                    f_did, f_mid, f_name, f_key = item
+                                    if stop_ev.is_set():
+                                        return f_did, f_mid, None, "Aborted due to network/provider unavailability"
+                                    try:
                                         logger.info(
-                                            f"[ProcessZipTask] Depot {m_did} ({m_name}) missing from Hubcap bundle. "
-                                            f"Attempting immediate at0-m fallback (Steam CDN)..."
+                                            f"[ProcessZipTask] Depot {f_did} ({f_name}) missing from bundle. "
+                                            "Attempting at0-m fetch..."
                                         )
                                         raw_bytes, g_err = morrenus_api.generate_single_manifest(
-                                            m_did, actual_mid, depot_key=depot_key
+                                            f_did, f_mid, depot_key=f_key
                                         )
-                                        if raw_bytes and not g_err:
-                                            found_manifest = raw_bytes
-                                            for s_dir in [
-                                                Path(tempfile.gettempdir()) / "mistwalker_manifests",
-                                                Path(get_base_path()) / "manifests",
-                                            ]:
-                                                try:
-                                                    s_dir.mkdir(parents=True, exist_ok=True)
-                                                    (s_dir / f"{m_did}_{actual_mid}.manifest").write_bytes(raw_bytes)
-                                                except Exception as e:
-                                                    logger.debug(f"[ProcessZipTask] could not cache the manifest in {s_dir}: {e}")
-                                            logger.info(
-                                                f"[ProcessZipTask] at0-m successfully fetched missing manifest {m_did}_{actual_mid}"
-                                            )
-                                        else:
-                                            logger.warning(
-                                                f"[ProcessZipTask] at0-m fallback failed for depot {m_did}: {g_err}"
-                                            )
+                                        return f_did, f_mid, raw_bytes, g_err
                                     except Exception as _v_err:
+                                        return f_did, f_mid, None, str(_v_err)
+
+                                max_workers = min(4, total_to_fetch)
+                                with concurrent.futures.ThreadPoolExecutor(
+                                    max_workers=max_workers, thread_name_prefix="pzip-fetch"
+                                ) as pool:
+                                    futs = [pool.submit(_fetch_one, it) for it in to_fetch]
+                                    for fut in concurrent.futures.as_completed(futs):
+                                        f_did, f_mid, raw_bytes, g_err = fut.result()
+                                        fetched_results[str(f_did)] = (f_mid, raw_bytes, g_err)
+                                        with count_lock:
+                                            done_count += 1
+                                            if raw_bytes and not g_err:
+                                                ok_count += 1
+                                            elif g_err and any(
+                                                tok in str(g_err).lower()
+                                                for tok in ("timeout", "timed out", "connection", "unreachable", "429", "offline")
+                                            ):
+                                                net_fail_count += 1
+                                                if ok_count == 0 and net_fail_count >= 3:
+                                                    stop_ev.set()
+                                            cur_done = done_count
+                                        if callable(progress):
+                                            try:
+                                                progress(cur_done, total_to_fetch)
+                                            except Exception as e:
+                                                logger.debug(f"[ProcessZipTask] progress callback error: {e}")
+
+                            for m_did, m_mid, m_name in missing_list:
+                                found_manifest = None
+                                actual_mid = str(m_mid) if m_mid else None
+
+                                if str(m_did) in resolved_from_disk:
+                                    actual_mid, disk_bytes = resolved_from_disk[str(m_did)]
+                                    found_manifest = disk_bytes if disk_bytes else None
+                                elif str(m_did) in fetched_results:
+                                    actual_mid, raw_bytes, g_err = fetched_results[str(m_did)]
+                                    if raw_bytes and not g_err:
+                                        found_manifest = raw_bytes
+                                        for s_dir in [
+                                            Path(tempfile.gettempdir()) / "mistwalker_manifests",
+                                            Path(get_base_path()) / "manifests",
+                                        ]:
+                                            try:
+                                                s_dir.mkdir(parents=True, exist_ok=True)
+                                                (s_dir / f"{m_did}_{actual_mid}.manifest").write_bytes(raw_bytes)
+                                            except Exception as e:
+                                                logger.debug(f"[ProcessZipTask] could not cache the manifest in {s_dir}: {e}")
+                                        logger.info(
+                                            f"[ProcessZipTask] at0-m successfully fetched missing manifest {m_did}_{actual_mid}"
+                                        )
+                                    else:
                                         logger.warning(
-                                            f"[ProcessZipTask] Error during at0-m fallback for depot {m_did}: {_v_err}"
+                                            f"[ProcessZipTask] at0-m fallback failed for depot {m_did}: {g_err}"
                                         )
 
                                 if found_manifest and actual_mid:

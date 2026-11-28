@@ -20,6 +20,7 @@ are re-parented into this layout, so they keep working exactly as before.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -463,46 +464,20 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         from ui.widgets.modern_dropdown import ModernComboBox
         self._drive_combo = ModernComboBox()
         self._drive_combo.setFixedHeight(30)
-        self._drive_combo.setFixedWidth(150)
+        self._drive_combo.setFixedWidth(190)
+        self._prev_drive_idx = 0
         self._fill_drive_combo()
         self._drive_combo.currentIndexChanged.connect(self._on_drive_changed)
         bar.addWidget(self._drive_combo)
-
-        paths = list(getattr(self, "_storage_paths", None) or [])
-        locked = bool(getattr(self, "lock_storage", False)) or getattr(self, "_locked_storage_btn", None) is not None
-        if len(paths) > 1 and not locked:
-            from PyQt6.QtWidgets import QCheckBox
-            from PyQt6.QtCore import Qt
-            self.remember_storage_chk = QCheckBox("Remember choice")
-            self.remember_storage_chk.setChecked(False)
-            self.remember_storage_chk.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.remember_storage_chk.setToolTip("Use this library from now on without asking.\nChange it in Settings → Downloads.")
-            self.remember_storage_chk.setStyleSheet("""
-                QCheckBox {
-                    font-size: 8pt;
-                    color: rgba(255, 255, 255, 0.7);
-                    spacing: 5px;
-                    border: none;
-                    background: transparent;
-                }
-                QCheckBox:focus {
-                    border: none;
-                    outline: none;
-                }
-            """)
-            bar.addWidget(self.remember_storage_chk)
 
         browse = next((b for b in self.findChildren(QPushButton) if b.text().startswith("Browse Files")), None)
         if browse is not None:
             browse.setText("Browse files")
             browse.setStyleSheet(self._pill_style())
-            browse.setFixedSize(self._drive_combo.width(), self._drive_combo.height())  # twin of the storage box
+            browse.setFixedSize(140, self._drive_combo.height())
             bar.addWidget(browse)
 
         bar.addStretch(1)
-        self._summary = QLabel("")
-        self._summary.setStyleSheet(f"color: {MUTED}; font-size: 8.5pt;")
-        bar.addWidget(self._summary)
 
         dl = getattr(self, "download_btn", None)
         if dl is not None:
@@ -514,6 +489,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
     # --------------------------------------------------------------- drives
     def _fill_drive_combo(self) -> None:
         from ui.dialogs.depot_selection import storage_targets
+        from core.steam_helpers import is_path_in_steam_library
         combo = self._drive_combo
         combo.blockSignals(True)
         combo.clear()
@@ -533,18 +509,86 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             combo.setItemData(combo.count() - 1, sub, Qt.ItemDataRole.ToolTipRole)
         if not paths:
             combo.add_item("Default location", None)
+        if not locked:
+            combo.add_item(
+                "Custom folder...",
+                "__custom__",
+                subtitle="Select a custom directory or external drive",
+            )
         idx = combo.findData(current) if current else 0
-        combo.setCurrentIndex(max(idx, 0))
-        combo.setEnabled(not locked and len(paths) > 1)
+        idx = max(idx, 0)
+        combo.setCurrentIndex(idx)
+        self._prev_drive_idx = idx
+        if current:
+            self.selected_is_standalone = not is_path_in_steam_library(current)
+        combo.setEnabled(not locked)
         if locked:
             combo.setToolTip("Installed games keep their current location.")
         combo.blockSignals(False)
 
     def _on_drive_changed(self, idx: int) -> None:
-        path = self._drive_combo.itemData(idx)
+        from core.steam_helpers import is_path_in_steam_library
+        from ui.dialogs.depot_selection import storage_targets
+        combo = self._drive_combo
+        path = combo.itemData(idx)
+        if path == "__custom__":
+            from ui.dialogs.themed_file_dialog import ThemedFileDialog
+            from ui.dialogs.themed_message_box import ThemedMessageBox
+            from utils.paths import is_valid_download_directory
+
+            chosen_dir = ThemedFileDialog.getExistingDirectory(
+                self, "Select Installation Directory / Steam Library"
+            )
+            if not chosen_dir:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(getattr(self, "_prev_drive_idx", 0))
+                combo.blockSignals(False)
+                return
+
+            real_p = os.path.realpath(os.path.expanduser(chosen_dir))
+            if not is_valid_download_directory(real_p):
+                ThemedMessageBox.warning(
+                    self,
+                    "Invalid Location",
+                    "System temporary directories (/tmp, AppImage mounts, etc.) cannot be used as a download location.",
+                )
+                combo.blockSignals(True)
+                combo.setCurrentIndex(getattr(self, "_prev_drive_idx", 0))
+                combo.blockSignals(False)
+                return
+
+            self.selected_storage_path = real_p
+            is_in_steam = is_path_in_steam_library(real_p)
+            self.selected_is_standalone = not is_in_steam
+            if is_in_steam:
+                t = storage_targets.describe(real_p)
+                c_label = t.label or str(real_p)
+                c_sub = f"{t.free} free · {real_p}" if getattr(t, "free", "") else str(real_p)
+            else:
+                c_label = f"{os.path.basename(real_p) or 'Folder'} (Standalone)"
+                c_sub = real_p
+
+            combo.blockSignals(True)
+            existing_idx = combo.findData(real_p)
+            if existing_idx >= 0:
+                combo.setCurrentIndex(existing_idx)
+                self._prev_drive_idx = existing_idx
+            else:
+                custom_sentinel_idx = combo.findData("__custom__")
+                insert_at = custom_sentinel_idx if custom_sentinel_idx >= 0 else combo.count()
+                combo.insertItem(insert_at, c_label, real_p)
+                combo.setItemData(insert_at, c_sub, Qt.ItemDataRole.UserRole + 1)
+                combo.setItemData(insert_at, c_sub, Qt.ItemDataRole.ToolTipRole)
+                combo.setCurrentIndex(insert_at)
+                self._prev_drive_idx = insert_at
+            combo.blockSignals(False)
+            return
+
         if not path:
             return
         self.selected_storage_path = path
+        self.selected_is_standalone = not is_path_in_steam_library(path)
+        self._prev_drive_idx = idx
         grp = getattr(self, "_storage_btn_group", None)
         if grp is not None:
             for b in grp.buttons():
@@ -697,6 +741,8 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
     def _refresh_view(self) -> None:
         if self._refreshing or not hasattr(self, "_group_list"):
             return
+        if not hasattr(self, "_collapsed_cats"):
+            self._collapsed_cats = {CAT_DLC, CAT_MUSIC, CAT_EXTRAS}
         self._refreshing = True
         try:
             self._groups = self._collect_groups()
@@ -706,7 +752,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             only_base = all(k == str(self.app_id) for k, g in self._groups.items() if g.depots)
             self._left_pane.setVisible(not only_base)
             self._left_div.setVisible(not only_base)
-            self._filter_edit.setVisible(len(self._groups) > 12)
+            self._filter_edit.setVisible(not only_base)
             self._fill_group_list()
             self._fill_depot_table()
             self._update_summary()
@@ -759,7 +805,13 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
 
     def _ordered_groups(self) -> List[_Group]:
         flt = self._group_filter.lower()
-        out = [g for g in self._groups.values() if not flt or flt in g.name.lower() or flt in g.key]
+        out = [
+            g for g in self._groups.values()
+            if not flt
+            or flt in g.name.lower()
+            or flt in g.key.lower()
+            or any(flt in d.name.lower() or flt in d.depot_id.lower() for d in g.depots)
+        ]
         out.sort(key=self._group_sort_key)
         return out
 
@@ -796,12 +848,46 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         hdr.setSizeHint(QSize(0, 22))
         self._group_list.addItem(hdr)
 
-    def _fill_group_list(self) -> None:
-        """All | DLC | Soundtracks | Extras, each section split by a rule.
+    def _add_category_header(self, cat: str, cat_groups: List[_Group], collapsed: bool) -> None:
+        hdr_item = QListWidgetItem()
+        hdr_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        hdr_item.setData(R_HEADER, True)
+        hdr_item.setData(ROLE, f"__cat__:{cat}")
+        hdr_item.setSizeHint(QSize(0, 28))
+        self._group_list.addItem(hdr_item)
 
-        "All" is every depot (and clears the highlight); the other rows are the
-        content groups, which highlight the depots they control.
-        """
+        w = QWidget()
+        w.setStyleSheet("background: transparent;")
+        w.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(6, 0, 6, 0)
+        lay.setSpacing(8)
+
+        sel_depots = [d for g in cat_groups for d in g.selectable]
+        cb = QCheckBox()
+        cb.setFixedSize(18, 18)
+        if sel_depots:
+            checked_n = sum(1 for d in sel_depots if d.checked)
+            cb.setTristate(True)
+            cb.setCheckState(
+                Qt.CheckState.Checked
+                if checked_n == len(sel_depots)
+                else (Qt.CheckState.PartiallyChecked if checked_n else Qt.CheckState.Unchecked)
+            )
+            cb.clicked.connect(lambda _c, c=cat, gs=list(cat_groups): self._toggle_category(c, gs))
+        else:
+            cb.setEnabled(False)
+        lay.addWidget(cb, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        arrow = "▸" if collapsed else "▾"
+        lbl = QLabel(f"{arrow}  {CAT_HEADERS[cat]} ({len(cat_groups)})")
+        lbl.setStyleSheet(f"color: {MUTED}; font-size: 8.5pt; font-weight: 600; background: transparent;")
+        lay.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self._group_list.setItemWidget(hdr_item, w)
+
+    def _fill_group_list(self) -> None:
+        """All | DLC | Soundtracks | Extras, each section collapsible with a tri-state checkbox."""
         lst = self._group_list
         scroll = lst.verticalScrollBar().value()
         lst.blockSignals(True)
@@ -818,21 +904,31 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             lst.setCurrentItem(all_item)
 
         base = str(self.app_id)
-        last_cat = None
+        by_cat: Dict[str, List[_Group]] = {}
         for g in self._ordered_groups():
             if g.key == base:
                 continue  # base depots are part of "All"
-            if g.category != last_cat:
-                self._add_separator()
-                self._add_section_header(CAT_HEADERS[g.category])
-                last_cat = g.category
-            item = QListWidgetItem()
-            item.setData(ROLE, g.key)
-            item.setSizeHint(QSize(0, 32))
-            lst.addItem(item)
-            lst.setItemWidget(item, self._make_group_row(g))
-            if g.key == self._current_group:
-                lst.setCurrentItem(item)
+            by_cat.setdefault(g.category, []).append(g)
+
+        collapsed_set = getattr(self, "_collapsed_cats", set())
+        filtering = bool(self._group_filter)
+        for cat in CAT_ORDER:
+            cat_groups = by_cat.get(cat)
+            if not cat_groups:
+                continue
+            self._add_separator()
+            is_collapsed = (cat in collapsed_set) and not filtering
+            self._add_category_header(cat, cat_groups, is_collapsed)
+            if is_collapsed:
+                continue
+            for g in cat_groups:
+                item = QListWidgetItem()
+                item.setData(ROLE, g.key)
+                item.setSizeHint(QSize(0, 32))
+                lst.addItem(item)
+                lst.setItemWidget(item, self._make_group_row(g))
+                if g.key == self._current_group:
+                    lst.setCurrentItem(item)
         lst.blockSignals(False)
         lst.verticalScrollBar().setValue(scroll)
 
@@ -885,9 +981,16 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
 
     def _ordered_depots(self) -> List[tuple]:
         """Every depot, grouped in content-list order: [(group_key, depot), ...]."""
+        flt = self._group_filter.lower()
         out = []
         for g in sorted(self._groups.values(), key=self._group_sort_key):
-            out.extend((g.key, d) for d in g.depots)
+            if not flt or flt in g.name.lower() or flt in g.key.lower():
+                out.extend((g.key, d) for d in g.depots)
+            else:
+                out.extend(
+                    (g.key, d) for d in g.depots
+                    if flt in d.name.lower() or flt in d.depot_id.lower()
+                )
         return out
 
     def _fill_depot_table(self) -> None:
@@ -963,6 +1066,9 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
                 self._depot_table.item(r, 0), QAbstractItemView.ScrollHint.PositionAtTop))
 
     def _update_summary(self) -> None:
+        summary = getattr(self, "_summary", None)
+        if summary is None:
+            return
         picked_groups = [g for g in self._groups.values() if g.checked_count]
         picked = [d for g in picked_groups for d in g.depots if d.checked and d.selectable and d.tag != "license"]
         total = sum(d.size for d in picked)
@@ -970,18 +1076,55 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             lead = f"{len(picked_groups)} group{'s' if len(picked_groups) != 1 else ''} · "
         else:
             lead = ""
-        self._summary.setText(f"{lead}{len(picked)} depot{'s' if len(picked) != 1 else ''} · {_fmt_size(total)}")
+        summary.setText(f"{lead}{len(picked)} depot{'s' if len(picked) != 1 else ''} · {_fmt_size(total)}")
 
     # -------------------------------------------------------- interactions
     def _on_filter(self, text: str) -> None:
         self._group_filter = text.strip()
         self._fill_group_list()
+        self._fill_depot_table()
+        QTimer.singleShot(0, self._fit_height)
+
+    def _toggle_category(self, cat: str, cat_groups: List[_Group]) -> None:
+        sel = [d for g in cat_groups for d in g.selectable]
+        if not sel:
+            return
+        target = sum(1 for d in sel if d.checked) < len(sel)
+        if target and any(d.tag == "owned" and not d.checked for d in sel):
+            from ui.dialogs.themed_message_box import confirm_steam_owned_override
+            if not confirm_steam_owned_override(self):
+                self._fill_group_list()
+                return
+        self._suppress_owned_confirm = True
+        try:
+            for d in sel:
+                if d.checked != target:
+                    self._click_source_row(d.row)
+        finally:
+            self._suppress_owned_confirm = False
+        self._schedule_refresh()
 
     def _on_group_clicked(self, item: Optional[QListWidgetItem]) -> None:
-        """Highlight the depots a content group controls; clicking it again clears it."""
-        if item is None or item.data(R_HEADER):
+        """Highlight the depots a content group controls; clicking a category header expands/collapses it."""
+        if item is None:
             return
-        key = str(item.data(ROLE))
+        role_val = str(item.data(ROLE) or "")
+        if role_val.startswith("__cat__:"):
+            cat = role_val.split(":", 1)[1]
+            collapsed = getattr(self, "_collapsed_cats", None)
+            if collapsed is None:
+                collapsed = set()
+                self._collapsed_cats = collapsed
+            if cat in collapsed:
+                collapsed.remove(cat)
+            else:
+                collapsed.add(cat)
+            self._fill_group_list()
+            QTimer.singleShot(0, self._fit_height)
+            return
+        if item.data(R_HEADER):
+            return
+        key = role_val
         if key == self.ALL_KEY or key == self._current_group:
             self._current_group = None
             self._group_list.blockSignals(True)

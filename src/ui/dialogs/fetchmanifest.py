@@ -1845,8 +1845,15 @@ class FetchManifestDialog(QDialog):
         def _parse_task():
             try:
                 from core.tasks.process_zip_task import ProcessZipTask
+                from utils.main_thread import post_to_main_thread
+
+                def _on_zip_progress(done: int, total: int):
+                    post_to_main_thread(
+                        lambda d=done, t=total: self._update_loading_overlay(f"Fetching manifests ({d}/{t})...")
+                    )
+
                 zip_task = ProcessZipTask()
-                return zip_task.run(filepath, metadata=metadata)
+                return zip_task.run(filepath, metadata=metadata, progress=_on_zip_progress)
             except Exception as e:
                 logger.warning(f"Failed to pre-parse zip for depot selection: {e}", exc_info=True)
                 return None
