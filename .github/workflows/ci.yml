@@ -204,6 +204,7 @@ jobs:
                        test_top_bar_search \
                        test_luatools_gate \
                        test_provider_registry \
+                       test_bundle_matrix \
                        test_language_depots \
                        test_depots_tab_state \
                        test_update_checker \

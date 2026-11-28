@@ -618,44 +618,7 @@ def check_health(force: bool = False) -> Dict:
         return err_payload
 
 
-def get_selected_branch(app_id) -> str:
-    """
-    Returns the branch to fetch for this app:
-      1. selected_branch/{app_id} — what the user picked in the UI, when set.
-      2. installed_branch/{app_id} — the ACF "betakey" of the current install,
-         for games the user never opened the branch selector for.
-      3. "public".
-
-    Every fetch/update path that does not receive an explicit branch must go
-    through this so a game installed on a beta branch is never silently
-    refreshed from the public branch.
-    """
-    try:
-        settings = get_settings()
-        if settings:
-            selected = (settings.value(f"selected_branch/{app_id}", "", type=str) or "").strip()
-            if selected:
-                return selected
-            installed = (settings.value(f"installed_branch/{app_id}", "", type=str) or "").strip()
-            if installed:
-                return installed
-    except Exception as e:
-        logger.debug(f"Could not read selected branch for {app_id}: {e}")
-    return "public"
-
-
-def get_manifest_zip_path(app_id, branch: str = "public") -> Path:
-    """
-    Returns the local cache path of the Hubcap bundle for an app/branch pair:
-      hubcap_manifests/accela_fetch_{app_id}.zip                 (public)
-      hubcap_manifests/accela_fetch_{app_id}_branch_{branch}.zip (any other branch)
-    The hubcap_manifests directory is created if missing.
-    """
-    manifests_dir = Path(get_base_path()) / "hubcap_manifests"
-    manifests_dir.mkdir(parents=True, exist_ok=True)
-    if branch and branch != "public":
-        return manifests_dir / f"accela_fetch_{app_id}_branch_{branch}.zip"
-    return manifests_dir / f"accela_fetch_{app_id}.zip"
+from core.manifest_provider import get_manifest_zip_path, get_selected_branch  # noqa: F401
 
 
 def download_manifest(

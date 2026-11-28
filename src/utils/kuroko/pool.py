@@ -679,6 +679,17 @@ def get_stealth_warmup_state() -> str:
     return _stealth_warmup_state
 
 
+def _replace_warm_tunnel(mgr) -> None:
+    """Store ``mgr`` as the active warm tunnel and stop any previous held tunnel."""
+    old_mgrs = [m for m in _warm_tunnel_holder if m is not mgr]
+    _warm_tunnel_holder[:] = [mgr] if mgr is not None else []
+    for old in old_mgrs:
+        try:
+            old.stop()
+        except Exception as e:
+            logger.debug(f"[Stealth] Could not stop replaced tunnel: {e}")
+
+
 def warmup_stealth_proxy_async(on_state_changed=None) -> None:
     """Pre-warm the Stealth proxy (WARP / WireGuard / Custom) on startup if enabled."""
     global _stealth_warmup_state
@@ -707,15 +718,14 @@ def warmup_stealth_proxy_async(on_state_changed=None) -> None:
                 logger.debug(f"[Stealth] State callback dispatch error: {e}")
 
     def _warmup():
-        global _stealth_warmup_state
+        global _stealth_warmup_state, _stealth_http_cooldown_until
         try:
             url, mgr = resolve_stealth_proxy_url()
             if mgr is not None:
-                # Keep the tunnel referenced; otherwise the manager is collected
-                # while its wireproxy child process keeps running.
-                _warm_tunnel_holder.append(mgr)
+                _replace_warm_tunnel(mgr)
             if url:
                 _stealth_warmup_state = "ready"
+                _stealth_http_cooldown_until = 0.0
                 logger.info(f"[Stealth] Pre-warmed stealth proxy at {url}")
             else:
                 _stealth_warmup_state = "offline"
@@ -768,6 +778,7 @@ def stealth_http_request(
     import requests as _requests
 
     proxy_enabled = False
+    in_cooldown = False
     proxy_url = None
     try:
         from utils.settings import get_settings
@@ -775,13 +786,14 @@ def stealth_http_request(
         if s.value("enable_stealth_proxy", False, type=bool):
             proxy_enabled = True
             if time.time() < _stealth_http_cooldown_until:
+                in_cooldown = True
                 proxy_url = None
             else:
                 proxy_url = _get_warm_proxy_url()
                 if not proxy_url:
                     proxy_url, mgr = resolve_stealth_proxy_url(s)
                     if mgr is not None:
-                        _warm_tunnel_holder[:] = [mgr]
+                        _replace_warm_tunnel(mgr)
     except Exception as e:
         logger.debug(f"[Stealth] Could not resolve stealth proxy: {e}")
 
@@ -814,8 +826,8 @@ def stealth_http_request(
             )
         except Exception as proxy_err:
             _note_direct_fallback(url, str(proxy_err))
-    elif proxy_enabled:
-        _note_direct_fallback(url, "no stealth endpoint available")
+    elif proxy_enabled and not in_cooldown:
+        _note_direct_fallback(url, "no stealth endpoint available", cooldown_sec=60.0)
 
     req_fn = session.request if session is not None else _requests.request
     return req_fn(

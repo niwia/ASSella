@@ -214,6 +214,49 @@ def _bundle_order() -> Tuple[str, ...]:
     return _BUNDLE_ORDER
 
 
+def write_bundle_provenance(zip_path: Path | str, provider_id: str, branch: str = "public") -> None:
+    """Stamp provenance metadata into the ZIP archive comment (no extra sidecar file)."""
+    import json
+    import time
+    import zipfile
+
+    p = Path(zip_path)
+    if not p.is_file():
+        return
+    try:
+        payload = json.dumps(
+            {
+                "provider": provider_id,
+                "branch": branch or "public",
+                "fetched_at": int(time.time()),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        with zipfile.ZipFile(p, "a") as zf:
+            zf.comment = payload
+    except Exception as e:
+        logger.debug(f"[Providers] Could not write ZIP provenance for {p.name}: {e}")
+
+
+def read_bundle_provenance(zip_path: Path | str) -> Dict[str, Any]:
+    """Read provenance metadata from a cached bundle's ZIP archive comment."""
+    import json
+    import zipfile
+
+    p = Path(zip_path)
+    if not p.is_file():
+        return {}
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            if zf.comment:
+                data = json.loads(zf.comment.decode("utf-8", errors="ignore"))
+                if isinstance(data, dict):
+                    return data
+    except Exception as e:
+        logger.debug(f"[Providers] Could not read ZIP provenance for {p.name}: {e}")
+    return {}
+
+
 def download_manifest(app_id, branch: str = "public", force_update: bool = True) -> Tuple[Optional[str], Optional[str]]:
     branch = branch or "public"
     explicit = active_provider_id()
@@ -253,6 +296,7 @@ def download_manifest(app_id, branch: str = "public", force_update: bool = True)
                 shutil.move(str(path), str(target))
             except OSError as e:
                 return None, f"Could not store manifest bundle: {e}"
+        write_bundle_provenance(target, provider.meta.id, branch)
         return str(target), None
 
     return None, last_error or "Manifest download failed."
@@ -580,6 +624,8 @@ __all__ = [
     "active_provider_supports",
     "get_selected_branch",
     "get_manifest_zip_path",
+    "write_bundle_provenance",
+    "read_bundle_provenance",
     "download_manifest",
     "generate_single_manifest",
     "get_manifest_contents",

@@ -497,6 +497,13 @@ class MainWindowSystemStatusMixin:
         """Fetch user statistics from Hubcap API asynchronously.
         When online, queries are throttled to once every 5 minutes (300s).
         """
+        from core.manifest_provider import active_provider_id
+
+        curr_prov_id = active_provider_id()
+        if curr_prov_id != getattr(self, "_last_stats_provider_id", None):
+            force = True
+        self._last_stats_provider_id = curr_prov_id
+
         now = time.time()
         last_refresh = getattr(self, "_last_hubcap_refresh_time", 0.0)
         current_hubcap = self.hubcap_conn_value.text() if hasattr(self, "hubcap_conn_value") else "Connecting..."
@@ -536,10 +543,13 @@ class MainWindowSystemStatusMixin:
                 self.active_hubcap_label.setStyleSheet("color: rgba(255, 255, 255, 0.35);")
             return
 
-        # Set stats text to loading
+        # Set stats text to loading and restore active stylesheet
+        _active_api_style = "color: rgba(255, 255, 255, 0.90); font-size: 11px; font-weight: bold; background: transparent; border: none;"
         if hasattr(self, "hubcap_api_value") and self.hubcap_api_value:
+            self.hubcap_api_value.setStyleSheet(_active_api_style)
             self.hubcap_api_value.setText("API: Loading...")
         if hasattr(self, "active_hubcap_label") and self.active_hubcap_label:
+            self.active_hubcap_label.setStyleSheet("color: rgba(255, 255, 255, 0.90); font-weight: bold;")
             self.active_hubcap_label.setText(f"{prov_short}: Loading...")
 
         def get_all_hubcap_stats():
@@ -667,7 +677,9 @@ class MainWindowSystemStatusMixin:
             f"• API Key Expiry: {exp_desc}"
         )
 
+        _active_api_style = "color: rgba(255, 255, 255, 0.90); font-size: 11px; font-weight: bold; background: transparent; border: none;"
         if hasattr(self, "hubcap_api_value") and self.hubcap_api_value:
+            self.hubcap_api_value.setStyleSheet(_active_api_style)
             self.hubcap_api_value.setText(quota_str)
             self.hubcap_api_value.setToolTip(tooltip_str)
         if hasattr(self, "active_hubcap_label") and self.active_hubcap_label:

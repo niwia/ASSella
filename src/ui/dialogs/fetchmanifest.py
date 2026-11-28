@@ -1295,16 +1295,16 @@ class FetchManifestDialog(QDialog):
             )
             if ok and branch_choice:
                 selected_branch = branch_choice
-                prov_label = getattr(self, "_provider_full", "provider")
-                self._show_loading_overlay(f"Preparing '{selected_branch}' branch from {prov_label}...")
+                prov_short = getattr(self, "_provider_short", "provider")
+                self._show_loading_overlay(f"Processing {selected_branch} ({prov_short})...")
             else:
                 self._dismiss_loading_overlay()
                 self.status_label.setText("Fetch cancelled.")
                 self._end_selection()
                 return
         else:
-            prov_label = getattr(self, "_provider_full", "provider")
-            self._update_loading_overlay(f"Preparing manifest bundle from {prov_label}...")
+            prov_short = getattr(self, "_provider_short", "provider")
+            self._update_loading_overlay(f"Processing bundle ({prov_short})...")
 
         self._discovered_branches = branches or {"public": {}}
         self._current_selected_branch = selected_branch
@@ -1435,33 +1435,26 @@ class FetchManifestDialog(QDialog):
             and getattr(self, "_preflight_done_appid", None) != aid_str
             and not get_manifest_zip_path(aid_str).is_file()
         ):
+            prov_short = get_active_provider_label(full=False)
             prov_full = get_active_provider_label(full=True)
             self._async_pending = True
             self._toggle_inputs(False)
             self._set_loading_active(True)
-            self._show_loading_overlay(f"Querying {prov_full} for {name}...")
+            self._show_loading_overlay(f"Fetching from {prov_short}...")
 
             def _preflight_worker():
                 from utils.main_thread import post_to_main_thread
                 if prov_id == "luatools":
                     post_to_main_thread(
-                        lambda: self._update_loading_overlay(f"Probing {prov_full} availability for {name}...")
+                        lambda: self._update_loading_overlay(f"Probing {prov_short}...")
                     )
                 post_to_main_thread(
-                    lambda: self._update_loading_overlay(f"Downloading manifest bundle from {prov_full}...")
+                    lambda: self._update_loading_overlay(f"Extracting from {prov_short}...")
                 )
                 res_tuple, _, _ = verify_or_download_manifest(aid_str, branch="public")
                 return res_tuple
 
-            def _on_preflight_done(res):
-                self._toggle_inputs(True)
-                self._set_loading_active(False)
-                fpath, err = res if isinstance(res, tuple) and len(res) == 2 else (None, "Unexpected response")
-                if err or not fpath:
-                    self._dismiss_loading_overlay()
-                    self._handle_error(err or f"{name} is not available on {prov_full}.")
-                    self._end_selection()
-                    return
+            def _finish_preflight_ok():
                 if hasattr(self, "_cached_app_ids"):
                     self._cached_app_ids.add(aid_str)
                 self._dismiss_loading_overlay()
@@ -1472,6 +1465,66 @@ class FetchManifestDialog(QDialog):
                     self._preflight_done_appid = None
                 if not getattr(self, "_async_pending", False) and self.isVisible() and self.result() == 0:
                     self._end_selection()
+
+            def _on_hubcap_fallback_done(fb_res):
+                self._toggle_inputs(True)
+                self._set_loading_active(False)
+                fb_path, fb_err = fb_res if isinstance(fb_res, tuple) and len(fb_res) == 2 else (None, "Unexpected response")
+                if fb_err or not fb_path:
+                    self._dismiss_loading_overlay()
+                    self._handle_error(fb_err or f"{name} is not available on Hubcap.")
+                    self._end_selection()
+                    return
+                _finish_preflight_ok()
+
+            def _on_preflight_done(res):
+                self._toggle_inputs(True)
+                self._set_loading_active(False)
+                fpath, err = res if isinstance(res, tuple) and len(res) == 2 else (None, "Unexpected response")
+                if err or not fpath:
+                    self._dismiss_loading_overlay()
+                    has_hubcap_key = bool(
+                        str(self.settings.value("morrenus_api_key", "", type=str) or "").strip()
+                        if self.settings
+                        else ""
+                    )
+                    if has_hubcap_key:
+                        from ui.dialogs.themed_message_box import ThemedMessageBox
+                        reply = ThemedMessageBox.question(
+                            self,
+                            f"{prov_short} Unavailable",
+                            f"'{name}' could not be fetched from {prov_full}:\n{err or 'Not found'}\n\n"
+                            "A Hubcap API key is configured. Try fetching from Hubcap instead?",
+                            ThemedMessageBox.StandardButton.Yes | ThemedMessageBox.StandardButton.No,
+                            ThemedMessageBox.StandardButton.Yes,
+                        )
+                        if reply == ThemedMessageBox.StandardButton.Yes:
+                            self._async_pending = True
+                            self._toggle_inputs(False)
+                            self._set_loading_active(True)
+                            self._show_loading_overlay("Fetching from Hubcap...")
+
+                            def _hubcap_fallback_worker():
+                                from core.providers.registry import get as get_provider
+                                from core.manifest_provider import write_bundle_provenance
+                                hub = get_provider("hubcap")
+                                if hub is None:
+                                    return None, "Hubcap provider is not registered."
+                                target = get_manifest_zip_path(aid_str, "public")
+                                p, e = hub.download_bundle(aid_str, branch="public", dest_path=target, force_update=True)
+                                if p and not e:
+                                    write_bundle_provenance(p, "hubcap", "public")
+                                return p, e
+
+                            fb_worker = self.task_runner.run(_hubcap_fallback_worker)
+                            fb_worker.finished.connect(_on_hubcap_fallback_done)
+                            fb_worker.error.connect(self.on_task_error)
+                            return
+
+                    self._handle_error(err or f"{name} is not available on {prov_full}.")
+                    self._end_selection()
+                    return
+                _finish_preflight_ok()
 
             worker = self.task_runner.run(_preflight_worker)
             worker.finished.connect(_on_preflight_done)
@@ -1763,7 +1816,7 @@ class FetchManifestDialog(QDialog):
         self._async_pending = True
         self._toggle_inputs(False)
         self._set_loading_active(True)
-        self._show_loading_overlay(f"Fetching Steam branches for {name}...")
+        self._show_loading_overlay("Checking branches...")
         worker = self.task_runner.run(self._fetch_branches_and_prompt, aid_str)
         worker.finished.connect(self._on_branches_fetched)
         worker.error.connect(self.on_task_error)
