@@ -14,12 +14,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **Lua-Only Bundle Cache Redundancy**: Dropped the `.manifest`-file-only filter in `ProcessZipTask`'s `available_depots` baseline so valid `.lua`-only bundles use their already-parsed GIDs instead of re-fetching every depot sequentially.
 - **Provider-Agnostic Missing-Key Status & Checks**: Replaced Hubcap-only `"Awaiting Hubcap Key"` labels and tooltips with provider-agnostic `"Missing Key"` wording and gated `/contents` background checks on `Capability.CONTENTS`.
-
+- **Stealth Tunnel Churn & Silent Bypass**: Tunnel construction is now single-flight (concurrent callers join one background build instead of each spawning a wireproxy that tears down the others), a cold WARP/WireGuard handshake gets a second probe instead of being killed, failures back off 1s → 60s and reset on a successful proxied response instead of muting the proxy for a flat 60s, and a failed pre-warm re-arms itself after 45s. The Visor reports a `Bypassing` state with the remaining window and the last error.
+- **Lua-Only Baseline Regression**: `build_available_depots()` now feeds `check_hubcap_vs_steam_depots`, so a depot is "available" only when its GID is actually known — the previous dict comprehension inserted `None` keys and hid genuinely missing depots. Covered by `scripts/test_bundle_matrix.py`.
+- **Manifest Fetch Overlay Resurrection**: Progress ticks emitted after `FetchManifestDialog` closed no longer rebuild the dismissed loading overlay.
+- **MRC Cache Drops Under Parallel Fetch**: The at0-m MRC SQLite cache runs in WAL mode with a 10s busy timeout, so concurrent manifest workers stop silently losing rows.
+- **Circuit-Breaker Log Noise**: Depots skipped because the fetch breaker opened are logged at info level instead of as per-depot failures.
+- **Crash When Reusing a TaskRunner**: `TaskRunner.stop()` checks `sip.isdeleted(worker)` before disconnecting signals, fixing a SIGSEGV after the worker was already deleted.
+- **Custom Storage Subtitle**: Custom storage entries use `setItemSubtitle()` rather than writing to `UserRole + 1`, which the combo delegate never read.
 ### Changed
 - **Depot Selection & ProtonDB UI Polish**:
   - Replaced multi-button storage selectors and `Remember choice` toggles in Single- and Multi-Depot selection dialogs with a unified `ModernComboBox` storage dropdown including `Custom folder...`.
   - Made left-pane Content categories (`DLC`, `Soundtracks`, `Extras`) collapsible/expandable with tri-state checkboxes, removed the redundant bottom-bar summary label, and wired `Filter content...` to filter both Content groups and Depots simultaneously.
   - Styled ProtonDB library badges as clean, borderless Title Case text (`Platinum`, `Gold`, `Silver`, `Bronze`, `Borked`, `Native`).
+- **Provider-Agnostic Status Polling**: `_check_hubcap_status_async` and the missing-`/contents` check gate on `providers_with(Capability.CONTENTS)` and call the facade, so `auto` and non-Hubcap providers are no longer skipped.
+- **Depot Dialog Cleanup**: Removed the unused storage-button-group restyle block, the overflow-combo helper and `_add_section_header`; the base dialog's `should_remember_storage()` legacy hook now consistently reports `False` (storage is configured in Settings → Downloads).
+- **Content Filter Debounce**: Typing in `Filter content...` reuses the existing 30 ms refresh coalescer instead of rebuilding both panes per keystroke.
 
 ## [3.2.0beta1] - 2026-11-22
 

@@ -15,7 +15,6 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QCheckBox,
     QFrame,
-    QButtonGroup,
     QApplication,
     QSizePolicy,
     QWidget,
@@ -80,7 +79,6 @@ class SingleDepotSelectionDialog(QDialog):
         self.lock_storage = lock_storage or kwargs.get("lock_storage", False)
         self.refetched_depots = [str(d) for d in (refetched_depots or []) if str(d).strip()]
         self.selected_storage_path: Optional[str] = None
-        self._storage_overflow_combo = None
 
         if isinstance(missing_hubcap_depots, dict):
             if not missing_depots_info:
@@ -560,8 +558,6 @@ class SingleDepotSelectionDialog(QDialog):
         )
 
         self._storage_paths = storage_paths or []
-        self._storage_btn_group = QButtonGroup(self)
-        self._storage_btn_group.setExclusive(True)
         self._custom_storage_path = None
 
         # Locked storage display (verify / update / DLC flows over installed
@@ -692,7 +688,7 @@ class SingleDepotSelectionDialog(QDialog):
                     custom_sentinel_idx = combo.findData("__custom__")
                     insert_at = custom_sentinel_idx if custom_sentinel_idx >= 0 else combo.count()
                     combo.insertItem(insert_at, c_label, real_p)
-                    combo.setItemData(insert_at, c_sub, Qt.ItemDataRole.UserRole + 1)
+                    combo.setItemSubtitle(insert_at, c_sub)
                     combo.setItemData(insert_at, c_tip, Qt.ItemDataRole.ToolTipRole)
                     combo.setCurrentIndex(insert_at)
                     self._prev_storage_idx = insert_at
@@ -708,13 +704,6 @@ class SingleDepotSelectionDialog(QDialog):
 
         combo.currentIndexChanged.connect(_on_storage_changed)
         layout.addWidget(combo, 1)
-
-    def _set_overflow_combo_active(self, active: bool) -> None:
-        if not self._storage_overflow_combo:
-            return
-        self._storage_overflow_combo.setProperty("active", "true" if active else "false")
-        self._storage_overflow_combo.style().unpolish(self._storage_overflow_combo)
-        self._storage_overflow_combo.style().polish(self._storage_overflow_combo)
 
     def _fetch_header_image(self, app_id):
         self._current_app_id = app_id
@@ -1247,34 +1236,6 @@ class SingleDepotSelectionDialog(QDialog):
         if hasattr(self, "_locked_storage_btn") and self._locked_storage_btn:
             from ui.dialogs.storage_lock import style_locked_storage_button
             style_locked_storage_button(self._locked_storage_btn, self.accent_color)
-        elif hasattr(self, "_storage_btn_group") and self._storage_btn_group:
-            from utils.color_utils import get_best_foreground_color
-            text_hex = get_best_foreground_color(self.accent_color, dark_color="#111318", light_color="#FFFFFF")
-            btn_style = f"""
-                QPushButton {{
-                    background-color: transparent;
-                    color: rgba(255, 255, 255, 0.7);
-                    border: 1px solid rgba(255, 255, 255, 0.15);
-                    border-radius: 4px;
-                    padding: 4px 8px;
-                    font-size: 8.5pt;
-                    font-weight: 500;
-                }}
-                QPushButton:hover {{
-                    border-color: {self.accent_color};
-                    color: {self.accent_color};
-                }}
-                QPushButton:checked {{
-                    background-color: {self.accent_color} !important;
-                    color: {text_hex} !important;
-                    border: 1px solid {self.accent_color} !important;
-                    font-weight: bold;
-                }}
-            """
-            for btn in self._storage_btn_group.buttons():
-                btn.setStyleSheet(btn_style)
-            if hasattr(self, "_custom_storage_btn") and self._custom_storage_btn:
-                self._custom_storage_btn.setStyleSheet(btn_style)
 
         self.update()
 

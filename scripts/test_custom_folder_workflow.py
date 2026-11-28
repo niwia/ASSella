@@ -209,13 +209,14 @@ def test_dialogs_custom_storage_ui():
         dlg_single = SingleDepotSelectionDialog(
             "123", "Test Game Single", depots_single, library_path=td
         )
-        check(hasattr(dlg_single, "_custom_storage_btn"), "SingleDepot has _custom_storage_btn")
-        check(hasattr(dlg_single, "remember_storage_chk"), "SingleDepot has remember_storage_chk")
-        check(hasattr(dlg_single, "should_remember_storage"), "SingleDepot has should_remember_storage method")
+        check(hasattr(dlg_single, "_storage_combo"), "SingleDepot has the storage combo")
+        check(dlg_single._storage_combo.findData("__custom__") >= 0, "SingleDepot offers a Custom folder entry")
+        check(not hasattr(dlg_single, "remember_storage_chk"),
+              "SingleDepot no longer carries the removed remember checkbox")
+        check(hasattr(dlg_single, "should_remember_storage"), "SingleDepot has the legacy should_remember_storage hook")
         check(callable(dlg_single.should_remember_storage), "should_remember_storage is callable")
-        check(dlg_single.should_remember_storage() is False, "should_remember_storage starts False")
-        dlg_single.remember_storage_chk.setChecked(True)
-        check(dlg_single.should_remember_storage() is True, "should_remember_storage is True when checked")
+        check(dlg_single.should_remember_storage() is False,
+              "should_remember_storage stays False (storage is configured in Settings)")
         check(bool(dlg_single.get_selected_storage()), "get_selected_storage returns a valid target")
         dlg_single.close()
 
@@ -226,13 +227,14 @@ def test_dialogs_custom_storage_ui():
         dlg_multi = DepotSelectionDialog(
             "456", "Test Game Multi", depots_multi, library_path=td
         )
-        check(hasattr(dlg_multi, "_custom_storage_btn"), "MultiDepot has _custom_storage_btn")
-        check(hasattr(dlg_multi, "remember_storage_chk"), "MultiDepot has remember_storage_chk")
-        check(hasattr(dlg_multi, "should_remember_storage"), "MultiDepot has should_remember_storage method")
+        check(hasattr(dlg_multi, "_drive_combo"), "MultiDepot has the storage combo")
+        check(dlg_multi._drive_combo.findData("__custom__") >= 0, "MultiDepot offers a Custom folder entry")
+        check(not hasattr(dlg_multi, "remember_storage_chk"),
+              "MultiDepot no longer carries the removed remember checkbox")
+        check(hasattr(dlg_multi, "should_remember_storage"), "MultiDepot has the legacy should_remember_storage hook")
         check(callable(dlg_multi.should_remember_storage), "MultiDepot should_remember_storage is callable")
-        check(dlg_multi.should_remember_storage() is False, "MultiDepot should_remember_storage starts False")
-        dlg_multi.remember_storage_chk.setChecked(True)
-        check(dlg_multi.should_remember_storage() is True, "MultiDepot should_remember_storage is True when checked")
+        check(dlg_multi.should_remember_storage() is False,
+              "MultiDepot should_remember_storage stays False")
         check(bool(dlg_multi.get_selected_storage()), "MultiDepot get_selected_storage returns valid target")
         dlg_multi.close()
 
@@ -263,9 +265,9 @@ def test_zero_libraries_custom_ui():
         dlg_single = SingleDepotSelectionDialog(
             "999", "Zero Lib Single", depots_single
         )
-        check(hasattr(dlg_single, "_custom_storage_btn"), "SingleDepot has _custom_storage_btn even with 0 libs")
-        check(hasattr(dlg_single, "remember_storage_chk"), "SingleDepot has remember_storage_chk even with 0 libs")
-        check(dlg_single._custom_storage_btn.text() == "Custom...", "SingleDepot custom button has clean text without emoji")
+        check(hasattr(dlg_single, "_storage_combo"), "SingleDepot has the storage combo even with 0 libs")
+        check(dlg_single._storage_combo.findData("__custom__") >= 0,
+              "SingleDepot still offers Custom folder with 0 libs")
         dlg_single.close()
 
         depots_multi = {
@@ -275,9 +277,9 @@ def test_zero_libraries_custom_ui():
         dlg_multi = DepotSelectionDialog(
             "998", "Zero Lib Multi", depots_multi
         )
-        check(hasattr(dlg_multi, "_custom_storage_btn"), "MultiDepot has _custom_storage_btn even with 0 libs")
-        check(hasattr(dlg_multi, "remember_storage_chk"), "MultiDepot has remember_storage_chk even with 0 libs")
-        check(dlg_multi._custom_storage_btn.text() == "Custom...", "MultiDepot custom button has clean text without emoji")
+        check(hasattr(dlg_multi, "_drive_combo"), "MultiDepot has the storage combo even with 0 libs")
+        check(dlg_multi._drive_combo.findData("__custom__") >= 0,
+              "MultiDepot still offers Custom folder with 0 libs")
         dlg_multi.close()
 
 

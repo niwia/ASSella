@@ -10,7 +10,6 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QButtonGroup,
     QSizePolicy,
-    QCheckBox,
 )
 from ui.widgets.modern_dropdown import ModernComboBox
 
@@ -224,25 +223,6 @@ class StorageMixin:
         self._custom_storage_btn.clicked.connect(_on_custom_btn_clicked)
         layout.addWidget(self._custom_storage_btn, 1)
 
-        self.remember_storage_chk = QCheckBox("Remember choice")
-        self.remember_storage_chk.setChecked(False)
-        self.remember_storage_chk.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.remember_storage_chk.setToolTip("Use this library from now on without asking.\nChange it in Settings -> Downloads.")
-        self.remember_storage_chk.setStyleSheet("""
-            QCheckBox {
-                font-size: 8pt;
-                color: rgba(255, 255, 255, 0.7);
-                spacing: 5px;
-                border: none;
-                background: transparent;
-            }
-            QCheckBox:focus {
-                border: none;
-                outline: none;
-            }
-        """)
-        layout.addWidget(self.remember_storage_chk)
-
         # Pre-select priority: preferred library path (zip confirmation or job
         # metadata), then the library the game is already installed in, then the
         # configured default, then the first drive.
@@ -287,8 +267,12 @@ class StorageMixin:
         return self.selected_storage_path
 
     def should_remember_storage(self) -> bool:
-        """Whether the user checked the 'Remember choice' toggle for storage."""
-        return bool(getattr(self, "remember_storage_chk", None) and self.remember_storage_chk.isChecked())
+        """Legacy hook: storage choice now lives in Settings -> Downloads.
+
+        Kept so task_manager / library actions keep working; it deliberately
+        reports False instead of surfacing a second, conflicting setting.
+        """
+        return False
 
     def is_standalone_storage_selected(self) -> bool:
         """Whether the user selected a standalone custom folder."""

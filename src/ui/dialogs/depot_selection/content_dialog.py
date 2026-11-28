@@ -6,7 +6,7 @@ Content-grouped depot selector (preview, opt-in for normal installs).
     │ ☑ Base game  48 GB │ ☑ 1942281  [win] Content            46.1 GB  │
     │ ☑ Expansion  ready │ ☐ 1942284  [lin] Linux bin  other OS  0.1 GB │
     │ ☐ Season 2  unrel. │ ...                                          │
-    └ [Drive ▾] [Browse files]          2 groups · 6 depots · 51 GB [Download]
+    └ [Drive ▾] [Browse files]                                [Download]
 
 All behaviour stays in ``DepotSelectionDialog``. Its depot table is kept
 (hidden) as the single source of truth: ticks here go through the table's own
@@ -577,7 +577,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
                 custom_sentinel_idx = combo.findData("__custom__")
                 insert_at = custom_sentinel_idx if custom_sentinel_idx >= 0 else combo.count()
                 combo.insertItem(insert_at, c_label, real_p)
-                combo.setItemData(insert_at, c_sub, Qt.ItemDataRole.UserRole + 1)
+                combo.setItemSubtitle(insert_at, c_sub)
                 combo.setItemData(insert_at, c_sub, Qt.ItemDataRole.ToolTipRole)
                 combo.setCurrentIndex(insert_at)
                 self._prev_drive_idx = insert_at
@@ -837,17 +837,6 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         ll.addWidget(bar)
         self._group_list.setItemWidget(sep, line)
 
-    def _add_section_header(self, text: str) -> None:
-        hdr = QListWidgetItem(text)
-        hdr.setFlags(Qt.ItemFlag.NoItemFlags)
-        hdr.setData(R_HEADER, True)
-        hdr.setForeground(QColor(255, 255, 255, 110))
-        f = hdr.font()
-        f.setPointSizeF(8)
-        hdr.setFont(f)
-        hdr.setSizeHint(QSize(0, 22))
-        self._group_list.addItem(hdr)
-
     def _add_category_header(self, cat: str, cat_groups: List[_Group], collapsed: bool) -> None:
         hdr_item = QListWidgetItem()
         hdr_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -1081,9 +1070,9 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
     # -------------------------------------------------------- interactions
     def _on_filter(self, text: str) -> None:
         self._group_filter = text.strip()
-        self._fill_group_list()
-        self._fill_depot_table()
-        QTimer.singleShot(0, self._fit_height)
+        # Rebuilding every group row per keystroke is fine for a dozen DLCs and
+        # visibly janky for a 200-row one, so reuse the shared 30ms coalescer.
+        self._schedule_refresh()
 
     def _toggle_category(self, cat: str, cat_groups: List[_Group]) -> None:
         sel = [d for g in cat_groups for d in g.selectable]

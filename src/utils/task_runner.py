@@ -7,6 +7,24 @@ from utils.main_thread import post_to_main_thread
 logger = logging.getLogger(__name__)
 
 
+def _is_deleted(obj) -> bool:
+    """True when the C++ side of a QObject is already gone.
+
+    Touching a deleted QObject's signal does not raise RuntimeError on every
+    PyQt build - some versions segfault inside sip - so check before use.
+    """
+    if obj is None:
+        return True
+    try:
+        from PyQt6 import sip
+    except Exception:
+        return False
+    try:
+        return sip.isdeleted(obj)
+    except Exception:
+        return False
+
+
 class LatchSignal:
     """Signal wrapper that replays finished/error/completed if already emitted before connect."""
     def __init__(self, bound_signal, worker, signal_name):
@@ -167,7 +185,7 @@ class TaskRunner(QObject):
         worker = self.worker
         thread = self._thread
 
-        if worker is not None:
+        if worker is not None and not _is_deleted(worker):
             try:
                 worker.finished.disconnect()
             except (TypeError, RuntimeError):
