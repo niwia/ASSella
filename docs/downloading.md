@@ -17,7 +17,7 @@ If you only want to download or unlock DLCs for a game you already own, see our 
 :::
 
 ::: tip Before you start
-Finish the [Installation Guide](/install) first: your Hubcap key must be saved in **Settings → Integrations**. For the AT0-M way, also turn on **Settings → at0-m → Enable plugins** ([AT0-M setup](/at0m-guide)).
+Finish the [Installation Guide](/install) first: your Hubcap key must be saved in **Settings → Providers**. For the AT0-M way, also turn on **Settings → at0-m → Enable plugins** ([AT0-M setup](/at0m-guide)).
 :::
 
 ---
