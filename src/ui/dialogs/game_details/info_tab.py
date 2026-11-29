@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
 from ui.dialogs.themed_message_box import ThemedMessageBox
 
 from ui.dialogs.game_details.widgets import CenteredComboBox, MaterialTile, SwitchTile
+from utils.build_identity import read_acf_build, read_installed_build, stamp_installed_build
 from ui.dialogs.game_details.hero_header import get_last_checked
 from ui.progress_button import ProgressButton
 from utils.helpers import get_base_path
@@ -117,16 +118,17 @@ def init_info_tab(dialog) -> None:
     if not installed_branch:
         installed_branch = dialog.game_data.get("installed_branch", "public")
     acf_bid = str(dialog.game_data.get("buildid") or "").strip()
-    installed_bid = dialog.settings.value(
-        f"installed_buildid/{dialog.appid}/{installed_branch}",
-        dialog.settings.value(f"installed_buildid/{dialog.appid}", acf_bid, type=str) if dialog.settings else acf_bid,
-        type=str) if dialog.settings else acf_bid
+    installed_bid = acf_bid
+    if dialog.settings:
+        installed_bid = read_installed_build(
+            dialog.appid, branch=installed_branch, settings=dialog.settings
+        ) or acf_bid
     if acf_bid and acf_bid != "Unknown" and acf_bid != installed_bid:
         installed_bid = acf_bid
         if dialog.settings:
-            dialog.settings.setValue(f"installed_buildid/{dialog.appid}", acf_bid)
-            if installed_branch:
-                dialog.settings.setValue(f"installed_buildid/{dialog.appid}/{installed_branch}", acf_bid)
+            stamp_installed_build(
+                dialog.appid, acf_bid, branch=installed_branch, settings=dialog.settings
+            )
 
     saved_b = dialog.settings.value(f"selected_branch/{dialog.appid}", "", type=str) if dialog.settings else ""
     if not saved_b or (installed_branch and installed_branch != "public" and saved_b == "public"):
@@ -593,10 +595,9 @@ def on_branches_loaded(dialog, branches_dict: dict) -> None:
                 saved_branch = installed_branch or "public"
 
             if saved_branch and saved_branch not in branches_dict:
-                installed_bid = dialog.settings.value(
-                    f"installed_buildid/{dialog.appid}/{saved_branch}",
-                    dialog.settings.value(f"installed_buildid/{dialog.appid}", "", type=str) if dialog.settings else "",
-                    type=str) if dialog.settings else ""
+                installed_bid = read_installed_build(
+                    dialog.appid, branch=saved_branch, settings=dialog.settings
+                ) if dialog.settings else ""
                 branches_dict[saved_branch] = {"buildid": installed_bid or ""}
                 sorted_keys.append(saved_branch)
                 logger.info(
@@ -621,7 +622,7 @@ def on_branches_loaded(dialog, branches_dict: dict) -> None:
         logger.error(f"Error in _on_branches_loaded: {e}", exc_info=True)
         dialog.branch_combo.clear()
         fallback_branch = dialog.settings.value(f"selected_branch/{dialog.appid}", "", type=str) if dialog.settings else "public"
-        installed_bid = dialog.settings.value(f"installed_buildid/{dialog.appid}", str(dialog.game_data.get("buildid") or "")) if dialog.settings else ""
+        installed_bid = (read_installed_build(dialog.appid, settings=dialog.settings) or str(dialog.game_data.get("buildid") or "")) if dialog.settings else ""
         dialog.branch_combo.addItem(f"{fallback_branch} ({installed_bid})" if installed_bid else fallback_branch, fallback_branch)
     finally:
         dialog.branch_combo.blockSignals(False)
@@ -652,8 +653,7 @@ def on_branch_combo_changed(dialog) -> None:
     installed_bid = dialog._get_installed_buildid()
     installed_branch = dialog.settings.value(f"installed_branch/{dialog.appid}", "public", type=str) if dialog.settings else "public"
     if installed_bid and installed_branch == sel_branch and dialog.settings:
-        dialog.settings.setValue(f"installed_buildid/{dialog.appid}/{sel_branch}", installed_bid)
-        dialog.settings.setValue(f"installed_buildid/{dialog.appid}", installed_bid)
+        stamp_installed_build(dialog.appid, installed_bid, branch=sel_branch, settings=dialog.settings)
 
     # Format human-readable date if branch timebuildupdated/timeupdated is present
     branch_date_str = ""
@@ -723,7 +723,7 @@ def update_validate_button(dialog) -> None:
     pinned = dialog.settings.value(f"pin_build/{dialog.appid}", False, type=bool) if dialog.settings else False
     if pinned:
         reconstruct_manifests_from_depotcache(dialog)
-    installed_bid = dialog.settings.value(f"installed_buildid/{dialog.appid}", "") if dialog.settings else ""
+    installed_bid = read_installed_build(dialog.appid, settings=dialog.settings) if dialog.settings else ""
 
     manifests_dir = get_base_path() / "hubcap_manifests"
     specific_zip = manifests_dir / f"accela_fetch_{dialog.appid}_build_{installed_bid}.zip" if installed_bid else None
@@ -861,7 +861,7 @@ def on_validate_btn_clicked(dialog) -> None:
             )
         else:
             pinned = dialog.settings.value(f"pin_build/{dialog.appid}", False, type=bool) if dialog.settings else False
-            installed_bid = dialog.settings.value(f"installed_buildid/{dialog.appid}", "") if dialog.settings else ""
+            installed_bid = read_installed_build(dialog.appid, settings=dialog.settings) if dialog.settings else ""
             manifests_dir = get_base_path() / "hubcap_manifests"
             specific_zip = manifests_dir / f"accela_fetch_{dialog.appid}_build_{installed_bid}.zip" if installed_bid else None
 
@@ -1125,7 +1125,7 @@ def do_package_and_submit_manual_job(dialog, src_manifest_path, manifest_filenam
         if dialog.settings:
             dialog.settings.setValue(f"pin_build/{dialog.appid}", pin_build)
             dialog.settings.setValue(f"exclude_from_update_all/{dialog.appid}", bool(pin_build))
-            dialog.settings.setValue(f"installed_buildid/{dialog.appid}", build_id)
+            stamp_installed_build(dialog.appid, build_id, settings=dialog.settings)
         if hasattr(dialog, "pin_tile") and dialog.pin_tile:
             dialog.pin_tile.setChecked(bool(pin_build))
             dialog.pin_tile.update_state(bool(pin_build), dialog.accent_color)
@@ -2000,7 +2000,7 @@ def on_pin_build_toggled(dialog, pinned: bool) -> None:
         try:
             from core.morrenus_api import get_manifest_zip_path
             manifests_dir = get_base_path() / "hubcap_manifests"
-            installed_bid = dialog.settings.value(f"installed_buildid/{dialog.appid}", "") if dialog.settings else ""
+            installed_bid = read_installed_build(dialog.appid, settings=dialog.settings) if dialog.settings else ""
             installed_branch = dialog.settings.value(f"installed_branch/{dialog.appid}", "public", type=str) if dialog.settings else "public"
             if installed_bid:
                 specific_zip = manifests_dir / f"accela_fetch_{dialog.appid}_build_{installed_bid}.zip"
@@ -2085,54 +2085,30 @@ def reconstruct_manifests_from_depotcache(dialog) -> None:
 
 
 def get_installed_buildid(dialog) -> str:
-    # 1. Prefer verified installed_buildid from QSettings for the installed branch
+    """Resolve the installed build id and record it on the dialog.
+
+    Order: the stamped record (branch-scoped, then flat), Steam's appmanifest,
+    the dialog's own metadata, then the manifest metadata cache.
+    """
     if dialog.settings and dialog.appid:
-        installed_branch = dialog.settings.value(f"installed_branch/{dialog.appid}", "", type=str)
-        if installed_branch:
-            saved = dialog.settings.value(f"installed_buildid/{dialog.appid}/{installed_branch}", "", type=str)
-            if saved and str(saved).isdigit() and str(saved) != "0":
-                dialog.game_data["buildid"] = str(saved)
-                return str(saved)
-        saved = dialog.settings.value(f"installed_buildid/{dialog.appid}", "", type=str)
-        if saved and str(saved).isdigit() and str(saved) != "0":
-            dialog.game_data["buildid"] = str(saved)
-            return str(saved)
+        saved = read_installed_build(dialog.appid, settings=dialog.settings)
+        if saved:
+            dialog.game_data["buildid"] = saved
+            return saved
 
-    # 2. Check ACF on disk (Steam manifest registered build)
-    acf_path = dialog.game_data.get("appmanifest_path")
-    if not acf_path and dialog.appid and dialog.appid not in ("0", "N/A", "unknown"):
-        from core.steam_helpers import get_steam_libraries
-        try:
-            for lib in get_steam_libraries():
-                p = Path(lib) / "steamapps" / f"appmanifest_{dialog.appid}.acf"
-                if p.exists():
-                    acf_path = str(p)
-                    dialog.game_data["appmanifest_path"] = acf_path
-                    break
-        except Exception as e:
-            logger.debug(f"[GameDetails] Could not locate the app manifest for {dialog.appid}: {e}")
+    acf_bid = read_acf_build(dialog.appid, dialog.game_data) if dialog.appid else ""
+    if acf_bid:
+        dialog.game_data["buildid"] = acf_bid
+        return acf_bid
 
-    if acf_path and os.path.exists(acf_path):
-        try:
-            with open(acf_path, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read()
-            m = re.search(r'"buildid"\s+"([^"]+)"', content)
-            if m and m.group(1).strip() and m.group(1).strip() != "0":
-                found_bid = m.group(1).strip()
-                dialog.game_data["buildid"] = found_bid
-                return found_bid
-        except Exception as e:
-            logger.debug(f"[GameDetails] Could not read the build id from the app manifest: {e}")
-
-    # 3. Fall back to game_data["buildid"]
     bid = str(dialog.game_data.get("buildid") or "").strip()
     if bid and bid.isdigit() and bid != "0":
         return bid
 
-    # 4. Fall back to metadata directory
     if dialog.appid and dialog.appid not in ("0", "N/A", "unknown"):
         try:
             import json
+
             meta_path = get_base_path() / "metadata" / f"{dialog.appid}.json"
             if meta_path.exists():
                 with open(meta_path, "r", encoding="utf-8") as f:

@@ -859,18 +859,9 @@ def get_all_dlcs_for_app(appid: str, game_data: Optional[dict] = None, allow_net
 
 def is_goldberg_applied(game_dir: str) -> bool:
     """Check for Goldberg backup files (.valve) in game directory."""
-    if not game_dir or not os.path.exists(game_dir):
-        return False
-    for root, _, files in os.walk(game_dir):
-        for fname in files:
-            if fname.lower() in (
-                "steam_api.dll.valve",
-                "steam_api64.dll.valve",
-                "libsteam_api.so.valve",
-                "libsteam_api64.so.valve",
-            ):
-                return True
-    return False
+    from core.deintegration import is_goldberg_applied as _core_check
+
+    return _core_check(game_dir)
 
 
 def restore_goldberg_backups(game_dir: str) -> List[str]:
@@ -878,38 +869,9 @@ def restore_goldberg_backups(game_dir: str) -> List[str]:
     Restore original Steam DLLs from .valve backups and remove steam_settings & steam_appid.txt.
     Returns list of restored file names.
     """
-    restored: List[str] = []
-    if not game_dir or not os.path.isdir(game_dir):
-        return restored
+    from core.deintegration import restore_goldberg
 
-    for root, _, files in os.walk(game_dir):
-        if any(f.lower().endswith((".dll.valve", ".so.valve")) for f in files):
-            st_dir = os.path.join(root, "steam_settings")
-            if os.path.isdir(st_dir):
-                shutil.rmtree(st_dir, ignore_errors=True)
-            aid_txt = os.path.join(root, "steam_appid.txt")
-            if os.path.exists(aid_txt):
-                try:
-                    os.remove(aid_txt)
-                except OSError as e:
-                    logger.debug(f"[DLCMode] could not remove {aid_txt}: {e}")
-            for fname in files:
-                if fname.lower().endswith((".dll.valve", ".so.valve")):
-                    orig_name = fname[:-6]
-                    bak_path = os.path.join(root, fname)
-                    orig_path = os.path.join(root, orig_name)
-                    if os.path.exists(orig_path):
-                        try:
-                            os.remove(orig_path)
-                        except OSError as e:
-                            logger.debug(f"[DLCMode] could not remove {orig_path} before restoring {orig_name}: {e}")
-                    try:
-                        os.rename(bak_path, orig_path)
-                        restored.append(orig_name)
-                        logger.info(f"[DLCMode] Restored Goldberg backup {orig_name} in {root}")
-                    except Exception as r_err:
-                        logger.warning(f"Failed to restore {bak_path}: {r_err}")
-    return restored
+    return list(restore_goldberg(game_dir).restored)
 
 
 def get_base_depot_ids_for_app(appid: str, game_data: Optional[dict] = None) -> List[str]:

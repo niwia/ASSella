@@ -682,15 +682,12 @@ class SimplifiedTerminalWidget(QWidget):
             if not installed_bid and appid and appid not in ("0", "unknown", "N/A", "Workshop"):
                 settings = getattr(self.main_window, "settings", None)
                 if settings:
+                    from utils.build_identity import read_installed_build
+
                     branch = meta.get("branch") or gd.get("branch") or "public"
-                    if branch and branch != "public":
-                        saved = settings.value(f"installed_buildid/{appid}/{branch}", "", type=str)
-                        if saved and str(saved).isdigit() and str(saved) != "0":
-                            installed_bid = str(saved).strip()
-                    if not installed_bid:
-                        saved = settings.value(f"installed_buildid/{appid}", "", type=str)
-                        if saved and str(saved).isdigit() and str(saved) != "0":
-                            installed_bid = str(saved).strip()
+                    saved = read_installed_build(appid, branch=branch, settings=settings)
+                    if saved:
+                        installed_bid = saved
 
                 if not installed_bid:
                     gm = getattr(self.main_window, "game_manager", None)

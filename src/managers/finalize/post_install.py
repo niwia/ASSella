@@ -414,17 +414,15 @@ class PostInstallMixin:
         Shared by ``_finalize_job_logic`` so the poisoning guards are covered
         by unit tests that exercise this method directly rather than a copy.
         """
+        from utils.build_identity import clear_installed_build, stamp_installed_build
+
         if final_bid:
-            # Store per-branch: installed_buildid/appid/branch
-            settings.setValue(f"installed_buildid/{appid}/{sel_b}", str(final_bid))
-            # Also store legacy flat key for backward compat
-            settings.setValue(f"installed_buildid/{appid}", str(final_bid))
+            stamp_installed_build(appid, final_bid, branch=sel_b, settings=settings)
         elif is_stale_or_rollback:
             # No verified historical build id: drop any existing stamp so a
             # later manifest check cannot match the live build and report the
             # older install as up to date.
-            settings.remove(f"installed_buildid/{appid}/{sel_b}")
-            settings.remove(f"installed_buildid/{appid}")
+            clear_installed_build(appid, branch=sel_b, settings=settings)
             logger.info(
                 f"[JobFinished] Cleared installed_buildid for appid={appid} because package "
                 "manifests are older and exact historical build ID is unknown."

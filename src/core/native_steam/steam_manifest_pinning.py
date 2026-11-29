@@ -266,12 +266,14 @@ def resolve_pinned_manifests(game_data: Dict[str, Any], appid: str) -> Dict[str,
 
     # 6. Supplement / discover from cached hubcap manifest bundles for this build/game
     try:
+        from utils.build_identity import read_installed_build
         from utils.helpers import get_base_path
+
         hubcap_dir = Path(get_base_path()) / "hubcap_manifests"
         if hubcap_dir.exists():
             build_id = str(
                 game_data.get("buildid")
-                or (settings.value(f"installed_buildid/{appid_str}", "") if settings else "")
+                or (read_installed_build(appid_str, settings=settings) if settings else "")
             ).strip()
             zips = []
             if build_id:

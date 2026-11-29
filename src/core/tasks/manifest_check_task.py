@@ -615,9 +615,9 @@ class ManifestCheckTask(QObject):
             
             settings = get_settings()
             installed_branch = settings.value(f"installed_branch/{appid}", "public", type=str)
-            installed_bid = settings.value(f"installed_buildid/{appid}/{selected_branch}",
-                                           settings.value(f"installed_buildid/{appid}", "", type=str),
-                                           type=str)
+            from utils.build_identity import read_installed_build
+
+            installed_bid = read_installed_build(appid, branch=selected_branch, settings=settings)
 
             local_buildid = str(game_data.get("buildid") or "")
             effective_local_bid = installed_bid if (installed_branch == selected_branch and installed_bid) else local_buildid
@@ -840,9 +840,10 @@ class ManifestCheckTask(QObject):
                 return "cannot_determine"
             diag_meta["reason"] = "manifests_match"
             if branch_buildid:
+                from utils.build_identity import stamp_installed_build
+
                 settings = get_settings()
-                settings.setValue(f"installed_buildid/{appid}/{selected_branch}", branch_buildid)
-                settings.setValue(f"installed_buildid/{appid}", branch_buildid)
+                stamp_installed_build(appid, branch_buildid, branch=selected_branch, settings=settings)
                 game_data["buildid"] = branch_buildid
 
                 # Synchronize metadata.json in game directory if present so local metadata doesn't stay stale

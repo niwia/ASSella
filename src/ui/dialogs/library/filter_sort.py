@@ -234,11 +234,13 @@ class LibraryFilterSortMixin:
         # Pre-warm settings in one single allKeys pass to avoid thousands of per-card queries
         if self.settings:
             try:
+                from utils.build_identity import read_installed_build
+
                 for k in self.settings.allKeys():
                     if k.startswith("pin_build/"):
                         if self.settings.value(k, False, type=bool):
                             appid = k[len("pin_build/"):]
-                            bid = self.settings.value(f"installed_buildid/{appid}", "", type=str)
+                            bid = read_installed_build(appid, settings=self.settings)
                             self._pinned_cache[appid] = bid
                     elif k.startswith("installed_branch/"):
                         appid = k[len("installed_branch/"):]

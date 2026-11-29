@@ -442,8 +442,9 @@ class GameManagerUninstallMixin:
         Returns (success: bool, error_message: str)
         """
         if wipe_sls_only or game_data.get("wipe_sls_only"):
-            from ui.dialogs.library.actions import LibraryActionsMixin
-            return LibraryActionsMixin._wipe_sls_only(game_data)
+            from core.deintegration import wipe_sls_only
+
+            return wipe_sls_only(game_data)
 
         game_name = game_data.get("game_name", "Unknown")
         install_path = game_data.get("install_path")
@@ -511,17 +512,19 @@ class GameManagerUninstallMixin:
                 DatabaseManager().remove_standalone_game(str(appid))
 
                 try:
+                    from utils.build_identity import clear_installed_build
+
                     settings = get_settings()
                     for key in (
                         f"installed_branch/{appid}",
                         f"selected_branch/{appid}",
-                        f"installed_buildid/{appid}",
                         f"pin_build/{appid}",
                         f"exclude_from_update_all/{appid}",
                         f"game_update_status/{appid}",
                         f"depot_selection/{appid}",
                     ):
                         settings.remove(key)
+                    clear_installed_build(appid, settings=settings)
                 except Exception as e:
                     logger.debug(f"Failed to clear settings for standalone appid {appid}: {e}")
 
@@ -806,7 +809,6 @@ class GameManagerUninstallMixin:
                     f"latest_steam_manifest_id/{appid}",
                     f"installed_branch/{appid}",
                     f"selected_branch/{appid}",
-                    f"installed_buildid/{appid}",
                     f"pin_build/{appid}",
                     f"exclude_from_update_all/{appid}",
                     f"auto_update_manifest/{appid}",
@@ -822,8 +824,11 @@ class GameManagerUninstallMixin:
                     f"last_check_reason/{appid}",
                 ):
                     settings.remove(key)
+                from utils.build_identity import clear_installed_build
+
+                clear_installed_build(appid, settings=settings)
                 for k in list(settings.allKeys()):
-                    if k.startswith(f"installed_buildid/{appid}/") or k.startswith(f"depot_selection/{appid}/"):
+                    if k.startswith(f"depot_selection/{appid}/"):
                         settings.remove(k)
             except Exception as e:
                 logger.debug(f"Failed to clear settings keys for appid {appid}: {e}")

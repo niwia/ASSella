@@ -1205,60 +1205,13 @@ def _remove_accela_markers(install_path: Optional[str]) -> List[str]:
 
 
 def revert_goldberg_if_applied(install_path: Optional[str]) -> bool:
-    """If Goldberg emulator was applied, restore original .dll.valve / .so.valve backups and clean steam_settings."""
+    """Restore original .dll.valve / .so.valve backups when Goldberg was applied."""
     if not install_path or not os.path.isdir(install_path):
         return True
-    try:
-        from ui.dialogs.library.actions import LibraryActionsMixin
 
-        if not LibraryActionsMixin._is_goldberg_applied(install_path):
-            return True
-        restore_failures: List[str] = []
-        restored_roots: Set[str] = set()
-        failed_roots: Set[str] = set()
-        for root, _, files in os.walk(install_path):
-            if any(f.lower().endswith((".dll.valve", ".so.valve")) for f in files):
-                for fname in files:
-                    if fname.lower().endswith((".dll.valve", ".so.valve")):
-                        orig_name = fname[:-6]
-                        bak_path = os.path.join(root, fname)
-                        orig_path = os.path.join(root, orig_name)
-                        # os.replace overwrites the (emulated) original in one
-                        # step: deleting it first would leave the game with no
-                        # binary at all if the restore then failed.
-                        try:
-                            os.replace(bak_path, orig_path)
-                            restored_roots.add(root)
-                            logger.info(f"[GoldbergRevert] Restored Goldberg backup {orig_name} in {root}")
-                        except Exception as r_err:
-                            restore_failures.append(bak_path)
-                            failed_roots.add(root)
-                            logger.warning(f"[GoldbergRevert] Failed to restore {bak_path}: {r_err}")
+    from core.deintegration import restore_goldberg
 
-        # Only remove Goldberg settings after every binary backup was restored.
-        # If a restore fails, retaining these files makes a retry diagnosable.
-        cleanup_failures: List[str] = []
-        for root in restored_roots - failed_roots:
-            st_dir = os.path.join(root, "steam_settings")
-            if os.path.isdir(st_dir):
-                try:
-                    shutil.rmtree(st_dir)
-                except Exception as e:
-                    cleanup_failures.append(st_dir)
-                    logger.warning(f"[GoldbergRevert] Could not remove {st_dir}: {e}")
-            aid_txt = os.path.join(root, "steam_appid.txt")
-            if os.path.exists(aid_txt):
-                try:
-                    os.remove(aid_txt)
-                except Exception as e:
-                    cleanup_failures.append(aid_txt)
-                    logger.warning(f"[GoldbergRevert] Could not remove {aid_txt}: {e}")
-        if restore_failures:
-            logger.warning(f"[GoldbergRevert] {len(restore_failures)} backup(s) could not be restored.")
-        return not restore_failures and not cleanup_failures
-    except Exception as e:
-        logger.warning(f"[GoldbergRevert] Error restoring Goldberg backups: {e}")
-        return False
+    return restore_goldberg(install_path).ok
 
 
 def revert_eos_proxy_if_applied(install_path: Optional[str]) -> bool:
@@ -1315,11 +1268,12 @@ def detect_migration_complications(
     pinned_info = None
     if is_pinned:
         from core.native_steam.steam_manifest_pinning import resolve_pinned_manifests
+        from utils.build_identity import read_installed_build
 
         manifest_map = resolve_pinned_manifests(game_data, appid_str)
         build_id = str(
             game_data.get("buildid")
-            or (settings_obj.value(f"installed_buildid/{appid_str}", "") if settings_obj else "")
+            or (read_installed_build(appid_str, settings=settings_obj) if settings_obj else "")
         ).strip()
         pinned_info = {
             "build_id": build_id,
@@ -1364,9 +1318,9 @@ def detect_migration_complications(
     goldberg_active = False
     if install_path and os.path.isdir(install_path):
         try:
-            from ui.dialogs.library.actions import LibraryActionsMixin
+            from core.deintegration import is_goldberg_applied
 
-            goldberg_active = LibraryActionsMixin._is_goldberg_applied(install_path)
+            goldberg_active = is_goldberg_applied(install_path)
         except Exception as e:
             logger.debug(f"[PluginGames] Could not check Goldberg status for {appid_str}: {e}")
 

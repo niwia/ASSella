@@ -597,10 +597,11 @@ class GameItemWidget(QWidget):
             is_pinned = appid in pinned_cache
             bid = pinned_cache.get(appid, "")
         else:
+            from utils.build_identity import read_installed_build
             from utils.settings import get_settings
             s = get_settings()
             is_pinned = s.value(f"pin_build/{appid}", False, type=bool)
-            bid = s.value(f"installed_buildid/{appid}", "", type=str)
+            bid = read_installed_build(appid, settings=s)
 
         if is_pinned:
             if not bid:

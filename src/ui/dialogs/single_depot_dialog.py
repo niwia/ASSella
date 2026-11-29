@@ -929,29 +929,12 @@ class SingleDepotSelectionDialog(QDialog):
         if not aid or aid in ("0", "N/A", "unknown"):
             return ""
         try:
-            from core.steam_helpers import get_steam_libraries
-            from pathlib import Path
-            import re
-            for lib in get_steam_libraries():
-                acf_path = Path(lib) / "steamapps" / f"appmanifest_{aid}.acf"
-                if acf_path.is_file():
-                    with open(acf_path, "r", encoding="utf-8", errors="ignore") as f:
-                        content = f.read()
-                    m = re.search(r'"buildid"\s+"([^"]+)"', content)
-                    if m and m.group(1).strip() and m.group(1).strip() != "0":
-                        return m.group(1).strip()
-        except Exception:
-            pass
-
-        try:
+            from utils.build_identity import resolve_installed_build
             from utils.settings import get_settings
-            s = get_settings()
-            stored = str(s.value(f"installed_buildid/{aid}", "")).strip()
-            if stored and stored.isdigit() and stored != "0":
-                return stored
+
+            return resolve_installed_build(aid, prefer="acf", settings=get_settings()).build_id
         except Exception:
-            pass
-        return ""
+            return ""
 
     def _try_resolve_historical_buildid_async(self):
         """If bundle is stale and build ID is unknown, check SteamDB cache in background."""

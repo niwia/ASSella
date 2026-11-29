@@ -986,7 +986,9 @@ class ZipImportConfirmationDialog(QDialog):
         # C. Check settings fallback
         settings = get_settings()
         if not installed_bid:
-            installed_bid = str(settings.value(f"installed_buildid/{info['appid']}", "", type=str)).strip()
+            from utils.build_identity import read_installed_build
+
+            installed_bid = read_installed_build(info["appid"], settings=settings)
 
         # Check local DB for game name & metadata
         try:
