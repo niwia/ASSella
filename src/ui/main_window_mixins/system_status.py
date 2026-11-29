@@ -242,6 +242,7 @@ class MainWindowSystemStatusMixin:
             try:
                 import utils.assfixer as assfixer
                 from utils.slssteam_integration import check_slssteam_binary_is_latest
+                from utils.visor_health import evaluate_visor_health
 
                 sls_detected = sls_paths.get("detected", False)
                 # cached_only: this runs on the GUI thread and must never wait
@@ -254,48 +255,33 @@ class MainWindowSystemStatusMixin:
                 config_ok = (cfg_boot_status == "optimal")
 
                 sls_api_enabled = self.settings.value("experimental_acf_independent", False, type=bool) if self.settings else False
-                sls_api_active = sls_api_enabled and is_slssteam_process_active()
+                checking = cfg_boot_status in ("checking", None) or ver_status == "checking"
+                # Sample the process state once so the badge cannot disagree
+                # with itself if Steam exits between two probe calls.
+                steam_running = is_steam_process_running()
+                sls_process_active = is_slssteam_process_active()
                 watcher_dead = is_sls_filewatcher_dead()
 
-                if cfg_boot_status in ("checking", None) or ver_status == "checking":
-                    self.health_status_value.setText("Checking...")
-                    self.health_status_value.setStyleSheet(self._get_status_style("neutral"))
-                    self.health_status_value.setToolTip("Checking System & SLS Health status...")
-                elif sls_detected and version_ok and config_ok and sls_api_active and not watcher_dead:
-                    self.health_status_value.setText("Good")
-                    self.health_status_value.setStyleSheet(self._get_status_style("success"))
-                    self.health_status_value.setToolTip(
-                        "Health: Good\n"
-                        "• SLSsteam Binary: Detected\n"
-                        f"• SLSsteam Version: Up to date ({ver_res.get('release_tag', '')})\n"
-                        "• SLS Config: Optimal\n"
-                        "• SLS Native API: Active\n\n"
-                        "Click to open Health settings."
+                health = evaluate_visor_health(
+                    sls_detected=sls_detected,
+                    version_ok=version_ok,
+                    config_ok=config_ok,
+                    sls_api_enabled=sls_api_enabled,
+                    steam_running=steam_running,
+                    sls_process_active=sls_process_active,
+                    watcher_dead=watcher_dead,
+                    checking=checking,
+                    version_label=ver_res.get("release_tag", ""),
+                )
+                self.health_status_value.setText(health.label)
+                self.health_status_value.setStyleSheet(
+                    self._get_status_style(
+                        "success" if health.state == "good" else
+                        "warning" if health.state == "attention" else
+                        "neutral"
                     )
-                else:
-                    issues = []
-                    if not sls_detected:
-                        issues.append("SLSsteam binary not found")
-                    elif not version_ok:
-                        tag = ver_res.get("release_tag", "")
-                        issues.append(f"SLSsteam update available ({tag})" if tag else "SLSsteam outdated")
-                    if not config_ok:
-                        issues.append("SLS config needs repair/resync")
-                    if not sls_api_active:
-                        if not sls_api_enabled:
-                            issues.append("SLS Native API disabled in settings")
-                        elif not is_slssteam_process_active():
-                            if not is_steam_process_running():
-                                issues.append("Steam not running (SLS not injected)")
-                            else:
-                                issues.append("SLS process not injected into Steam")
-                    if watcher_dead:
-                        issues.append("SLS filewatcher crashed (Restart Steam)")
-
-                    self.health_status_value.setText("Attention" if issues else "Checking...")
-                    self.health_status_value.setStyleSheet(self._get_status_style("warning"))
-                    tooltip = "Health: Attention required\n" + "\n".join(f"• {iss}" for iss in issues) + "\n\nClick to open Health settings."
-                    self.health_status_value.setToolTip(tooltip)
+                )
+                self.health_status_value.setToolTip(health.tooltip)
             except Exception as e:
                 logger.debug(f"Error updating Health visor status: {e}")
                 self.health_status_value.setText("Checking...")
