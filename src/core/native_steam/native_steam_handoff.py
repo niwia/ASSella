@@ -18,6 +18,11 @@ import zipfile
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple, Callable
 
+from core.native_steam.sls_registration import (
+    patch_sls_config,
+    poll_license_unlocked,
+    resolve_sls_config_dir,
+)
 from core.native_steam.steam_manifest_pinning import (
     resolve_pinned_manifests,
     set_manifest_ids,
@@ -36,30 +41,6 @@ def check_slssteam_active() -> bool:
     except Exception as e:
         logger.debug(f"[NativeHandoff] check_slssteam_active: {e}")
         return False
-
-
-def get_sls_config_dir() -> Optional[Path]:
-    """Return the active SLSsteam config directory."""
-    try:
-        from core.steam_helpers import get_steam_env
-        env = get_steam_env()
-        if env.sls_config_dir and env.sls_config_dir.is_dir():
-            return env.sls_config_dir
-    except Exception:
-        pass
-
-    flatpak = Path.home() / ".var/app/com.valvesoftware.Steam/.config/SLSsteam"
-    native = Path.home() / ".config/SLSsteam"
-    flatpak_steam = Path.home() / ".var/app/com.valvesoftware.Steam/.steam/steam"
-    if flatpak_steam.is_dir() and flatpak.is_dir():
-        return flatpak
-    if native.is_dir():
-        return native
-    try:
-        native.mkdir(parents=True, exist_ok=True)
-        return native
-    except OSError:
-        return None
 
 
 def get_primary_steamapps(dest_path: str) -> Optional[Path]:
@@ -236,7 +217,7 @@ def perform_steam_handoff(
     if not check_slssteam_active():
         return False, "Steam is not running with SLSsteam active. Please start Steam first."
 
-    sls_config_dir = get_sls_config_dir()
+    sls_config_dir = resolve_sls_config_dir()
     if not sls_config_dir:
         return False, "SLSsteam config directory not found."
 
@@ -255,12 +236,11 @@ def perform_steam_handoff(
         except OSError as e:
             logger.warning(f"[SteamHandoff] Error checking existing ACF: {e}")
 
-    # 3. Retrieve depot keys and manifest GIDs (cache-first via _fetch_depot_metadata)
-    from core.tasks.native_steam_download_task import NativeSteamDownloadTask
+    # 3. Retrieve depot keys and manifest GIDs (cache-first via the headless resolver)
+    from core.native_steam.depot_metadata import fetch_depot_metadata
     from core.manifest_provider import get_active_provider_label
 
-    task_helper = NativeSteamDownloadTask()
-    depot_keys, manifest_gids = task_helper._fetch_depot_metadata(game_data, appid)
+    depot_keys, manifest_gids = fetch_depot_metadata(game_data, appid)
 
     if not depot_keys:
         provider_label = get_active_provider_label(full=True)
@@ -309,7 +289,7 @@ def perform_steam_handoff(
     if unkeyed_depots:
         # The cache may simply be older than the selected depot. Refresh it
         # once before telling the user content is unavailable.
-        fresh_keys, fresh_gids = task_helper._fetch_depot_metadata(
+        fresh_keys, fresh_gids = fetch_depot_metadata(
             game_data, appid, force_refresh=True
         )
         if fresh_keys:
@@ -377,11 +357,11 @@ def perform_steam_handoff(
         from utils.dlc_helpers import resolve_dlc_mapping_for_selection
         selected_dlc_apps, _ = resolve_dlc_mapping_for_selection(appid, selected_depots, game_data)
         dlc_appids = list(selected_dlc_apps)
-    patch_ok = task_helper._patch_config(
+    patch_result = patch_sls_config(
         config_path, appid, game_name, active_keys, selected_depots=selected_depots,
         game_data=game_data, dlc_appids=dlc_appids,
     )
-    if not patch_ok:
+    if not patch_result.ok:
         return False, "Failed to patch SLSsteam config.yaml."
 
     # If pinned, write ManifestIds section
@@ -390,8 +370,7 @@ def perform_steam_handoff(
 
     # 7. Wait for license event
     _emit("Waiting for Steam license propagation...")
-    task_helper._sls_config_dir = sls_config_dir
-    task_helper._poll_license_unlocked(appid, log_offset, timeout_sec=15.0)
+    poll_license_unlocked(appid, log_offset, timeout_sec=15.0, log_path=sls_log)
     time.sleep(1.5)
 
     # 8. Sync manifests to Steam depotcache so Steam has them locally without needing MRC endpoints

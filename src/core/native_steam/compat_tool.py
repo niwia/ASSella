@@ -286,9 +286,8 @@ def check_native_steam_platform_mismatch(
 
         if not avail_set:
             try:
-                from core.tasks.native_steam_download_task import NativeSteamDownloadTask
-                task = NativeSteamDownloadTask()
-                keys, _ = task._fetch_depot_metadata({}, aid_str)
+                from core.native_steam.depot_metadata import fetch_depot_metadata
+                keys, _ = fetch_depot_metadata({}, aid_str)
                 avail_set = {str(d) for d in keys.keys() if str(d) != aid_str}
             except Exception as e:
                 logger.debug(f"[CompatTool] Error fetching depot metadata: {e}")

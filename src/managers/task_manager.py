@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import re
@@ -11,6 +10,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
+
+from utils.depot_selection_store import (
+    load_depot_selection,
+    save_depot_selection,
+)
 
 # QObject and pyqtSlot for robust threading
 from PyQt6.QtCore import (
@@ -433,26 +437,9 @@ class TaskManager(
                 appid = str((self.game_data or {}).get("appid", ""))
                 depots = (self.game_data or {}).get("depots") or {}
                 if appid and pre_selected:
-                    try:
-                        self.settings.setValue(
-                            f"depot_selection/{appid}",
-                            json.dumps(
-                                {
-                                    "selected": pre_selected,
-                                    "all_available": list(depots.keys()),
-                                    "descriptions": {
-                                        d: depots.get(d, {}).get("desc", "")
-                                        for d in pre_selected
-                                    },
-                                }
-                            ),
-                        )
+                    if save_depot_selection(appid, pre_selected, depots, self.settings):
                         logger.info(
                             f"Persisted pre-selected depot selection for AppID {appid}: {pre_selected}"
-                        )
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to cache pre-selected depot selection: {e}"
                         )
                 self._start_download_with_destination(
                     pre_selected, library_dest
@@ -480,20 +467,14 @@ class TaskManager(
         depots = game_data.get("depots") or {}
 
         # Load any previously saved depot selection so the dialog restores ticks
-        saved_selection = None
-        if appid:
-            raw = self.settings.value(f"depot_selection/{appid}", "", type=str)
-            if raw:
-                try:
-                    saved_data = json.loads(raw)
-                    saved_selection = saved_data.get("selected", [])
-                except Exception:
-                    pass
+        saved_selection = (
+            list(load_depot_selection(appid, self.settings).selected) if appid else None
+        )
+        if appid and not saved_selection:
             # Fallback: if not in QSettings, check if the game is already installed with an ACF containing InstalledDepots
-            if not saved_selection:
-                acf_installed = (self.game_data or {}).get("installed_depots")
-                if acf_installed and isinstance(acf_installed, list):
-                    saved_selection = [str(d) for d in acf_installed]
+            acf_installed = (self.game_data or {}).get("installed_depots")
+            if acf_installed and isinstance(acf_installed, list):
+                saved_selection = [str(d) for d in acf_installed]
 
         from utils.paths import is_valid_download_directory
 
@@ -563,24 +544,7 @@ class TaskManager(
                     self.game_data["selected_depots_list"] = selected_depots
                 # Persist single-depot selection
                 if appid and selected_depots:
-                    try:
-                        self.settings.setValue(
-                            f"depot_selection/{appid}",
-                            json.dumps(
-                                {
-                                    "selected": selected_depots,
-                                    "all_available": list(depots.keys()),
-                                    "descriptions": {
-                                        d: depots.get(d, {}).get("desc", "")
-                                        for d in selected_depots
-                                    },
-                                }
-                            ),
-                        )
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to cache single-depot selection: {e}"
-                        )
+                    save_depot_selection(appid, selected_depots, depots, self.settings)
                 single_dest = (
                     (self.current_job_metadata or {}).get("library_path")
                     or (self.game_data or {}).get("library_path")
@@ -685,25 +649,10 @@ class TaskManager(
 
             # Persist the confirmed selection to QSettings so future updates recall it
             if appid and selected_depots:
-                try:
-                    self.settings.setValue(
-                        f"depot_selection/{appid}",
-                        json.dumps(
-                            {
-                                "selected": selected_depots,
-                                "all_available": list(depots.keys()),
-                                "descriptions": {
-                                    d: depots.get(d, {}).get("desc", "")
-                                    for d in selected_depots
-                                },
-                            }
-                        ),
-                    )
+                if save_depot_selection(appid, selected_depots, depots, self.settings):
                     logger.info(
                         f"Saved depot selection for AppID {appid}: {selected_depots}"
                     )
-                except Exception as e:
-                    logger.warning(f"Failed to cache depot selection: {e}")
 
             self._start_download_with_destination(
                 selected_depots, selected_storage

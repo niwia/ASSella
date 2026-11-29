@@ -13,7 +13,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 class TestNativeDlcEntitlements(unittest.TestCase):
     def test_full_game_adds_dlc_entitlement_and_same_id_content(self):
-        from core.tasks.native_steam_download_task import NativeSteamDownloadTask
+        from core.native_steam.sls_registration import patch_sls_config
         from utils.yaml_config_manager import (
             get_additional_apps,
             get_additional_depots,
@@ -28,8 +28,7 @@ class TestNativeDlcEntitlements(unittest.TestCase):
                 "Plugins: yes\nAdditionalApps:\nAdditionalDepots:\nDecryptionKeys:\n",
                 encoding="utf-8",
             )
-            task = NativeSteamDownloadTask()
-            self.assertTrue(task._patch_config(
+            result = patch_sls_config(
                 config,
                 parent,
                 "Test Game",
@@ -45,7 +44,8 @@ class TestNativeDlcEntitlements(unittest.TestCase):
                     },
                 },
                 dlc_appids=[dlc],
-            ))
+            )
+            self.assertTrue(result.ok)
 
             self.assertEqual(set(get_additional_apps(config)), {parent, dlc})
             self.assertEqual(set(get_additional_depots(config)), {dlc, other_depot})

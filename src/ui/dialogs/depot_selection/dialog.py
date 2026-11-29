@@ -35,6 +35,7 @@ from PyQt6.QtWidgets import (
 )
 from ui.dialogs.themed_message_box import ThemedMessageBox
 
+from utils.depot_selection_store import load_depot_selection
 from utils.image_fetcher import ImageFetcher
 from utils.settings import get_settings
 
@@ -313,15 +314,9 @@ class DepotSelectionDialog(
 
         # Check if saved depot selections exist from previous sessions
         if self.selected_depots is None and self._settings:
-            saved_val = self._settings.value(f"depot_selection/{self.app_id}", "", type=str)
-            if saved_val:
-                try:
-                    import json
-                    saved_data = json.loads(saved_val)
-                    if saved_data.get("selected"):
-                        self.selected_depots = saved_data["selected"]
-                except Exception:
-                    pass
+            saved_selection = load_depot_selection(self.app_id, self._settings)
+            if saved_selection.selected:
+                self.selected_depots = list(saved_selection.selected)
 
         self._has_saved_selection = bool(self.selected_depots is not None and len(self.selected_depots) > 0)
         self._user_interacted = False

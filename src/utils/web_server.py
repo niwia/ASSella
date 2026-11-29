@@ -10,6 +10,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 from pathlib import Path
 
+from utils.depot_selection_store import load_depot_selection
 from utils.paths import Paths
 from managers.db_manager import DatabaseManager
 from utils.settings import get_settings
@@ -493,16 +494,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             smart_active = settings.value("smart_depot_selection", True, type=bool)
             auto_skip = settings.value("auto_skip_single_choice", True, type=bool)
             
-            cached_val = settings.value(f"depot_selection/{appid}", "", type=str)
-            cached_selected = []
-            cached_all = []
-            if cached_val:
-                try:
-                    data = json.loads(cached_val)
-                    cached_selected = data.get("selected", [])
-                    cached_all = data.get("all_available", [])
-                except Exception:
-                    pass
+            selection = load_depot_selection(appid, settings)
+            cached_selected = list(selection.selected)
+            cached_all = list(selection.all_available)
 
             res = {
                 "appid": appid,
@@ -642,13 +636,9 @@ class WebServerManager:
 
             if not selected_depots:
                 settings = get_settings()
-                val = settings.value(f"depot_selection/{appid}", "", type=str)
-                if val:
-                    try:
-                        data = json.loads(val)
-                        selected_depots = data.get("selected", [])
-                    except Exception:
-                        pass
+                selected_depots = list(
+                    load_depot_selection(appid, settings).selected
+                )
 
             if not selected_depots:
                 # Fallback to all depots

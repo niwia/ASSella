@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Set, Tuple
 
+from utils.depot_selection_store import load_depot_selection
 from utils.settings import get_settings
 
 logger = logging.getLogger("ACCELA.dlc_helpers")
@@ -1010,18 +1011,9 @@ def resolve_depot_scope(
 def get_saved_depot_selection(appid: str) -> List[str]:
     """Retrieve user's selected depots from QSettings or .depot file."""
     appid_str = str(appid).strip()
-    try:
-        settings = get_settings()
-        saved = settings.value(f"depot_selection/{appid_str}", "", type=str)
-        if saved:
-            import json
-            data = json.loads(saved)
-            if isinstance(data, dict) and "selected" in data:
-                return [str(d) for d in data["selected"]]
-            elif isinstance(data, list):
-                return [str(d) for d in data]
-    except Exception as e:
-        logger.debug(f"[DLCHelpers] saved selection for {appid_str} is unreadable: {e}")
+    selection = load_depot_selection(appid_str)
+    if selection.selected:
+        return list(selection.selected)
 
     try:
         from utils.helpers import get_base_path

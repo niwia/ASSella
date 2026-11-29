@@ -4,7 +4,6 @@ Handles DRM & Emulation (Steamless, Goldberg), Depot Management, Utility & Store
 and Experimental DlcData configuration.
 """
 
-import json
 import logging
 import os
 import platform
@@ -30,6 +29,7 @@ from ui.dialogs.settings_tabs.components_card import (
     require_component,
 )
 from utils.component_manager import is_component_available
+from utils.depot_selection_store import load_depot_selection
 from utils.dlc_helpers import is_dlc_only_mode, get_all_dlcs_for_app
 from utils.game_paths import find_compatdata_path
 from utils.main_thread import post_to_main_thread
@@ -732,22 +732,15 @@ def update_depot_label(dialog) -> None:
 
     btn_text = "Depots: Select"
     if dialog.settings:
-        val = dialog.settings.value(f"depot_selection/{dialog.appid}", "", type=str)
-        if val:
-            try:
-                data = json.loads(val)
-                sel = data.get("selected", [])
-                tot = len(data.get("all_available", []))
-                if sel and tot and len(sel) < tot:
-                    btn_text = f"Depots: {len(sel)} of {tot}"
-                elif sel and tot and len(sel) == tot:
-                    btn_text = "Depots: All"
-                elif sel:
-                    btn_text = f"Depots: {len(sel)} Selected"
-                else:
-                    btn_text = "Depots: Select"
-            except Exception as exc:
-                logger.debug("Failed to parse depot_selection for AppID %s: %s", getattr(dialog, "appid", "?"), exc)
+        selection = load_depot_selection(dialog.appid, dialog.settings)
+        sel = selection.selected
+        tot = len(selection.all_available)
+        if sel and tot and len(sel) < tot:
+            btn_text = f"Depots: {len(sel)} of {tot}"
+        elif sel and tot and len(sel) == tot:
+            btn_text = "Depots: All"
+        elif sel:
+            btn_text = f"Depots: {len(sel)} Selected"
     if hasattr(dialog, "choose_depots_btn") and dialog.choose_depots_btn:
         dialog.choose_depots_btn.setText(btn_text)
 

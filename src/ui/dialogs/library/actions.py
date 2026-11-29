@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import platform
@@ -13,6 +12,11 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from PyQt6.QtCore import Qt, QTimer, QMetaObject, Q_ARG, pyqtSlot, QPropertyAnimation, QEasingCurve
 from PyQt6.QtWidgets import QWidget
 from PyQt6.QtGui import QAction, QIcon
+from utils.depot_selection_store import (
+    clear_depot_selection,
+    load_depot_selection,
+    save_depot_selection,
+)
 from utils.paths import Paths
 from PyQt6.QtWidgets import (
     QApplication,
@@ -1407,25 +1411,20 @@ class LibraryActionsMixin:
         settings = get_settings()
         smart_active = settings.value("smart_depot_selection", True, type=bool)
         auto_skip_setting = settings.value("auto_skip_single_choice", True, type=bool)
-        val = settings.value(f"depot_selection/{appid}", "", type=str)
+        selection = load_depot_selection(appid, settings)
 
         selected_depots: Optional[List[str]] = None
         cached_selected: Optional[List[str]] = None
         should_prompt = True
 
-        if val and not is_dlc_only:
-            try:
-                data = json.loads(val)
-                cached_selected = data.get("selected", [])
-                cached_all = data.get("all_available", [])
-                has_new_depot = any(d not in cached_all for d in depots)
-                if smart_active and not has_new_depot and not is_verify:
-                    available = set(depots) | set((parsed_data.get("missing_depots_info") or {}).keys())
-                    selected_depots = [d for d in cached_selected if d in available]
-                    should_prompt = False
-                    logger.info(f"Smart selection active. Reusing cached depots for {appid}: {selected_depots}")
-            except Exception as e:
-                logger.warning(f"Error parsing cached depot selection: {e}")
+        if selection.selected and not is_dlc_only:
+            cached_selected = list(selection.selected)
+            has_new_depot = any(str(d) not in selection.all_available for d in depots)
+            if smart_active and not has_new_depot and not is_verify:
+                available = set(depots) | set((parsed_data.get("missing_depots_info") or {}).keys())
+                selected_depots = [d for d in cached_selected if d in available]
+                should_prompt = False
+                logger.info(f"Smart selection active. Reusing cached depots for {appid}: {selected_depots}")
 
         if not cached_selected and isinstance(installed_depots, list) and not is_dlc_only:
             cached_selected = [str(d) for d in installed_depots]
@@ -1562,17 +1561,7 @@ class LibraryActionsMixin:
                     return False
 
                 metadata["selected_depots_list"] = selected_depots
-                try:
-                    settings.setValue(
-                        f"depot_selection/{appid}",
-                        json.dumps({
-                            "selected": selected_depots,
-                            "all_available": list(depots.keys()),
-                            "descriptions": {d_id: depots.get(d_id, {}).get("desc", "") for d_id in selected_depots}
-                        })
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to cache depot selection: {e}")
+                save_depot_selection(appid, selected_depots, depots, settings)
 
             self.main_window.job_queue.add_job(local_path, metadata)
             logger.info(f"Batch queued: {name} (appid={appid})")
@@ -2126,13 +2115,12 @@ class LibraryActionsMixin:
     def _update_depot_status_label(self, appid: str) -> None:
         if not hasattr(self, "depot_status_lbl") or not self.depot_status_lbl:
             return
-        val = self.settings.value(f"depot_selection/{appid}", "", type=str)
-        if val:
+        selection = load_depot_selection(appid, self.settings)
+        if selection.selected:
             try:
-                data = json.loads(val)
-                selected = data.get("selected", [])
-                descriptions = data.get("descriptions", {})
-                
+                selected = selection.selected
+                descriptions = selection.descriptions
+
                 depot_names = []
                 for d_id in selected:
                     desc = descriptions.get(d_id, "")
@@ -2146,13 +2134,13 @@ class LibraryActionsMixin:
                                 desc = parsed_data.get("depots", {}).get(d_id, {}).get("desc", "")
                             except Exception as e:
                                 logger.debug(f"[Library] Could not read the manifest description for depot {d_id}: {e}")
-                    
+
                     if desc:
                         desc_clean = re.sub(r"\s*-\s*Depot\s*" + re.escape(d_id), "", desc, flags=re.IGNORECASE).strip()
                         depot_names.append(f"{d_id} ({desc_clean})")
                     else:
                         depot_names.append(d_id)
-                
+
                 names_str = ", ".join(depot_names)
                 self.depot_status_lbl.setText(f"Status: {len(selected)} depot(s) manually chosen:\n{names_str}")
             except Exception:
@@ -2165,7 +2153,7 @@ class LibraryActionsMixin:
         if not appid or appid in ("0", "N/A", "unknown"):
             return
         
-        self.settings.remove(f"depot_selection/{appid}")
+        clear_depot_selection(appid, self.settings)
         self._update_depot_status_label(appid)
         ThemedMessageBox.information(self, "Reset Successful", "Depot selection has been reset to default.")
 
@@ -2239,14 +2227,9 @@ class LibraryActionsMixin:
                 depots = parsed_data.get("depots")
                 appid = str(parsed_data["appid"])
                 
-                saved_val = self.settings.value(f"depot_selection/{appid}", "", type=str)
-                selected_depots = None
-                if saved_val:
-                    try:
-                        data = json.loads(saved_val)
-                        selected_depots = data.get("selected", [])
-                    except Exception as e:
-                        logger.debug(f"[Library] Could not read the saved depot selection: {e}")
+                selected_depots = list(
+                    load_depot_selection(appid, self.settings).selected
+                ) or None
 
                 depot_dialog = DepotSelectionDialog(
                     parsed_data["appid"],
@@ -2275,16 +2258,8 @@ class LibraryActionsMixin:
                                 db.clear_missing_hubcap_depot(appid, str(c_did))
                         except Exception as e:
                             logger.debug(f"[Library] Could not clear recovered-depot records for {appid}: {e}")
-                        all_available_keys = list(depot_dialog.depots.keys()) if hasattr(depot_dialog, "depots") else list(depots.keys())
                         all_depots_dict = depot_dialog.depots if hasattr(depot_dialog, "depots") else depots
-                        self.settings.setValue(
-                            f"depot_selection/{appid}",
-                            json.dumps({
-                                "selected": chosen,
-                                "all_available": all_available_keys,
-                                "descriptions": {d_id: all_depots_dict.get(d_id, {}).get("desc", "") for d_id in chosen}
-                            })
-                        )
+                        save_depot_selection(appid, chosen, all_depots_dict, self.settings)
                         # If game is in AT0-M mode, keep SLSsteam AdditionalDepots in sync
                         if game_data and (game_data.get("is_atom") or game_data.get("is_vapor") or game_data.get("is_plugin_game")):
                             try:
@@ -3117,19 +3092,8 @@ class LibraryActionsMixin:
                         db.clear_missing_hubcap_depot(appid, str(s_did))
                 except Exception as e:
                     logger.debug(f"[Library] Could not clear recovered-depot records for {appid}: {e}")
-                all_available_keys = list(depot_dialog.depots.keys()) if ('depot_dialog' in locals() and hasattr(depot_dialog, "depots")) else list(depots.keys())
                 all_depots_dict = depot_dialog.depots if ('depot_dialog' in locals() and hasattr(depot_dialog, "depots")) else depots
-                try:
-                    settings.setValue(
-                        f"depot_selection/{appid}",
-                        json.dumps({
-                            "selected": selected_depots,
-                            "all_available": all_available_keys,
-                            "descriptions": {d_id: all_depots_dict.get(d_id, {}).get("desc", "") for d_id in selected_depots}
-                        })
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to cache depot selection: {e}")
+                save_depot_selection(appid, selected_depots, all_depots_dict, settings)
             else:
                 self._dismiss_steam_loading_overlay()
                 if config_only_saved:

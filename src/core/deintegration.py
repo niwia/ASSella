@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from utils.depot_selection_store import clear_depot_selection
+
 logger = logging.getLogger(__name__)
 
 _GOLDBERG_BACKUPS = (
@@ -361,9 +363,9 @@ def wipe_sls_only(game_data: dict) -> WipeOutcome:
                 f"exclude_from_update_all/{tid}",
                 f"auto_update_manifest/{tid}",
                 f"dlc_only_mode/{tid}",
-                f"depot_selection/{tid}",
             ):
                 settings.remove(key)
+            clear_depot_selection(tid, settings)
             clear_installed_build(tid, settings=settings)
     except Exception as _set_err:
         logger.debug(f"Failed to clear settings keys for appid {appid}: {_set_err}")

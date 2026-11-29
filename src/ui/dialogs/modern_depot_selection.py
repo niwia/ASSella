@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
 from ui.widgets.modern_dropdown import ModernComboBox
 from ui.dialogs.themed_message_box import ThemedMessageBox
 from ui.dialogs.themed_progress_dialog import ThemedProgressDialog
+from utils.depot_selection_store import load_depot_selection
 from utils.paths import Paths
 
 from utils.image_fetcher import ImageFetcher
@@ -169,15 +170,9 @@ class ModernDepotSelectionDialog(QDialog):
 
         # Saved depot selections
         if self.selected_depots is None and self._settings:
-            saved_val = self._settings.value(f"depot_selection/{self.app_id}", "", type=str)
-            if saved_val:
-                try:
-                    import json
-                    saved_data = json.loads(saved_val)
-                    if saved_data.get("selected"):
-                        self.selected_depots = saved_data["selected"]
-                except Exception as _silent_err:
-                    logger.debug("[modern_depot_selection] __init__: ignored %s", _silent_err, exc_info=False)
+            saved_selection = load_depot_selection(self.app_id, self._settings)
+            if saved_selection.selected:
+                self.selected_depots = list(saved_selection.selected)
 
         self.resize(1050, 680)
         self.setMinimumSize(960, 580)

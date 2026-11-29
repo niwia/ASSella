@@ -34,6 +34,10 @@ from ui.dialogs.themed_message_box import ThemedMessageBox
 
 
 from core import morrenus_api
+from utils.depot_selection_store import (
+    load_depot_selection,
+    save_depot_selection,
+)
 from utils.image_fetcher import ImageFetcher
 from utils.main_thread import post_to_main_thread
 from utils.task_runner import TaskRunner
@@ -1981,16 +1985,11 @@ class FetchManifestDialog(QDialog):
                 open_dialog = True
 
             if open_dialog:
-                saved_selection = None
-                if appid:
-                    raw = settings.value(f"depot_selection/{appid}", "", type=str)
-                    if raw:
-                        try:
-                            import json
-                            saved_data = json.loads(raw)
-                            saved_selection = saved_data.get("selected", [])
-                        except Exception:
-                            pass
+                saved_selection = (
+                    list(load_depot_selection(appid, settings).selected)
+                    if appid
+                    else None
+                )
 
                 combined_missing_info = dict(parsed_data.get("missing_depots_info") or {})
                 if hasattr(self, "_last_missing_depots_info_patch") and self._last_missing_depots_info_patch:
@@ -2144,19 +2143,8 @@ class FetchManifestDialog(QDialog):
                 if appid:
                     metadata["appid"] = str(appid)
                     metadata["app_id"] = str(appid)
-                    try:
-                        import json
-                        settings.setValue(
-                            f"depot_selection/{appid}",
-                            json.dumps({
-                                "selected": selected_depots,
-                                "all_available": list(depots.keys()),
-                                "descriptions": {d: depots.get(d, {}).get("desc", "") for d in selected_depots}
-                            })
-                        )
+                    if save_depot_selection(appid, selected_depots, depots, settings):
                         logger.info(f"Persisted depot selection for AppID {appid} in fetchmanifest: {selected_depots}")
-                    except Exception as e:
-                        logger.warning(f"Failed to cache depot selection in fetchmanifest: {e}")
             elif getattr(depot_dialog, "get_config_written", lambda: False)():
                 logger.info(f"DLC configuration written for AppID {appid}; no depot downloads queued.")
                 self.status_label.setText("DLC entitlements configured.")

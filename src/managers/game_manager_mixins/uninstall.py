@@ -11,6 +11,7 @@ import zipfile
 from pathlib import Path
 
 from core.steam_helpers import find_steam_install, get_steam_libraries
+from utils.depot_selection_store import clear_depot_selection
 from utils.helpers import get_base_path, get_dotnet_env, get_dotnet_path
 from utils.lua_parsing import is_placeholder_key, iter_live_matches
 from utils.paths import Paths
@@ -521,9 +522,9 @@ class GameManagerUninstallMixin:
                         f"pin_build/{appid}",
                         f"exclude_from_update_all/{appid}",
                         f"game_update_status/{appid}",
-                        f"depot_selection/{appid}",
                     ):
                         settings.remove(key)
+                    clear_depot_selection(appid, settings)
                     clear_installed_build(appid, settings=settings)
                 except Exception as e:
                     logger.debug(f"Failed to clear settings for standalone appid {appid}: {e}")
@@ -813,7 +814,6 @@ class GameManagerUninstallMixin:
                     f"exclude_from_update_all/{appid}",
                     f"auto_update_manifest/{appid}",
                     f"game_update_status/{appid}",
-                    f"depot_selection/{appid}",
                     f"dlc_only_mode/{appid}",
                     f"at0m_no_depots/{appid}",
                     f"auto_update_enabled/{appid}",
@@ -824,6 +824,7 @@ class GameManagerUninstallMixin:
                     f"last_check_reason/{appid}",
                 ):
                     settings.remove(key)
+                clear_depot_selection(appid, settings)
                 from utils.build_identity import clear_installed_build
 
                 clear_installed_build(appid, settings=settings)

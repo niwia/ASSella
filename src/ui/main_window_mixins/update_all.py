@@ -1,4 +1,3 @@
-import json
 import logging
 import threading
 import zipfile
@@ -7,6 +6,11 @@ from pathlib import Path
 from PyQt6.QtCore import Q_ARG, QMetaObject, Qt, pyqtSlot
 
 from ui.dialogs.themed_message_box import ThemedMessageBox
+from utils.depot_selection_store import (
+    clear_depot_selection,
+    load_depot_selection,
+    save_depot_selection,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -324,27 +328,24 @@ class MainWindowUpdateAllMixin:
                         depots = parsed_data.get("depots")
                         selected_depots = None
                         selected_dlc_appids = None
-                        val = settings.value(f"depot_selection/{appid}", "", type=str)
+                        selection = load_depot_selection(appid, settings)
                         should_prompt = True
-                        prev_selected = None
+                        prev_selected = list(selection.selected) or None
 
-                        if val:
-                            try:
-                                data = json.loads(val)
-                                cached_selected = data.get("selected", [])
-                                cached_all = data.get("all_available", [])
-                                prev_selected = cached_selected
-                                has_new_depot = any(d not in cached_all for d in depots)
-                                if has_new_depot:
-                                    # New depot added since last selection — clear cache and force re-prompt
-                                    logger.info(f"Update All: new depot detected for {name} (appid={appid}), prompting user")
-                                    settings.remove(f"depot_selection/{appid}")
-                                else:
-                                    selected_depots = [d for d in cached_selected if d in depots]
-                                    if selected_depots:
-                                        should_prompt = False
-                            except Exception as e:
-                                logger.debug(f"[Update All] Could not parse cached depot selection for {appid}: {e}")
+                        if selection.selected:
+                            has_new_depot = any(
+                                str(d) not in selection.all_available for d in depots
+                            )
+                            if has_new_depot:
+                                # New depot added since last selection — clear cache and force re-prompt
+                                logger.info(f"Update All: new depot detected for {name} (appid={appid}), prompting user")
+                                clear_depot_selection(appid, settings)
+                            else:
+                                selected_depots = [
+                                    d for d in selection.selected if d in depots
+                                ]
+                                if selected_depots:
+                                    should_prompt = False
 
                         if should_prompt:
                             auto_skip = settings.value("auto_skip_single_choice", True, type=bool)
@@ -431,17 +432,7 @@ class MainWindowUpdateAllMixin:
                             continue
 
                         # Persist confirmed selection
-                        try:
-                            settings.setValue(
-                                f"depot_selection/{appid}",
-                                json.dumps({
-                                    "selected": selected_depots,
-                                    "all_available": list(depots.keys()),
-                                    "descriptions": {d_id: depots.get(d_id, {}).get("desc", "") for d_id in selected_depots},
-                                }),
-                            )
-                        except Exception as e:
-                            logger.warning(f"Failed to cache depot selection: {e}")
+                        save_depot_selection(appid, selected_depots, depots, settings)
 
                         metadata["selected_depots_list"] = selected_depots
                         if selected_dlc_appids is not None:
