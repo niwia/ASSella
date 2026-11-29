@@ -7,11 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0beta3] - 2026-11-29
+
 ### Added
-- **Unified Manifest Provider Registry & Stealth Integration**: Consolidated Hubcap, Ryuu's Manifests, and LuaTools behind a shared provider registry with capability flags (`CONTENTS`, `STATS`, `AUTH`), bundle provenance tracking, soft-fallback prompts gated on Hubcap API key availability, and Stealth proxy pre-warming / live status reporting in Visor.
+- **Unified Manifest Provider Registry & Stealth Integration**: Consolidated Hubcap, Ryuu's Manifests, and LuaTools behind a shared provider registry with capability flags (`CONTENTS`, `STATS`, `AUTH`, `WORKSHOP`), bundle provenance tracking, soft-fallback prompts gated on Hubcap API key availability, and Stealth proxy pre-warming / live status reporting in Visor.
+- **Consent-Gated Hubcap Fallback**: When Ryu or LuaTools is set as primary, falling back to Hubcap now requires both a configured Hubcap API key and explicit user approval via a session-remembered prompt; Vapor's local MRC/CDN path stays free of hidden Hubcap calls.
+- **Settings Split into Providers & Services**: Separated manifest/key providers (`Hubcap`, `Ryu (beta)`, `LuaTools`, `OpenValve`) into **Providers** and combined `SteamDB` + `SteamGridDB` into a single scrollable **Services** page above `Theme`, leaving room for future services.
+- **Extensible Visor Health Evaluator**: Added `utils.visor_health` as a pure, Qt-free health evaluator with an `extra_issues` port for future modules.
 - **Parallel Missing-Manifest Fetching**: Bounded 4-worker parallel missing-manifest fetching with a network-error circuit breaker, thread-local HTTP sessions (`WudrmMRCFetcher`, `SteamCDNDownloader`), and live `x/y` progress reporting in the Fetch Manifest dialog.
+- **Interactive Installer Overhaul**: Added animated block logo, locale-aware UTF-8 detection, and gamepad/TTY input support.
+
+### Changed
+- **Core Architectural Consolidation**:
+  - Extracted `"I bought the game"` de-integration (`wipe_sls_only`) and atomic Goldberg backup restoration into `core.deintegration` with a single `batch_config_edit` pass and structured `WipeOutcome`, removing `ui/` imports from `utils/` and `managers/`.
+  - Centralized `installed_buildid` key shapes, read precedence (`settings` vs `acf`), stamping, and clearing in `utils.build_identity`.
+  - Centralized `depot_selection/{appid}` JSON storage in `utils.depot_selection_store`.
+  - Consolidated AT0-M migration eligibility rules across Batch, Game Details, and Depot Selection into `utils.atom_migration_plan`.
+  - Collapsed the Verify continuation state machine into `core.verify_flow.VerifySession`, leaving the Library dialog as a thin UI host.
+  - Extracted headless depot metadata resolution (`core.native_steam.depot_metadata`) and SLS registration (`core.native_steam.sls_registration`) out of `NativeSteamDownloadTask`.
+  - Consolidated provider selection, credential gating, health TTL, and canonical acquisition into `core.manifest_provider` so opening Settings no longer mutates saved provider choices.
+- **True Lazy Imports for Settings Tabs**: Tab modules under `settings_tabs` are now imported on demand when their tab is opened, preventing unused tabs from loading on cold Settings opens and preventing unbuilt tabs (like `Advanced`) from resetting settings on close.
+- **Depot Selection & ProtonDB UI Polish**:
+  - Replaced multi-button storage selectors and `Remember choice` toggles in Single- and Multi-Depot selection dialogs with a unified `ModernComboBox` storage dropdown including `Custom folder...`.
+  - Made left-pane Content categories (`DLC`, `Soundtracks`, `Extras`) collapsible/expandable with tri-state checkboxes, removed the redundant bottom-bar summary label, and wired `Filter content...` to filter both Content groups and Depots simultaneously.
+  - Styled ProtonDB library badges as clean, borderless Title Case text (`Platinum`, `Gold`, `Silver`, `Bronze`, `Borked`, `Native`).
+- **Provider-Agnostic Status Polling**: `_check_hubcap_status_async` and the missing-`/contents` check gate on `providers_with(Capability.CONTENTS)` and call the facade, so `auto` and non-Hubcap providers are no longer skipped.
+- **Depot Dialog Cleanup**: Removed the unused storage-button-group restyle block, the overflow-combo helper and `_add_section_header`; the base dialog's `should_remember_storage()` legacy hook now consistently reports `False` (storage is configured in Settings → Downloads).
+- **Content Filter Debounce**: Typing in `Filter content...` reuses the existing 30 ms refresh coalescer instead of rebuilding both panes per keystroke.
+- Version bumped to **3.2.0beta3** (build `2026-11-29T12:01:00Z`).
 
 ### Fixed
+- **Visor Health Offline False-Positive**: Offline Steam with SLS Native API enabled now reports `Good` instead of `Attention`; `Attention` is reserved for running Steam without SLS injection, missing/outdated SLS binaries, config/watcher issues, or external health issues.
 - **Lua-Only Bundle Cache Redundancy**: Dropped the `.manifest`-file-only filter in `ProcessZipTask`'s `available_depots` baseline so valid `.lua`-only bundles use their already-parsed GIDs instead of re-fetching every depot sequentially.
 - **Provider-Agnostic Missing-Key Status & Checks**: Replaced Hubcap-only `"Awaiting Hubcap Key"` labels and tooltips with provider-agnostic `"Missing Key"` wording and gated `/contents` background checks on `Capability.CONTENTS`.
 - **Stealth Tunnel Churn & Silent Bypass**: Tunnel construction is now single-flight (concurrent callers join one background build instead of each spawning a wireproxy that tears down the others), a cold WARP/WireGuard handshake gets a second probe instead of being killed, failures back off 1s → 60s and reset on a successful proxied response instead of muting the proxy for a flat 60s, and a failed pre-warm re-arms itself after 45s. The Visor reports a `Bypassing` state with the remaining window and the last error.
@@ -21,14 +47,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Circuit-Breaker Log Noise**: Depots skipped because the fetch breaker opened are logged at info level instead of as per-depot failures.
 - **Crash When Reusing a TaskRunner**: `TaskRunner.stop()` checks `sip.isdeleted(worker)` before disconnecting signals, fixing a SIGSEGV after the worker was already deleted.
 - **Custom Storage Subtitle**: Custom storage entries use `setItemSubtitle()` rather than writing to `UserRole + 1`, which the combo delegate never read.
-### Changed
-- **Depot Selection & ProtonDB UI Polish**:
-  - Replaced multi-button storage selectors and `Remember choice` toggles in Single- and Multi-Depot selection dialogs with a unified `ModernComboBox` storage dropdown including `Custom folder...`.
-  - Made left-pane Content categories (`DLC`, `Soundtracks`, `Extras`) collapsible/expandable with tri-state checkboxes, removed the redundant bottom-bar summary label, and wired `Filter content...` to filter both Content groups and Depots simultaneously.
-  - Styled ProtonDB library badges as clean, borderless Title Case text (`Platinum`, `Gold`, `Silver`, `Bronze`, `Borked`, `Native`).
-- **Provider-Agnostic Status Polling**: `_check_hubcap_status_async` and the missing-`/contents` check gate on `providers_with(Capability.CONTENTS)` and call the facade, so `auto` and non-Hubcap providers are no longer skipped.
-- **Depot Dialog Cleanup**: Removed the unused storage-button-group restyle block, the overflow-combo helper and `_add_section_header`; the base dialog's `should_remember_storage()` legacy hook now consistently reports `False` (storage is configured in Settings → Downloads).
-- **Content Filter Debounce**: Typing in `Filter content...` reuses the existing 30 ms refresh coalescer instead of rebuilding both panes per keystroke.
 
 ## [3.2.0beta1] - 2026-11-22
 
