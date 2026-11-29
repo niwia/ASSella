@@ -16,14 +16,19 @@ GIDs? Tiers (cheapest first):
 
 Pinned builds never reach this module: they verify strictly against the
 pinned build zip with no network manifest resolution at all.
+
+``VerifySession`` at the bottom owns the user-facing continuation (offline
+retry, refresh-failure acceptance, the Hubcap quota choice) so callers only
+render its prompts and submit the resulting bundle.
 """
 
 import logging
 import os
 import tempfile
 import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +36,15 @@ LOCAL_CURRENT = "local_current"
 PROVIDER_REFRESH = "provider_refresh"
 HUBCAP_FULL = "hubcap_full"
 OFFLINE = "offline"
+
+# Outcomes of the background resolution; the session turns them into the next
+# user-visible step. Kept separate from the policy constants above because one
+# policy can produce more than one continuation (refresh success/failure).
+DOWNLOAD_FULL = "download_full"
+LOCAL = "local"
+REFRESHED = "refreshed"
+HUBCAP = "hubcap"
+ERROR = "error"
 
 
 def read_bundle_gids(zip_path: Any) -> Dict[str, str]:
@@ -315,3 +329,418 @@ def resolve_live_gids(live_depots: Optional[Dict[str, Any]], branch: str) -> Dic
         if gid:
             out[str(did)] = str(gid)
     return out
+
+
+@dataclass(frozen=True)
+class VerifyPrompt:
+    """One question the Verify session needs the UI to ask the user."""
+
+    kind: str
+    title: str
+    message: str
+    choices: Tuple[Tuple[str, Any], ...]
+    default: Any = None
+    severity: str = "information"
+
+
+@dataclass
+class VerifyOutcome:
+    """Background-safe result of resolving a Verify request."""
+
+    kind: str
+    local_zip: str = ""
+    live_gids: Dict[str, str] = field(default_factory=dict)
+    failed: List[Tuple[str, str]] = field(default_factory=list)
+    refreshable: List[Dict[str, Any]] = field(default_factory=list)
+    hubcap_needed: List[Tuple[str, str, str]] = field(default_factory=list)
+    error: str = ""
+
+
+class VerifySessionHost(Protocol):
+    """The small UI surface the Verify session is allowed to touch."""
+
+    def ask(self, prompt: VerifyPrompt) -> Any:
+        """Show ``prompt`` and return the chosen value (None on close)."""
+        ...
+
+    def submit_local(self, local_zip: str, game_data: Dict[str, Any]) -> None:
+        """Send the local bundle to the existing verify job path."""
+        ...
+
+    def download_full(self, game_data: Dict[str, Any]) -> None:
+        """Use the classic full-manifest download path."""
+        ...
+
+    def cancel(self) -> None:
+        """Restore the Verify button and forget the in-flight fetch."""
+        ...
+
+    def warn(self, title: str, message: str) -> None:
+        """Show a non-blocking warning."""
+        ...
+
+    def run_async(self, work: Callable[[], Any], done: Callable[[Any], None]) -> None:
+        """Run ``work`` off the GUI thread and call ``done`` on the GUI thread."""
+        ...
+
+
+def resolve_verify_outcome(app_id: str, branch: str, fpath: Any) -> VerifyOutcome:
+    """Resolve a local verify bundle against live PICS and refresh what is stale.
+
+    This is the background half of the Verify continuation: network lookups,
+    tier selection and provider refresh. It never touches Qt, so the session
+    can call it from its worker and tests can replace it with a fake.
+    """
+    app_id = str(app_id)
+    branch = branch or "public"
+    local_zip = str(fpath)
+
+    if not Path(local_zip).exists():
+        return VerifyOutcome(DOWNLOAD_FULL)
+
+    local_gids = read_bundle_gids(fpath)
+    live_depots, live_data = get_live_depots(
+        app_id, extract_bundle_token(fpath) if local_gids else None
+    )
+    if not live_depots:
+        return VerifyOutcome(OFFLINE, local_zip=local_zip)
+
+    try:
+        from managers.depot_key_manager import DepotKeyManager
+        cached_keys = DepotKeyManager().get_depot_keys(app_id) or {}
+    except Exception:
+        cached_keys = {}
+
+    decision, refreshable, hubcap_needed = decide_verify_source(
+        app_id, branch, local_gids, live_depots, live_data, cached_keys
+    )
+    live_gids = resolve_live_gids(live_depots, branch)
+
+    if decision == LOCAL_CURRENT:
+        logger.info(
+            f"[VerifyFlow] Local bundle 100% matches live PICS for AppID {app_id}; 0 fetch."
+        )
+        return VerifyOutcome(LOCAL, local_zip=local_zip, live_gids=live_gids)
+
+    if decision == PROVIDER_REFRESH:
+        names = ", ".join(
+            f"{e.get('name') or e['depot_id']} [{e['depot_id']}]" for e in refreshable
+        )
+        logger.info(
+            f"[VerifyFlow] Refreshing {len(refreshable)} stale depot(s) via provider: {names}"
+        )
+        _, failed = refresh_via_provider(app_id, branch, local_zip, refreshable)
+        return VerifyOutcome(
+            REFRESHED, local_zip=local_zip, failed=failed, live_gids=live_gids
+        )
+
+    if decision == HUBCAP_FULL:
+        return VerifyOutcome(
+            HUBCAP,
+            local_zip=local_zip,
+            refreshable=refreshable,
+            hubcap_needed=hubcap_needed,
+            live_gids=live_gids,
+        )
+
+    return VerifyOutcome(OFFLINE, local_zip=local_zip)
+
+
+class VerifySession:
+    """One Verify request, from its local bundle to job submission.
+
+    The Library dialog used to keep the resolution result, the active prompt
+    and the next tier in eight separate methods. Those transitions live here
+    now. The session advertises one terminal action at a time through
+    ``VerifySessionHost`` and owns every choice in between.
+
+    ``host.run_async`` must run ``work`` off the GUI thread and deliver
+    ``done`` on the GUI thread, so all state mutations stay on the GUI thread.
+    ``resolver`` and ``refresher`` are injectable for hermetic tests.
+    """
+
+    def __init__(
+        self,
+        app_id: str,
+        branch: str,
+        name: str,
+        game_data: Dict[str, Any],
+        fpath: Any,
+        host: VerifySessionHost,
+        *,
+        resolver: Optional[Callable[[str, str, str], VerifyOutcome]] = None,
+        refresher: Optional[Callable[[str, str, str, List[Dict[str, Any]]], Any]] = None,
+    ) -> None:
+        self._app_id = str(app_id)
+        self._branch = branch or "public"
+        self._name = name
+        self._game_data = game_data
+        self._local_zip = str(fpath)
+        self._host = host
+        self._resolver = resolver or resolve_verify_outcome
+        self._refresher = refresher or refresh_via_provider
+        self._outcome: Optional[VerifyOutcome] = None
+        self._finished = False
+
+    def start(self) -> None:
+        """Start the continuation, either by resolving or by fetching full."""
+        if self._finished:
+            return
+        try:
+            if not Path(self._local_zip).exists():
+                logger.info(
+                    f"[VerifyFlow] No local bundle for AppID {self._app_id}; fetching full manifest."
+                )
+                self._download_full()
+                return
+            self._resolve_async()
+        except Exception as e:
+            logger.error(
+                f"[VerifyFlow] Could not start Verify for AppID {self._app_id}: {e}",
+                exc_info=True,
+            )
+            self._cancel()
+
+    def _download_full(self) -> None:
+        if self._finished:
+            return
+        self._host.download_full(self._game_data)
+        self._finished = True
+
+    def _submit_local(self) -> None:
+        if self._finished:
+            return
+        logger.info(f"[VerifyFlow] Verifying against local bundle: {self._local_zip}")
+        self._host.submit_local(self._local_zip, self._game_data)
+        self._finished = True
+
+    def _resolve_async(self) -> None:
+        if self._finished:
+            return
+        try:
+            self._host.run_async(self._resolve_once, self._on_resolved)
+        except Exception as e:
+            logger.error(
+                f"[VerifyFlow] Could not dispatch resolution for AppID {self._app_id}: {e}",
+                exc_info=True,
+            )
+            self._cancel()
+
+    def _resolve_once(self) -> VerifyOutcome:
+        try:
+            return self._resolver(self._app_id, self._branch, self._local_zip)
+        except Exception as e:
+            logger.error(
+                f"[VerifyFlow] Resolution failed for AppID {self._app_id}: {e}",
+                exc_info=True,
+            )
+            return VerifyOutcome(ERROR, error=str(e))
+
+    def _on_resolved(self, outcome: VerifyOutcome) -> None:
+        if self._finished:
+            return
+        try:
+            self._outcome = outcome
+            self._advance(outcome)
+        except Exception as e:
+            # The dialog may have closed while resolving; never strand the fetch.
+            logger.debug(f"[VerifyFlow] Resolution continuation failed: {e}")
+            self._cancel()
+
+    def _advance(self, outcome: VerifyOutcome) -> None:
+        kind = outcome.kind
+        if kind == DOWNLOAD_FULL:
+            self._download_full()
+        elif kind == OFFLINE:
+            self._ask_offline()
+        elif kind == LOCAL:
+            self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
+            self._submit_local()
+        elif kind == REFRESHED:
+            if not outcome.failed:
+                self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
+                self._submit_local()
+            else:
+                self._ask_refresh_failed()
+        elif kind == HUBCAP:
+            self._ask_hubcap()
+        else:
+            logger.error(
+                f"[VerifyFlow] Resolution error for AppID {self._app_id}: "
+                f"{outcome.error or '?'}"
+            )
+            try:
+                self._host.warn(
+                    "Verify Failed",
+                    f"Could not resolve manifests for '{self._name}':\n"
+                    f"{outcome.error or 'unknown error'}",
+                )
+            except Exception as e:
+                logger.debug(f"[VerifyFlow] Could not show the resolution error: {e}")
+            self._cancel()
+
+    def _ask_offline(self) -> None:
+        if self._outcome is None:
+            self._cancel()
+            return
+        choice = self._host.ask(self._offline_prompt())
+        if choice == "retry":
+            logger.info(f"[VerifyFlow] Retrying live lookup for AppID {self._app_id}")
+            self._resolve_async()
+        elif choice == "local":
+            logger.warning(
+                f"[VerifyFlow] Offline verify for AppID {self._app_id} using possibly-stale local bundle"
+            )
+            self._game_data["_verify_offline_accepted"] = True
+            self._submit_local()
+        else:
+            logger.info(f"[VerifyFlow] User cancelled offline verify for AppID {self._app_id}")
+            self._cancel()
+
+    def _ask_refresh_failed(self) -> None:
+        outcome = self._outcome
+        if outcome is None:
+            self._cancel()
+            return
+        failed = outcome.failed or []
+        failed_ids = [str(did) for did, _ in failed]
+        failed_desc = ", ".join(f"{did} ({err})" for did, err in failed)
+        logger.warning(f"[VerifyFlow] Provider refresh failed for: {failed_desc}")
+        choice = self._host.ask(self._refresh_failed_prompt(failed_ids))
+        if choice == "local":
+            # Stash live GIDs minus the failed depots: the stage-2 live check
+            # then guards everything we claimed, without nagging about the
+            # depots the user explicitly accepted as stale.
+            self._game_data["_verify_live_gids"] = {
+                did: gid
+                for did, gid in (outcome.live_gids or {}).items()
+                if did not in failed_ids
+            }
+            self._submit_local()
+        else:
+            logger.info(
+                f"[VerifyFlow] User cancelled verify for AppID {self._app_id} after refresh failure"
+            )
+            self._cancel()
+
+    def _ask_hubcap(self) -> None:
+        outcome = self._outcome
+        if outcome is None:
+            self._cancel()
+            return
+        choice = self._host.ask(self._hubcap_prompt(outcome))
+        if choice == "fetch":
+            logger.info(f"[VerifyFlow] User approved Hubcap full fetch for AppID {self._app_id}")
+            # Stash live GIDs: the stage-2 live check then guards the Hubcap
+            # bundle against ingestion lag before it is used for verification.
+            self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
+            self._download_full()
+        elif choice == "without":
+            logger.info(
+                f"[VerifyFlow] Verifying AppID {self._app_id} without "
+                f"{len(outcome.hubcap_needed)} new depot(s)"
+            )
+            self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
+            if outcome.refreshable:
+                self._refresh_async()
+            else:
+                self._submit_local()
+        else:
+            logger.info(
+                f"[VerifyFlow] User cancelled verify for AppID {self._app_id} at Hubcap choice"
+            )
+            self._cancel()
+
+    def _refresh_async(self) -> None:
+        if self._finished:
+            return
+        try:
+            self._host.run_async(self._refresh_once, self._on_refreshed)
+        except Exception as e:
+            logger.debug(f"[VerifyFlow] Could not dispatch best-effort refresh: {e}")
+            self._cancel()
+
+    def _refresh_once(self) -> None:
+        outcome = self._outcome
+        if outcome is None:
+            return None
+        try:
+            self._refresher(
+                self._app_id, self._branch, self._local_zip, outcome.refreshable
+            )
+        except Exception as e:
+            logger.debug(f"[VerifyFlow] Best-effort refresh failed: {e}")
+        return None
+
+    def _on_refreshed(self, _result: Any) -> None:
+        if self._finished:
+            return
+        self._submit_local()
+
+    def _cancel(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            self._host.cancel()
+        except Exception as e:
+            logger.debug(f"[VerifyFlow] Could not cancel the fetch: {e}")
+
+    def _offline_prompt(self) -> VerifyPrompt:
+        return VerifyPrompt(
+            kind=OFFLINE,
+            title="Steam Servers Unreachable",
+            message=(
+                "Could not reach Steam PICS or SteamCMD to check for manifest updates, "
+                "so ASSella cannot confirm your local manifests are the latest.\n\n"
+                "You can retry, verify against your local manifests (files are "
+                "checked against the cached version), or cancel."
+            ),
+            choices=(
+                ("Retry", "retry"),
+                ("Use Local Manifests", "local"),
+                ("Cancel", "cancel"),
+            ),
+            default="local",
+            severity="warning",
+        )
+
+    def _refresh_failed_prompt(self, failed_ids: List[str]) -> VerifyPrompt:
+        return VerifyPrompt(
+            kind=REFRESHED,
+            title="Latest Manifests Unreachable",
+            message=(
+                "ASSella could not fetch the latest manifests for "
+                f"{len(failed_ids)} depot(s) ({', '.join(failed_ids)}) "
+                "from Steam CDN or Hubcap.\n\n"
+                "You can verify against your local manifests instead, but files "
+                "in those depots will be checked against the older version."
+            ),
+            choices=(("Verify With Local", "local"), ("Cancel", "cancel")),
+            default="local",
+            severity="warning",
+        )
+
+    def _hubcap_prompt(self, outcome: VerifyOutcome) -> VerifyPrompt:
+        new_desc = ", ".join(
+            f"{name or depot_id} [{depot_id}]"
+            for depot_id, _, name in outcome.hubcap_needed
+        )
+        return VerifyPrompt(
+            kind=HUBCAP,
+            title="New Depots Need Hubcap Fetch",
+            message=(
+                f"'{self._name}' has {len(outcome.hubcap_needed)} new depot(s) "
+                f"since your last fetch: {new_desc}.\n\n"
+                "Their encryption keys are only available via a full Hubcap bundle "
+                "download (uses daily Hubcap quota).\n\n"
+                "How do you want to verify?"
+            ),
+            choices=(
+                ("Download && Verify", "fetch"),
+                ("Verify Without New Depots", "without"),
+                ("Cancel", "cancel"),
+            ),
+            default="fetch",
+            severity="question",
+        )

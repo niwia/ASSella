@@ -68,6 +68,76 @@ class DepotSelection(NamedTuple):
     auto_skip: bool
 
 
+class _LibraryVerifyHost:
+    """Qt adapter for :class:`core.verify_flow.VerifySession`.
+
+    The session owns the Verify continuation; this host only renders its
+    prompts and performs the terminal action (submit, full fetch, cancel).
+    Keeping the Qt boundary here means the state machine stays testable and
+    the Library mixin no longer knows which prompt follows which outcome.
+    """
+
+    def __init__(self, library, app_id: str, branch: str, name: str, dialog) -> None:
+        self._library = library
+        self._app_id = str(app_id)
+        self._branch = branch
+        self._name = name
+        self._dialog = dialog
+
+    def ask(self, prompt):
+        return ThemedMessageBox.choices(
+            self._library,
+            prompt.title,
+            prompt.message,
+            list(prompt.choices),
+            default=prompt.default,
+            severity=prompt.severity,
+        )
+
+    def submit_local(self, local_zip: str, game_data: dict) -> None:
+        if hasattr(self._library, "_active_fetches"):
+            self._library._active_fetches.discard(self._app_id)
+        self._library._submit_job(local_zip, game_data, self._dialog)
+
+    def download_full(self, game_data: dict) -> None:
+        self._library._handle_download_manifest(
+            self._app_id, self._name, game_data, self._dialog, branch=self._branch
+        )
+
+    def cancel(self) -> None:
+        self._library._cancel_verify_fetch(self._app_id, self._dialog)
+
+    def warn(self, title: str, message: str) -> None:
+        ThemedMessageBox.warning(self._library, title, message)
+
+    def run_async(self, work, done) -> None:
+        """Run the session's network step and marshal its result back to Qt."""
+        library = self._library
+
+        def _worker():
+            try:
+                result = work()
+            except Exception as e:
+                logger.error(f"[VerifyFlow] Async step failed: {e}", exc_info=True)
+                from core.verify_flow import ERROR, VerifyOutcome
+                result = VerifyOutcome(ERROR, error=str(e))
+            try:
+                QMetaObject.invokeMethod(
+                    library,
+                    "_run_on_main_thread",
+                    Qt.ConnectionType.QueuedConnection,
+                    Q_ARG(object, lambda: done(result)),
+                )
+            except Exception as e:
+                logger.error(f"[VerifyFlow] Failed to marshal verify result: {e}")
+                try:
+                    self.cancel()
+                except Exception as cancel_err:
+                    logger.debug(f"[VerifyFlow] Could not cancel after marshal failure: {cancel_err}")
+
+        library.executor.submit(_worker)
+
+
 class LibraryActionsMixin:
     """Mixin combining Multi-Selection FAB, Batch Actions, and Game Operations."""
 
@@ -2453,8 +2523,8 @@ class LibraryActionsMixin:
         # quota-costing Hubcap fetch. Pinned/rollback keeps the strict local
         # path below; Refetch (download_only) keeps the classic download path.
         if is_verify and not download_only and not is_rollback:
-            if self._run_verify_resolution(app_id, branch, name, game_data, dialog, fpath):
-                return
+            self._start_verify_session(app_id, branch, name, game_data, dialog, fpath)
+            return
 
         local_path = None
         if is_rollback and local_path_override and Path(local_path_override).exists():
@@ -2509,6 +2579,21 @@ class LibraryActionsMixin:
                     game_data["_is_rollback"] = True
                 self._submit_job(local_path, game_data, dialog)
 
+    def _start_verify_session(self, app_id: str, branch: str, name: str,
+                              game_data: dict, dialog, fpath) -> None:
+        """Hand one Verify continuation to core.verify_flow.VerifySession.
+
+        The session resolves live PICS, owns the offline/refresh/Hubcap
+        choices, and calls back into this dialog only to render a prompt or
+        submit the result. No continuation state is kept in the mixin.
+        """
+        from core.verify_flow import VerifySession
+
+        host = _LibraryVerifyHost(self, app_id, branch, name, dialog)
+        VerifySession(
+            app_id, branch, name, game_data, fpath, host=host
+        ).start()
+
     def _cancel_verify_fetch(self, app_id: str, dialog) -> None:
         """Discard an in-flight verify fetch and restore the Verify button."""
         if hasattr(self, "_active_fetches"):
@@ -2521,325 +2606,6 @@ class LibraryActionsMixin:
                     dialog._update_validate_button_state()
         except Exception as e:
             logger.debug(f"[Library] Could not reset the validate button: {e}")
-
-    def _use_local_verify_bundle(self, app_id: str, game_data: dict, dialog, local_zip: str) -> None:
-        """Submit the local bundle for verification (fetch marked complete)."""
-        if hasattr(self, "_active_fetches"):
-            self._active_fetches.discard(str(app_id))
-        logger.info(f"[VerifyFlow] Verifying against local bundle: {local_zip}")
-        self._submit_job(local_zip, game_data, dialog)
-
-    def _run_verify_resolution(self, app_id: str, branch: str, name: str,
-                               game_data: dict, dialog, fpath) -> bool:
-        """Dispatch authoritative resolution off the GUI thread.
-
-        PICS lookups, the MRC race and CDN downloads take seconds; running
-        them here would freeze the Verify button animation. The background
-        worker only computes an outcome tuple — all dialogs and job
-        submission happen in `_on_verify_resolution_done` on the main thread.
-        """
-        def _work():
-            try:
-                outcome = self._resolve_verify_outcome(app_id, branch, game_data, fpath)
-            except Exception as e:
-                logger.error(f"[VerifyFlow] Resolution failed for AppID {app_id}: {e}", exc_info=True)
-                outcome = ("error", str(e))
-            try:
-                QMetaObject.invokeMethod(
-                    self,
-                    "_run_on_main_thread",
-                    Qt.ConnectionType.QueuedConnection,
-                    Q_ARG(object, lambda: self._on_verify_resolution_done(
-                        outcome, app_id, branch, name, game_data, dialog, fpath)),
-                )
-            except Exception as e:
-                logger.error(f"[VerifyFlow] Failed to marshal resolution result: {e}")
-                try:
-                    self._cancel_verify_fetch(app_id, dialog)
-                except Exception as e:
-                    logger.debug(f"[VerifyFlow] Could not cancel the fetch while handling an error: {e}")
-
-        self.executor.submit(_work)
-        return True
-
-    def _resolve_verify_outcome(self, app_id: str, branch: str,
-                                game_data: dict, fpath) -> tuple:
-        """Background-safe verify resolution: network + decide + refresh.
-
-        Returns an outcome tuple; never touches Qt. Outcomes:
-        ("download_full",) | ("offline", zip) | ("local", zip, live_gids) |
-        ("refreshed", zip, failed, live_gids) |
-        ("hubcap", zip, refreshable, hubcap_needed, live_gids) | ("error", msg)
-        """
-        from core import verify_flow as _vf
-
-        app_id = str(app_id)
-        branch = branch or "public"
-        local_zip = str(fpath)
-        has_local = Path(local_zip).exists()
-        local_gids = _vf.read_bundle_gids(fpath) if has_local else {}
-
-        if not has_local:
-            return ("download_full",)
-
-        live_depots, live_data = _vf.get_live_depots(
-            app_id, _vf.extract_bundle_token(fpath) if local_gids else None
-        )
-        if not live_depots:
-            return ("offline", local_zip)
-
-        try:
-            from managers.depot_key_manager import DepotKeyManager
-            cached_keys = DepotKeyManager().get_depot_keys(app_id) or {}
-        except Exception:
-            cached_keys = {}
-
-        decision, refreshable, hubcap_needed = _vf.decide_verify_source(
-            app_id, branch, local_gids, live_depots, live_data, cached_keys
-        )
-        live_gids = _vf.resolve_live_gids(live_depots, branch)
-
-        if decision == _vf.LOCAL_CURRENT:
-            logger.info(f"[VerifyFlow] Local bundle 100% matches live PICS for AppID {app_id}; 0 fetch.")
-            return ("local", local_zip, live_gids)
-
-        if decision == _vf.PROVIDER_REFRESH:
-            names = ", ".join(
-                f"{e.get('name') or e['depot_id']} [{e['depot_id']}]" for e in refreshable
-            )
-            logger.info(f"[VerifyFlow] Refreshing {len(refreshable)} stale depot(s) via provider: {names}")
-            _, failed = _vf.refresh_via_provider(app_id, branch, local_zip, refreshable)
-            return ("refreshed", local_zip, failed, live_gids)
-
-        if decision == _vf.HUBCAP_FULL:
-            return ("hubcap", local_zip, refreshable, hubcap_needed, live_gids)
-
-        return ("offline", local_zip)
-
-    def _on_verify_resolution_done(self, outcome: tuple, app_id: str, branch: str,
-                                   name: str, game_data: dict, dialog, fpath) -> None:
-        """Main-thread continuation: dialogs, submission, classic delegation."""
-        try:
-            kind = outcome[0] if outcome else "error"
-            if kind == "download_full":
-                logger.info(f"[VerifyFlow] No local bundle for AppID {app_id}; fetching full manifest.")
-                self._handle_download_manifest(app_id, name, game_data, dialog, branch=branch)
-            elif kind == "offline":
-                _, local_zip = outcome
-                self._verify_offline_notice(app_id, game_data, dialog, local_zip,
-                                            branch, name, fpath)
-            elif kind == "local":
-                _, local_zip, live_gids = outcome
-                game_data["_verify_live_gids"] = live_gids
-                self._use_local_verify_bundle(app_id, game_data, dialog, local_zip)
-            elif kind == "refreshed":
-                _, local_zip, failed, live_gids = outcome
-                if not failed:
-                    game_data["_verify_live_gids"] = live_gids
-                    self._use_local_verify_bundle(app_id, game_data, dialog, local_zip)
-                else:
-                    self._verify_refresh_failed_notice(app_id, game_data, dialog,
-                                                       local_zip, failed, live_gids)
-            elif kind == "hubcap":
-                _, local_zip, refreshable, hubcap_needed, live_gids = outcome
-                self._verify_hubcap_choice(app_id, branch, name, game_data, dialog,
-                                           local_zip, refreshable, hubcap_needed, live_gids)
-            else:
-                logger.error(f"[VerifyFlow] Resolution error for AppID {app_id}: {outcome[1] if len(outcome) > 1 else '?'}")
-                try:
-                    ThemedMessageBox.warning(self, "Verify Failed",
-                                        f"Could not resolve manifests for '{name}':\n{outcome[1] if len(outcome) > 1 else 'unknown error'}")
-                except Exception as e:
-                    logger.debug(f"[VerifyFlow] Could not show the resolution error: {e}")
-                self._cancel_verify_fetch(app_id, dialog)
-        except Exception as e:
-            # Dialog may have been closed while resolving; never strand the fetch.
-            logger.debug(f"[VerifyFlow] Resolution continuation failed: {e}")
-            try:
-                self._cancel_verify_fetch(app_id, dialog)
-            except Exception as e:
-                logger.debug(f"[VerifyFlow] Could not cancel the fetch after a resolution failure: {e}")
-
-    def _verify_refresh_failed_notice(self, app_id: str, game_data: dict,
-                                        dialog, local_zip: str,
-                                        failed: List[tuple],
-                                        live_gids: Dict[str, Any]) -> None:
-        """Main thread: latest manifests unreachable for some depots."""
-        failed_ids = [str(d) for d, _ in failed]
-        failed_desc = ", ".join(f"{did} ({err})" for did, err in failed)
-        logger.warning(f"[VerifyFlow] Provider refresh failed for: {failed_desc}")
-        action = ThemedMessageBox.choices(
-            self,
-            "Latest Manifests Unreachable",
-            "ASSella could not fetch the latest manifests for "
-            f"{len(failed)} depot(s) ({', '.join(failed_ids)}) "
-            "from Steam CDN or Hubcap.\n\n"
-            "You can verify against your local manifests instead, but files "
-            "in those depots will be checked against the older version.",
-            [("Verify With Local", "local"), ("Cancel", "cancel")],
-            default="local",
-            severity="warning",
-        )
-        if action == "local":
-            # Stash live GIDs minus the failed depots: the stage-2 live check
-            # then guards everything we claimed, without nagging about the
-            # depots the user explicitly accepted as stale.
-            game_data["_verify_live_gids"] = {
-                did: gid for did, gid in (live_gids or {}).items() if did not in failed_ids
-            }
-            self._use_local_verify_bundle(app_id, game_data, dialog, local_zip)
-        else:
-            logger.info(f"[VerifyFlow] User cancelled verify for AppID {app_id} after refresh failure")
-            self._cancel_verify_fetch(app_id, dialog)
-
-    def _verify_hubcap_choice(self, app_id: str, branch: str, name: str,
-                              game_data: dict, dialog, local_zip: str,
-                              refreshable: List[Dict[str, Any]],
-                              hubcap_needed: List[tuple],
-                              live_gids: Dict[str, Any]) -> None:
-        """The game added new depots whose keys only Hubcap can supply (quota).
-
-        The user decides: burn quota on a full Hubcap fetch, verify without
-        the new depots, or cancel. Main thread (dialog); the best-effort
-        refresh for "without" runs in the background.
-        """
-        new_desc = ", ".join(f"{n or d} [{d}]" for d, _, n in hubcap_needed)
-        clicked = ThemedMessageBox.choices(
-            self,
-            "New Depots Need Hubcap Fetch",
-            f"'{name}' has {len(hubcap_needed)} new depot(s) since your last fetch: "
-            f"{new_desc}.\n\n"
-            "Their encryption keys are only available via a full Hubcap bundle "
-            "download (uses daily Hubcap quota).\n\n"
-            "How do you want to verify?",
-            [
-                ("Download && Verify", "fetch"),
-                ("Verify Without New Depots", "without"),
-                ("Cancel", "cancel"),
-            ],
-            default="fetch",
-            severity="question",
-        )
-        if clicked == "fetch":
-            logger.info(f"[VerifyFlow] User approved Hubcap full fetch for AppID {app_id}")
-            # Stash live GIDs: the stage-2 live check then guards the Hubcap
-            # bundle against ingestion lag before it is used for verification.
-            game_data["_verify_live_gids"] = dict(live_gids or {})
-            self._handle_download_manifest(app_id, name, game_data, dialog, branch=branch)
-        elif clicked == "without":
-            logger.info(f"[VerifyFlow] Verifying AppID {app_id} without {len(hubcap_needed)} new depot(s)")
-            game_data["_verify_live_gids"] = dict(live_gids or {})
-            if refreshable:
-                self._verify_without_new_async(app_id, branch, game_data, dialog,
-                                               local_zip, refreshable)
-            else:
-                self._use_local_verify_bundle(app_id, game_data, dialog, local_zip)
-        else:
-            logger.info(f"[VerifyFlow] User cancelled verify for AppID {app_id} at Hubcap choice")
-            self._cancel_verify_fetch(app_id, dialog)
-
-    def _verify_without_new_async(self, app_id: str, branch: str, game_data: dict,
-                                  dialog, local_zip: str,
-                                  refreshable: List[Dict[str, Any]]) -> None:
-        """Background best-effort refresh, then submit the local bundle."""
-        def _work():
-            try:
-                from core import verify_flow as _vf
-                _vf.refresh_via_provider(app_id, branch, local_zip, refreshable)
-            except Exception as e:
-                logger.debug(f"[VerifyFlow] Best-effort refresh failed: {e}")
-            try:
-                QMetaObject.invokeMethod(
-                    self,
-                    "_run_on_main_thread",
-                    Qt.ConnectionType.QueuedConnection,
-                    Q_ARG(object, lambda: self._use_local_verify_bundle(
-                        app_id, game_data, dialog, local_zip)),
-                )
-            except Exception as e:
-                logger.debug(f"[VerifyFlow] Marshal after best-effort refresh failed: {e}")
-                try:
-                    self._cancel_verify_fetch(app_id, dialog)
-                except Exception as e:
-                    logger.debug(f"[VerifyFlow] Could not cancel the fetch after a refresh failure: {e}")
-
-        self.executor.submit(_work)
-
-    def _verify_offline_notice(self, app_id: str, game_data: dict, dialog,
-                               local_zip: str, branch: str, name: str, fpath) -> bool:
-        """Steam PICS and steamcmd both failed: Retry / local / Cancel."""
-        clicked = ThemedMessageBox.choices(
-            self,
-            "Steam Servers Unreachable",
-            "Could not reach Steam PICS or SteamCMD to check for manifest updates, "
-            "so ASSella cannot confirm your local manifests are the latest.\n\n"
-            "You can retry, verify against your local manifests (files are "
-            "checked against the cached version), or cancel.",
-            [
-                ("Retry", "retry"),
-                ("Use Local Manifests", "local"),
-                ("Cancel", "cancel"),
-            ],
-            default="local",
-            severity="warning",
-        )
-        if clicked == "retry":
-            logger.info(f"[VerifyFlow] Retrying live lookup for AppID {app_id}")
-            return self._run_verify_resolution(app_id, branch, name, game_data, dialog, fpath)
-        if clicked == "local":
-            logger.warning(f"[VerifyFlow] Offline verify for AppID {app_id} using possibly-stale local bundle")
-            game_data["_verify_offline_accepted"] = True
-            self._use_local_verify_bundle(app_id, game_data, dialog, local_zip)
-        else:
-            logger.info(f"[VerifyFlow] User cancelled offline verify for AppID {app_id}")
-            self._cancel_verify_fetch(app_id, dialog)
-        return True
-
-    def _handle_smart_update(self, app_id: str, name: str, game_data: dict, dialog, branch: str = "public") -> None:
-        """Handles a Smart Update Mode fetch via SmartUpdateTask."""
-        from core.tasks.smart_update_task import SmartUpdateTask
-        from utils.task_runner import TaskRunner
-
-        logger.info(f"[Smart Update] Starting SmartUpdateTask for {name} ({app_id})")
-
-        task = SmartUpdateTask(app_id, name, branch=branch)
-        runner = TaskRunner(self)
-
-        if not hasattr(self, "_smart_runners"):
-            self._smart_runners = []
-        self._smart_runners.append(runner)
-
-        def on_smart_finished(assembled_game_data: dict):
-            logger.info(f"[Smart Update] SmartUpdateTask finished for {name} ({app_id}) — submitting job")
-            merged = dict(game_data)
-            merged.update(assembled_game_data)
-            tmp_path = assembled_game_data.get("zip_path") or str(morrenus_api.get_manifest_zip_path(app_id, branch))
-            self._submit_job(tmp_path, merged, dialog)
-            self.settings.setValue(f"manifest_is_fresh/{app_id}", True)
-            if assembled_game_data.get("buildid"):
-                self.settings.setValue(f"fetched_buildid/{app_id}", assembled_game_data["buildid"])
-            if runner in self._smart_runners:
-                self._smart_runners.remove(runner)
-
-        def on_needs_full_zip(reason: str):
-            logger.warning(f"[Smart Update] {name} ({app_id}) needs full zip: {reason}")
-            self._handle_download_manifest(app_id, name, game_data, dialog, branch=branch)
-            if runner in self._smart_runners:
-                self._smart_runners.remove(runner)
-
-        def on_error(err_msg: str):
-            logger.error(f"[Smart Update] Error for {name} ({app_id}): {err_msg}")
-            ThemedMessageBox.warning(self, "Smart Update Failed", f"Smart update failed for {name}:\n{err_msg}\n\nFalling back to classic fetch.")
-            self._handle_download_manifest(app_id, name, game_data, dialog, branch=branch)
-            if runner in self._smart_runners:
-                self._smart_runners.remove(runner)
-
-        task.finished.connect(on_smart_finished)
-        task.needs_full_zip.connect(on_needs_full_zip)
-        task.error.connect(on_error)
-        task.progress.connect(lambda msg: logger.info(msg))
-
-        runner.run(task.run)
 
     def _handle_download_manifest(self, app_id, name, game_data, dialog, branch: str = None) -> None:
         """Logic separated to flatten nesting in fetch_game_manifest."""
