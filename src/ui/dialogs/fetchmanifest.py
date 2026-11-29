@@ -1519,16 +1519,11 @@ class FetchManifestDialog(QDialog):
                             self._show_loading_overlay("Fetching from Hubcap...")
 
                             def _hubcap_fallback_worker():
-                                from core.providers.registry import get as get_provider
-                                from core.manifest_provider import write_bundle_provenance
-                                hub = get_provider("hubcap")
-                                if hub is None:
-                                    return None, "Hubcap provider is not registered."
-                                target = get_manifest_zip_path(aid_str, "public")
-                                p, e = hub.download_bundle(aid_str, branch="public", dest_path=target, force_update=True)
-                                if p and not e:
-                                    write_bundle_provenance(p, "hubcap", "public")
-                                return p, e
+                                from core.manifest_provider import download_manifest
+
+                                return download_manifest(
+                                    aid_str, branch="public", force_update=True, provider_id="hubcap"
+                                )
 
                             fb_worker = self.task_runner.run(_hubcap_fallback_worker)
                             fb_worker.finished.connect(_on_hubcap_fallback_done)

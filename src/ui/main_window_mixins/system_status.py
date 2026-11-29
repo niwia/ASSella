@@ -580,11 +580,9 @@ class MainWindowSystemStatusMixin:
 
     def _check_network_connections_async(self, force: bool = False) -> None:
         """Run connection check once in background thread."""
-        prov_id = (
-            str(self.settings.value("manifest_bundle_provider", "hubcap", type=str) or "hubcap").lower()
-            if self.settings
-            else "hubcap"
-        )
+        from core.manifest_provider import active_provider_id
+
+        prov_id = active_provider_id(self.settings) if self.settings else "hubcap"
 
         def run_check():
             try:

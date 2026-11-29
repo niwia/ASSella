@@ -692,7 +692,7 @@ def create_morrenus_tab(dialog) -> QWidget:
 
     integ_subtabs.currentChanged.connect(_on_integ_subtab_changed)
 
-    def _sync_workshop_gate(is_external: bool) -> None:
+    def _sync_workshop_gate(is_external: bool, persist: bool) -> None:
         ws_chk = getattr(dialog, "enable_workshop_downloader_checkbox", None)
         if ws_chk is not None:
             if is_external:
@@ -704,22 +704,19 @@ def create_morrenus_tab(dialog) -> QWidget:
             else:
                 ws_chk.setEnabled(True)
                 ws_chk.setToolTip("")
-        if is_external:
+        if is_external and persist:
             dialog.settings.setValue("enable_workshop_downloader", False)
 
-    curr_prov = str(dialog.settings.value("manifest_bundle_provider", "hubcap", type=str) or "hubcap").lower()
-    if curr_prov == "ryuu" and not dialog.ryuu_auth_key_edit.text().strip():
-        curr_prov = "hubcap"
-    elif curr_prov == "luatools":
-        from core.lua_tools_api import LuaToolsAPI
-        if not LuaToolsAPI.is_authenticated():
-            curr_prov = "hubcap"
+    from core.manifest_provider import get_provider_selection, set_active_provider
 
+    selection = get_provider_selection(dialog.settings)
+    curr_prov = selection.provider_id
     active_provider_holder = {"current": curr_prov}
 
-    def _set_active_provider(provider: str) -> None:
+    def _set_active_provider(provider: str, *, persist: bool) -> None:
+        if persist and provider != active_provider_holder["current"]:
+            set_active_provider(provider, dialog.settings)
         active_provider_holder["current"] = provider
-        dialog.settings.setValue("manifest_bundle_provider", provider)
         dialog.hubcap_primary_checkbox.blockSignals(True)
         dialog.ryu_primary_checkbox.blockSignals(True)
         if hasattr(dialog, "luatools_primary_checkbox") and dialog.luatools_primary_checkbox:
@@ -735,16 +732,24 @@ def create_morrenus_tab(dialog) -> QWidget:
         if hasattr(dialog, "luatools_primary_checkbox") and dialog.luatools_primary_checkbox:
             dialog.luatools_primary_checkbox.blockSignals(False)
 
-        _sync_workshop_gate(provider != "hubcap")
+        _sync_workshop_gate(provider != "hubcap", persist=persist)
 
-    _set_active_provider(curr_prov)
+    _set_active_provider(curr_prov, persist=False)
+    if selection.reason:
+        _provider_checkbox = {
+            "hubcap": dialog.hubcap_primary_checkbox,
+            "ryuu": dialog.ryu_primary_checkbox,
+            "luatools": getattr(dialog, "luatools_primary_checkbox", None),
+        }.get(curr_prov)
+        if _provider_checkbox is not None:
+            _provider_checkbox.setToolTip(selection.reason)
 
     def _on_hubcap_primary_toggled(checked: bool) -> None:
         prev = active_provider_holder["current"]
         if checked:
-            _set_active_provider("hubcap")
+            _set_active_provider("hubcap", persist=True)
         else:
-            _set_active_provider(prev)
+            _set_active_provider(prev, persist=True)
 
     def _on_ryu_primary_toggled(checked: bool) -> None:
         prev = active_provider_holder["current"]
@@ -755,11 +760,11 @@ def create_morrenus_tab(dialog) -> QWidget:
                     "Ryu Auth Key Required",
                     "Please enter your Ryu auth key first before enabling Ryu (beta) as the primary provider.",
                 )
-                _set_active_provider(prev)
+                _set_active_provider(prev, persist=True)
             else:
-                _set_active_provider("ryuu")
+                _set_active_provider("ryuu", persist=True)
         else:
-            _set_active_provider(prev)
+            _set_active_provider(prev, persist=True)
 
     def _on_luatools_primary_toggled(checked: bool) -> None:
         prev = active_provider_holder["current"]
@@ -771,11 +776,11 @@ def create_morrenus_tab(dialog) -> QWidget:
                     "LuaTools Login Required",
                     "Please log in to lua.tools in the LuaTools tab first before enabling LuaTools as the primary provider.",
                 )
-                _set_active_provider(prev)
+                _set_active_provider(prev, persist=True)
             else:
-                _set_active_provider("luatools")
+                _set_active_provider("luatools", persist=True)
         else:
-            _set_active_provider(prev)
+            _set_active_provider(prev, persist=True)
 
     dialog.hubcap_primary_checkbox.toggled.connect(_on_hubcap_primary_toggled)
     dialog.ryu_primary_checkbox.toggled.connect(_on_ryu_primary_toggled)

@@ -1230,12 +1230,9 @@ class MainWindow(
         row2_layout.addStretch()
 
         # 1. Provider Connection Status
-        _init_prov_id = (
-            str(self.settings.value("manifest_bundle_provider", "hubcap", type=str) or "hubcap").strip().lower()
-            if self.settings
-            else "hubcap"
-        )
-        from core.manifest_provider import get_provider_label
+        from core.manifest_provider import active_provider_id, get_provider_label
+
+        _init_prov_id = active_provider_id(self.settings) if self.settings else "hubcap"
         _init_prov_name = get_provider_label(_init_prov_id)
         self.hubcap_conn_lbl = QLabel(f"{_init_prov_name}:")
         self.hubcap_conn_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.70); font-size: 11px; background: transparent; border: none;")

@@ -40,9 +40,9 @@ class Batch2FixesTests(unittest.TestCase):
         morrenus_api._last_generate_usage_fetch = 0.0
         morrenus_api._user_stats_backoff_until = 0.0
         morrenus_api._generate_usage_backoff_until = 0.0
-        morrenus_api._last_health_check_time = 0.0
-        morrenus_api._cached_health_check = None
         morrenus_api._contents_cache.clear()
+        from core import manifest_provider
+        manifest_provider._HEALTH_CACHE.clear()
 
         # Inject a fake settings so the test does not depend on a QSettings
         # singleton bound to the real HOME (order-independent).
@@ -66,8 +66,8 @@ class Batch2FixesTests(unittest.TestCase):
             self.assertIn("error", u2)
             self.assertEqual(mock_req.call_count, 2)
 
-            h1 = morrenus_api.check_health()
-            h2 = morrenus_api.check_health()
+            h1 = manifest_provider.check_health(provider_id="hubcap")
+            h2 = manifest_provider.check_health(provider_id="hubcap")
             self.assertIn("error", h1)
             self.assertIn("error", h2)
             self.assertEqual(mock_health_req.call_count, 1)

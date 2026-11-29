@@ -1,8 +1,9 @@
 """Provider facade.
 
-The seam the rest of Assella talks to. It owns provider selection, capability
-aggregation and canonical cache paths; the providers themselves only do their
-own acquisition.
+The seam the rest of Assella talks to. It owns provider selection, credential
+eligibility, health freshness, capability aggregation, canonical cache paths
+and bundle provenance; the providers themselves only do their own acquisition
+and health probes.
 
 Selection is strict: an explicitly chosen provider serves every bundle and its
 errors are reported to the user instead of being answered by a different
@@ -18,6 +19,8 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -28,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 _BUNDLE_ORDER = ("hubcap", "ryuu", "luatools")
 _MANIFEST_ORDER = ("vapor", "hubcap", "ryuu", "luatools")
+_DEFAULT_PROVIDER_ID = "hubcap"
 
 
 def available_providers() -> List[ManifestProvider]:
@@ -42,14 +46,80 @@ def providers_with(capability: Capability) -> List[ManifestProvider]:
     return registry.with_capability(capability)
 
 
-def active_provider_id() -> str:
-    """The configured provider id (defaults to ``hubcap``)."""
-    try:
-        from utils.settings import get_settings
+def normalize_provider_id(provider_id: Any) -> str:
+    """Canonical provider id: trimmed, lower-case, defaulting to Hubcap."""
+    pid = str(provider_id or "").strip().lower()
+    return pid or _DEFAULT_PROVIDER_ID
 
-        return str(get_settings().value("manifest_bundle_provider", "hubcap", type=str) or "hubcap").strip().lower()
-    except Exception:
-        return "hubcap"
+
+def _settings(settings=None):
+    """Return the injected settings object, or the app-wide one lazily."""
+    if settings is not None:
+        return settings
+    from utils.settings import get_settings
+
+    return get_settings()
+
+
+def active_provider_id(settings=None) -> str:
+    """The stored provider id, with no eligibility fallback."""
+    try:
+        store = _settings(settings)
+        value = store.value("manifest_bundle_provider", _DEFAULT_PROVIDER_ID, type=str) if store else None
+        return normalize_provider_id(value)
+    except Exception as e:
+        logger.debug("[Providers] Could not read saved provider: %s", e)
+        return _DEFAULT_PROVIDER_ID
+
+
+@dataclass(frozen=True)
+class ProviderSelection:
+    """The saved choice plus whether it can currently be used."""
+
+    provider_id: str
+    eligible: bool
+    reason: str = ""
+
+
+def provider_credential_reason(provider_id: str, settings=None) -> str:
+    """Why ``provider_id`` cannot be used yet, or an empty string when ready."""
+    pid = normalize_provider_id(provider_id)
+    if pid == "ryuu" and not _ryuu_configured(settings):
+        return "Ryu auth key is not configured."
+    if pid == "luatools" and not _luatools_authenticated():
+        return "LuaTools is not logged in."
+    return ""
+
+
+def get_provider_selection(settings=None) -> ProviderSelection:
+    """The saved provider and its current eligibility, without mutating it."""
+    pid = active_provider_id(settings)
+    if pid == "auto":
+        return ProviderSelection(pid, True)
+
+    provider = registry.get(pid)
+    if provider is None:
+        return ProviderSelection(pid, False, f"Manifest provider '{pid}' is not registered.")
+    if not provider.supports(Capability.BUNDLE_DOWNLOAD):
+        return ProviderSelection(pid, False, f"Manifest provider '{pid}' cannot download bundles.")
+    reason = provider_credential_reason(pid, settings)
+    return ProviderSelection(pid, not reason, reason)
+
+
+def set_active_provider(provider_id: str, settings=None) -> str:
+    """Persist an explicit provider choice and return its canonical id."""
+    pid = normalize_provider_id(provider_id)
+    if pid != "auto":
+        provider = registry.get(pid)
+        if provider is None:
+            raise ValueError(f"Manifest provider '{pid}' is not registered.")
+        if not provider.supports(Capability.BUNDLE_DOWNLOAD):
+            raise ValueError(f"Manifest provider '{pid}' cannot download bundles.")
+    store = _settings(settings)
+    if store is None:
+        raise RuntimeError("Settings are not available.")
+    store.setValue("manifest_bundle_provider", pid)
+    return pid
 
 
 _PROVIDER_SHORT_LABELS = {
@@ -198,11 +268,21 @@ def get_manifest_zip_path(app_id, branch: str = "public") -> Path:
     return manifests_dir / f"accela_fetch_{app_id}.zip"
 
 
-def _ryuu_configured() -> bool:
+def _luatools_authenticated() -> bool:
     try:
-        from utils.settings import get_settings
+        from core.lua_tools_api import LuaToolsAPI
 
-        return bool(str(get_settings().value("ryuu_auth_key", "", type=str) or "").strip())
+        return bool(LuaToolsAPI.is_authenticated())
+    except Exception as e:
+        logger.debug("[Providers] Could not read LuaTools session: %s", e)
+        return False
+
+
+def _ryuu_configured(settings=None) -> bool:
+    try:
+        store = _settings(settings)
+        value = store.value("ryuu_auth_key", "", type=str) if store else ""
+        return bool(str(value or "").strip())
     except Exception:
         return False
 
@@ -257,13 +337,27 @@ def read_bundle_provenance(zip_path: Path | str) -> Dict[str, Any]:
     return {}
 
 
-def download_manifest(app_id, branch: str = "public", force_update: bool = True) -> Tuple[Optional[str], Optional[str]]:
+def download_manifest(
+    app_id,
+    branch: str = "public",
+    force_update: bool = True,
+    provider_id: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Download one bundle through the selected provider, or a forced adapter.
+
+    ``provider_id`` is the consented-retry seam: it pins one provider for this
+    call without consulting (or changing) the saved selection. The bundle and
+    its provenance are always written here, so there is one acquisition path.
+    """
     branch = branch or "public"
-    explicit = active_provider_id()
+    explicit = normalize_provider_id(provider_id) if provider_id else active_provider_id()
     if explicit and explicit != "auto":
         provider = registry.get(explicit)
         if provider is None or not provider.supports(Capability.BUNDLE_DOWNLOAD):
             return None, f"Manifest provider '{explicit}' is not available."
+        reason = provider_credential_reason(explicit)
+        if reason:
+            return None, reason
         candidates = [provider]
     else:
         candidates = _ordered(Capability.BUNDLE_DOWNLOAD, _BUNDLE_ORDER)
@@ -553,38 +647,43 @@ def get_all_hubcap_stats(force: bool = False) -> Dict[str, Any]:
         return {"error": str(e)}
 
 
+HEALTH_OK_TTL = 300.0
+HEALTH_ERR_TTL = 60.0
 _HEALTH_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
-_HEALTH_OK_TTL = 300.0
-_HEALTH_ERR_TTL = 60.0
+
+
+def _now() -> float:
+    """Indirection so tests can drive the health TTL with a fake clock."""
+    return time.time()
 
 
 def get_cached_health(provider_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Return cached health dict for provider_id if still within TTL, else None."""
-    import time
-    pid = (provider_id or active_provider_id() or "hubcap").strip().lower()
+    pid = normalize_provider_id(provider_id or active_provider_id())
     entry = _HEALTH_CACHE.get(pid)
     if not entry:
         return None
     ts, payload = entry
-    ttl = _HEALTH_OK_TTL if payload.get("status") == "healthy" else _HEALTH_ERR_TTL
-    if (time.time() - ts) < ttl:
+    ttl = HEALTH_OK_TTL if payload.get("status") == "healthy" else HEALTH_ERR_TTL
+    if (_now() - ts) < ttl:
         return dict(payload)
     return None
 
 
-def check_health(force: bool = False) -> Dict[str, Any]:
-    """Health of the provider the user actually selected.
+def check_health(force: bool = False, provider_id: Optional[str] = None) -> Dict[str, Any]:
+    """Health of the selected provider, cached here and nowhere else.
 
     Deliberately not routed through ``_first``: caching a fallback provider's
     answer under the active id would tell the UI that e.g. LuaTools is online
-    when Hubcap is the one that responded.
+    when Hubcap is the one that responded. Provider probes are pure; this
+    facade owns the one healthy/unhealthy TTL.
     """
-    import time
-    pid = active_provider_id() or "hubcap"
+    pid = normalize_provider_id(provider_id or active_provider_id())
     if not force:
         cached = get_cached_health(pid)
         if cached is not None:
             return cached
+
     res: Dict[str, Any]
     try:
         provider = registry.get(pid)
@@ -596,7 +695,7 @@ def check_health(force: bool = False) -> Dict[str, Any]:
         res = {"status": "unknown"}
     except Exception as e:
         res = {"status": "unhealthy", "error": str(e)}
-    _HEALTH_CACHE[pid] = (time.time(), dict(res))
+    _HEALTH_CACHE[pid] = (_now(), dict(res))
     return res
 
 
@@ -618,7 +717,12 @@ __all__ = [
     "available_providers",
     "get_provider",
     "providers_with",
+    "normalize_provider_id",
     "active_provider_id",
+    "ProviderSelection",
+    "provider_credential_reason",
+    "get_provider_selection",
+    "set_active_provider",
     "get_provider_label",
     "get_active_provider_label",
     "active_provider_supports",

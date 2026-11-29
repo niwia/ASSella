@@ -466,10 +466,6 @@ def get_user_stats(force: bool = False) -> Dict:
         _last_user_stats_fetch = now
         _user_stats_backoff_until = 0.0
         settings.setValue("last_cached_user_stats", res)
-        # Mark health check cache as healthy too since user stats succeeded
-        global _last_health_check_time, _cached_health_check
-        _last_health_check_time = now
-        _cached_health_check = {"status": "healthy", "source": "user_stats"}
         return res
 
     # On rate limit (429) or error, back off for _STATS_ERROR_BACKOFF seconds
@@ -569,53 +565,30 @@ def generate_single_manifest(
         return None, err
 
 
-_last_health_check_time: float = 0.0
-_cached_health_check: Optional[Dict] = None
-_HEALTH_CACHE_TTL: float = 300.0  # 5-minute (300s) cache for confirmed healthy status
-_HEALTH_ERROR_TTL: float = 60.0   # 60s negative cache so 30s health polling doesn't hammer offline tiers
-
-
 def check_health(force: bool = False) -> Dict:
     """
-    Checks if the Hubcap API is healthy using the ISP bypass pipeline,
-    so users with ISP bypass enabled still get accurate health status.
-    Does not require an API key. Caches successful check for 5 minutes (300s)
-    and failures for 60s to avoid burning requests against the rate limit ceiling.
-    """
-    global _last_health_check_time, _cached_health_check
-    now = time.time()
-    if not force and _cached_health_check:
-        ttl = _HEALTH_ERROR_TTL if _cached_health_check.get("status") == "unhealthy" else _HEALTH_CACHE_TTL
-        if now - _last_health_check_time < ttl:
-            logger.debug("[Hubcap] Using recently cached health check")
-            return _cached_health_check
+    Probe the Hubcap API through the ISP bypass pipeline.
 
+    Does not require an API key and deliberately keeps no cache: freshness is
+    owned by :func:`core.manifest_provider.check_health`, so there is one TTL
+    for the whole app. ``force`` is accepted for the provider interface.
+    """
     url = f"{BASE_URL}/health"
     try:
         from utils.isp_bypass import execute_hubcap_request, is_html_or_blocked_payload
         response = execute_hubcap_request(get_session(), "GET", url, timeout=10)
         response.raise_for_status()
         if is_html_or_blocked_payload(response):
-            _cached_health_check = None
             return {"status": "unhealthy", "error": "Gateway returned HTML payload (ISP block detected). Switch ISP bypass in Settings."}
-        data = response.json()
-        _last_health_check_time = now
-        _cached_health_check = data
-        return data
+        return response.json()
     except Exception as e:
         from utils.isp_bypass import HubcapRateLimitError
         # A 429 rate limit response proves Hubcap API is alive and reachable!
         if isinstance(e, HubcapRateLimitError) or getattr(getattr(e, "response", None), "status_code", None) == 429:
             logger.info("[Hubcap] Health check encountered 429 rate limit - server is online and responding.")
-            rate_limited_health = {"status": "healthy", "rate_limited": True}
-            _last_health_check_time = now
-            _cached_health_check = rate_limited_health
-            return rate_limited_health
+            return {"status": "healthy", "rate_limited": True}
         error_msg = _handle_request_exception(e, "Health check")
-        err_payload = {"status": "unhealthy", "error": error_msg}
-        _last_health_check_time = now
-        _cached_health_check = err_payload
-        return err_payload
+        return {"status": "unhealthy", "error": error_msg}
 
 
 from core.manifest_provider import get_manifest_zip_path, get_selected_branch  # noqa: F401

@@ -387,8 +387,10 @@ def create_downloads_tab(dialog) -> QWidget:
     dialog.manifest_provider_combo.addItem("Wudrm", "wudrm")
     dialog.manifest_provider_combo.addItem("SteamRun", "steamrun")
     dialog.manifest_provider_combo.addItem("OpenSteamTool*", "opensteamtool")
+    from core.manifest_provider import active_provider_id
+
     hubcap_key_present = bool(str(dialog.settings.value("morrenus_api_key", "", type=str) or "").strip())
-    bundle_prov = str(dialog.settings.value("manifest_bundle_provider", "hubcap", type=str) or "hubcap").lower()
+    bundle_prov = active_provider_id(dialog.settings)
     if hubcap_key_present and bundle_prov == "hubcap":
         dialog.manifest_provider_combo.addItem("Hubcap Manifest", "hubcap")
 
