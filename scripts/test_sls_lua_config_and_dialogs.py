@@ -173,8 +173,8 @@ class TestSlsLuaConfigAndDialogs(unittest.TestCase):
                 )
                 dlg.close()
 
-                # at0-m owns QThreads that need a running event loop; it has
-                # separate coverage, and closing it in a smoke test aborts.
+                # at0-m starts a network-backed manifest QThread. It has
+                # separate coverage; keep this smoke test offline and fast.
                 for tab_name in tuple(t for t in expected_tabs if t != "at0-m"):
                     dlg = SettingsDialog(initial_tab=tab_name)
                     self.assertIsNotNone(dlg)
