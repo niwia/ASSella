@@ -470,7 +470,7 @@ def create_downloads_tab(dialog) -> QWidget:
             test_status_lbl.setText("Failed")
             test_status_lbl.setStyleSheet("color: #E57373; font-size: 8.5pt; font-weight: bold;")
 
-        from ui.dialogs.settings_tabs.morrenus_tab import benchmark_mrc_provider
+        from ui.dialogs.settings_tabs.provider_benchmark import benchmark_mrc_provider
         worker = dialog._mrc_test_runner.run(benchmark_mrc_provider, provider)
         worker.finished.connect(_on_test_done)
         worker.error.connect(_on_test_error)

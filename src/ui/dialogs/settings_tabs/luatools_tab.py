@@ -84,7 +84,7 @@ DANGER_BTN_STYLE = """
 
 
 def create_luatools_tab(dialog) -> QWidget:
-    """Create the LuaTools Settings Tab inside Integrations."""
+    """Create the LuaTools Settings Tab inside Providers."""
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)

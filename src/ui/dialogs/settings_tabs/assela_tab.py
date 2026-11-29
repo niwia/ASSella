@@ -313,13 +313,6 @@ def create_assela_tab(dialog) -> QWidget:
     return tab
 
 
-from ui.dialogs.settings_tabs.morrenus_tab import (
-    on_isp_gateway_changed,
-    test_single_gateway,
-    handle_gateway_test_done,
-)
-
-
 def uninstall_assela(dialog) -> None:
     """Remove ASSella and optionally restore the original ACCELA backup."""
     install_dir = os.path.expanduser("~/.local/share/ACCELA")

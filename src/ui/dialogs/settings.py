@@ -22,13 +22,7 @@ from PyQt6.QtWidgets import (
 from ui.dialogs.themed_message_box import ThemedMessageBox
 
 from ui.dialogs.dialog_helpers import create_standard_buttons
-from ui.dialogs.settings_sls import create_sls_tab
 import ui.dialogs.settings_tabs as tabs
-from ui.dialogs.settings_tabs import (
-    MorrenusStatsWidget,
-    WindowsDepotWarningDialog,
-    HealthStatusTile,
-)
 from utils.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -51,6 +45,9 @@ class SettingsDialog(QDialog):
         if str(self._initial_tab or "").lower() in ("stealth", "downloads:stealth"):
             self._initial_tab = "downloads"
             self._initial_subtab = "stealth"
+        # Backwards-compatible alias for callers that still say Integrations.
+        if str(self._initial_tab or "").lower() in ("integrations", "morrenus"):
+            self._initial_tab = "providers"
         self.setWindowTitle("Settings")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setMinimumWidth(660)
@@ -369,16 +366,21 @@ class SettingsDialog(QDialog):
                 build = getattr(holder, "_lazy_build", None)
                 if build is None:
                     return
-                holder._lazy_build = None
+                built = False
                 self._capture = holder
                 try:
                     build()
+                    built = True
                 except Exception:
                     import logging as _lg
                     _lg.getLogger(__name__).exception("[Settings] Building page %s failed", self.tabText(index))
                 finally:
                     self._capture = None
-                self._dialog._after_page_built(self.tabText(index))
+                if built:
+                    # Keep the builder on failure so reopening the page can
+                    # retry instead of leaving a permanently blank holder.
+                    holder._lazy_build = None
+                    self._dialog._after_page_built(self.tabText(index))
 
             def addTab(self, widget, label):
                 capture = getattr(self, "_capture", None)
@@ -499,6 +501,12 @@ class SettingsDialog(QDialog):
         # the lazy holder.
         self.tab_widget.addTab(create_companions_tab(self), "Companions")
 
+    def _build_sls_tab(self):
+        # SLS imports the assfixer/version stack; keep it out of cold import.
+        from ui.dialogs.settings_sls import create_sls_tab
+
+        create_sls_tab(self)
+
     def _setup_tabs(self) -> None:
         """Register all settings pages. Each is built the first time it is opened,
         so opening Settings only pays for the page it lands on."""
@@ -506,8 +514,9 @@ class SettingsDialog(QDialog):
         add("ASSella", lambda: tabs.create_assela_tab(self))
         add("Downloads", lambda: tabs.create_downloads_tab(self))
         add("Advanced", lambda: tabs.create_advanced_tab(self))
-        add("Integrations", lambda: tabs.create_morrenus_tab(self))
-        add("SLS", lambda: create_sls_tab(self))
+        add("Providers", lambda: tabs.create_morrenus_tab(self))
+        add("Services", lambda: tabs.create_services_tab(self))
+        add("SLS", self._build_sls_tab)
         add("at0-m", lambda: tabs.create_at0m_tab(self))
         add("Companions", self._build_companions_tab)
         add("Health", lambda: tabs.create_health_tab(self))
@@ -576,7 +585,7 @@ class SettingsDialog(QDialog):
         """Handle tab change events."""
         tab_name = self.tab_widget.tabText(index)
         if (
-            tab_name == "Integrations"
+            tab_name == "Providers"
             and not self.morrenus_tab_initialized
         ):
             self.morrenus_tab_initialized = True
@@ -958,13 +967,14 @@ class SettingsDialog(QDialog):
                 "auto_skip_single_choice",
                 self.auto_skip_single_choice_checkbox.isChecked(),
             )
+        # Only write this when Advanced actually built its widget. The old
+        # else branch silently re-enabled probe_cdn on every Settings close,
+        # even when the user had disabled it and never opened Advanced.
         if hasattr(self, "probe_cdn_checkbox") and self.probe_cdn_checkbox is not None:
             self.settings.setValue(
                 "probe_cdn",
                 self.probe_cdn_checkbox.isChecked(),
             )
-        else:
-            self.settings.setValue("probe_cdn", True)
 
         if hasattr(self, "manifest_provider_combo") and self.manifest_provider_combo is not None:
             self.settings.setValue(

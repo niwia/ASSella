@@ -142,7 +142,7 @@ def create_shortcut(appid: str, game_name: str) -> Tuple[bool, str]:
 
         icon_note = (" No SteamGridDB icon was found, so it uses the Steam icon."
                      if steamgriddb.get_api_key() else
-                     " Add a SteamGridDB key in Settings -> Integrations for the game's own icon.")
+                     " Add a SteamGridDB key in Settings -> Services -> SteamGridDB for the game's own icon.")
 
     existing = find_shortcut(appid)
     path = existing or (_applications_dir() / _safe_file_name(name, appid))

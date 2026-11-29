@@ -5,7 +5,7 @@ Keys are made at https://www.steamgriddb.com/profile/preferences/api.
 
 Only the key check is used today; the lookups are here so later features
 (fallback art, Steam library art) share one client and the user's style
-preferences from Settings -> Integrations -> Others.
+preferences from Settings -> Services -> SteamGridDB.
 """
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ def check_key(key: str) -> Tuple[bool, str]:
 
 
 def query_params(settings=None) -> Dict[str, Any]:
-    """Style / NSFW / humor filters from Settings -> Integrations -> Others."""
+    """Style / NSFW / humor filters from Settings -> Services -> SteamGridDB."""
     if settings is None:
         from utils.settings import get_settings
 
