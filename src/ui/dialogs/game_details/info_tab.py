@@ -333,16 +333,16 @@ def init_info_tab(dialog) -> None:
     dialog.eos_tile.setVisible(False)
     dialog.bottom_tiles_layout.addWidget(dialog.eos_tile)
 
-    dialog.bypass_tile = SwitchTile("Bypass", "Inactive", dialog, is_toggle=True)
-    dialog.bypass_tile.setVisible(False)
-    dialog.bottom_tiles_layout.addWidget(dialog.bypass_tile)
-
     dialog.eos_exp_tile = SwitchTile("EOS Experimental", "", dialog, is_toggle=False)
     dialog.eos_exp_tile.setEnabled(False)
     dialog.eos_exp_tile.setToolTip("Experimental EOS proxy (coming later)")
     dialog.eos_exp_tile.setVisible(False)
     eos_row.addWidget(dialog.eos_exp_tile)  # not offered yet; stays hidden
     dialog.bottom_tiles_layout.addStretch(1)
+
+    dialog.bypass_tile = SwitchTile("Launcher Bypass", "Inactive", dialog, is_toggle=True)
+    dialog.bypass_tile.setVisible(False)
+    dialog.bottom_tiles_layout.addWidget(dialog.bypass_tile)
     for _t in (dialog.sls_tile, dialog.netsock_tile, dialog.eos_tile, dialog.eos_exp_tile, dialog.bypass_tile):
         _t.update_state(False, dialog.accent_color)
 
