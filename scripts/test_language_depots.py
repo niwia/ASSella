@@ -169,9 +169,12 @@ def main() -> int:
     print("\n=== the per-depot key query was hoisted out of the loop ===")
     # It used to call get_depot_keys() once per missing depot - 8 extra SQLite
     # reads on Dragon's Dogma 2 alone.
-    anchor = "for m_did, m_mid, m_name in depot_comp.get(\"missing_for_fetch\""
+    anchor = "for m_did, m_mid, m_name in missing_list:"
     check(anchor in proc_src, "the missing-depot loop was located")
-    tail = proc_src.split(anchor)[1]
+    # There are now two passes over missing_list: one resolves manifests on
+    # disk / fetches them, the second integrates fetched keys. The key-query
+    # regression lives in the second (last) pass, so split from the end.
+    tail = proc_src.rsplit(anchor, 1)[1]
     # The loop ends where the refetch summary starts, then the missing-depot
     # block that logs the summary follows.
     end = tail.find("if refetched_depots:")

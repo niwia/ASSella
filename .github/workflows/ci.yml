@@ -2,9 +2,9 @@ name: CI - Code Health & Syntax
 
 on:
   push:
-    branches: [ main, beta, canary ]
+    branches: [ main, beta, canary, arm64 ]
   pull_request:
-    branches: [ main, beta, canary ]
+    branches: [ main, beta, canary, arm64 ]
   workflow_dispatch:
 
 jobs:
@@ -174,8 +174,9 @@ jobs:
       # Behavioural suites. All are hermetic: no Steam install, no network, no
       # display and no pre-existing SLSsteam config, so they are safe on a clean
       # runner. They cover the logic that regresses silently - depot->app
-      # mapping, config sync, the optional-component install pipeline, and the
-      # structured logging the status pager depends on.
+      # mapping, config sync, the optional-component install pipeline, the
+      # structured logging the status pager depends on, and the headless
+      # native-steam / depot-selection seams extracted from the Qt task.
       #
       # Each prints a [FAIL] line and exits non-zero on failure. Suites needing
       # local data (the cached_luas corpus sweep) skip explicitly rather than
@@ -189,8 +190,11 @@ jobs:
                        test_depot_selection_resolve test_depot_dialog_build \
                        test_manifest_dump test_dump_runner \
                        test_storage_targets test_depot_metadata \
+                       test_headless_depot_metadata \
+                       test_depot_selection_store test_depot_reconcile \
                        test_executable_probe test_selection_policy \
                        test_library_actions test_dlc_discovery \
+                       test_native_dlc_entitlements test_sls_registration \
                        test_batch_atom_migration \
                        test_atom_migration_plan \
                        test_verify_session \
@@ -221,6 +225,7 @@ jobs:
                        test_config_write_safety \
                        test_yaml_and_ratings_fixes \
                        test_build_identity \
+                       test_nixos_and_gating_fixes test_wipe_sls_only \
                        test_deintegration; do
             echo "::group::$suite"
             QT_QPA_PLATFORM=offscreen XDG_RUNTIME_DIR=/tmp \

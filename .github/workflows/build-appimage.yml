@@ -431,6 +431,22 @@ jobs:
         run: |
           set -euo pipefail
           APPIMAGE_NAME="${{ matrix.appimage_name }}"
+
+          # A mislabelled artifact is worse than a failed build: users on the
+          # other architecture would download an AppImage that cannot execute.
+          # Verify the actual ELF architecture, not just the matrix label.
+          case "${{ matrix.arch }}" in
+            x86_64)  expected_arch="x86-64" ;;
+            aarch64) expected_arch="ARM aarch64" ;;
+            *) echo "::error::Unknown build architecture: ${{ matrix.arch }}"; exit 1 ;;
+          esac
+          file_desc=$(file -b "$APPIMAGE_NAME")
+          echo "AppImage file type: $file_desc"
+          case "$file_desc" in
+            *"$expected_arch"*) echo "OK  architecture is $expected_arch" ;;
+            *) echo "::error::Architecture mismatch — expected $expected_arch in: $file_desc"; exit 1 ;;
+          esac
+
           echo "Cross-checking .zsync / .sha256 metadata against $APPIMAGE_NAME..."
 
           actual_size=$(stat -c%s "$APPIMAGE_NAME")
