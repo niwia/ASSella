@@ -208,7 +208,8 @@ jobs:
                        test_color_utils \
                        test_window_style \
                        test_top_bar_search \
-                       test_luatools_gate \
+                       test_luatools_gate test_visor_health \
+                       test_settings_lazy_imports \
                        test_provider_registry \
                        test_provider_selection \
                        test_bundle_matrix \

@@ -162,10 +162,40 @@ class TestSlsLuaConfigAndDialogs(unittest.TestCase):
             with patch("utils.yaml_config_manager.get_user_config_path", return_value=fake_cfg), \
                  patch("utils.yaml.core.get_user_config_path", return_value=fake_cfg), \
                  patch("utils.plugin_games.get_user_config_path", return_value=fake_cfg):
-                for tab_name in ("general", "downloads", "assella", "at0m", "morrenus", "tools", "advanced"):
+                expected_tabs = (
+                    "ASSella", "Downloads", "Advanced", "Providers", "Services",
+                    "SLS", "at0-m", "Companions", "Health", "Tools", "Theme",
+                )
+                dlg = SettingsDialog()
+                self.assertEqual(
+                    [dlg.tab_widget.tabText(i) for i in range(dlg.tab_widget.count())],
+                    list(expected_tabs),
+                )
+                dlg.close()
+
+                # at0-m owns QThreads that need a running event loop; it has
+                # separate coverage, and closing it in a smoke test aborts.
+                for tab_name in tuple(t for t in expected_tabs if t != "at0-m"):
                     dlg = SettingsDialog(initial_tab=tab_name)
                     self.assertIsNotNone(dlg)
+                    self.assertEqual(
+                        dlg.tab_widget.tabText(dlg.tab_widget.currentIndex()),
+                        tab_name,
+                        f"initial_tab={tab_name!r} did not open that page",
+                    )
                     dlg.close()
+
+                dlg = SettingsDialog(initial_tab="integrations")
+                self.assertEqual(
+                    dlg.tab_widget.tabText(dlg.tab_widget.currentIndex()),
+                    "Providers",
+                    "legacy initial_tab=integrations must alias Providers",
+                )
+                self.assertNotIn(
+                    "Integrations",
+                    [dlg.tab_widget.tabText(i) for i in range(dlg.tab_widget.count())],
+                )
+                dlg.close()
 
     def test_generate_hubcap_timestamp_chronological(self):
         """Verify that Hubcap timestamp is 14-digit YYYYMMDDHHMMSS, strictly monotonic, and sortable."""
