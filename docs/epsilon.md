@@ -40,7 +40,7 @@ ASSella, Uran, Epsilon and the AT0-M plugins share one Hubcap API key. It lives 
 `~/.config/SLSsteam/katamari.conf.lua` (the `hubcap` section), which the plugins read.
 Whenever the key changes anywhere, the **newest one wins** and is copied to the others the
 next time each app looks at it. In ASSella this is the **AT0-M Sync** switch under
-**Settings → Integrations → Hubcap**.
+**Settings → Providers → Hubcap**.
 :::
 
 ---
