@@ -24,6 +24,12 @@ class VaporProvider(ManifestProvider):
     ) -> Tuple[Optional[bytes], Optional[str]]:
         from core import at0m
 
+        # Vapor is the local MRC/CDN path only. Let the facade own any
+        # Hubcap fallback (and its consent gate) instead of hiding it here.
         return at0m.generate_single_manifest(
-            depot_id, manifest_id, depot_key=depot_key, force_fallback=False
+            depot_id,
+            manifest_id,
+            depot_key=depot_key,
+            force_fallback=False,
+            allow_hubcap_fallback=False,
         )

@@ -273,6 +273,17 @@ class MainWindow(
         self._initialize_managers()
         self._setup_ui()
 
+        # Core denies Hubcap fallback by default; install the one UI prompt that
+        # can approve it from a background handoff/recovery worker.
+        try:
+            from ui.dialogs.hubcap_fallback_prompt import (
+                install_hubcap_fallback_prompt,
+            )
+
+            install_hubcap_fallback_prompt(self)
+        except Exception as e:
+            logger.debug("[MainWindow] Hubcap fallback prompt unavailable: %s", e)
+
         # Connect update progress signals after UI is initialized
         self.game_manager.update_check_progress.connect(
             self.simplified_terminal.set_updates_checking_progress

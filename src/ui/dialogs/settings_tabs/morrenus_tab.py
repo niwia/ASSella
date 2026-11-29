@@ -692,22 +692,30 @@ def create_morrenus_tab(dialog) -> QWidget:
 
     integ_subtabs.currentChanged.connect(_on_integ_subtab_changed)
 
-    def _sync_workshop_gate(is_external: bool, persist: bool) -> None:
+    def _sync_workshop_gate(unsupported: bool, persist: bool) -> None:
         ws_chk = getattr(dialog, "enable_workshop_downloader_checkbox", None)
         if ws_chk is not None:
-            if is_external:
+            if unsupported:
                 ws_chk.blockSignals(True)
                 ws_chk.setChecked(False)
                 ws_chk.blockSignals(False)
                 ws_chk.setEnabled(False)
-                ws_chk.setToolTip("Workshop Downloader is disabled when an external provider (Ryu / LuaTools) is primary.")
+                ws_chk.setToolTip(
+                    "Workshop Downloader is disabled when the primary provider "
+                    "does not support Workshop content."
+                )
             else:
                 ws_chk.setEnabled(True)
                 ws_chk.setToolTip("")
-        if is_external and persist:
+        if unsupported and persist:
             dialog.settings.setValue("enable_workshop_downloader", False)
 
-    from core.manifest_provider import get_provider_selection, set_active_provider
+    from core.manifest_provider import (
+        get_provider,
+        get_provider_selection,
+        set_active_provider,
+    )
+    from core.providers import Capability
 
     selection = get_provider_selection(dialog.settings)
     curr_prov = selection.provider_id
@@ -732,7 +740,12 @@ def create_morrenus_tab(dialog) -> QWidget:
         if hasattr(dialog, "luatools_primary_checkbox") and dialog.luatools_primary_checkbox:
             dialog.luatools_primary_checkbox.blockSignals(False)
 
-        _sync_workshop_gate(provider != "hubcap", persist=persist)
+        provider_adapter = get_provider(provider)
+        supports_workshop = bool(
+            provider_adapter is not None
+            and provider_adapter.supports(Capability.WORKSHOP)
+        )
+        _sync_workshop_gate(not supports_workshop, persist=persist)
 
     _set_active_provider(curr_prov, persist=False)
     if selection.reason:

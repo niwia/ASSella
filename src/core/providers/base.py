@@ -35,6 +35,8 @@ class Capability(str, Enum):
     HEALTH = "health"
     NATIVE_BRANCH = "native_branch"
     REQUEST_MISSING = "request_missing"
+    # Marker only for now: a provider that can serve Steam Workshop content.
+    WORKSHOP = "workshop"
 
 
 class ProviderError(Exception):

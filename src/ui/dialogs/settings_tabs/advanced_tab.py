@@ -202,16 +202,17 @@ def create_advanced_tab(dialog) -> QWidget:
     dialog.enable_workshop_downloader_checkbox.toggled.connect(_on_workshop_enabled_toggled)
 
     # Apply initial disabled/enabled state based on settings
-    from core.manifest_provider import active_provider_id
+    from core.manifest_provider import active_provider_supports
+    from core.providers import Capability
 
-    is_ryu = active_provider_id(dialog.settings) == "ryuu"
-    if is_ryu:
+    if not active_provider_supports(Capability.WORKSHOP, settings=dialog.settings):
         dialog.enable_workshop_downloader_checkbox.blockSignals(True)
         dialog.enable_workshop_downloader_checkbox.setChecked(False)
         dialog.enable_workshop_downloader_checkbox.blockSignals(False)
         dialog.enable_workshop_downloader_checkbox.setEnabled(False)
         dialog.enable_workshop_downloader_checkbox.setToolTip(
-            "Workshop Downloader is disabled when Ryu (beta) is the primary manifest provider."
+            "Workshop Downloader is disabled when the primary provider does not "
+            "support Workshop content."
         )
         _apply_ws_disabled_state(False)
     else:

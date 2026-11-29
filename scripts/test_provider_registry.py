@@ -62,6 +62,9 @@ def main() -> int:
     check(vapor.supports(Capability.SINGLE_MANIFEST), "vapor supports single manifests")
     check(luatools.supports(Capability.BUNDLE_DOWNLOAD), "luatools supports bundle download")
     check(not luatools.supports(Capability.SINGLE_MANIFEST), "luatools does not claim single manifests")
+    check(hubcap.supports(Capability.WORKSHOP), "hubcap advertises workshop support")
+    check(not ryuu.supports(Capability.WORKSHOP), "ryuu does not claim workshop support")
+    check(not luatools.supports(Capability.WORKSHOP), "luatools does not claim workshop support")
 
     print("=== unsupported operations raise a typed capability error ===")
     try:

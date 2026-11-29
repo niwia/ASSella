@@ -13,7 +13,6 @@ from utils.settings import get_settings
 from utils.paths import Paths
 from utils.helpers import get_base_path, get_dotnet_path
 from core import steam_helpers
-from core.morrenus_api import BASE_URL
 
 logger = logging.getLogger(__name__)
 

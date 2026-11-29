@@ -19,10 +19,11 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.providers import Capability, CapabilityNotSupported, ManifestProvider
 from core.providers import registry
@@ -32,6 +33,12 @@ logger = logging.getLogger(__name__)
 _BUNDLE_ORDER = ("hubcap", "ryuu", "luatools")
 _MANIFEST_ORDER = ("vapor", "hubcap", "ryuu", "luatools")
 _DEFAULT_PROVIDER_ID = "hubcap"
+
+# Optional UI seam for the Hubcap single-manifest fallback. Core never imports
+# Qt; without a registered prompt the safe default is "no fallback".
+_HUBCAP_FALLBACK_PROMPT: Optional[Callable[[str], bool]] = None
+_HUBCAP_FALLBACK_DECISIONS: Dict[str, bool] = {}
+_HUBCAP_FALLBACK_LOCK = threading.RLock()
 
 
 def available_providers() -> List[ManifestProvider]:
@@ -119,6 +126,8 @@ def set_active_provider(provider_id: str, settings=None) -> str:
     if store is None:
         raise RuntimeError("Settings are not available.")
     store.setValue("manifest_bundle_provider", pid)
+    with _HUBCAP_FALLBACK_LOCK:
+        _HUBCAP_FALLBACK_DECISIONS.clear()
     return pid
 
 
@@ -159,9 +168,9 @@ def get_active_provider_label(full: bool = False) -> str:
     return get_provider_label(active_provider_id(), full=full)
 
 
-def active_provider_supports(capability: Capability) -> bool:
+def active_provider_supports(capability: Capability, settings=None) -> bool:
     """Check if the currently active provider supports a given capability."""
-    pid = active_provider_id()
+    pid = active_provider_id(settings) if settings is not None else active_provider_id()
     if pid == "auto":
         order = _bundle_order()
         pid = order[0] if order else "hubcap"
@@ -169,6 +178,68 @@ def active_provider_supports(capability: Capability) -> bool:
     if provider is not None:
         return provider.supports(capability)
     return False
+
+
+def has_hubcap_api_key(settings=None) -> bool:
+    """Whether a Hubcap API key is configured (the fallback consent gate)."""
+    try:
+        store = _settings(settings)
+        value = store.value("morrenus_api_key", "", type=str) if store else ""
+        return bool(str(value or "").strip())
+    except Exception as e:
+        logger.debug("[Providers] Could not read Hubcap API key: %s", e)
+        return False
+
+
+def external_provider_is_primary(settings=None) -> bool:
+    """True when an explicit external provider is the primary selection.
+
+    ``auto`` is deliberately not treated as external: choosing ``auto`` opts in
+    to the documented fallback order. An explicit Ryu/LuaTools selection does
+    not, and must never silently consume a Hubcap fallback.
+    """
+    return active_provider_id(settings) in ("ryuu", "luatools")
+
+
+def set_hubcap_fallback_prompt(prompt: Optional[Callable[[str], bool]]) -> None:
+    """Register the UI prompt used before a Hubcap fallback is attempted.
+
+    The callback receives a human-readable reason and returns ``True`` only when
+    the user approves Hubcap for this session/provider. Passing ``None`` removes
+    the prompt; the default remains "do not fall back".
+    """
+    global _HUBCAP_FALLBACK_PROMPT
+    with _HUBCAP_FALLBACK_LOCK:
+        _HUBCAP_FALLBACK_PROMPT = prompt
+        _HUBCAP_FALLBACK_DECISIONS.clear()
+
+
+def request_hubcap_fallback(reason: str) -> bool:
+    """Ask whether Hubcap may be used, gated on a configured API key.
+
+    One answer is remembered per active provider so a parallel depot fetch does
+    not stack identical dialogs. There is no prompt in headless/test contexts,
+    so the answer there is always ``False``.
+    """
+    if not has_hubcap_api_key():
+        return False
+
+    provider_id = active_provider_id()
+    with _HUBCAP_FALLBACK_LOCK:
+        if provider_id in _HUBCAP_FALLBACK_DECISIONS:
+            return _HUBCAP_FALLBACK_DECISIONS[provider_id]
+
+        prompt = _HUBCAP_FALLBACK_PROMPT
+        if prompt is None:
+            return False
+
+        try:
+            answer = bool(prompt(reason))
+        except Exception:
+            logger.exception("[Providers] Hubcap fallback prompt failed")
+            answer = False
+        _HUBCAP_FALLBACK_DECISIONS[provider_id] = answer
+        return answer
 
 
 def _ordered(capability: Capability, order: Tuple[str, ...]) -> List[ManifestProvider]:
@@ -191,7 +262,14 @@ def _ordered(capability: Capability, order: Tuple[str, ...]) -> List[ManifestPro
     return result
 
 
-def _first(capability: Capability, order: Tuple[str, ...], call_name: str, *args, **kwargs):
+def _first(
+    capability: Capability,
+    order: Tuple[str, ...],
+    call_name: str,
+    *args,
+    allow_provider: Optional[Callable[[ManifestProvider], bool]] = None,
+    **kwargs,
+):
     """Call ``call_name`` on the first capable provider, falling back on error.
 
     Returns the provider result; raises :class:`CapabilityNotSupported` when no
@@ -203,6 +281,11 @@ def _first(capability: Capability, order: Tuple[str, ...], call_name: str, *args
 
     last_error: Optional[Exception] = None
     for provider in candidates:
+        if allow_provider is not None and not allow_provider(provider):
+            logger.info(
+                "[Providers] %s skipped by fallback policy", provider.meta.id
+            )
+            continue
         method = getattr(provider, call_name)
         try:
             result = method(*args, **kwargs)
@@ -403,6 +486,29 @@ def generate_single_manifest(
     force_hubcap: bool = False,
 ) -> Tuple[Optional[bytes], Optional[str]]:
     order = _MANIFEST_ORDER[1:] if force_hubcap else _MANIFEST_ORDER
+    denied_reason: List[str] = []
+    fallback_reason = (
+        f"Depot {depot_id} (manifest {manifest_id}) could not be generated by "
+        f"{get_active_provider_label(full=True)}."
+    )
+
+    def _allow(provider: ManifestProvider) -> bool:
+        # Explicit Hubcap calls (force_hubcap / provider_id="hubcap") are a
+        # direct user choice and must not prompt again.
+        if force_hubcap or provider.meta.id != "hubcap":
+            return True
+        if not external_provider_is_primary():
+            return True
+        if not has_hubcap_api_key():
+            denied_reason.append(
+                "Hubcap fallback is unavailable because no Hubcap API key is configured."
+            )
+            return False
+        if not request_hubcap_fallback(fallback_reason):
+            denied_reason.append("Hubcap fallback was declined.")
+            return False
+        return True
+
     try:
         result = _first(
             Capability.SINGLE_MANIFEST,
@@ -411,11 +517,14 @@ def generate_single_manifest(
             depot_id,
             manifest_id,
             depot_key=depot_key,
+            allow_provider=_allow,
         )
     except CapabilityNotSupported:
         return None, "No provider can generate a single manifest."
     except Exception as e:
         return None, str(e)
+    if result is None and denied_reason:
+        return None, denied_reason[0]
     return result if result is not None else (None, "Manifest generation failed.")
 
 

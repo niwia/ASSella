@@ -5,7 +5,7 @@ Backend that uses the native Steam client to download game files
 instead of DepotDownloaderMod (DDM).
 
 Workflow:
-  1. Reads depot keys and manifest GIDs from Hubcap bundle / cache.
+  1. Reads depot keys and manifest GIDs from the selected provider bundle / cache.
   2. Patches config.yaml with Plugins: yes, AdditionalApps, AdditionalDepots,
      and DecryptionKeys atomically with fsync.
   3. Deploys the Katamari plugin family to ~/.config/SLSsteam/plugins/
@@ -195,7 +195,7 @@ class NativeSteamDownloadTask(QObject):
         from core.manifest_provider import get_active_provider_label
         prov_label = get_active_provider_label(full=False)
         self.progress.emit(f"[Native Steam] Fetching depot keys from {prov_label}...")
-        depot_keys, manifest_gids = self._fetch_hubcap_keys(game_data, appid)
+        depot_keys, manifest_gids = self._fetch_depot_metadata(game_data, appid)
         if not depot_keys:
             msg = f"No depot keys available from {prov_label} for this game."
             self.progress.emit(f"[Native Steam] ERROR: {msg}")
@@ -475,7 +475,7 @@ class NativeSteamDownloadTask(QObject):
             logger.warning(f"[NativeSteamDL] Failed to resolve library index: {e}, using 0")
             return 0
 
-    def _fetch_hubcap_keys(
+    def _fetch_depot_metadata(
         self,
         game_data: Dict[str, Any],
         appid: str,
@@ -484,7 +484,7 @@ class NativeSteamDownloadTask(QObject):
         """Fetch depot decryption keys, DLC info, and manifest GIDs.
 
         The local Lua cache is preferred, but not forever: a stale cache is
-        refreshed after 24 hours, and callers can force a Hubcap fetch when a
+        refreshed after 24 hours, and callers can force a provider refresh when a
         selected depot is missing a key.
         """
         depot_keys: Dict[str, str] = {}
@@ -512,16 +512,17 @@ class NativeSteamDownloadTask(QObject):
                 elif cache_is_stale:
                     logger.info(
                         f"[NativeSteamDL] Local Lua cache is {age / 3600:.1f}h old; "
-                        "refreshing from Hubcap"
+                        "refreshing from the active manifest provider"
                     )
             except Exception as e:
                 logger.debug(f"[NativeSteamDL] Error reading cached_luas: {e}")
 
-        # 2. If not cached (or refresh requested/stale), fetch manifest from Hubcap API
+        # 2. If not cached (or refresh requested/stale), fetch the manifest bundle
+        # through the provider facade (never a hardcoded Hubcap call).
         if not lua_txt:
             try:
                 from core import morrenus_api
-                logger.info(f"[NativeSteamDL] Resolving Lua metadata from Hubcap API for {appid_str}...")
+                logger.info(f"[NativeSteamDL] Resolving Lua metadata from the active provider for {appid_str}...")
                 branch = morrenus_api.get_selected_branch(appid_str)
                 zip_path, err = morrenus_api.download_manifest(appid_str, branch=branch)
                 if zip_path and os.path.exists(zip_path):
@@ -544,15 +545,15 @@ class NativeSteamDownloadTask(QObject):
                             if len(parts) == 2:
                                 manifest_gids.setdefault(parts[0], parts[1])
                 else:
-                    logger.warning(f"[NativeSteamDL] Hubcap download failed: {err}")
+                    logger.warning(f"[NativeSteamDL] Manifest download failed: {err}")
             except Exception as e:
-                logger.exception(f"[NativeSteamDL] Hubcap fetch error: {e}")
+                logger.exception(f"[NativeSteamDL] Manifest provider fetch error: {e}")
 
         # A failed refresh must not throw away the last usable cache.
         if not lua_txt and cached_txt:
             lua_txt = cached_txt
             logger.warning(
-                "[NativeSteamDL] Hubcap refresh failed; falling back to cached Lua"
+                "[NativeSteamDL] Provider refresh failed; falling back to cached Lua"
             )
 
         # 3. Parse Lua if available to extract root app key, DLCs, and depot keys

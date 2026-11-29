@@ -65,6 +65,169 @@ class FakeProbe:
         return str(dest_path), None
 
 
+class FakeSingleProvider:
+    def __init__(self, provider_id, result):
+        from core.providers import Capability, ProviderMeta
+
+        self.capabilities = frozenset({Capability.SINGLE_MANIFEST})
+        self.meta = ProviderMeta(provider_id, provider_id.title(), self.capabilities)
+        self.result = result
+        self.calls = []
+
+    def supports(self, capability):
+        return capability in self.capabilities
+
+    def generate_manifest(self, depot_id, manifest_id, depot_key=None):
+        self.calls.append((depot_id, manifest_id, depot_key))
+        return self.result
+
+
+class HubcapFallbackConsentTests(unittest.TestCase):
+    """An explicit external provider must never consume Hubcap silently."""
+
+    def setUp(self):
+        from core import manifest_provider
+
+        self.mp = manifest_provider
+        self.mp.set_hubcap_fallback_prompt(None)
+
+    def tearDown(self):
+        self.mp.set_hubcap_fallback_prompt(None)
+
+    def _generate(self, *, provider_id="ryuu", has_key=True, approve=False, force=False):
+        vapor = FakeSingleProvider("vapor", (None, "vapor failed"))
+        hubcap = FakeSingleProvider("hubcap", (b"hubcap-manifest", None))
+        prompts = []
+        providers = {"vapor": vapor, "hubcap": hubcap}
+
+        def _ordered(capability, order):
+            return [
+                providers[pid]
+                for pid in order
+                if pid in providers and providers[pid].supports(capability)
+            ]
+
+        self.mp.set_hubcap_fallback_prompt(
+            lambda reason: prompts.append(reason) or approve
+        )
+        with patch.object(self.mp, "active_provider_id", return_value=provider_id), patch.object(
+            self.mp, "has_hubcap_api_key", return_value=has_key
+        ), patch.object(self.mp, "_ordered", side_effect=_ordered):
+            result = self.mp.generate_single_manifest(123, 456, force_hubcap=force)
+        return result, vapor, hubcap, prompts
+
+    def test_explicit_hubcap_is_never_prompted(self):
+        result, vapor, hubcap, prompts = self._generate(
+            provider_id="hubcap", force=True
+        )
+        self.assertEqual(result, (b"hubcap-manifest", None))
+        self.assertEqual(vapor.calls, [])
+        self.assertEqual(len(hubcap.calls), 1)
+        self.assertEqual(prompts, [])
+
+    def test_external_provider_without_key_skips_hubcap(self):
+        result, vapor, hubcap, prompts = self._generate(has_key=False, approve=True)
+        self.assertIsNone(result[0])
+        self.assertIn("no Hubcap API key", result[1])
+        self.assertEqual(len(vapor.calls), 1)
+        self.assertEqual(hubcap.calls, [])
+        self.assertEqual(prompts, [])
+
+    def test_external_provider_declined_skips_hubcap(self):
+        result, vapor, hubcap, prompts = self._generate(has_key=True, approve=False)
+        self.assertIsNone(result[0])
+        self.assertEqual(result[1], "Hubcap fallback was declined.")
+        self.assertEqual(len(vapor.calls), 1)
+        self.assertEqual(hubcap.calls, [])
+        self.assertEqual(len(prompts), 1)
+
+    def test_external_provider_approved_uses_hubcap(self):
+        result, vapor, hubcap, prompts = self._generate(has_key=True, approve=True)
+        self.assertEqual(result, (b"hubcap-manifest", None))
+        self.assertEqual(len(vapor.calls), 1)
+        self.assertEqual(len(hubcap.calls), 1)
+        self.assertEqual(len(prompts), 1)
+
+    def test_auto_provider_keeps_documented_fallback(self):
+        result, vapor, hubcap, prompts = self._generate(
+            provider_id="auto", has_key=True, approve=False
+        )
+        self.assertEqual(result, (b"hubcap-manifest", None))
+        self.assertEqual(len(vapor.calls), 1)
+        self.assertEqual(len(hubcap.calls), 1)
+        self.assertEqual(prompts, [])
+
+
+class _FakeMrc:
+    _memory_cache = {}
+
+    def _get_cached_mrc(self, manifest_id):
+        return None
+
+    def race_mrc(self, manifest_id):
+        return None, None
+
+    def fetch_mrc_single(self, manifest_id, provider=None):
+        return None
+
+    def invalidate_cached_mrc(self, manifest_id):
+        return None
+
+
+class At0mFallbackConsentTests(unittest.TestCase):
+    """AT0-M must not hide its own Hubcap call behind the Vapor adapter."""
+
+    def setUp(self):
+        from core import at0m
+
+        self.at0m = at0m
+        at0m._mrc_fetcher._memory_cache.clear()
+
+    def _generate(self, **patches):
+        with patch.object(self.at0m, "_lookup_cached_depot_key", return_value=None), patch.object(
+            self.at0m, "_mrc_fetcher", _FakeMrc()
+        ):
+            return self.at0m.generate_single_manifest(123, 456, provider="auto", **patches)
+
+    def test_vapor_pure_path_never_reaches_hubcap(self):
+        result = self._generate(allow_hubcap_fallback=False)
+        self.assertIsNone(result[0])
+        self.assertEqual(result[1], "Hubcap fallback is disabled for this provider.")
+
+    def test_external_provider_without_key_never_prompts_or_calls_hubcap(self):
+        from core import manifest_provider
+
+        with patch.object(
+            manifest_provider, "external_provider_is_primary", return_value=True
+        ), patch.object(
+            manifest_provider, "has_hubcap_api_key", return_value=False
+        ), patch.object(
+            manifest_provider, "request_hubcap_fallback"
+        ) as prompt:
+            result = self._generate()
+        self.assertIsNone(result[0])
+        self.assertIn("no Hubcap API key", result[1])
+        prompt.assert_not_called()
+
+    def test_external_provider_approved_calls_hubcap(self):
+        from core import manifest_provider
+
+        with patch.object(
+            manifest_provider, "external_provider_is_primary", return_value=True
+        ), patch.object(
+            manifest_provider, "has_hubcap_api_key", return_value=True
+        ), patch.object(
+            manifest_provider, "request_hubcap_fallback", return_value=True
+        ), patch.object(
+            self.at0m.morrenus_api,
+            "generate_single_manifest",
+            return_value=(b"hubcap-manifest", None),
+        ) as hubcap:
+            result = self._generate()
+        self.assertEqual(result, (b"hubcap-manifest", None))
+        hubcap.assert_called_once_with("123", "456", force_hubcap=True)
+
+
 class SelectionTests(unittest.TestCase):
     def setUp(self):
         from core import manifest_provider

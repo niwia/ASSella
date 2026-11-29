@@ -29,6 +29,7 @@ class HubcapProvider(ManifestProvider):
             Capability.SEARCH,
             Capability.ACCOUNT_STATS,
             Capability.HEALTH,
+            Capability.WORKSHOP,
         }),
     )
     rate_limit = (3, 3.05)

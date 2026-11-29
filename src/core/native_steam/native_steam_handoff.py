@@ -156,7 +156,7 @@ def get_depotcache_dirs(dest_path: str = "") -> List[Path]:
 
 
 def sync_manifests_to_depotcache(appid: str, dest_path: str = "") -> int:
-    """Extract all .manifest files for appid from Hubcap cache into Steam's depotcache.
+    """Extract all .manifest files for appid from the provider-independent cache.
     Pre-seeding Steam's depotcache allows Steam to install and verify depots locally
     without needing to query external MRC endpoints that may be Cloudflare-blocked.
     """
@@ -166,8 +166,9 @@ def sync_manifests_to_depotcache(appid: str, dest_path: str = "") -> int:
     except Exception:
         base_dir = Path.home() / ".local" / "share" / "ACCELA"
 
-    hubcap_dir = base_dir / "hubcap_manifests"
-    if not hubcap_dir.exists():
+    # The directory name is historical; bundles from every provider land here.
+    manifests_dir = base_dir / "hubcap_manifests"
+    if not manifests_dir.exists():
         return 0
 
     depotcache_dirs = get_depotcache_dirs(dest_path)
@@ -175,7 +176,7 @@ def sync_manifests_to_depotcache(appid: str, dest_path: str = "") -> int:
         return 0
 
     copied = 0
-    for zip_path in hubcap_dir.glob(f"accela_fetch_{appid}*.zip"):
+    for zip_path in manifests_dir.glob(f"accela_fetch_{appid}*.zip"):
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
                 for name in zf.namelist():
@@ -254,13 +255,19 @@ def perform_steam_handoff(
         except OSError as e:
             logger.warning(f"[SteamHandoff] Error checking existing ACF: {e}")
 
-    # 3. Retrieve depot keys and manifest GIDs (cache-first via _fetch_hubcap_keys)
+    # 3. Retrieve depot keys and manifest GIDs (cache-first via _fetch_depot_metadata)
     from core.tasks.native_steam_download_task import NativeSteamDownloadTask
+    from core.manifest_provider import get_active_provider_label
+
     task_helper = NativeSteamDownloadTask()
-    depot_keys, manifest_gids = task_helper._fetch_hubcap_keys(game_data, appid)
+    depot_keys, manifest_gids = task_helper._fetch_depot_metadata(game_data, appid)
 
     if not depot_keys:
-        return False, f"Cannot proceed with Steam handoff for {game_name} ({appid}): Missing Lua metadata and Hubcap API resolution failed."
+        provider_label = get_active_provider_label(full=True)
+        return False, (
+            f"Cannot proceed with Steam handoff for {game_name} ({appid}): "
+            f"Missing Lua metadata and {provider_label} resolution failed."
+        )
 
     if game_data.get("game_name") and game_name.startswith("App "):
         game_name = game_data["game_name"]
@@ -302,7 +309,7 @@ def perform_steam_handoff(
     if unkeyed_depots:
         # The cache may simply be older than the selected depot. Refresh it
         # once before telling the user content is unavailable.
-        fresh_keys, fresh_gids = task_helper._fetch_hubcap_keys(
+        fresh_keys, fresh_gids = task_helper._fetch_depot_metadata(
             game_data, appid, force_refresh=True
         )
         if fresh_keys:

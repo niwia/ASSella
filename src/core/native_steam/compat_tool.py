@@ -5,8 +5,8 @@ Utilities to manage Steam client compatibility tools (Proton) and detect
 platform mismatches between Steam on Linux and Windows-only depots in packages.
 
 Prevents 0-byte ghost downloads by:
-  1. Detecting when Steam on Linux defaults to native Linux depots while Hubcap
-     only provides Windows depots/keys.
+  1. Detecting when Steam on Linux defaults to native Linux depots while the
+     provider only offers Windows depots/keys.
   2. Forcing Proton for the specified AppID in Steam's config.vdf.
 """
 
@@ -270,7 +270,7 @@ def check_native_steam_platform_mismatch(
     if available_depots is not None:
         avail_set = {str(d) for d in available_depots if str(d) != aid_str}
     else:
-        # Check cached Lua or fetch hubcap keys
+        # Check cached Lua or fetch depot metadata from the active provider
         from utils.helpers import get_base_path
         cached_lua = Path(get_base_path()) / "cached_luas" / f"{aid_str}.lua"
         if cached_lua.is_file():
@@ -288,10 +288,10 @@ def check_native_steam_platform_mismatch(
             try:
                 from core.tasks.native_steam_download_task import NativeSteamDownloadTask
                 task = NativeSteamDownloadTask()
-                keys, _ = task._fetch_hubcap_keys({}, aid_str)
+                keys, _ = task._fetch_depot_metadata({}, aid_str)
                 avail_set = {str(d) for d in keys.keys() if str(d) != aid_str}
             except Exception as e:
-                logger.debug(f"[CompatTool] Error fetching Hubcap keys: {e}")
+                logger.debug(f"[CompatTool] Error fetching depot metadata: {e}")
 
     if not avail_set:
         # No depot keys could be resolved -> Let downstream error handling manage this
