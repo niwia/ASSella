@@ -453,14 +453,17 @@ def resolve_dlc_mapping_for_selection(
     return selected_dlc_apps, resolved_dlc_depots
 
 
-def is_dlc_only_mode(appid: str) -> bool:
+def is_dlc_only_mode(appid: str, settings: Any = None) -> bool:
     """
     Check if dlc_only_mode is explicitly enabled in settings for a given base game AppID.
+
+    Pass ``settings`` when the caller already holds a settings object (or a
+    test double); otherwise the process-wide settings are read lazily.
     """
     if not appid or appid in ("0", "N/A", "unknown"):
         return False
     try:
-        settings = get_settings()
+        settings = settings if settings is not None else get_settings()
         return settings.value(f"dlc_only_mode/{appid}", False, type=bool)
     except Exception as e:
         logger.error(f"Error checking dlc_only_mode setting for {appid}: {e}")

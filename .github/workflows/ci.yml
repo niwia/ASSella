@@ -192,6 +192,7 @@ jobs:
                        test_executable_probe test_selection_policy \
                        test_library_actions test_dlc_discovery \
                        test_batch_atom_migration \
+                       test_atom_migration_plan \
                        test_library_tabs test_dlc_mode_ui test_steam_package_info \
                        test_edition_catalog test_dlc_only_ux \
                        test_silent_exception_gate \

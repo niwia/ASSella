@@ -146,50 +146,36 @@ class TestBatchAtomMigration(unittest.TestCase):
         self.assertIn("config.yaml not found", failed_map["200"])
         self.assertTrue(len(progress_calls) > 0)
 
-    @patch("utils.dlc_helpers.is_dlc_only_mode")
-    @patch("utils.settings.get_settings")
-    def test_strict_exclusion_rules(self, mock_settings, mock_is_dlc):
-        """Verify strict exclusion rules for DLC-only mode."""
-        mock_is_dlc.side_effect = lambda aid: str(aid) == "300"
+    def test_strict_exclusion_rules(self):
+        """The batch plan, not a test-local copy, owns the strict guards."""
+        from utils.atom_migration_plan import (
+            MigrationSource,
+            SkipReason,
+            build_migration_plan,
+        )
 
-        from ui.dialogs.library.filter_sort import game_is_dlc_only
+        class _Settings:
+            def value(self, key, default=None, type=None):  # noqa: A002
+                return str(key) == "pin_build/200"
 
         candidates = [
             {"appid": "100", "game_name": "Valid ASSella Game", "is_accela_install": True, "install_path": "/tmp"},
             {"appid": "200", "game_name": "Game With Pin", "is_accela_install": True, "install_path": "/tmp"},
-            {"appid": "300", "game_name": "DLC-Only Game", "is_accela_install": True, "install_path": "/tmp"},
+            {"appid": "300", "game_name": "DLC-Only Game", "is_accela_install": True, "install_path": "/tmp", "is_dlc_only": True},
             {"appid": "400", "game_name": "Already AT0-M Game", "is_accela_install": True, "is_atom": True, "install_path": "/tmp"},
             {"appid": "500", "game_name": "Steam Pure Game", "is_accela_install": False, "install_path": "/tmp"},
         ]
 
-        eligible = []
-        skipped = []
+        plan = build_migration_plan(
+            candidates, source=MigrationSource.BATCH, settings=_Settings()
+        )
 
-        for g in candidates:
-            aid = str(g.get("appid", ""))
-            # 1. Already in AT0-M
-            if g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game"):
-                skipped.append((g, "Already in AT0-M"))
-                continue
-            # 2. Not ASSella install
-            if not g.get("is_accela_install"):
-                skipped.append((g, "Not ASSella Install"))
-                continue
-            # 3. DLC-Only
-            if mock_is_dlc(aid) or game_is_dlc_only(g):
-                skipped.append((g, "DLC-Only Mode"))
-                continue
-            eligible.append(g)
-
-        self.assertEqual(len(eligible), 2)
-        eligible_aids = [g["appid"] for g in eligible]
-        self.assertIn("100", eligible_aids)
-        self.assertIn("200", eligible_aids)
-        self.assertEqual(len(skipped), 3)
-        skipped_map = {item[0]["appid"]: item[1] for item in skipped}
-        self.assertEqual(skipped_map["300"], "DLC-Only Mode")
-        self.assertEqual(skipped_map["400"], "Already in AT0-M")
-        self.assertEqual(skipped_map["500"], "Not ASSella Install")
+        self.assertEqual([g["appid"] for g in plan.eligible_games], ["100"])
+        skipped_map = {item[0]["appid"]: item[1] for item in plan.skipped_games}
+        self.assertEqual(skipped_map["200"], SkipReason.PINNED)
+        self.assertEqual(skipped_map["300"], SkipReason.DLC_ONLY)
+        self.assertEqual(skipped_map["400"], SkipReason.ALREADY_ATOM)
+        self.assertEqual(skipped_map["500"], SkipReason.NOT_ACCELLA)
 
 
 class TestOwnerTags(unittest.TestCase):
@@ -548,7 +534,7 @@ class TestMigrationOrdering(unittest.TestCase):
             )), patch("utils.plugin_games.batch_config_edit", return_value=_FailingEditor()), patch(
                 "utils.steam_acf.steam_is_running", return_value=False
             ), patch("utils.sls_bridge.SLSBridge.notify_reload"), patch(
-                "utils.settings.get_settings", return_value=MagicMock()
+                "utils.settings.get_settings", return_value=settings
             ):
                 results = batch_convert_games_to_atom([self._game(install)])
 

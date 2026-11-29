@@ -966,14 +966,12 @@ class LibraryActionsMixin:
     def _batch_move_selected_to_atom(self) -> None:
         """Verify eligibility, confirm, and execute batch move to AT0-M mode."""
         from utils.plugin_manager import are_plugins_present, is_plugin_check_bypassed
-        from utils.dlc_helpers import is_dlc_only_mode
-        from utils.settings import get_settings
-        from ui.dialogs.library.filter_sort import game_is_dlc_only
         from ui.dialogs.library.batch_migration_dialog import (
             BatchAtomMigrationConfirmDialog,
             BatchAtomMigrationWorker,
         )
         from ui.dialogs.themed_progress_dialog import ThemedProgressDialog
+        from utils.atom_migration_plan import MigrationSource, build_migration_plan
 
         from utils.plugin_games import can_use_atom_mode
         can_use, reason = can_use_atom_mode()
@@ -1009,65 +1007,9 @@ class LibraryActionsMixin:
         if not selected_games:
             return
 
-        settings = get_settings()
-        eligible_games = []
-        skipped_games = []
-
-        for g in selected_games:
-            aid = str(g.get("appid", "")).strip()
-            name = g.get("game_name") or f"App {aid}"
-
-            # 0. A game whose Steam manifest adoption was deferred (Steam was
-            #    running during the migration) is AT0-M already, but the
-            #    appmanifest still has to be adopted. It stays eligible so
-            #    the migration can be re-run once Steam is closed.
-            acf_pending = bool(g.get("acf_pending"))
-
-            # 1. Already in AT0-M
-            if (
-                g.get("is_atom")
-                or g.get("is_vapor")
-                or g.get("is_plugin_game")
-                or g.get("source") in ("at0-m", "AT0-M")
-                or g.get("update_status") in ("at0m", "vapor")
-            ) and not acf_pending:
-                skipped_games.append((g, "Already in AT0-M"))
-                continue
-
-            # 2. Pure unmanaged Steam game (not ASSella installed)
-            if not g.get("is_accela_install"):
-                skipped_games.append((g, "Not ASSella Install"))
-                continue
-
-            # 3. Strict Rule: DLC-Only Mode games must NEVER be moved
-            if is_dlc_only_mode(aid) or game_is_dlc_only(g) or g.get("is_dlc_only"):
-                skipped_games.append((g, "DLC-Only Mode"))
-                continue
-
-            # 4. Strict Rule: Pinned Manifest / Pinned Build games must NEVER be moved
-            is_pinned = (
-                settings.value(f"pin_build/{aid}", False, type=bool)
-                or bool(g.get("_pin_build"))
-                or bool((g.get("metadata") or {}).get("pin_build"))
-            )
-            if is_pinned:
-                skipped_games.append((g, "Pinned Build / Manifest"))
-                continue
-
-            # 5. Local install check
-            install_path = g.get("install_path")
-            if not install_path or not os.path.isdir(install_path):
-                folder = g.get("installdir") or g.get("game_name")
-                if folder and g.get("library_path"):
-                    cand = Path(g["library_path"]) / "steamapps" / "common" / folder
-                    if cand.is_dir():
-                        g["install_path"] = str(cand)
-                        install_path = str(cand)
-                if not install_path or not os.path.isdir(install_path):
-                    skipped_games.append((g, "Not Installed Locally"))
-                    continue
-
-            eligible_games.append(g)
+        plan = build_migration_plan(selected_games, source=MigrationSource.BATCH)
+        eligible_games = plan.eligible_games
+        skipped_games = plan.skipped_games
 
         # Show confirmation dialog
         dlg = BatchAtomMigrationConfirmDialog(

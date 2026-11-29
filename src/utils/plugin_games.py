@@ -1283,7 +1283,7 @@ def detect_migration_complications(
     # 2. DLC-Only check
     from utils.dlc_helpers import get_saved_depot_selection, is_dlc_only_mode, resolve_dlc_mapping_for_selection
 
-    is_dlc = is_dlc_only_mode(appid_str) or bool(game_data.get("is_dlc_only"))
+    is_dlc = is_dlc_only_mode(appid_str, settings=settings_obj) or bool(game_data.get("is_dlc_only"))
     dlc_info = None
     if is_dlc:
         scope = get_saved_depot_selection(appid_str) or game_data.get("selected_depots") or (
@@ -1513,7 +1513,7 @@ def migrate_game_to_atom(
     #    config check below has passed.
     from utils.dlc_helpers import get_saved_depot_selection, is_dlc_only_mode, resolve_dlc_mapping_for_selection
 
-    is_dlc = is_dlc_only_mode(appid_str) or bool(game_data.get("is_dlc_only"))
+    is_dlc = is_dlc_only_mode(appid_str, settings=settings_obj) or bool(game_data.get("is_dlc_only"))
 
     if is_dlc:
         explicit_scope = game_data.get("selected_depots")

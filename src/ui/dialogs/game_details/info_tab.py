@@ -2257,7 +2257,8 @@ def on_move_to_vapor_clicked(dialog) -> None:
             return
 
     # Check for AT0-M readiness and complications before moving
-    from utils.plugin_games import can_use_atom_mode, detect_migration_complications, migrate_game_to_atom
+    from utils.atom_migration_plan import MigrationSource, build_migration_plan
+    from utils.plugin_games import can_use_atom_mode, migrate_game_to_atom
 
     can_atom, atom_err = can_use_atom_mode(auto_seed=False)
     if not can_atom and "section" in atom_err:
@@ -2280,7 +2281,21 @@ def on_move_to_vapor_clicked(dialog) -> None:
         )
         return
 
-    complications = detect_migration_complications(game_data, dialog.settings)
+    plan = build_migration_plan(
+        [game_data],
+        source=MigrationSource.GAME_DETAILS,
+        settings=dialog.settings,
+    )
+    if not plan.eligible_games:
+        reason = plan.skipped_games[0][1] if plan.skipped_games else "Unknown reason"
+        ThemedMessageBox.warning(
+            dialog,
+            "Cannot Move to AT0-M",
+            f"'{game_name}' cannot be moved to AT0-M mode:\n\n{reason}",
+        )
+        return
+    game_data = plan.eligible_games[0]
+    complications = plan.complications_for(game_data)
     if complications.get("has_complications"):
         from ui.dialogs.atom_complications_dialog import AtomMigrationComplicationsDialog
         from PyQt6.QtWidgets import QDialog
