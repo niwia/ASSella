@@ -200,43 +200,48 @@ def test_dialogs_custom_storage_ui():
     # The picker only offers usable download targets, and /tmp is rejected as
     # transient, so the test must build a library outside it rather than reuse
     # the temporary directory (which failed on a clean CI home).
+    from unittest.mock import patch
+    from PyQt6.QtCore import QSettings
     from ui.dialogs.depot_selection import storage_targets
 
     with tempfile.TemporaryDirectory(dir=_non_transient_root()) as td:
         check(storage_targets.is_usable(td), "test library directory is a usable download target")
+        test_settings = QSettings(os.path.join(td, "test_settings.ini"), QSettings.Format.IniFormat)
+        test_settings.setValue("use_new_depot_selector", True)
 
-        depots_single = {"100": {"desc": "Main Depot", "size": 1024}}
-        dlg_single = SingleDepotSelectionDialog(
-            "123", "Test Game Single", depots_single, library_path=td
-        )
-        check(hasattr(dlg_single, "_storage_combo"), "SingleDepot has the storage combo")
-        check(dlg_single._storage_combo.findData("__custom__") >= 0, "SingleDepot offers a Custom folder entry")
-        check(not hasattr(dlg_single, "remember_storage_chk"),
-              "SingleDepot no longer carries the removed remember checkbox")
-        check(hasattr(dlg_single, "should_remember_storage"), "SingleDepot has the legacy should_remember_storage hook")
-        check(callable(dlg_single.should_remember_storage), "should_remember_storage is callable")
-        check(dlg_single.should_remember_storage() is False,
-              "should_remember_storage stays False (storage is configured in Settings)")
-        check(bool(dlg_single.get_selected_storage()), "get_selected_storage returns a valid target")
-        dlg_single.close()
+        with patch("utils.settings.get_settings", return_value=test_settings):
+            depots_single = {"100": {"desc": "Main Depot", "size": 1024}}
+            dlg_single = SingleDepotSelectionDialog(
+                "123", "Test Game Single", depots_single, library_path=td
+            )
+            check(hasattr(dlg_single, "_storage_combo"), "SingleDepot has the storage combo")
+            check(dlg_single._storage_combo.findData("__custom__") >= 0, "SingleDepot offers a Custom folder entry")
+            check(not hasattr(dlg_single, "remember_storage_chk"),
+                  "SingleDepot no longer carries the removed remember checkbox")
+            check(hasattr(dlg_single, "should_remember_storage"), "SingleDepot has the legacy should_remember_storage hook")
+            check(callable(dlg_single.should_remember_storage), "should_remember_storage is callable")
+            check(dlg_single.should_remember_storage() is False,
+                  "should_remember_storage stays False (storage is configured in Settings)")
+            check(bool(dlg_single.get_selected_storage()), "get_selected_storage returns a valid target")
+            dlg_single.close()
 
-        depots_multi = {
-            "100": {"desc": "Depot 1", "size": 1024},
-            "101": {"desc": "Depot 2", "size": 2048},
-        }
-        dlg_multi = DepotSelectionDialog(
-            "456", "Test Game Multi", depots_multi, library_path=td
-        )
-        check(hasattr(dlg_multi, "_drive_combo"), "MultiDepot has the storage combo")
-        check(dlg_multi._drive_combo.findData("__custom__") >= 0, "MultiDepot offers a Custom folder entry")
-        check(not hasattr(dlg_multi, "remember_storage_chk"),
-              "MultiDepot no longer carries the removed remember checkbox")
-        check(hasattr(dlg_multi, "should_remember_storage"), "MultiDepot has the legacy should_remember_storage hook")
-        check(callable(dlg_multi.should_remember_storage), "MultiDepot should_remember_storage is callable")
-        check(dlg_multi.should_remember_storage() is False,
-              "MultiDepot should_remember_storage stays False")
-        check(bool(dlg_multi.get_selected_storage()), "MultiDepot get_selected_storage returns valid target")
-        dlg_multi.close()
+            depots_multi = {
+                "100": {"desc": "Depot 1", "size": 1024},
+                "101": {"desc": "Depot 2", "size": 2048},
+            }
+            dlg_multi = DepotSelectionDialog(
+                "456", "Test Game Multi", depots_multi, library_path=td
+            )
+            check(hasattr(dlg_multi, "_drive_combo"), "MultiDepot has the storage combo")
+            check(dlg_multi._drive_combo.findData("__custom__") >= 0, "MultiDepot offers a Custom folder entry")
+            check(not hasattr(dlg_multi, "remember_storage_chk"),
+                  "MultiDepot no longer carries the removed remember checkbox")
+            check(hasattr(dlg_multi, "should_remember_storage"), "MultiDepot has the legacy should_remember_storage hook")
+            check(callable(dlg_multi.should_remember_storage), "MultiDepot should_remember_storage is callable")
+            check(dlg_multi.should_remember_storage() is False,
+                  "MultiDepot should_remember_storage stays False")
+            check(bool(dlg_multi.get_selected_storage()), "MultiDepot get_selected_storage returns valid target")
+            dlg_multi.close()
 
 
 def test_steam_library_dialog_custom():
@@ -257,30 +262,36 @@ def test_steam_library_dialog_custom():
 def test_zero_libraries_custom_ui():
     print("=== 7. Zero libraries detected still allows Custom folder ===")
     from unittest.mock import patch
+    from PyQt6.QtCore import QSettings
     from ui.dialogs.depot_selection.dialog import DepotSelectionDialog
     from ui.dialogs.single_depot_dialog import SingleDepotSelectionDialog
 
-    with patch("core.steam_helpers.get_steam_libraries", return_value=[]):
-        depots_single = {"100": {"desc": "Main Depot", "size": 1024}}
-        dlg_single = SingleDepotSelectionDialog(
-            "999", "Zero Lib Single", depots_single
-        )
-        check(hasattr(dlg_single, "_storage_combo"), "SingleDepot has the storage combo even with 0 libs")
-        check(dlg_single._storage_combo.findData("__custom__") >= 0,
-              "SingleDepot still offers Custom folder with 0 libs")
-        dlg_single.close()
+    with tempfile.TemporaryDirectory() as td:
+        test_settings = QSettings(os.path.join(td, "test_settings.ini"), QSettings.Format.IniFormat)
+        test_settings.setValue("use_new_depot_selector", True)
 
-        depots_multi = {
-            "100": {"desc": "Depot 1", "size": 1024},
-            "101": {"desc": "Depot 2", "size": 2048},
-        }
-        dlg_multi = DepotSelectionDialog(
-            "998", "Zero Lib Multi", depots_multi
-        )
-        check(hasattr(dlg_multi, "_drive_combo"), "MultiDepot has the storage combo even with 0 libs")
-        check(dlg_multi._drive_combo.findData("__custom__") >= 0,
-              "MultiDepot still offers Custom folder with 0 libs")
-        dlg_multi.close()
+        with patch("core.steam_helpers.get_steam_libraries", return_value=[]), \
+             patch("utils.settings.get_settings", return_value=test_settings):
+            depots_single = {"100": {"desc": "Main Depot", "size": 1024}}
+            dlg_single = SingleDepotSelectionDialog(
+                "999", "Zero Lib Single", depots_single
+            )
+            check(hasattr(dlg_single, "_storage_combo"), "SingleDepot has the storage combo even with 0 libs")
+            check(dlg_single._storage_combo.findData("__custom__") >= 0,
+                  "SingleDepot still offers Custom folder with 0 libs")
+            dlg_single.close()
+
+            depots_multi = {
+                "100": {"desc": "Depot 1", "size": 1024},
+                "101": {"desc": "Depot 2", "size": 2048},
+            }
+            dlg_multi = DepotSelectionDialog(
+                "998", "Zero Lib Multi", depots_multi
+            )
+            check(hasattr(dlg_multi, "_drive_combo"), "MultiDepot has the storage combo even with 0 libs")
+            check(dlg_multi._drive_combo.findData("__custom__") >= 0,
+                  "MultiDepot still offers Custom folder with 0 libs")
+            dlg_multi.close()
 
 
 def test_offline_custom_path_cancel_in_settings():
