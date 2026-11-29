@@ -163,8 +163,8 @@ class TestSlsLuaConfigAndDialogs(unittest.TestCase):
                  patch("utils.yaml.core.get_user_config_path", return_value=fake_cfg), \
                  patch("utils.plugin_games.get_user_config_path", return_value=fake_cfg):
                 expected_tabs = (
-                    "ASSella", "Downloads", "Advanced", "Providers", "Services",
-                    "SLS", "at0-m", "Companions", "Health", "Tools", "Theme",
+                    "ASSella", "Downloads", "Advanced", "Providers", "SLS",
+                    "at0-m", "Companions", "Health", "Tools", "Services", "Theme",
                 )
                 dlg = SettingsDialog()
                 self.assertEqual(

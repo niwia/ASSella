@@ -515,12 +515,12 @@ class SettingsDialog(QDialog):
         add("Downloads", lambda: tabs.create_downloads_tab(self))
         add("Advanced", lambda: tabs.create_advanced_tab(self))
         add("Providers", lambda: tabs.create_morrenus_tab(self))
-        add("Services", lambda: tabs.create_services_tab(self))
         add("SLS", self._build_sls_tab)
         add("at0-m", lambda: tabs.create_at0m_tab(self))
         add("Companions", self._build_companions_tab)
         add("Health", lambda: tabs.create_health_tab(self))
         add("Tools", lambda: tabs.create_tools_tab(self))
+        add("Services", lambda: tabs.create_services_tab(self))
         add("Theme", lambda: tabs.create_style_tab(self))
 
         # Modular Settings tab unlocked via Konami cheat code

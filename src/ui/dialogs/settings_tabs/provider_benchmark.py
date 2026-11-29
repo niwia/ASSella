@@ -1,8 +1,11 @@
 """Network benchmark for the Downloads provider selector."""
 
+import logging
 import time
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 
 def benchmark_mrc_provider(provider: str):
@@ -53,8 +56,8 @@ def benchmark_mrc_provider(provider: str):
                 )
                 if r1.status_code in (200, 400, 404, 405):
                     ok = True
-            except Exception:
-                pass
+            except requests.RequestException as e:
+                logger.debug("[provider benchmark] wudrm probe failed: %s", e)
 
             if not ok:
                 try:
