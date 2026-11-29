@@ -13,15 +13,12 @@ from __future__ import annotations
 import logging
 import os
 import platform
-import re
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional
 
 logger = logging.getLogger(__name__)
-
-#: Human-readable summary of the last wipe, rendered by the caller.
-last_wipe_summary: Optional[str] = None
 
 _GOLDBERG_BACKUPS = (
     "steam_api.dll.valve",
@@ -44,6 +41,20 @@ class GoldbergRestore:
     @property
     def ok(self) -> bool:
         return not self.restore_failures and not self.cleanup_failures
+
+
+@dataclass(frozen=True)
+class WipeOutcome:
+    """Result of :func:`wipe_sls_only`, including the summary to render."""
+
+    ok: bool
+    error: Optional[str]
+    summary: str
+
+    def __iter__(self):
+        """Keep the historical ``ok, error = wipe_sls_only(...)`` unpacking."""
+        yield self.ok
+        yield self.error
 
 
 def is_goldberg_applied(game_dir: str) -> bool:
@@ -112,15 +123,13 @@ def restore_goldberg(game_dir: str) -> GoldbergRestore:
     return GoldbergRestore(restored, restore_failures, cleanup_failures)
 
 
-def wipe_sls_only(game_data: dict) -> Tuple[bool, Optional[str]]:
+def wipe_sls_only(game_data: dict) -> WipeOutcome:
     """Retire ACCELA/SLS ownership while preserving the installed game.
 
-    Returns ``(ok, error)``. Sets :data:`last_wipe_summary` for the caller to
-    render; the game directory, saves, achievements and Proton prefix are
-    never deleted.
+    Returns a :class:`WipeOutcome`; it unpacks as ``(ok, error)`` for callers
+    that only care about success. The game directory, saves, achievements and
+    Proton prefix are never deleted.
     """
-    global last_wipe_summary
-
     appid = str(game_data.get("appid", "")).strip()
     install_path = game_data.get("install_path", "")
     errors = []
@@ -184,50 +193,31 @@ def wipe_sls_only(game_data: dict) -> Tuple[bool, Optional[str]]:
     target_ids.discard("N/A")
     target_ids.discard("unknown")
 
-    # 2. SLSsteam config cleanups
+    # 2. SLSsteam config cleanups: one locked edit, one write, one watcher reload
     try:
-        from utils.yaml_config_manager import (
-            _remove_entry_from_section,
-            get_user_config_path,
-            remove_additional_app,
-            remove_app_token,
-            remove_dlc_data,
-            remove_fake_app_id,
-            remove_launch_option,
-        )
+        from utils.yaml_config_manager import batch_config_edit, get_user_config_path
 
         config_path = get_user_config_path()
         if config_path.exists():
-            for tid in target_ids:
-                remove_additional_app(config_path, tid)
-                remove_fake_app_id(config_path, tid)
-                remove_app_token(config_path, tid)
-                remove_launch_option(config_path, tid)
-
-            if appid:
-                remove_dlc_data(config_path, appid)
-
-            for sec in (
-                "GameTitles",
-                "ManifestIds",
-                "DepotBlacklist",
-                "CDKeys",
-                "FakeOffline",
-                "SubscriptionTimestamps",
-                "DenuvoGames",
-            ):
-                for tid in target_ids:
-                    pattern = re.compile(
-                        rf"^[ \t]*['\"]?{re.escape(str(tid))}['\"]?[ \t]*(?::|$)[\s\S]*?$",
-                        re.MULTILINE,
-                    )
-                    _remove_entry_from_section(
-                        config_path,
-                        sec,
-                        pattern,
-                        f"Removed {tid} from {sec}",
-                        f"Failed to remove {tid} from {sec}: {{e}}",
-                    )
+            with batch_config_edit(config_path) as editor:
+                editor.ensure_plugins()
+                for tid in sorted(target_ids):
+                    editor.remove_app(tid)
+                    editor.remove_fake_app_id(tid)
+                    editor.remove_app_token(tid)
+                    editor.remove_launch_option(tid)
+                    for sec in (
+                        "GameTitles",
+                        "ManifestIds",
+                        "DepotBlacklist",
+                        "CDKeys",
+                        "FakeOffline",
+                        "SubscriptionTimestamps",
+                        "DenuvoGames",
+                    ):
+                        editor.remove_secondary_entry(sec, tid)
+                if appid:
+                    editor.remove_dlc(appid)
 
             logger.info(
                 f"I bought the game: Removed AppID {appid} and related IDs {target_ids} from SLS config"
@@ -431,8 +421,5 @@ def wipe_sls_only(game_data: dict) -> Tuple[bool, Optional[str]]:
         "",
         "Please restart Steam so your legitimate purchase can verify and adopt the installed files.",
     ])
-    last_wipe_summary = "\n".join(summary_lines)
-
-    if errors:
-        return False, "; ".join(errors)
-    return True, None
+    summary = "\n".join(summary_lines)
+    return WipeOutcome(not errors, "; ".join(errors) if errors else None, summary)

@@ -1911,9 +1911,9 @@ class LibraryActionsMixin:
         """
         from core import deintegration
 
-        ok, error = deintegration.wipe_sls_only(game_data)
-        LibraryActionsMixin.last_wipe_summary = deintegration.last_wipe_summary
-        return ok, error
+        outcome = deintegration.wipe_sls_only(game_data)
+        LibraryActionsMixin.last_wipe_summary = outcome.summary
+        return outcome.ok, outcome.error
 
     def _fix_game_install(self, game_data: dict) -> None:
         path = game_data.get("library_path")

@@ -96,10 +96,11 @@ class TestWipeSlsOnly(unittest.TestCase):
                  patch('utils.sls_bridge.SLSBridge.notify_reload'), \
                  patch('utils.plugin_games.unregister_plugin_game'), \
                  patch('utils.update_status_cache.get_update_status_cache', return_value=MagicMock()):
-                ok, error = wipe_sls_only(game_data)
+                outcome = wipe_sls_only(game_data)
 
-            self.assertTrue(ok, error)
-            self.assertIsNone(error)
+            self.assertTrue(outcome.ok, outcome.error)
+            self.assertIsNone(outcome.error)
+            self.assertEqual(tuple(outcome), (True, None))
             self.assertEqual((game_dir / 'game.exe').read_text(encoding='utf-8'), 'game-data')
             self.assertEqual((game_dir / 'steam_api.dll').read_text(encoding='utf-8'), 'original')
             self.assertFalse((game_dir / 'steam_api.dll.valve').exists())
@@ -113,11 +114,95 @@ class TestWipeSlsOnly(unittest.TestCase):
             acf_text = acf.read_text(encoding='utf-8')
             self.assertRegex(acf_text, r'"StateFlags"\s+"6"')
 
-            summary = deintegration.last_wipe_summary or ''
+            summary = outcome.summary or ''
             self.assertIn('[Cleaned]', summary)
             self.assertIn('[Preserved & Adopted]', summary)
             self.assertIn('100% intact', summary)
             self.assertIn('StateFlags=6', summary)
+
+    @patch('utils.update_status_cache.get_update_status_cache', return_value=MagicMock())
+    @patch('utils.sls_bridge.SLSBridge.notify_reload')
+    @patch('utils.plugin_games.unregister_plugin_game')
+    @patch('utils.yaml_config_manager.get_dlc_data', return_value={})
+    @patch('utils.yaml_config_manager.batch_config_edit')
+    @patch('utils.yaml_config_manager.get_user_config_path')
+    @patch('utils.helpers.get_base_path')
+    @patch('core.steam_helpers.get_steam_libraries')
+    def test_wipe_uses_one_batched_config_edit(
+        self, mock_libs, mock_base, mock_cfg_path, mock_batch, mock_dlc,
+        mock_unregister, mock_notify, mock_usc,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            library, game_dir, acf, base, game_data = self._fixture(tmp)
+            mock_libs.return_value = [str(library)]
+            mock_base.return_value = base
+            config_path = Path(tmp) / 'config.yaml'
+            config_path.write_text('Plugins: yes\n', encoding='utf-8')
+            mock_cfg_path.return_value = config_path
+            editor = mock_batch.return_value.__enter__.return_value
+
+            outcome = wipe_sls_only(game_data)
+
+        self.assertTrue(outcome.ok, outcome.error)
+        mock_batch.assert_called_once_with(config_path)
+        editor.ensure_plugins.assert_called_once_with()
+        editor.remove_app.assert_any_call('424242')
+        editor.remove_fake_app_id.assert_any_call('424242')
+        editor.remove_app_token.assert_any_call('424242')
+        editor.remove_launch_option.assert_any_call('424242')
+        editor.remove_secondary_entry.assert_any_call('GameTitles', '424242')
+        editor.remove_dlc.assert_called_once_with('424242')
+
+    @patch('utils.update_status_cache.get_update_status_cache', return_value=MagicMock())
+    @patch('utils.sls_bridge.SLSBridge.notify_reload')
+    @patch('utils.plugin_games.unregister_plugin_game')
+    @patch('utils.yaml_config_manager.get_user_config_path')
+    @patch('utils.helpers.get_base_path')
+    @patch('core.steam_helpers.get_steam_libraries')
+    def test_wipe_batches_real_config_sections(
+        self, mock_libs, mock_base, mock_cfg_path, mock_unregister, mock_notify, mock_usc,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            library, game_dir, acf, base, game_data = self._fixture(tmp)
+            mock_libs.return_value = [str(library)]
+            mock_base.return_value = base
+            config_path = Path(tmp) / 'config.yaml'
+            config_path.write_text(
+                'Plugins: yes\n'
+                'AdditionalApps:\n'
+                '  - 424242\n'
+                '  - 111111\n'
+                'DlcData:\n'
+                '  424242:\n'
+                '    999: "key"\n'
+                'GameTitles:\n'
+                '  424242: "Test"\n'
+                '  111111: "Other"\n'
+                'ManifestIds:\n'
+                '  424242: "123"\n'
+                'DepotBlacklist:\n'
+                '  - 424242\n'
+                'CDKeys:\n'
+                '  424242: "key"\n'
+                'AppTokens:\n'
+                '  424242: "token"\n'
+                'FakeAppIds:\n'
+                '  424242: 555\n'
+                'LaunchOptions:\n'
+                '  424242: "some option"\n',
+                encoding='utf-8',
+            )
+            mock_cfg_path.return_value = config_path
+
+            outcome = wipe_sls_only(game_data)
+
+            text = config_path.read_text(encoding='utf-8')
+
+        self.assertTrue(outcome.ok, outcome.error)
+        self.assertNotIn('424242', text)
+        self.assertNotIn('999', text)
+        self.assertIn('111111', text)
+        self.assertIn('Plugins: yes', text)
 
 
 class TestDependencyDirection(unittest.TestCase):
