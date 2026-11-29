@@ -50,7 +50,7 @@ code should import `core.manifest_provider`.
 
 ## Selection & strictness
 
-- Setting `manifest_bundle_provider` (Settings → Integrations):
+- Setting `manifest_bundle_provider` (Settings → Providers):
   `hubcap` (default), `ryuu`, or `luatools`.
 - Selection is strict: the chosen provider serves every bundle, and its errors
   are surfaced instead of retried against another provider. No UI writes `auto`.

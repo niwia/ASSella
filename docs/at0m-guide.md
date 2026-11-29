@@ -11,7 +11,7 @@ Start with [Downloading Games](/downloading). This page explains the settings be
 ## What you need
 
 1. **SLSsteam (Headcrab)** installed and Steam started through it. See the [Installation Guide](/install).
-2. A **Hubcap API key** saved in **Settings → Integrations**.
+2. A **Hubcap API key** saved in **Settings → Providers**.
 3. The **plugins** turned on and installed (below).
 
 If something is missing, **Settings → Health** shows it in red, and the Download Method dialog greys out **Steam**.
