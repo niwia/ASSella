@@ -682,6 +682,13 @@ def on_branch_combo_changed(dialog) -> None:
             if is_older:
                 set_build_snippet(dialog, installed_bid, "update",
                                   f"Installed build {installed_bid}\nLatest on Steam ({sel_branch}): {branch_bid}{date_part}")
+            elif sel_branch != installed_branch:
+                # A different branch is selected, so the installed public build
+                # cannot be called "up to date"; installing this branch swaps
+                # the files.
+                set_build_snippet(dialog, installed_bid, "unknown",
+                                  f"Installed build {installed_bid} on {installed_branch}\n"
+                                  f"Selected branch {sel_branch}: {branch_bid or 'unknown build'}{date_part}")
             else:
                 set_build_snippet(dialog, installed_bid, "ok", f"Installed build {installed_bid}{date_part} - up to date")
         elif branch_bid:
@@ -716,6 +723,16 @@ def update_validate_button(dialog) -> None:
         dialog.validate_btn.setEnabled(False)
         dialog.validate_btn.setText("Fetching...")
         dialog.validate_btn.setToolTip("Fetching branch and depot data from Steam...")
+        return
+
+    # A fetch/update is already running or just started. Recomputing the label
+    # here used to clear the spinner (set_progress(0.0) / setEnabled(True)) and
+    # made the button look dead until the job actually started.
+    if getattr(dialog.validate_btn, "_is_loading", False):
+        return
+    parent_window = getattr(dialog, "parent_window", None)
+    active_fetches = getattr(parent_window, "_active_fetches", None) if parent_window else None
+    if active_fetches and str(dialog.appid) in active_fetches:
         return
 
     sel_branch = dialog.branch_combo.currentData() or "public" if hasattr(dialog, "branch_combo") else "public"
@@ -812,9 +829,6 @@ def update_validate_button(dialog) -> None:
             label += f" ({branch_bid})"
         dialog.validate_btn.setText(label)
         set_btn_style(accent_hex)
-    elif is_missing_manifest_or_lua:
-        dialog.validate_btn.setText("Refetch")
-        set_btn_style(accent_hex)
     elif dialog.game_data.get("update_status") == "update_available":
         b_dict = getattr(dialog, "_branches_dict", {})
         branch_bid = ""
@@ -826,6 +840,9 @@ def update_validate_button(dialog) -> None:
             branch_bid = str(dialog.game_data.get("latest_buildid") or dialog.game_data.get("buildid") or "")
         label = f"Download Update ({branch_bid})" if branch_bid else "Download Update"
         dialog.validate_btn.setText(label)
+        set_btn_style(accent_hex)
+    elif is_missing_manifest_or_lua:
+        dialog.validate_btn.setText("Refetch")
         set_btn_style(accent_hex)
     else:
         dialog.validate_btn.setText("Verify Files")

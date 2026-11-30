@@ -506,14 +506,16 @@ class GameManagerUpdatesMixin:
                         f"Updated status for game {appid} ({game_title}): "
                         f"{old_status} -> {update_status}"
                     )
-            self.game_update_status_changed.emit(appid, update_status)
+            if real_change:
+                self.game_update_status_changed.emit(appid, update_status)
 
             diag_meta = self._build_diag_metadata(appid, update_status)
             get_update_cache().set_status(appid, update_status, diag_meta)
             get_update_cache().save_async()
 
-            if update_status == UPDATE_STATUS["UPDATE_AVAILABLE"]:
+            if update_status == UPDATE_STATUS["UPDATE_AVAILABLE"] and real_change:
                 self.settings.setValue(f"manifest_is_fresh/{appid}", False)
+                self.settings.remove(f"manifest_is_fresh_branch/{appid}")
             elif update_status == UPDATE_STATUS["UP_TO_DATE"]:
                 self.settings.remove(f"manifest_is_fresh/{appid}")
                 self.settings.remove(f"fetched_manifest_id/{appid}")
