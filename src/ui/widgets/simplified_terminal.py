@@ -466,7 +466,7 @@ class SimplifiedTerminalWidget(QWidget):
             self.panel_mid.update()
 
         if total_downloads + total_key_syncs == 0:
-            msg = "No actionable updates (keys pending on Hubcap)" if has_key_pending else "All games up-to-date"
+            msg = "No actionable updates (waiting for depot keys)" if has_key_pending else "All games up-to-date"
             lbl = QLabel(msg)
             lbl.setStyleSheet("color: #888888; font-style: italic; font-size: 9pt;")
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -493,7 +493,7 @@ class SimplifiedTerminalWidget(QWidget):
                     action_text=action_text,
                     action_callback=action_callback,
                     action_tooltip=(
-                        "Fetch the decryption keys from Hubcap and add them to "
+                        "Fetch the decryption keys from the configured provider and add them to "
                         "SLSsteam. Steam downloads the game itself."
                         if action_text else ""
                     ),

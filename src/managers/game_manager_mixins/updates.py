@@ -1,4 +1,4 @@
-"""Game update checking, AT0-M stage coordination, and Hubcap status mixin."""
+"""Game update checking and AT0-M stage coordination mixin."""
 
 import logging
 import threading
@@ -25,7 +25,7 @@ _SINGLE_CHECK_TIMEOUT_MS = 90_000
 
 
 class GameManagerUpdatesMixin:
-    """Handles batch and single-game update checks, AT0-M follow-up checks, and Hubcap status."""
+    """Handles batch and single-game update checks and AT0-M follow-up checks."""
 
     def _register_single_check_runner(
         self,
@@ -366,16 +366,12 @@ class GameManagerUpdatesMixin:
         ):
             logger.info(f"Batch check running — adding {appid} to existing batch")
             game["update_status"] = UPDATE_STATUS["CHECKING"]
-            game["hubcap_needs_update"] = False
-            game["hubcap_update_in_progress"] = False
             self.game_update_status_changed.emit(appid, UPDATE_STATUS["CHECKING"])
             if game not in self._games_to_check:
                 self._games_to_check.append(game)
             return
 
         game["update_status"] = UPDATE_STATUS["CHECKING"]
-        game["hubcap_needs_update"] = False
-        game["hubcap_update_in_progress"] = False
         self.game_update_status_changed.emit(appid, UPDATE_STATUS["CHECKING"])
 
         from core.tasks.manifest_check_task import ManifestCheckTask
@@ -386,8 +382,6 @@ class GameManagerUpdatesMixin:
 
         def _on_checked(checked_appid, status):
             self._on_game_update_checked(checked_appid, status)
-            if status == UPDATE_STATUS["UPDATE_AVAILABLE"]:
-                self._check_hubcap_status_async(checked_appid)
 
         def _on_done():
             unregister()
@@ -410,61 +404,6 @@ class GameManagerUpdatesMixin:
                 logger.debug(f"Could not connect worker.finished for {appid}: {e}")
         logger.info(f"Single update check started for appid {appid}")
 
-    def _check_hubcap_status_async(self, appid: str) -> None:
-        """Fetch provider manifest status asynchronously and update game dict/UI."""
-        from core.manifest_provider import Capability, get_manifest_status, providers_with
-
-        # Provider-agnostic: ask whether any provider exposes a status endpoint
-        # instead of assuming the configured bundle provider is the status one.
-        if not providers_with(Capability.CONTENTS):
-            return
-
-        runner = TaskRunner()
-
-        def _fetch_status():
-            try:
-                return get_manifest_status(appid)
-            except Exception as e:
-                logger.error(f"Error fetching manifest status for {appid}: {e}")
-                return {"error": str(e)}
-
-        worker = runner.run(_fetch_status)
-        unregister = self._register_single_check_runner(runner, worker=worker)
-
-        def _on_status_done(result=None):
-            unregister()
-            if not isinstance(result, dict):
-                return
-            if not result or "error" in result:
-                logger.warning(
-                    f"Failed to get manifest status for {appid}: {result.get('error') if result else 'empty'}"
-                )
-                return
-
-            needs_update = result.get("needs_update", False)
-            update_in_progress = result.get("update_in_progress", False)
-
-            is_refined = False
-            if is_refined and not needs_update and not update_in_progress:
-                from utils.manifest_verifier import verify_hubcap_freshness
-
-                ver_status, _reason, _ = verify_hubcap_freshness(appid, result)
-                if ver_status == "stale":
-                    needs_update = True
-
-            game = self._games_by_appid.get(appid)
-            if game:
-                game["hubcap_needs_update"] = needs_update
-                game["hubcap_update_in_progress"] = update_in_progress
-
-            self.game_hubcap_status_checked.emit(
-                appid, needs_update, update_in_progress
-            )
-
-        if worker is not None:
-            worker.finished.connect(_on_status_done)
-        else:
-            unregister()
 
     def _on_game_update_checked(self, appid: str, update_status: str) -> None:
         """Handle individual game update check result — O(1) via _games_by_appid dict."""

@@ -62,9 +62,6 @@ class GameManager(
     # AT0-M / DLC stage that follows it.
     update_checks_finished = pyqtSignal()
     update_check_started = pyqtSignal()  # Emitted when a batch update check starts
-    game_hubcap_status_checked = pyqtSignal(
-        str, bool, bool
-    )  # (appid, needs_update, update_in_progress)
     update_check_progress = pyqtSignal(int, int)  # (current, total)
 
     @property

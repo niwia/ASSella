@@ -459,7 +459,6 @@ def init_info_tab(dialog) -> None:
 
     if dialog.parent_window and hasattr(dialog.parent_window, "game_manager") and dialog.parent_window.game_manager:
         dialog.parent_window.game_manager.game_update_status_changed.connect(dialog._on_status_changed)
-        dialog.parent_window.game_manager.game_hubcap_status_checked.connect(dialog._on_hubcap_status_changed)
 
         def _cleanup_signals():
             if dialog.parent_window and hasattr(dialog.parent_window, "game_manager") and dialog.parent_window.game_manager:
@@ -467,10 +466,6 @@ def init_info_tab(dialog) -> None:
                     dialog.parent_window.game_manager.game_update_status_changed.disconnect(dialog._on_status_changed)
                 except Exception as e:
                     logger.debug(f"[GameDetails] Could not disconnect game_update_status_changed: {e}")
-                try:
-                    dialog.parent_window.game_manager.game_hubcap_status_checked.disconnect(dialog._on_hubcap_status_changed)
-                except Exception as e:
-                    logger.debug(f"[GameDetails] Could not disconnect game_hubcap_status_checked: {e}")
         dialog.finished.connect(_cleanup_signals)
 
     info_tab_container = QWidget()
@@ -1036,7 +1031,7 @@ def trigger_rollback_job(dialog, depot_id, build_id: str, manifest_id: str = Non
         return
 
     from ui.dialogs.themed_progress_dialog import ThemedProgressDialog
-    progress = ThemedProgressDialog(f"Generating {len(missing_manifests)} manifest(s) from Hubcap...", None, 0, len(missing_manifests), dialog)
+    progress = ThemedProgressDialog(f"Generating {len(missing_manifests)} manifest(s)...", None, 0, len(missing_manifests), dialog)
     progress.setWindowModality(Qt.WindowModality.WindowModal)
     progress.setCancelButton(None)
     progress.show()
@@ -1044,30 +1039,22 @@ def trigger_rollback_job(dialog, depot_id, build_id: str, manifest_id: str = Non
     def _fetch_thread():
         error_msg = None
         try:
-            from core.morrenus_api import get_session, _get_headers
-            from utils.isp_bypass import execute_hubcap_request
-            headers = _get_headers()
-            if not headers:
-                error_msg = "API key not configured in settings."
-            else:
-                for idx, (d_id, m_id) in enumerate(missing_manifests.items()):
-                    mf_dest = global_manifests_dir / f"{d_id}_{m_id}.manifest"
-                    if mf_dest.exists():
-                        continue
-                    url = f"https://hubcapmanifest.com/api/v1/generate/manifest?depot_id={d_id}&manifest_id={m_id}"
-                    r = execute_hubcap_request(get_session(), "GET", url, headers=headers, timeout=30)
-                    if r.status_code == 200:
-                        with open(mf_dest, "wb") as f:
-                            f.write(r.content)
-                    else:
-                        try:
-                            detail = r.json().get("detail", r.text)
-                        except Exception:
-                            detail = r.text
-                        error_msg = f"Hubcap returned status code {r.status_code} for depot {d_id}: {detail}"
-                        break
+            from core.manifest_provider import generate_single_manifest
+            for d_id, m_id in missing_manifests.items():
+                mf_dest = global_manifests_dir / f"{d_id}_{m_id}.manifest"
+                if mf_dest.exists():
+                    continue
+                data, err = generate_single_manifest(d_id, m_id)
+                if not data:
+                    error_msg = (
+                        f"Could not generate manifest for depot {d_id} "
+                        f"(GID {m_id}): {err or 'the configured provider returned no data'}"
+                    )
+                    break
+                with open(mf_dest, "wb") as f:
+                    f.write(data)
         except Exception as e:
-            logger.error(f"Error generating manifests from Hubcap: {e}", exc_info=True)
+            logger.error(f"Error generating manifests: {e}", exc_info=True)
             error_msg = str(e)
 
         def _finish_on_main():
@@ -1077,7 +1064,7 @@ def trigger_rollback_job(dialog, depot_id, build_id: str, manifest_id: str = Non
                 except Exception as e:
                     logger.debug(f"[GameDetails] Could not close the progress dialog: {e}")
             if error_msg:
-                ThemedMessageBox.critical(dialog, "Manifest Retrieval Failed", f"Failed to download manifest from Hubcap:\n\n{error_msg}")
+                ThemedMessageBox.critical(dialog, "Manifest Retrieval Failed", f"Failed to generate the manifest:\n\n{error_msg}")
                 return
             do_package_and_submit_manual_job(dialog, None, None, depots_map, build_id, pin_build=pin_build)
 
@@ -1102,7 +1089,7 @@ def on_manifest_fetch_completed(dialog, error_msg, src_manifest_path_str, manife
         ThemedMessageBox.critical(
             dialog,
             "Manifest Retrieval Failed",
-            f"Failed to automatically download manifest from Hubcap.\n\n"
+            f"Failed to automatically download the manifest.\n\n"
             f"Error: {error_msg}\n\n"
             f"Please manually place your manifest file '{manifest_filename}' into:\n"
             f"{global_manifests_dir}/\n\n"
@@ -1960,15 +1947,6 @@ def on_status_changed(dialog, changed_appid, new_status) -> None:
     dialog.game_data["update_status"] = new_status
     update_status_ui(dialog, new_status)
 
-
-def on_hubcap_status_changed(dialog, changed_appid, needs_update, update_in_progress) -> None:
-    if changed_appid != dialog.appid:
-        return
-    if _is_vapor_mode(dialog):
-        return
-    dialog.game_data["hubcap_needs_update"] = needs_update
-    dialog.game_data["hubcap_update_in_progress"] = update_in_progress
-    update_status_ui(dialog, dialog.game_data.get("update_status"))
 
 
 def on_pin_build_toggled(dialog, pinned: bool) -> None:

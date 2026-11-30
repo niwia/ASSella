@@ -1402,7 +1402,7 @@ class LibraryActionsMixin:
         * If smart selection is on, the app's last choice is reused as long as
           no depot has appeared that was not in that choice's snapshot.
         * Cached choices are filtered against every depot that is actually
-          fetchable: the parsed depots plus depots Hubcap was missing that we
+          fetchable: the parsed depots plus depots the provider was missing that we
           recovered, so a newly available DLC depot is not silently dropped.
         * A verify or DLC-only action always puts the dialog in front of the user.
         """
@@ -2331,11 +2331,6 @@ class LibraryActionsMixin:
                 except Exception as _e:
                     logger.debug(f"Could not reset dialog button: {_e}")
 
-        api_key = self.settings.value("morrenus_api_key", "", type=str).strip()
-        if not api_key:
-            _reset_btn()
-            ThemedMessageBox.critical(self, "API Key Missing", "Please configure your Hubcap API key in Settings before downloading updates/manifests.")
-            return
         if not morrenus_api:
             _reset_btn()
             ThemedMessageBox.critical(self, "Error", "API module missing.")
@@ -2492,7 +2487,7 @@ class LibraryActionsMixin:
 
         # Authoritative verify resolution (unpinned verify only): live PICS
         # tiers decide between local reuse, free provider refresh, or a
-        # quota-costing Hubcap fetch. Pinned/rollback keeps the strict local
+        # quota-costing provider fetch. Pinned/rollback keeps the strict local
         # path below; Refetch (download_only) keeps the classic download path.
         if is_verify and not download_only and not is_rollback:
             self._start_verify_session(app_id, branch, name, game_data, dialog, fpath)
@@ -2540,7 +2535,7 @@ class LibraryActionsMixin:
                               game_data: dict, dialog, fpath) -> None:
         """Hand one Verify continuation to core.verify_flow.VerifySession.
 
-        The session resolves live PICS, owns the offline/refresh/Hubcap
+        The session resolves live PICS, owns the offline/refresh/key-bundle
         choices, and calls back into this dialog only to render a prompt or
         submit the result. No continuation state is kept in the mixin.
         """
@@ -2891,81 +2886,6 @@ class LibraryActionsMixin:
                     self._details_dialog._update_validate_button()
                 except RuntimeError as e:
                     logger.debug(f"[Library] Could not reset the validate button: {e}")
-
-    def _check_hubcap_status_first(self, app_id: str, game_data: dict, dialog: QDialog) -> None:
-        """Runs the Stage 1 pre-download Hubcap status check asynchronously."""
-        from ui.dialogs.themed_progress_dialog import ThemedProgressDialog
-        check_progress = ThemedProgressDialog("Checking Hubcap status...", None, 0, 0, self)
-        check_progress.show()
-
-        def _check_in_background():
-            try:
-                res = morrenus_api.get_manifest_status(app_id)
-            except Exception as e:
-                logger.error(f"Error checking Hubcap status in background: {e}")
-                res = {"error": str(e)}
-            self.hubcap_status_check_complete.emit(res, game_data, dialog, check_progress)
-
-        self.executor.submit(_check_in_background)
-
-    def _on_hubcap_status_check_complete(self, result: dict, game_data: dict, dialog: QDialog, check_progress: object) -> None:
-        """Handles completion of Stage 1 check on the main thread."""
-        if check_progress:
-            try:
-                check_progress.close()
-            except Exception as e:
-                logger.debug(f"[Library] Could not close the hubcap progress dialog: {e}")
-
-        app_id = str(game_data.get("appid"))
-        name = game_data.get("game_name", "Unknown")
-
-        needs_update = result.get("needs_update", False) if isinstance(result, dict) else False
-        update_in_progress = result.get("update_in_progress", False) if isinstance(result, dict) else False
-        is_error = "error" in result if isinstance(result, dict) else True
-
-        if is_error:
-            logger.warning(f"Hubcap status check returned error or invalid result for {app_id}: {result}")
-            self._handle_download_manifest(app_id, name, game_data, dialog)
-            return
-
-        is_refined = False
-        is_timestamp_stale = False
-        timestamp_reason = ""
-        if not (needs_update or update_in_progress) and is_refined:
-            from utils.manifest_verifier import verify_hubcap_freshness
-            ver_status, reason, _ = verify_hubcap_freshness(app_id, result)
-            if ver_status == "stale":
-                is_timestamp_stale = True
-                timestamp_reason = reason
-
-        if needs_update or update_in_progress or is_timestamp_stale:
-            msg = (
-                f"Hubcap reports that its manifest for '{name}' is currently outdated/stale.\n\n"
-                "If you proceed, you might download the old version instead of the latest Steam update.\n\n"
-            )
-            if update_in_progress:
-                msg += "Hubcap is currently processing/fetching the update. Please try again in a few minutes.\n\n"
-            elif is_timestamp_stale:
-                msg += f"Refined Update Check: {timestamp_reason}\n\n"
-            else:
-                msg += "Hubcap is aware of the new Steam update, but has not ingested the new manifest yet.\n\n"
-
-            msg += "Do you want to continue anyway?"
-            
-            btn = ThemedMessageBox.warning(
-                self, 
-                "Hubcap Manifest Not Ready", 
-                msg, 
-                ThemedMessageBox.StandardButton.Yes | ThemedMessageBox.StandardButton.No,
-                ThemedMessageBox.StandardButton.No
-            )
-            if btn != ThemedMessageBox.StandardButton.Yes:
-                logger.info("User cancelled download due to stale Hubcap manifest")
-                if hasattr(self, "_active_fetches"):
-                    self._active_fetches.discard(app_id)
-                return
-
-        self._handle_download_manifest(app_id, name, game_data, dialog)
 
     def _submit_job(self, filepath: str, game_data: dict, dialog: QDialog) -> None:
         """Submit the job to the main window queue."""

@@ -59,7 +59,6 @@ class GameLibraryDialog(
     manifest_download_complete = pyqtSignal(str, str, dict)  # fpath, error, game_data
     uninstall_complete = pyqtSignal(bool, str)  # success, error_message
     zip_parse_complete = pyqtSignal(object, str, dict, object, object)  # parsed_data, filepath, game_data, dialog, parse_progress
-    hubcap_status_check_complete = pyqtSignal(dict, dict, object, object)  # result, game_data, dialog, check_progress
     steam_scan_complete = pyqtSignal(list)  # games list
 
     # Backward compatible static methods
@@ -479,7 +478,6 @@ class GameLibraryDialog(
         self.manifest_download_complete.connect(self._on_manifest_download_complete)
         self.uninstall_complete.connect(self._on_uninstall_complete)
         self.zip_parse_complete.connect(self._on_zip_parse_complete)
-        self.hubcap_status_check_complete.connect(self._on_hubcap_status_check_complete)
         self.steam_scan_complete.connect(self._on_steam_scan_complete)
 
     @pyqtSlot(object)

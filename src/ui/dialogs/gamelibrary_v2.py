@@ -80,7 +80,6 @@ from ui.dialogs.game_details.info_tab import (
     on_status_btn_clicked,
     update_status_ui,
     on_status_changed,
-    on_hubcap_status_changed,
     on_pin_build_toggled,
     reconstruct_manifests_from_depotcache,
     get_installed_buildid,
@@ -741,9 +740,6 @@ class GameDetailsDialogV2(QDialog):
 
     def _on_status_changed(self, changed_appid, new_status):
         on_status_changed(self, changed_appid, new_status)
-
-    def _on_hubcap_status_changed(self, changed_appid, needs_update, update_in_progress):
-        on_hubcap_status_changed(self, changed_appid, needs_update, update_in_progress)
 
     def _on_pin_build_toggled(self, pinned: bool):
         on_pin_build_toggled(self, pinned)

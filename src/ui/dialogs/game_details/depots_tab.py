@@ -336,7 +336,7 @@ class DepotsTabController(
         self.refetch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.refetch_btn.setStyleSheet(self._BTN_BASE_STYLE)
         self.refetch_btn.setToolTip(
-            "Download the latest keys and manifests for this game from Hubcap."
+            "Download the latest keys and manifests for this game from the configured provider."
         )
 
         # View / Edit switch (replaces the old Unlock button; same confirmation).
