@@ -44,6 +44,11 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _is_verify_request(game_data: dict) -> bool:
+    """One predicate for every verify-named branch in this module."""
+    return bool(game_data.get("_is_verify") or game_data.get("_operation") == "verify")
+
+
 class DepotSelection(NamedTuple):
     """Outcome of resolving which depots a game should download.
 
@@ -2860,7 +2865,7 @@ class LibraryActionsMixin:
             branch = game_data.get("branch") or morrenus_api.get_selected_branch(app_id)
 
         download_only = game_data.get("_download_only", False)
-        is_verify = bool(game_data.get("_is_verify"))
+        is_verify = _is_verify_request(game_data)
         has_dialog_spinner = bool(dialog and hasattr(dialog, "validate_btn") and dialog.validate_btn)
         has_steam_overlay = bool(getattr(self, "_steam_tab_loading_overlay", None)) or bool(game_data.get("_dlc_only"))
 
@@ -2967,7 +2972,7 @@ class LibraryActionsMixin:
     def _submit_job(self, filepath: str, game_data: dict, dialog: QDialog) -> None:
         """Submit the job to the main window queue."""
         has_dialog_spinner = bool(dialog and hasattr(dialog, "validate_btn") and dialog.validate_btn)
-        is_verify = bool(game_data.get("_is_verify"))
+        is_verify = _is_verify_request(game_data)
         has_steam_overlay = bool(getattr(self, "_steam_tab_loading_overlay", None)) or bool(game_data.get("_dlc_only"))
 
         if game_data.get("_smart_update"):
@@ -3030,7 +3035,21 @@ class LibraryActionsMixin:
                 dialog.validate_btn.setEnabled(True)
             return
 
-        is_verify = bool(game_data.get("_is_verify") or game_data.get("_operation") == "verify")
+        is_verify = _is_verify_request(game_data)
+        verify_targets = {
+            str(did): str(gid)
+            for did, gid in (game_data.get("_verify_target_gids") or {}).items()
+        }
+        if is_verify and not verify_targets:
+            self._dismiss_steam_loading_overlay()
+            ThemedMessageBox.warning(
+                self,
+                "Verify Failed",
+                "The verify plan did not include the installed depot targets. "
+                "Cancel and run Verify again.",
+            )
+            self._cancel_verify_fetch(appid, dialog)
+            return
         target_branch = game_data.get("branch") or (parsed_data.get("branch") if isinstance(parsed_data, dict) else "public") or "public"
         metadata = dict(game_data)
         metadata.update({
@@ -3048,11 +3067,10 @@ class LibraryActionsMixin:
             metadata["_is_rollback"] = True
             metadata["job_type"] = "verify"
 
-        if game_data.get("_verify_target_gids"):
+        if verify_targets:
             from core.verify_flow import read_bundle_gids
-            targets = game_data["_verify_target_gids"]
             actual = read_bundle_gids(filepath)
-            invalid = sorted(did for did, gid in targets.items() if actual.get(str(did)) != str(gid))
+            invalid = sorted(did for did, gid in verify_targets.items() if actual.get(str(did)) != str(gid))
             if invalid:
                 self._dismiss_steam_loading_overlay()
                 ThemedMessageBox.warning(self, "Verify Failed", "Required manifest(s) missing or stale: " + ", ".join(invalid))
@@ -3066,53 +3084,27 @@ class LibraryActionsMixin:
             else:
                 from utils.manifest_verifier import verify_extracted_zip_manifest
                 appid = str(game_data.get("appid"))
-                is_update = game_data.get("update_status") == "update_available"
-                expected_gids = (
-                    game_data.get("_verify_target_gids")
-                    if game_data.get("_is_verify") else game_data.get("_live_gids")
+                # Verifying the installed manifests must not be treated as an
+                # update: identical manifests are the expected outcome.
+                is_update = bool(
+                    not is_verify and game_data.get("update_status") == "update_available"
                 )
+                expected_gids = verify_targets or game_data.get("_live_gids")
                 is_valid_stage2, warning_reason = verify_extracted_zip_manifest(
                     appid, parsed_data, is_update=is_update, expected_gids=expected_gids,
-                    require_expected=bool(game_data.get("_verify_target_gids")),
+                    require_expected=bool(verify_targets),
                 )
-                if game_data.get("_verify_target_gids") and not is_valid_stage2:
+                if verify_targets and not is_valid_stage2:
                     self._dismiss_steam_loading_overlay()
                     ThemedMessageBox.warning(self, "Verify Failed", warning_reason)
                     self._cancel_verify_fetch(appid, dialog)
                     return
 
-                should_warn = False
-                if not game_data.get("_is_rollback") and not is_valid_stage2:
-                    should_warn = True
-
-                # Stage 2 already compared each depot against the live plan
-                # when one was supplied. Keep this explicit gate for verify
-                # sessions so a stale provider bundle is named before use.
-                # Offline-accepted verifies skip it (the user accepted).
+                should_warn = bool(not game_data.get("_is_rollback") and not is_valid_stage2)
                 source_label = (
                     game_data.get("_manifest_source_label")
                     or "the configured manifest provider"
                 )
-                if game_data.get("_is_verify") and not game_data.get("_is_rollback") \
-                        and not game_data.get("_verify_offline_accepted"):
-                    _live_gids = game_data.get("_verify_target_gids") or game_data.get("_verify_live_gids") or {}
-                    if _live_gids and parsed_data and isinstance(parsed_data.get("manifests"), dict):
-                        _parsed_m = {str(k): str(v) for k, v in parsed_data["manifests"].items()}
-                        _stale = sorted(
-                            did for did, gid in _live_gids.items()
-                            if did in _parsed_m and _parsed_m[did] != gid
-                        )
-                        if _stale:
-                            should_warn = True
-                            warning_reason = (
-                                "Used manifests are stale vs live Steam for "
-                                f"{len(_stale)} depot(s): {', '.join(_stale[:8])}"
-                                + ("…" if len(_stale) > 8 else "")
-                                + f". {source_label} may not have ingested the latest Steam update yet."
-                            )
-                            logger.warning(f"[VerifyFlow] AppID {appid}: live-GID mismatch — {warning_reason}")
-                        else:
-                            should_warn = False
 
                 if should_warn:
                     msg = (
@@ -3139,6 +3131,13 @@ class LibraryActionsMixin:
                                 dialog._update_validate_button_state()
                         return
 
+        # A rebuilt manifest-only bundle has no LUA/depot list, so there is no
+        # dialog selection to compare. The installed targets *are* the plan;
+        # seed the metadata instead of rejecting the bundle at the final gate.
+        if is_verify and verify_targets and not (parsed_data and parsed_data.get("depots")):
+            metadata["selected_depots_list"] = list(verify_targets)
+            metadata["manifest_overrides"] = dict(verify_targets)
+
         if parsed_data and parsed_data.get("depots"):
             from ui.dialogs.depotselection import DepotSelectionDialog
             from utils.settings import get_settings
@@ -3158,6 +3157,10 @@ class LibraryActionsMixin:
             )
             selected_depots = selection.selected_depots
             cached_selected = selection.cached_selected
+            if is_verify and verify_targets:
+                # Show the installed targets pre-ticked; a different selection
+                # is rejected by the equality gate below.
+                cached_selected = list(verify_targets)
             config_only_saved = False
 
             if selection.should_prompt and not selection.auto_skip:
@@ -3296,14 +3299,13 @@ class LibraryActionsMixin:
                 if game_data.get("_rec_overrides"):
                     metadata.setdefault("manifest_overrides", {}).update(game_data["_rec_overrides"])
 
-            if selected_depots and game_data.get("_verify_target_gids"):
-                targets = game_data["_verify_target_gids"]
-                if set(map(str, selected_depots)) != set(map(str, targets)):
+            if selected_depots and verify_targets:
+                if set(map(str, selected_depots)) != set(verify_targets):
                     self._dismiss_steam_loading_overlay()
                     ThemedMessageBox.warning(self, "Verify Failed", "The depot selection changed. Verify requires all installed target depots.")
                     self._cancel_verify_fetch(appid, dialog)
                     return
-                metadata["manifest_overrides"] = dict(targets)
+                metadata["manifest_overrides"] = dict(verify_targets)
 
             if selected_depots:
                 metadata["selected_depots_list"] = selected_depots
@@ -3333,14 +3335,13 @@ class LibraryActionsMixin:
                         dialog._update_validate_button()
                 return
 
-        if game_data.get("_verify_target_gids"):
-            targets = game_data["_verify_target_gids"]
-            if set(map(str, metadata.get("selected_depots_list") or [])) != set(map(str, targets)):
+        if verify_targets:
+            if set(map(str, metadata.get("selected_depots_list") or [])) != set(verify_targets):
                 self._dismiss_steam_loading_overlay()
                 ThemedMessageBox.warning(self, "Verify Failed", "Cannot verify the complete installed depot selection.")
                 self._cancel_verify_fetch(appid, dialog)
                 return
-            metadata["manifest_overrides"] = dict(targets)
+            metadata["manifest_overrides"] = dict(verify_targets)
 
         self._dismiss_steam_loading_overlay()
 

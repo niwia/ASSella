@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -38,6 +39,56 @@ class TestLibraryRegressions(unittest.TestCase):
         metadata = host.main_window.job_queue.add_job.call_args.args[1]
         self.assertEqual(metadata["job_type"], "download")
         self.assertEqual(metadata["install_path"], original["install_path"])
+
+    def test_manifest_only_verify_uses_installed_targets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "depots").mkdir()
+            (root / "depots" / "42.depot").write_text("10: 100\n", encoding="utf-8")
+            bundle = root / "accela_fetch_42.zip"
+            with zipfile.ZipFile(bundle, "w") as z:
+                z.writestr("10_100.manifest", b"manifest")
+
+            host = MagicMock()
+            host._active_fetches = set()
+            host.main_window = MagicMock()
+            game = {
+                "appid": "42",
+                "game_name": "Test Game",
+                "_is_verify": True,
+                "_operation": "verify",
+                "_verify_target_gids": {"10": "100"},
+                "update_status": "update_available",
+            }
+            parsed = {"appid": "42", "manifests": {"10": "100"}, "depots": {}, "buildid": "1"}
+            with patch("utils.helpers.get_base_path", return_value=root), \
+                 patch("ui.dialogs.library.actions.ThemedMessageBox.warning") as warning:
+                LibraryActionsMixin._on_zip_parse_complete(host, parsed, str(bundle), game, None, None)
+
+            warning.assert_not_called()
+            host.main_window.job_queue.add_job.assert_called_once()
+            metadata = host.main_window.job_queue.add_job.call_args.args[1]
+            self.assertEqual(metadata["selected_depots_list"], ["10"])
+            self.assertEqual(metadata["manifest_overrides"], {"10": "100"})
+            self.assertEqual(metadata["job_type"], "verify")
+
+    def test_verify_without_targets_fails_closed(self):
+        host = MagicMock()
+        host._active_fetches = set()
+        host.main_window = MagicMock()
+        game = {"appid": "42", "game_name": "Test Game", "_operation": "verify"}
+        parsed = {"appid": "42", "manifests": {"10": "100"}, "depots": {}, "buildid": "1"}
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp) / "bundle.zip"
+            with zipfile.ZipFile(bundle, "w") as z:
+                z.writestr("10_100.manifest", b"manifest")
+            with patch("ui.dialogs.library.actions.ThemedMessageBox.warning") as warning:
+                LibraryActionsMixin._on_zip_parse_complete(host, parsed, str(bundle), game, None, None)
+
+        warning.assert_called_once()
+        self.assertEqual(warning.call_args.args[1], "Verify Failed")
+        host._cancel_verify_fetch.assert_called_once()
+        host.main_window.job_queue.add_job.assert_not_called()
 
     def test_pending_download_routes_only_recorded_dlc_games(self):
         for dlc in (False, True):
