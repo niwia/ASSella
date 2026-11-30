@@ -219,6 +219,7 @@ def check_hubcap_vs_steam_depots(
     app_id: Optional[Union[str, int]] = None,
     branch: str = "public",
     base_languages: Optional[Dict[str, str]] = None,
+    include_single_depot: bool = False,
 ) -> Dict[str, Any]:
     """
     Compares Hubcap/local depots against official Steam API depots for an app and branch.
@@ -233,6 +234,8 @@ def check_hubcap_vs_steam_depots(
       - Excludes 0-byte/empty placeholder depots.
       - Excludes platform depots the user has opted to hide (macOS / Android).
       - If the game has <= 1 relevant content depot on this branch, skips missing checks completely.
+        Verify and Smart Update pass ``include_single_depot=True`` because a
+        single missing content depot is still a real gap there.
 
     Args:
         zip_depots: Dict of {depot_id: manifest_id} or {depot_id: lua_data},
@@ -359,7 +362,7 @@ def check_hubcap_vs_steam_depots(
     # 3. Single-depot / logical single-depot rule:
     # If the game only has <= 1 relevant content depot (or none), and Hubcap provided content,
     # skip missing depot reporting completely to avoid false positives.
-    if len(relevant_content_depots) <= 1:
+    if len(relevant_content_depots) <= 1 and not include_single_depot:
         logger.debug(
             f"[depot_utils] App {app_id_str or 'unknown'} has <= 1 relevant content depot ({len(relevant_content_depots)}). "
             f"Skipping missing depot check."

@@ -1461,7 +1461,7 @@ class LibraryActionsMixin:
             # Check local cache first
             local_path = None
             fpath = _api.get_manifest_zip_path(appid, branch)
-            is_fresh = settings.value(f"manifest_is_fresh/{appid}", False, type=bool)
+            is_fresh = self._is_manifest_fresh(appid, branch)
 
             branch_bid = str(settings.value(f"last_checked_branch_buildid/{appid}", "")).strip()
             local_bid = str(game_data.get("buildid") or "").strip()
@@ -1482,10 +1482,7 @@ class LibraryActionsMixin:
                     logger.warning(f"Batch queue: manifest download failed for {name} (branch={branch}): {error}")
                     return False
                 local_path = str(fpath)
-                settings.setValue(f"manifest_is_fresh/{appid}", True)
-                latest_id = settings.value(f"latest_steam_manifest_id/{appid}", "", type=str)
-                if latest_id:
-                    settings.setValue(f"fetched_manifest_id/{appid}", latest_id)
+                self._mark_manifest_fresh(appid, branch)
 
             # Parse for depots
             from core.tasks.process_zip_task import ProcessZipTask
@@ -2453,7 +2450,7 @@ class LibraryActionsMixin:
 
         # Local zip path (for Verify or Rollback)
         fpath = morrenus_api.get_manifest_zip_path(app_id, branch)
-        is_fresh = self.settings.value(f"manifest_is_fresh/{app_id}", False, type=bool)
+        is_fresh = self._is_manifest_fresh(app_id, branch)
 
         # Check if Hubcap has recovered any previously missing depots/keys for this app
         has_recovered_missing = False
@@ -2518,29 +2515,14 @@ class LibraryActionsMixin:
             self._submit_job(local_path, game_data, dialog)
             return
 
-        # Smart Update Mode routing
-        smart_mode = True
-        if smart_mode and not is_rollback and not download_only and status == "update_available":
-            try:
-                from managers.depot_key_manager import DepotKeyManager
-                dkm = DepotKeyManager()
-                if dkm.has_depot_keys(app_id):
-                    logger.info(f"[Smart Update] Routing {name} ({app_id}) branch '{branch}' through SmartUpdateTask")
-                    self._handle_smart_update(app_id, name, game_data, dialog, branch=branch)
-                    return
-                else:
-                    logger.warning(
-                        f"[Smart Update] {name} ({app_id}): no cached keys — "
-                        "falling back to classic path. Run a full manifest fetch to enable Smart Mode."
-                    )
-                    QTimer.singleShot(0, lambda: ThemedMessageBox.information(
-                        self,
-                        "Smart Update Mode",
-                        f"Smart Update Mode is enabled but {name} has no cached depot keys yet.\n\n"
-                        "Using classic fetch. Smart Mode will activate automatically after the first successful fetch."
-                    ))
-            except Exception as _smart_err:
-                logger.error(f"[Smart Update] Smart mode routing error for {app_id}: {_smart_err}")
+        # Smart Update Mode routing. This is the normal update path: live PICS
+        # GIDs + cached keys, with the bundle provider consulted only when a
+        # key is actually missing. No silent classic fallback: a provider error
+        # must be shown, not replaced with a possibly stale full zip.
+        if not is_rollback and not download_only and status == "update_available":
+            logger.info(f"[Smart Update] Routing {name} ({app_id}) branch '{branch}' through SmartUpdateTask")
+            self._handle_smart_update(app_id, name, game_data, dialog, branch=branch)
+            return
 
         if not local_path:
             if download_only:
@@ -2581,6 +2563,220 @@ class LibraryActionsMixin:
                     dialog._update_validate_button_state()
         except Exception as e:
             logger.debug(f"[Library] Could not reset the validate button: {e}")
+
+    def _handle_smart_update(
+        self, app_id: str, name: str, game_data: dict, dialog, branch: str = None,
+        allow_key_repair: bool = True,
+    ) -> None:
+        """Assemble a live manifest plan from cached keys + PICS, then submit it.
+
+        Smart Update is provider-neutral: Wudrm/ManifestDeX generate the live
+        manifests, while the selected bundle provider is only asked for keys
+        that are actually missing. A provider failure is reported, never
+        silently replaced with a stale full zip.
+        """
+        from core.tasks.smart_update_task import SmartUpdateTask
+
+        app_id = str(app_id)
+        branch = branch or game_data.get("branch") or morrenus_api.get_selected_branch(app_id)
+        if not hasattr(self, "_smart_runners"):
+            self._smart_runners = {}
+        if not hasattr(self, "_smart_key_retry_apps"):
+            self._smart_key_retry_apps = set()
+
+        task = SmartUpdateTask(app_id, name, branch=branch)
+        self._smart_runners[app_id] = task
+
+        def _drop_runner():
+            if getattr(self, "_smart_runners", {}).get(app_id) is task:
+                self._smart_runners.pop(app_id, None)
+
+        def _on_progress(msg: str) -> None:
+            logger.info(f"[Smart Update] {msg}")
+            overlay = getattr(self, "_steam_tab_loading_overlay", None)
+            if overlay:
+                try:
+                    overlay.set_label(msg)
+                except Exception:
+                    pass
+
+        def _on_finished(assembled: dict) -> None:
+            _drop_runner()
+            self._smart_key_retry_apps.discard(app_id)
+            if not assembled:
+                self._smart_update_failed(
+                    name, dialog, "Smart Update returned no assembled data.",
+                )
+                return
+            if hasattr(self, "_active_fetches"):
+                self._active_fetches.discard(app_id)
+            local_path = assembled.get("zip_path") or str(
+                morrenus_api.get_manifest_zip_path(app_id, branch)
+            )
+            self._mark_manifest_fresh(app_id, branch)
+            try:
+                self._submit_job(local_path, assembled, dialog)
+            except RuntimeError as e:
+                logger.debug(f"[Smart Update] Could not submit assembled job: {e}")
+                self._smart_update_failed(name, dialog, str(e))
+
+        def _on_needs_keys(depot_ids: object) -> None:
+            _drop_runner()
+            ids = [str(d) for d in (depot_ids or []) if str(d).strip()]
+            if not allow_key_repair or app_id in self._smart_key_retry_apps:
+                self._smart_keys_unavailable(name, dialog, ids)
+                return
+            self._smart_key_retry_apps.add(app_id)
+            self._repair_smart_keys(app_id, name, game_data, dialog, branch, ids)
+
+        def _on_provider_error(message: str) -> None:
+            _drop_runner()
+            self._smart_key_retry_apps.discard(app_id)
+            self._smart_update_failed(name, dialog, str(message))
+
+        def _on_pics_error(message: str) -> None:
+            _drop_runner()
+            self._smart_key_retry_apps.discard(app_id)
+            self._smart_update_failed(
+                name, dialog,
+                f"Could not read the live Steam build for this game.\n\n{message}",
+            )
+
+        task.progress.connect(_on_progress)
+        task.finished.connect(_on_finished)
+        task.needs_keys.connect(_on_needs_keys)
+        task.provider_error.connect(_on_provider_error)
+        task.pics_error.connect(_on_pics_error)
+
+        try:
+            task.run()
+        except Exception as e:
+            _drop_runner()
+            self._smart_key_retry_apps.discard(app_id)
+            logger.error(f"[Smart Update] Task crashed for AppID {app_id}: {e}", exc_info=True)
+            self._smart_update_failed(name, dialog, f"Smart Update crashed: {e}")
+
+    def _repair_smart_keys(
+        self, app_id: str, name: str, game_data: dict, dialog, branch: str,
+        missing_ids: list,
+    ) -> None:
+        """Fetch the selected provider bundle, import its keys, and retry once."""
+        from utils.main_thread import post_to_main_thread
+        from core.manifest_provider import get_active_provider_label
+
+        provider_label = get_active_provider_label(full=True)
+        if dialog and hasattr(dialog, "validate_btn") and dialog.validate_btn:
+            dialog.validate_btn.setText("Fetching depot keys...")
+            dialog.validate_btn.setToolTip(
+                f"Asking {provider_label} for the depot keys Smart Update needs."
+            )
+        overlay = getattr(self, "_steam_tab_loading_overlay", None)
+        if overlay:
+            overlay.set_label(f"Fetching depot keys from {provider_label}...")
+
+        def _worker():
+            fpath, error = morrenus_api.download_manifest(app_id, branch=branch)
+            if fpath and not error:
+                try:
+                    from core.tasks.process_zip_task import ProcessZipTask
+                    ProcessZipTask().run(fpath)
+                except Exception as e:
+                    logger.error(
+                        f"[Smart Update] Could not import keys from {provider_label} bundle: {e}",
+                        exc_info=True,
+                    )
+                    error = f"The downloaded key bundle could not be parsed: {e}"
+            post_to_main_thread(lambda: _on_keys_ready(fpath, error))
+
+        def _on_keys_ready(fpath: str, error: str) -> None:
+            keys = {}
+            try:
+                from managers.depot_key_manager import DepotKeyManager
+                keys = DepotKeyManager().get_depot_keys(app_id) or {}
+            except Exception as e:
+                logger.debug(f"[Smart Update] Could not re-read depot keys: {e}")
+
+            still_missing = [did for did in missing_ids if str(did) not in keys]
+            if (not keys) or still_missing:
+                missing_text = ", ".join(str(d) for d in still_missing)
+                detail = f"\n\nMissing depot(s): {missing_text}" if still_missing else ""
+                reason = error or (
+                    f"{provider_label} did not return usable keys for this game."
+                )
+                logger.warning(
+                    f"[Smart Update] Key repair via {provider_label} failed for AppID {app_id}: "
+                    f"{reason}; missing={still_missing}"
+                )
+                self._smart_key_retry_apps.discard(app_id)
+                self._smart_update_failed(
+                    name, dialog,
+                    f"ASSella asked {provider_label} for the depot keys Smart Update needs, "
+                    f"but they were not available.\n\n{reason}{detail}\n\n"
+                    "Try updating the provider or choose a different manifest provider in Settings.",
+                )
+                return
+
+            logger.info(
+                f"[Smart Update] Key repair via {provider_label} succeeded for AppID {app_id}; retrying."
+            )
+            self._handle_smart_update(
+                app_id, name, game_data, dialog, branch=branch, allow_key_repair=False,
+            )
+
+        self.executor.submit(_worker)
+
+    def _reset_smart_button(self, dialog) -> None:
+        try:
+            if dialog and hasattr(dialog, "validate_btn") and dialog.validate_btn:
+                dialog.validate_btn.set_loading(False)
+                dialog.validate_btn.setEnabled(True)
+                dialog.validate_btn.setToolTip("")
+            if dialog:
+                from ui.dialogs.game_details.info_tab import update_validate_button
+                update_validate_button(dialog)
+        except Exception as e:
+            logger.debug(f"[Smart Update] Could not reset the update button: {e}")
+
+    def _smart_update_failed(self, name: str, dialog, message: str) -> None:
+        self._reset_smart_button(dialog)
+        self._dismiss_steam_loading_overlay()
+        ThemedMessageBox.critical(
+            self,
+            "Update Failed",
+            f"ASSella could not prepare the update for {name}.\n\n{message}",
+        )
+
+    def _smart_keys_unavailable(self, name: str, dialog, missing_ids: list) -> None:
+        from core.manifest_provider import get_active_provider_label
+
+        self._reset_smart_button(dialog)
+        self._dismiss_steam_loading_overlay()
+        provider_label = get_active_provider_label(full=True)
+        missing_text = ", ".join(str(d) for d in missing_ids)
+        detail = f"\n\nDepot(s): {missing_text}" if missing_ids else ""
+        ThemedMessageBox.critical(
+            self,
+            "Depot Keys Missing",
+            f"ASSella could not get the depot keys Smart Update needs for {name} "
+            f"from {provider_label}.{detail}\n\n"
+            "The update was not installed. Refresh the provider in Settings, or choose "
+            "a different manifest provider and try again.",
+        )
+
+    def _mark_manifest_fresh(self, app_id: str, branch: str) -> None:
+        """Remember that this bundle was fetched for this branch (and build)."""
+        self.settings.setValue(f"manifest_is_fresh/{app_id}", True)
+        self.settings.setValue(f"manifest_is_fresh_branch/{app_id}", branch or "public")
+        latest_id = self.settings.value(f"latest_steam_manifest_id/{app_id}", "", type=str)
+        if latest_id:
+            self.settings.setValue(f"fetched_manifest_id/{app_id}", latest_id)
+
+    def _is_manifest_fresh(self, app_id: str, branch: str) -> bool:
+        """App-level freshness stamp, scoped to the branch it was fetched for."""
+        if not self.settings.value(f"manifest_is_fresh/{app_id}", False, type=bool):
+            return False
+        stamped_branch = self.settings.value(f"manifest_is_fresh_branch/{app_id}", "", type=str)
+        return not stamped_branch or stamped_branch == (branch or "public")
 
     def _handle_download_manifest(self, app_id, name, game_data, dialog, branch: str = None) -> None:
         """Logic separated to flatten nesting in fetch_game_manifest."""
@@ -2640,10 +2836,7 @@ class LibraryActionsMixin:
             self._configure_depots_after_download = None
             if fpath:
                 appid = str(target_game.get("appid"))
-                self.settings.setValue(f"manifest_is_fresh/{appid}", True)
-                latest_id = self.settings.value(f"latest_steam_manifest_id/{appid}", "", type=str)
-                if latest_id:
-                    self.settings.setValue(f"fetched_manifest_id/{appid}", latest_id)
+                self._mark_manifest_fresh(appid, self.settings.value(f"selected_branch/{appid}", "public", type=str))
                 self._show_depot_selection_dialog(fpath, target_game)
             else:
                 self._dismiss_steam_loading_overlay()
@@ -2655,10 +2848,7 @@ class LibraryActionsMixin:
 
         if fpath:
             appid = str(game_data.get("appid"))
-            self.settings.setValue(f"manifest_is_fresh/{appid}", True)
-            latest_id = self.settings.value(f"latest_steam_manifest_id/{appid}", "", type=str)
-            if latest_id:
-                self.settings.setValue(f"fetched_manifest_id/{appid}", latest_id)
+            self._mark_manifest_fresh(appid, game_data.get("branch") or "public")
 
             if download_only:
                 try:
