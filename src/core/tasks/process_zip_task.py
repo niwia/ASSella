@@ -522,6 +522,10 @@ class ProcessZipTask:
                     if metadata.get("register_at0m") or metadata.get("is_atom"):
                         game_data["register_at0m"] = bool(metadata.get("register_at0m"))
                         game_data["is_atom"] = bool(metadata.get("is_atom"))
+                    if metadata.get("_live_gids"):
+                        game_data["_live_gids"] = dict(metadata["_live_gids"])
+                    if metadata.get("_smart_update"):
+                        game_data["_smart_update"] = True
 
                 unfiltered_depots = game_data.get("depots", {})
 

@@ -25,10 +25,9 @@ from core.verify_flow import (  # noqa: E402
     ERROR,
     HUBCAP,
     HUBCAP_FULL,
+    KEY_BUNDLE,
     LOCAL,
-    LOCAL_CURRENT,
     OFFLINE,
-    PROVIDER_REFRESH,
     REFRESHED,
     VerifyOutcome,
     VerifySession,
@@ -87,7 +86,7 @@ class FakeResolver:
         self.outcomes = list(outcomes)
         self.calls = []
 
-    def __call__(self, app_id, branch, local_zip):
+    def __call__(self, app_id, branch, local_zip, install_path=None):
         self.calls.append((app_id, branch, local_zip))
         if not self.outcomes:
             raise AssertionError("resolver called more often than expected")
@@ -143,20 +142,33 @@ def test_local_current_is_submitted():
         check(not host.asked, "no prompt is needed when the bundle matches")
 
 
-def test_missing_bundle_fetches_full_manifest():
-    print("=== a missing bundle falls back to a full manifest fetch ===")
+def test_missing_bundle_still_resolves():
+    print("=== a missing bundle resolves instead of fetching full ===")
     with tempfile.TemporaryDirectory() as tmp:
-        host = FakeHost()
-        resolver = FakeResolver()
+        missing = str(Path(tmp) / "missing.zip")
+        host = FakeHost(["local"])
+        resolver = FakeResolver(VerifyOutcome(OFFLINE, local_zip=missing))
         session, game_data, _ = _session(
-            tmp, host, resolver, local_zip=str(Path(tmp) / "missing.zip")
+            tmp, host, resolver, local_zip=missing
         )
         session.start()
-        check(host.downloads == [game_data], "the full-manifest path is used")
-        check(not resolver.calls, "no live lookup runs without a local bundle")
-        check(host.async_calls == 0, "the full fetch is not delayed by an async step")
+        check(bool(resolver.calls), "a live lookup runs without a local bundle")
+        check(not host.downloads, "no unconditional full-bundle fetch")
+        check(host.async_calls == 1, "resolution is the only async step")
 
 
+
+
+class _FakeKeyManager:
+    def __init__(self, keys=None, token=None):
+        self._keys = dict(keys or {})
+        self._token = token
+
+    def get_depot_keys(self, app_id):
+        return dict(self._keys)
+
+    def get_app_token(self, app_id):
+        return self._token
 
 
 def test_resolve_outcome_tiers():
@@ -164,51 +176,71 @@ def test_resolve_outcome_tiers():
     with tempfile.TemporaryDirectory() as tmp:
         local_zip = _make_bundle(tmp)
         missing = str(Path(tmp) / "missing.zip")
-        check(resolve_verify_outcome("123", "public", missing).kind == DOWNLOAD_FULL,
-              "a missing bundle resolves to a full download")
 
-        with patch("core.verify_flow.read_bundle_gids", return_value={"10": "100"}), \
+        with patch("core.verify_flow.read_installed_gids", return_value={}), \
+             patch("core.verify_flow.read_bundle_gids", return_value={}), \
+             patch("core.verify_flow.get_live_depots", return_value=({}, {})):
+            outcome = resolve_verify_outcome("123", "public", missing)
+            check(outcome.kind == OFFLINE,
+                  "a missing bundle with no live data resolves as offline")
+
+        with patch("core.verify_flow.read_installed_gids", return_value={"10": "100"}), \
+             patch("core.verify_flow.read_bundle_gids", return_value={"10": "100"}), \
              patch("core.verify_flow.extract_bundle_token", return_value=None), \
              patch("core.verify_flow.get_live_depots", return_value=({"10": {}}, {})), \
-             patch("core.verify_flow.decide_verify_source",
-                   return_value=(LOCAL_CURRENT, [], [])), \
-             patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}):
+             patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}), \
+             patch("managers.depot_key_manager.DepotKeyManager",
+                   return_value=_FakeKeyManager()):
             outcome = resolve_verify_outcome("123", "public", local_zip)
             check(outcome.kind == LOCAL and outcome.live_gids == {"10": "100"},
                   "a current bundle resolves as local")
 
-        with patch("core.verify_flow.read_bundle_gids", return_value={"10": "100"}), \
-             patch("core.verify_flow.extract_bundle_token", return_value=None), \
-             patch("core.verify_flow.get_live_depots", return_value=({}, {})), \
-             patch("core.verify_flow.decide_verify_source") as decide:
-            outcome = resolve_verify_outcome("123", "public", local_zip)
-            check(outcome.kind == OFFLINE, "no live depots resolves as offline")
-            check(not decide.called, "offline never reaches tier selection")
-
-        refreshable = [{"depot_id": "10", "current_manifest_id": "100"}]
-        with patch("core.verify_flow.read_bundle_gids", return_value={"10": "90"}), \
+        with patch("core.verify_flow.read_installed_gids", return_value={"10": "90"}), \
+             patch("core.verify_flow.read_bundle_gids", return_value={"10": "90"}), \
              patch("core.verify_flow.extract_bundle_token", return_value=None), \
              patch("core.verify_flow.get_live_depots", return_value=({"10": {}}, {})), \
-             patch("core.verify_flow.decide_verify_source",
-                   return_value=(PROVIDER_REFRESH, refreshable, [])), \
              patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}), \
+             patch("managers.depot_key_manager.DepotKeyManager",
+                   return_value=_FakeKeyManager({"10": "k"})), \
              patch("core.verify_flow.refresh_via_provider",
                    return_value=(["10"], [("10", "cdn down")])) as refresh:
             outcome = resolve_verify_outcome("123", "public", local_zip)
             check(outcome.kind == REFRESHED and outcome.failed == [("10", "cdn down")],
                   "a provider refresh carries its failures back")
             check(refresh.called, "the provider refresh actually runs")
+            check(refresh.call_args.args[3][0]["current_manifest_id"] == "100",
+                  "the refresh uses the live GID, not the stale cached one")
 
-        hubcap_needed = [("20", "200", "New Depot")]
-        with patch("core.verify_flow.read_bundle_gids", return_value={"10": "100"}), \
+        with patch("core.verify_flow.read_installed_gids",
+                   return_value={"99": "1"}), \
+             patch("core.verify_flow.read_bundle_gids", return_value={}), \
              patch("core.verify_flow.extract_bundle_token", return_value=None), \
              patch("core.verify_flow.get_live_depots", return_value=({"10": {}}, {})), \
-             patch("core.verify_flow.decide_verify_source",
-                   return_value=(HUBCAP_FULL, [], hubcap_needed)), \
-             patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}):
+             patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}), \
+             patch("managers.depot_key_manager.DepotKeyManager",
+                   return_value=_FakeKeyManager({"10": "k"})), \
+             patch("core.verify_flow.refresh_via_provider", return_value=(["10"], [])):
             outcome = resolve_verify_outcome("123", "public", local_zip)
-            check(outcome.kind == HUBCAP and outcome.hubcap_needed == hubcap_needed,
-                  "a Hubcap tier keeps the new depots for the prompt")
+            check(outcome.kind == REFRESHED
+                  and [e["depot_id"] for e in outcome.refreshable] == ["10"],
+                  "delisted installed depots fall back to the live target set")
+        with patch("core.verify_flow.read_installed_gids",
+                   return_value={"10": "100", "20": "190"}), \
+             patch("core.verify_flow.read_bundle_gids",
+                   return_value={"10": "100", "20": "190"}), \
+             patch("core.verify_flow.extract_bundle_token", return_value=None), \
+             patch("core.verify_flow.get_live_depots", return_value=({"10": {}, "20": {}}, {})), \
+             patch("core.verify_flow.resolve_live_gids",
+                   return_value={"10": "100", "20": "200"}), \
+             patch("managers.depot_key_manager.DepotKeyManager",
+                   return_value=_FakeKeyManager({"10": "k"})):
+            outcome = resolve_verify_outcome("123", "public", local_zip)
+            check(outcome.kind == KEY_BUNDLE, "a missing key asks for a provider bundle")
+            check(outcome.hubcap_needed == [("20", "200", "Depot 20")],
+                  "only the keyless new depot is kept for the prompt")
+            check([e["depot_id"] for e in outcome.refreshable] == ["10"],
+                  "depots with cached keys stay refreshable")
+
 
 def test_offline_retry_then_local():
     print("=== offline Retry re-resolves before submitting ===")
@@ -411,7 +443,7 @@ def test_offline_cancel_leaves_no_acceptance_flag():
 def main() -> int:
     tests = [
         test_local_current_is_submitted,
-        test_missing_bundle_fetches_full_manifest,
+        test_missing_bundle_still_resolves,
         test_resolve_outcome_tiers,
         test_offline_retry_then_local,
         test_offline_local_marks_accepted,

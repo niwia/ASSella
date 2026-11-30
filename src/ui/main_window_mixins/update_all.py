@@ -257,15 +257,25 @@ class MainWindowUpdateAllMixin:
                     branch = _api.get_selected_branch(appid)
                     fpath = _api.get_manifest_zip_path(appid, branch)
 
-                    is_fresh = settings.value(f"manifest_is_fresh/{appid}", False, type=bool)
+                    stamp_branch = settings.value(
+                        f"manifest_is_fresh_branch/{appid}", "", type=str
+                    )
+                    is_fresh = bool(settings.value(
+                        f"manifest_is_fresh/{appid}", False, type=bool
+                    )) and (not stamp_branch or stamp_branch == branch)
                     if fpath.exists() and (update_status != "update_available" or is_fresh):
                         local_path = str(fpath)
 
                     parsed_data = None
+                    smart_error = None
+                    smart_needs_keys = False
                     from managers.depot_key_manager import DepotKeyManager
                     dkm = DepotKeyManager()
 
-                    # 1. Try Smart Update Path
+                    # 1. Try Smart Update Path. It is provider-neutral and
+                    # handles missing keys itself; the classic path is only a
+                    # fallback when keys are genuinely unavailable, never when
+                    # the configured provider failed.
                     if dkm.has_depot_keys(appid):
                         from core.tasks.smart_update_task import SmartUpdateTask
                         task = SmartUpdateTask(appid, name, branch=branch)
@@ -274,31 +284,60 @@ class MainWindowUpdateAllMixin:
                             nonlocal parsed_data
                             parsed_data = assembled
 
+                        def on_provider_error(message):
+                            nonlocal smart_error
+                            smart_error = str(message)
+
+                        def on_needs_keys(_ids):
+                            nonlocal smart_needs_keys
+                            smart_needs_keys = True
+
                         task.finished.connect(on_finished)
+                        task.provider_error.connect(on_provider_error)
+                        task.pics_error.connect(on_provider_error)
+                        task.needs_keys.connect(on_needs_keys)
                         task.progress.connect(lambda msg: logger.info(f"[Update All] {msg}"))
                         try:
                             task.run()
                         except Exception as e:
+                            smart_error = str(e)
                             logger.error(f"Smart update failed in Update All: {e}")
+
+                        if smart_error:
+                            logger.warning(
+                                f"Update All: skipping {name} — Smart Update failed: {smart_error}"
+                            )
+                            skipped_names.append(name)
+                            continue
 
                         if parsed_data:
                             local_path = str(fpath)
+                        elif smart_needs_keys:
+                            # Do not reuse a cached zip: the key sync did not
+                            # produce usable keys, so force a fresh bundle.
+                            local_path = None
 
                     # 2. Fallback to Classic Path if Smart failed or no keys
                     if not parsed_data:
                         # Ensure we have a valid classic zip (must contain .lua)
-                        def has_lua(zp):
+                        def zip_members(zp):
                             try:
                                 with zipfile.ZipFile(zp, "r") as z:
-                                    return any(f.endswith(".lua") for f in z.namelist())
+                                    return z.namelist()
                             except Exception as e:
-                                logger.debug(f"[Update All] Could not inspect zip {zp} for .lua files: {e}")
-                                return False
+                                logger.debug(f"[Update All] Could not inspect zip {zp}: {e}")
+                                return []
 
-                        if not local_path or not has_lua(local_path):
+                        def is_usable_bundle(zp):
+                            names = zip_members(zp)
+                            return any(f.endswith(".lua") for f in names) or any(
+                                f.endswith(".manifest") for f in names
+                            )
+
+                        if not local_path or not is_usable_bundle(local_path):
                             logger.info(f"Update All: Fetching classic manifest for {name} (branch={branch})")
                             if local_path and Path(local_path).exists():
-                                Path(local_path).unlink()  # Delete bad/lua-less zip
+                                Path(local_path).unlink()  # Delete an unreadable/empty zip
                             fpath_val, error = _api.download_manifest(appid, branch=branch)
                             if error or not fpath_val:
                                 logger.warning(f"Update All: manifest download failed for {name}: {error}")
@@ -308,8 +347,15 @@ class MainWindowUpdateAllMixin:
                             settings.setValue(f"manifest_is_fresh/{appid}", True)
 
                         zip_task = ProcessZipTask()
+                        parse_metadata = {
+                            "appid": appid,
+                            "branch": branch,
+                            "game_name": name,
+                        }
+                        if parsed_data and parsed_data.get("_live_gids"):
+                            parse_metadata["_live_gids"] = dict(parsed_data["_live_gids"])
                         try:
-                            parsed_data = zip_task.run(local_path)
+                            parsed_data = zip_task.run(local_path, parse_metadata)
                         except Exception as e:
                             logger.error(f"Update All: Failed to process zip for {name}: {e}")
                             skipped_names.append(name)

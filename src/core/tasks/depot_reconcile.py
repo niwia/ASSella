@@ -98,6 +98,55 @@ def reconcile_saved_depots(
     return reconciled, changed
 
 
+def read_depot_file(depot_file: Path) -> Dict[str, str]:
+    """Read the canonical ``depot_id: manifest_id`` file, ignoring bad lines."""
+    saved: Dict[str, str] = {}
+    try:
+        if not Path(depot_file).exists():
+            return saved
+        with open(depot_file, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or ":" not in line:
+                    continue
+                parts = line.split(":", 2)
+                did = parts[0].strip()
+                mid = parts[1].strip()
+                if did and mid:
+                    saved[did] = mid
+    except OSError as e:
+        logger.debug(f"[DepotReconcile] Could not read {depot_file}: {e}")
+    return saved
+
+
+def read_installed_manifests(install_path: Optional[str]) -> Dict[str, str]:
+    """Newest ``{depot}_{gid}.manifest`` per depot in ``.DepotDownloader``."""
+    installed: Dict[str, str] = {}
+    if not install_path:
+        return installed
+    ddm_dir = Path(install_path) / ".DepotDownloader"
+    if not ddm_dir.is_dir():
+        return installed
+    try:
+        for mf in ddm_dir.glob("*.manifest"):
+            parts = mf.stem.split("_", 1)
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                continue
+            did, mid = parts
+            previous = installed.get(did)
+            if previous is None:
+                installed[did] = mid
+                continue
+            try:
+                if mf.stat().st_mtime > (ddm_dir / f"{did}_{previous}.manifest").stat().st_mtime:
+                    installed[did] = mid
+            except OSError:
+                installed[did] = mid
+    except OSError as e:
+        logger.debug(f"[DepotReconcile] Could not scan {ddm_dir}: {e}")
+    return installed
+
+
 def write_depot_file(depot_file: Path, saved_depots: Dict[str, str]) -> None:
     """Rewrite a depot file in its canonical ``depot_id: manifest_id`` form."""
     depot_file.parent.mkdir(parents=True, exist_ok=True)

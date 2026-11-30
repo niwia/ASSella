@@ -741,6 +741,17 @@ def get_manifest_provider() -> str:
         return "auto"
 
 
+def get_manifest_generator_label() -> str:
+    """Human label for the configured single-manifest generator(s)."""
+    pid = get_manifest_provider()
+    return {
+        "wudrm": "Wudrm",
+        "manifestdex": "ManifestDeX",
+        "hubcap": "Hubcap",
+        "auto": "Wudrm/ManifestDeX (with Hubcap fallback)",
+    }.get(pid, pid.title() or "the configured manifest provider")
+
+
 def generate_single_manifest(
     depot_id: Union[str, int],
     manifest_id: Union[str, int],

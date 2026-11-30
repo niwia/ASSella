@@ -8,9 +8,9 @@ GIDs? Tiers (cheapest first):
 * ``PROVIDER_REFRESH`` – stale GIDs but keys known: regenerate each manifest
   via ``generate_single_manifest`` (honours the user's manifest_provider
   setting, MRC + Steam CDN first, Hubcap fallback), rewrite the bundle.
-* ``HUBCAP_FULL`` – brand-new depots (or stale depots) with no cached depot
-  key: only a Hubcap full-zip fetch can supply the missing encryption key.
-  This burns daily Hubcap quota, so the caller must ask the user first.
+* ``KEY_BUNDLE_REQUIRED`` – brand-new depots (or stale depots) with no cached
+  depot key: a bundle from the selected provider has to supply it. This may
+  consume that provider's quota, so the caller asks the user first.
 * ``OFFLINE`` – live PICS *and* the steamcmd fallback both failed: caller
   offers Retry / verify-with-local / Cancel. Never a hard error.
 
@@ -18,10 +18,11 @@ Pinned builds never reach this module: they verify strictly against the
 pinned build zip with no network manifest resolution at all.
 
 ``VerifySession`` at the bottom owns the user-facing continuation (offline
-retry, refresh-failure acceptance, the Hubcap quota choice) so callers only
+retry, refresh-failure acceptance, the key-bundle choice) so callers only
 render its prompts and submit the resulting bundle.
 """
 
+import inspect
 import logging
 import os
 import tempfile
@@ -34,8 +35,12 @@ logger = logging.getLogger(__name__)
 
 LOCAL_CURRENT = "local_current"
 PROVIDER_REFRESH = "provider_refresh"
-HUBCAP_FULL = "hubcap_full"
+KEY_BUNDLE_REQUIRED = "key_bundle_required"
 OFFLINE = "offline"
+
+# Backwards-compatible names for the two decisions above. New code should use
+# the provider-neutral names; the aliases keep older imports and tests working.
+HUBCAP_FULL = KEY_BUNDLE_REQUIRED
 
 # Outcomes of the background resolution; the session turns them into the next
 # user-visible step. Kept separate from the policy constants above because one
@@ -43,12 +48,13 @@ OFFLINE = "offline"
 DOWNLOAD_FULL = "download_full"
 LOCAL = "local"
 REFRESHED = "refreshed"
-HUBCAP = "hubcap"
+KEY_BUNDLE = "key_bundle"
+HUBCAP = KEY_BUNDLE
 ERROR = "error"
 
 
 def read_bundle_gids(zip_path: Any) -> Dict[str, str]:
-    """Read {depot_id: manifest_gid} from a cached Hubcap bundle zip.
+    """Read {depot_id: manifest_gid} from a cached manifest bundle zip.
 
     Also merges standalone ``{depot}_{gid}.manifest`` files for already-known
     depots (mirrors manifest_fetcher), so Tier-0 compares the full local set.
@@ -113,6 +119,102 @@ def _app_of_zip(zip_path: Path) -> str:
     return ""
 
 
+def _bundle_source_label(zip_path: Any) -> str:
+    """Name the provider that actually supplied a cached bundle, if known."""
+    try:
+        from core.manifest_provider import get_provider_label, read_bundle_provenance
+        prov = read_bundle_provenance(zip_path)
+        pid = str(prov.get("provider") or "").strip()
+        if pid:
+            return get_provider_label(pid, full=True)
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] Could not read bundle provenance: {e}")
+    return "the local bundle"
+
+
+def _generator_source_label() -> str:
+    """Name the configured manifest generator(s), not a hardcoded Hubcap."""
+    try:
+        from core.at0m import get_manifest_generator_label
+        return get_manifest_generator_label()
+    except Exception:
+        return "the configured manifest provider"
+
+
+def read_installed_gids(app_id: str, install_path: Optional[str]) -> Dict[str, str]:
+    """Installed GIDs from depots/{appid}.depot and .DepotDownloader, reconciled."""
+    try:
+        from core.tasks.depot_reconcile import (
+            read_depot_file,
+            read_installed_manifests,
+            reconcile_saved_depots,
+        )
+        from utils.helpers import get_base_path
+
+        saved = read_depot_file(Path(get_base_path()) / "depots" / f"{app_id}.depot")
+        manifests = read_installed_manifests(install_path)
+        for did, mid in manifests.items():
+            if not saved.get(did):
+                saved[did] = mid
+        if install_path:
+            saved, _ = reconcile_saved_depots(saved, install_path)
+        return saved
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] Could not read installed manifests for {app_id}: {e}")
+        return {}
+
+
+def ensure_bundle_zip(app_id: str, branch: str, install_path: Optional[str], gids: Dict[str, str]) -> Optional[str]:
+    """Create a manifest-only bundle from installed .DepotDownloader files if needed."""
+    try:
+        from core import morrenus_api
+        zip_path = Path(morrenus_api.get_manifest_zip_path(app_id, branch))
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] Could not resolve bundle path for {app_id}: {e}")
+        return None
+    if zip_path.exists():
+        return str(zip_path)
+    if not install_path:
+        return None
+    ddm = Path(install_path) / ".DepotDownloader"
+    found = []
+    for did, mid in (gids or {}).items():
+        src = ddm / f"{did}_{mid}.manifest"
+        if src.is_file():
+            found.append((f"{did}_{mid}.manifest", src))
+    if not found:
+        return None
+    try:
+        zip_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = zip_path.with_suffix(".tmp.zip")
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name, src in found:
+                zf.write(src, name)
+        tmp.replace(zip_path)
+        logger.info(f"[VerifyFlow] Built manifest-only bundle {zip_path.name} from installed manifests")
+        return str(zip_path)
+    except Exception as e:
+        logger.warning(f"[VerifyFlow] Could not build bundle zip for {app_id}: {e}")
+        return None
+
+
+def _target_entries(
+    target_ids: List[str], live_gids: Dict[str, str], local_gids: Dict[str, str]
+) -> List[Dict[str, Any]]:
+    entries: List[Dict[str, Any]] = []
+    for did in target_ids:
+        gid = str(live_gids.get(did) or "")
+        if not gid:
+            continue
+        entries.append({
+            "depot_id": did,
+            "cached_manifest_id": str(local_gids.get(did) or ""),
+            "current_manifest_id": gid,
+            "name": f"Depot {did}",
+        })
+    return entries
+
+
 def extract_bundle_token(zip_path: Any) -> Optional[str]:
     """Best-effort AppToken read from the bundle lua (for authenticated PICS)."""
     try:
@@ -142,65 +244,6 @@ def get_live_depots(app_id: str, app_token: Optional[str] = None) -> Tuple[Dict[
         logger.warning(f"[VerifyFlow] Live depot lookup failed for AppID {app_id}: {e}")
     return {}, {}
 
-
-def decide_verify_source(
-    app_id: str,
-    branch: str,
-    local_gids: Dict[str, str],
-    live_depots: Dict[str, Any],
-    live_data: Optional[Dict[str, Any]],
-    cached_keys: Dict[str, str],
-) -> Tuple[str, List[Dict[str, Any]], List[Tuple[str, str, str]]]:
-    """Pick the verify tier. Returns (decision, refreshable_stale, hubcap_needed).
-
-    * refreshable_stale: [{'depot_id','cached_manifest_id','current_manifest_id','name'}]
-      with a known depot key — fetchable via provider/CDN for free.
-    * hubcap_needed: [(depot_id, manifest_id, name)] with NO known key —
-      only a Hubcap full zip can supply the key (quota cost: ask the user).
-    """
-    from utils.depot_utils import check_hubcap_vs_steam_depots
-
-    live_data = live_data if isinstance(live_data, dict) else {}
-    try:
-        check = check_hubcap_vs_steam_depots(
-            local_gids,
-            live_depots,
-            app_id=app_id,
-            branch=branch or "public",
-            base_languages=live_data.get("baselanguages"),
-        )
-    except Exception as e:
-        logger.error(f"[VerifyFlow] Depot comparison failed for AppID {app_id}: {e}")
-        return OFFLINE, [], []
-
-    keys = {str(k): v for k, v in (cached_keys or {}).items()}
-    refreshable: List[Dict[str, Any]] = []
-    hubcap_needed: List[Tuple[str, str, str]] = []
-
-    for stale in check.get("stale_depots", []):
-        did = str(stale["depot_id"])
-        if keys.get(did):
-            refreshable.append(stale)
-        else:
-            hubcap_needed.append((did, str(stale["current_manifest_id"]), stale.get("name") or f"Depot {did}"))
-
-    for missing_did, missing_mid, depot_name in check.get("missing_for_fetch", []):
-        did = str(missing_did)
-        if keys.get(did):
-            refreshable.append({
-                "depot_id": did,
-                "cached_manifest_id": "",
-                "current_manifest_id": str(missing_mid),
-                "name": depot_name or f"Depot {did}",
-            })
-        else:
-            hubcap_needed.append((did, str(missing_mid), depot_name or f"Depot {did}"))
-
-    if hubcap_needed:
-        return HUBCAP_FULL, refreshable, hubcap_needed
-    if refreshable:
-        return PROVIDER_REFRESH, refreshable, []
-    return LOCAL_CURRENT, [], []
 
 
 def refresh_via_provider(
@@ -277,6 +320,10 @@ def refresh_via_provider(
     if new_files:
         try:
             zp = Path(cached_zip_path)
+            zp.parent.mkdir(parents=True, exist_ok=True)
+            if not zp.exists():
+                with zipfile.ZipFile(zp, "w"):
+                    pass
             tmp_zip = zp.with_suffix(".tmp.zip")
             with zipfile.ZipFile(zp, "r") as zin:
                 with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zout:
@@ -353,6 +400,7 @@ class VerifyOutcome:
     failed: List[Tuple[str, str]] = field(default_factory=list)
     refreshable: List[Dict[str, Any]] = field(default_factory=list)
     hubcap_needed: List[Tuple[str, str, str]] = field(default_factory=list)
+    source_label: str = ""
     error: str = ""
 
 
@@ -384,26 +432,37 @@ class VerifySessionHost(Protocol):
         ...
 
 
-def resolve_verify_outcome(app_id: str, branch: str, fpath: Any) -> VerifyOutcome:
-    """Resolve a local verify bundle against live PICS and refresh what is stale.
+def resolve_verify_outcome(
+    app_id: str, branch: str, fpath: Any, install_path: Optional[str] = None
+) -> VerifyOutcome:
+    """Resolve a verify bundle against live PICS and refresh missing manifests.
 
-    This is the background half of the Verify continuation: network lookups,
-    tier selection and provider refresh. It never touches Qt, so the session
-    can call it from its worker and tests can replace it with a fake.
+    Target depots come from the installed .depot file / .DepotDownloader
+    manifests when available. A missing or Lua-only bundle is rebuilt into a
+    manifest-only zip with the configured provider, so Verify no longer has to
+    fall back to a full bundle download. The user is asked only when a depot
+    key is genuinely missing.
     """
     app_id = str(app_id)
     branch = branch or "public"
     local_zip = str(fpath)
+    zip_exists = Path(local_zip).exists()
 
-    if not Path(local_zip).exists():
-        return VerifyOutcome(DOWNLOAD_FULL)
+    installed_gids = read_installed_gids(app_id, install_path)
 
-    local_gids = read_bundle_gids(fpath)
-    live_depots, live_data = get_live_depots(
-        app_id, extract_bundle_token(fpath) if local_gids else None
-    )
+    token = extract_bundle_token(fpath) if zip_exists else None
+    if not token:
+        try:
+            from managers.depot_key_manager import DepotKeyManager
+            token = DepotKeyManager().get_app_token(app_id)
+        except Exception:
+            token = None
+
+    live_depots, live_data = get_live_depots(app_id, token)
     if not live_depots:
-        return VerifyOutcome(OFFLINE, local_zip=local_zip)
+        return VerifyOutcome(
+            OFFLINE, local_zip=local_zip, source_label=_bundle_source_label(fpath)
+        )
 
     try:
         from managers.depot_key_manager import DepotKeyManager
@@ -411,39 +470,84 @@ def resolve_verify_outcome(app_id: str, branch: str, fpath: Any) -> VerifyOutcom
     except Exception:
         cached_keys = {}
 
-    decision, refreshable, hubcap_needed = decide_verify_source(
-        app_id, branch, local_gids, live_depots, live_data, cached_keys
-    )
     live_gids = resolve_live_gids(live_depots, branch)
-
-    if decision == LOCAL_CURRENT:
-        logger.info(
-            f"[VerifyFlow] Local bundle 100% matches live PICS for AppID {app_id}; 0 fetch."
-        )
-        return VerifyOutcome(LOCAL, local_zip=local_zip, live_gids=live_gids)
-
-    if decision == PROVIDER_REFRESH:
-        names = ", ".join(
-            f"{e.get('name') or e['depot_id']} [{e['depot_id']}]" for e in refreshable
-        )
-        logger.info(
-            f"[VerifyFlow] Refreshing {len(refreshable)} stale depot(s) via provider: {names}"
-        )
-        _, failed = refresh_via_provider(app_id, branch, local_zip, refreshable)
+    if not live_gids:
         return VerifyOutcome(
-            REFRESHED, local_zip=local_zip, failed=failed, live_gids=live_gids
+            OFFLINE, local_zip=local_zip, source_label=_bundle_source_label(fpath)
         )
 
-    if decision == HUBCAP_FULL:
+    zip_gids = read_bundle_gids(fpath) if zip_exists else {}
+
+    # A missing cache can still be rebuilt from the installed .DepotDownloader
+    # manifests. That is enough to verify and avoids a full bundle download.
+    if not zip_exists and installed_gids:
+        built = ensure_bundle_zip(app_id, branch, install_path, installed_gids)
+        if built:
+            local_zip = built
+            zip_exists = True
+            zip_gids = read_bundle_gids(local_zip)
+
+    target_ids = [did for did in installed_gids if did in live_gids]
+    if not target_ids:
+        target_ids = [did for did in zip_gids if did in live_gids]
+    if not target_ids:
+        target_ids = list(live_gids.keys())
+
+    entries = _target_entries(target_ids, live_gids, installed_gids or zip_gids)
+    if not entries:
         return VerifyOutcome(
-            HUBCAP,
+            ERROR,
             local_zip=local_zip,
-            refreshable=refreshable,
-            hubcap_needed=hubcap_needed,
             live_gids=live_gids,
+            source_label=_bundle_source_label(fpath),
+            error=f"No live Steam depot manifests found for AppID {app_id} on branch {branch}.",
         )
 
-    return VerifyOutcome(OFFLINE, local_zip=local_zip)
+    # The cached zip is only authoritative when every target depot carries the
+    # live GID. Lua-only bundles therefore refresh their manifests, which keeps
+    # ProcessZipTask from reusing the LUA GIDs as if they were live.
+    covered = bool(zip_exists and zip_gids) and all(
+        zip_gids.get(e["depot_id"]) == e["current_manifest_id"] for e in entries
+    )
+    if covered:
+        logger.info(
+            f"[VerifyFlow] Bundle covers {len(entries)} live depot(s) for AppID {app_id}; 0 fetch."
+        )
+        return VerifyOutcome(
+            LOCAL,
+            local_zip=local_zip,
+            live_gids=live_gids,
+            source_label=_bundle_source_label(local_zip),
+        )
+
+    missing_keys = [
+        (e["depot_id"], e["current_manifest_id"], e["name"])
+        for e in entries if not cached_keys.get(e["depot_id"])
+    ]
+    refreshable = [e for e in entries if cached_keys.get(e["depot_id"])]
+    if missing_keys:
+        return VerifyOutcome(
+            KEY_BUNDLE,
+            local_zip=local_zip,
+            live_gids=live_gids,
+            refreshable=refreshable,
+            hubcap_needed=missing_keys,
+            source_label=_generator_source_label(),
+        )
+
+    names = ", ".join("Depot " + str(e["depot_id"]) for e in refreshable)
+    logger.info(
+        f"[VerifyFlow] Refreshing {len(refreshable)} depot manifest(s) for AppID {app_id}: {names}"
+    )
+    _, failed = refresh_via_provider(app_id, branch, local_zip, refreshable)
+    return VerifyOutcome(
+        REFRESHED,
+        local_zip=local_zip,
+        failed=failed,
+        live_gids=live_gids,
+        refreshable=refreshable,
+        source_label=_generator_source_label(),
+    )
 
 
 class VerifySession:
@@ -468,7 +572,7 @@ class VerifySession:
         fpath: Any,
         host: VerifySessionHost,
         *,
-        resolver: Optional[Callable[[str, str, str], VerifyOutcome]] = None,
+        resolver: Optional[Callable[[str, str, str, Optional[str]], VerifyOutcome]] = None,
         refresher: Optional[Callable[[str, str, str, List[Dict[str, Any]]], Any]] = None,
     ) -> None:
         self._app_id = str(app_id)
@@ -487,12 +591,8 @@ class VerifySession:
         if self._finished:
             return
         try:
-            if not Path(self._local_zip).exists():
-                logger.info(
-                    f"[VerifyFlow] No local bundle for AppID {self._app_id}; fetching full manifest."
-                )
-                self._download_full()
-                return
+            # Even without a cached zip, installed .DepotDownloader manifests
+            # can be turned into a manifest-only bundle; resolution decides.
             self._resolve_async()
         except Exception as e:
             logger.error(
@@ -528,6 +628,18 @@ class VerifySession:
 
     def _resolve_once(self) -> VerifyOutcome:
         try:
+            install_path = self._game_data.get("install_path")
+            try:
+                params = inspect.signature(self._resolver).parameters
+                accepts_install_path = len(params) >= 4 or any(
+                    p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_install_path = False
+            if accepts_install_path:
+                return self._resolver(
+                    self._app_id, self._branch, self._local_zip, install_path
+                )
             return self._resolver(self._app_id, self._branch, self._local_zip)
         except Exception as e:
             logger.error(
@@ -555,15 +667,17 @@ class VerifySession:
             self._ask_offline()
         elif kind == LOCAL:
             self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
+            self._game_data["_manifest_source_label"] = outcome.source_label or "the local bundle"
             self._submit_local()
         elif kind == REFRESHED:
             if not outcome.failed:
                 self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
+                self._game_data["_manifest_source_label"] = outcome.source_label or _generator_source_label()
                 self._submit_local()
             else:
                 self._ask_refresh_failed()
-        elif kind == HUBCAP:
-            self._ask_hubcap()
+        elif kind == KEY_BUNDLE:
+            self._ask_key_bundle()
         else:
             logger.error(
                 f"[VerifyFlow] Resolution error for AppID {self._app_id}: "
@@ -623,17 +737,22 @@ class VerifySession:
             )
             self._cancel()
 
-    def _ask_hubcap(self) -> None:
+    def _ask_key_bundle(self) -> None:
         outcome = self._outcome
         if outcome is None:
             self._cancel()
             return
-        choice = self._host.ask(self._hubcap_prompt(outcome))
+        choice = self._host.ask(self._key_bundle_prompt(outcome))
         if choice == "fetch":
-            logger.info(f"[VerifyFlow] User approved Hubcap full fetch for AppID {self._app_id}")
-            # Stash live GIDs: the stage-2 live check then guards the Hubcap
-            # bundle against ingestion lag before it is used for verification.
+            logger.info(f"[VerifyFlow] User approved key-bundle fetch for AppID {self._app_id}")
+            # Stash live GIDs: stage 2 then checks the fetched bundle against
+            # live Steam before it is used for verification.
             self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
+            try:
+                from core.manifest_provider import get_active_provider_label
+                self._game_data["_manifest_source_label"] = get_active_provider_label(full=True)
+            except Exception:
+                pass
             self._download_full()
         elif choice == "without":
             logger.info(
@@ -641,13 +760,22 @@ class VerifySession:
                 f"{len(outcome.hubcap_needed)} new depot(s)"
             )
             self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
+            self._game_data["_manifest_source_label"] = outcome.source_label or _bundle_source_label(outcome.local_zip)
             if outcome.refreshable:
                 self._refresh_async()
-            else:
+            elif Path(outcome.local_zip).exists():
                 self._submit_local()
+            else:
+                logger.warning("[VerifyFlow] No local bundle to verify without the missing depots")
+                self._host.warn(
+                    "Verify Failed",
+                    "ASSella has no local manifest bundle to verify without the "
+                    "missing depot keys.",
+                )
+                self._cancel()
         else:
             logger.info(
-                f"[VerifyFlow] User cancelled verify for AppID {self._app_id} at Hubcap choice"
+                f"[VerifyFlow] User cancelled verify for AppID {self._app_id} at key-bundle choice"
             )
             self._cancel()
 
@@ -712,7 +840,7 @@ class VerifySession:
             message=(
                 "ASSella could not fetch the latest manifests for "
                 f"{len(failed_ids)} depot(s) ({', '.join(failed_ids)}) "
-                "from Steam CDN or Hubcap.\n\n"
+                "from the configured manifest provider.\n\n"
                 "You can verify against your local manifests instead, but files "
                 "in those depots will be checked against the older version."
             ),
@@ -721,23 +849,28 @@ class VerifySession:
             severity="warning",
         )
 
-    def _hubcap_prompt(self, outcome: VerifyOutcome) -> VerifyPrompt:
+    def _key_bundle_prompt(self, outcome: VerifyOutcome) -> VerifyPrompt:
         new_desc = ", ".join(
             f"{name or depot_id} [{depot_id}]"
             for depot_id, _, name in outcome.hubcap_needed
         )
+        try:
+            from core.manifest_provider import get_active_provider_label
+            provider_label = get_active_provider_label(full=True)
+        except Exception:
+            provider_label = "the selected manifest provider"
         return VerifyPrompt(
-            kind=HUBCAP,
-            title="New Depots Need Hubcap Fetch",
+            kind=KEY_BUNDLE,
+            title="New Depots Need Keys",
             message=(
                 f"'{self._name}' has {len(outcome.hubcap_needed)} new depot(s) "
                 f"since your last fetch: {new_desc}.\n\n"
-                "Their encryption keys are only available via a full Hubcap bundle "
-                "download (uses daily Hubcap quota).\n\n"
+                f"Their encryption keys are not cached. ASSella can fetch them from "
+                f"{provider_label}; that may use the provider's daily quota.\n\n"
                 "How do you want to verify?"
             ),
             choices=(
-                ("Download && Verify", "fetch"),
+                ("Fetch Keys && Verify", "fetch"),
                 ("Verify Without New Depots", "without"),
                 ("Cancel", "cancel"),
             ),

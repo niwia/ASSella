@@ -3059,18 +3059,26 @@ class LibraryActionsMixin:
                 from utils.manifest_verifier import verify_extracted_zip_manifest
                 appid = str(game_data.get("appid"))
                 is_update = game_data.get("update_status") == "update_available"
-                is_valid_stage2, warning_reason = verify_extracted_zip_manifest(appid, parsed_data, is_update=is_update)
+                expected_gids = (
+                    game_data.get("_verify_live_gids")
+                    if game_data.get("_is_verify") else game_data.get("_live_gids")
+                )
+                is_valid_stage2, warning_reason = verify_extracted_zip_manifest(
+                    appid, parsed_data, is_update=is_update, expected_gids=expected_gids,
+                )
 
                 should_warn = False
                 if not game_data.get("_is_rollback") and not is_valid_stage2:
                     should_warn = True
 
-                # Verify jobs: the cache-based check above consults
-                # latest_steam_manifest_id/{appid}, itself a cached value that
-                # verify must not trust. When live PICS GIDs were stashed at
-                # resolution time, they replace it as the authority: Hubcap
-                # bundles lagging behind live Steam are caught here before
-                # use. Offline-accepted verifies skip both (user accepted).
+                # Stage 2 already compared each depot against the live plan
+                # when one was supplied. Keep this explicit gate for verify
+                # sessions so a stale provider bundle is named before use.
+                # Offline-accepted verifies skip it (the user accepted).
+                source_label = (
+                    game_data.get("_manifest_source_label")
+                    or "the configured manifest provider"
+                )
                 if game_data.get("_is_verify") and not game_data.get("_is_rollback") \
                         and not game_data.get("_verify_offline_accepted"):
                     _live_gids = game_data.get("_verify_live_gids") or {}
@@ -3086,7 +3094,7 @@ class LibraryActionsMixin:
                                 "Used manifests are stale vs live Steam for "
                                 f"{len(_stale)} depot(s): {', '.join(_stale[:8])}"
                                 + ("…" if len(_stale) > 8 else "")
-                                + ". Hubcap may not have ingested the latest Steam update yet."
+                                + f". {source_label} may not have ingested the latest Steam update yet."
                             )
                             logger.warning(f"[VerifyFlow] AppID {appid}: live-GID mismatch — {warning_reason}")
                         else:
@@ -3096,7 +3104,7 @@ class LibraryActionsMixin:
                     msg = (
                         f"ASSella detected that the manifest is older than the latest Steam version.\n\n"
                         f"Reason: {warning_reason}\n\n"
-                        "This usually means Hubcap has not yet ingested the latest Steam update.\n\n"
+                        f"This usually means {source_label} has not yet ingested the latest Steam update.\n\n"
                         "Do you want to continue with this version anyway?"
                     )
                     btn = ThemedMessageBox.warning(

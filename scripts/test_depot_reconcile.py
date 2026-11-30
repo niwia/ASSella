@@ -55,6 +55,8 @@ def make_install(root: Path, selected, manifests):
 def main() -> int:
     from core.tasks.depot_reconcile import (
         installed_manifest_id,
+        read_depot_file,
+        read_installed_manifests,
         reconcile_saved_depots,
         write_depot_file,
     )
@@ -125,11 +127,19 @@ def main() -> int:
     write_depot_file(depot_file, {"434173": "6284", "434171": "7719"})
     text = depot_file.read_text()
     check(text == "434171: 7719\n434173: 6284\n", f"numeric order, no extra keys: {text!r}")
-    back = {}
-    for line in text.splitlines():
-        did, mid = line.split(":", 1)
-        back[did.strip()] = mid.strip()
+    back = read_depot_file(depot_file)
     check(back == {"434171": "7719", "434173": "6284"}, "round-trips through the depot-file reader")
+
+    print("\n[8] installed manifests are read newest-first per depot")
+    install8 = make_install(tmp / "installed", selected=["600"], manifests={"600": "111"})
+    ddm8 = install8 / ".DepotDownloader"
+    newer8 = ddm8 / "600_222.manifest"
+    newer8.write_text("{}", encoding="utf-8")
+    past8 = time.time() - 3600
+    os.utime(ddm8 / "600_111.manifest", (past8, past8))
+    manifests8 = read_installed_manifests(str(install8))
+    check(manifests8 == {"600": "222"}, "newest installed GID wins")
+    check(read_installed_manifests(None) == {}, "no install path scans nothing")
 
     print()
     if _failures:
