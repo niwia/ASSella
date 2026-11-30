@@ -751,8 +751,8 @@ class VerifySession:
             try:
                 from core.manifest_provider import get_active_provider_label
                 self._game_data["_manifest_source_label"] = get_active_provider_label(full=True)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"[VerifyFlow] Could not label the key-bundle source: {e}")
             self._download_full()
         elif choice == "without":
             logger.info(
