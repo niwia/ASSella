@@ -46,6 +46,14 @@ class VerifyAssuranceTests(unittest.TestCase):
             self.assertEqual(failed[0][0], '10')
             self.assertIn('disk full', failed[0][1])
 
+    def test_no_installed_selection_fails_before_network(self):
+        with patch('core.verify_flow.read_installed_gids', return_value={}), \
+             patch('core.verify_flow.get_live_depots') as live:
+            outcome = resolve_verify_outcome('123', 'public', '/nonexistent/bundle.zip')
+        self.assertEqual(outcome.kind, ERROR)
+        self.assertIn('installed depot selection', outcome.error)
+        live.assert_not_called()
+
     def test_installed_depot_without_live_gid_fails_closed(self):
         with patch('core.verify_flow.read_installed_gids', return_value={'10': '100', '20': '200'}), \
              patch('core.verify_flow.get_live_depots', return_value=({'10': {}}, {})), \

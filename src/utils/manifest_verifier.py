@@ -32,6 +32,9 @@ def verify_extracted_zip_manifest(
         expected_gids: Optional per-depot live GIDs. When supplied they are the
             authority for that plan and the scalar latest-manifest cache is
             ignored (it stores only one depot and goes stale easily).
+        require_expected: When True every key in ``expected_gids`` must also
+            appear in the parsed bundle. Verify uses this so a partial bundle
+            cannot silently leave an installed depot unchecked.
 
     Returns:
         Tuple of (is_valid: bool, warning_reason: str)
