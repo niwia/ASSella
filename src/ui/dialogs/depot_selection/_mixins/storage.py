@@ -63,6 +63,13 @@ class StorageMixin:
             self.selected_storage_path = locked_target
             return
 
+        if getattr(self, "lock_storage", False):
+            btn = QPushButton("Install location unavailable")
+            btn.setEnabled(False)
+            btn.setToolTip("Could not determine the existing install location.")
+            layout.addWidget(btn, 1)
+            return
+
         def _get_storage_btn_style():
             from utils.color_utils import get_best_foreground_color
             text_hex = get_best_foreground_color(self.accent_color, dark_color="#111318", light_color="#FFFFFF")

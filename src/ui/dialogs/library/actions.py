@@ -430,7 +430,11 @@ class LibraryActionsMixin:
         self._dialog_open = True
         QTimer.singleShot(500, lambda: setattr(self, "_dialog_open", False))
 
-        self._show_game_details_dialog(game_data)
+        from utils.dlc_helpers import is_dlc_only_mode
+        if is_dlc_only_mode(str(game_data.get("appid", ""))):
+            self._handle_steam_tab_game_clicked(game_data)
+        else:
+            self._show_game_details_dialog(game_data)
 
     def _show_pending_atom_dialog(self, game_data: dict) -> None:
         from ui.dialogs.atom_pending_dialog import AtomPendingDialog
@@ -457,7 +461,11 @@ class LibraryActionsMixin:
                     self.info_label.setText(f"[OK] Removed {name} from AdditionalApps")
                 self._refresh_game_list()
             elif getattr(dlg, "download_requested", False):
-                self._fetch_game_manifest(game_data)
+                from utils.dlc_helpers import is_dlc_only_mode
+                if is_dlc_only_mode(str(game_data.get("appid", ""))):
+                    self._handle_steam_tab_game_clicked(game_data)
+                else:
+                    self._fetch_game_manifest(game_data)
         finally:
             self._dialog_open = False
 
@@ -2614,7 +2622,9 @@ class LibraryActionsMixin:
             )
             self._mark_manifest_fresh(app_id, branch)
             try:
-                self._submit_job(local_path, assembled, dialog)
+                merged = dict(game_data)
+                merged.update(assembled)
+                self._submit_job(local_path, merged, dialog)
             except RuntimeError as e:
                 logger.debug(f"[Smart Update] Could not submit assembled job: {e}")
                 self._smart_update_failed(name, dialog, str(e), app_id=app_id)
@@ -3174,7 +3184,8 @@ class LibraryActionsMixin:
                     is_single_depot=(len(depots) == 1),
                     missing_hubcap_depots=parsed_data.get("missing_depots_from_hubcap"),
                     missing_depots_info=parsed_data.get("missing_depots_info"),
-                    library_path=game_info.get("library_path") or game_data.get("library_path"),
+                    library_path=(game_info.get("library_path") or game_data.get("library_path")
+                                  or game_info.get("install_path") or game_data.get("install_path")),
                     refetched_depots=game_data.get("_recovered_depot_ids") or parsed_data.get("refetched_depots"),
                     current_build_id=str(game_info.get("buildid") or "").strip() if isinstance(game_info, dict) else "",
                     lock_storage=lock_storage,

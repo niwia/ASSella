@@ -584,6 +584,12 @@ class SingleDepotSelectionDialog(QDialog):
             self.selected_storage_path = _locked_target
             return
 
+        if self.lock_storage:
+            btn = QPushButton("Install location unavailable")
+            btn.setEnabled(False)
+            layout.addWidget(btn, 1)
+            return
+
         from ui.widgets.modern_dropdown import ModernComboBox
         from core.steam_helpers import is_path_in_steam_library
 
@@ -871,7 +877,10 @@ class SingleDepotSelectionDialog(QDialog):
             ThemedMessageBox.warning(self, "No Depots Selected", "Please select the depot to proceed with download.")
             return
         if self.show_storage and not self.selected_storage_path:
-            ThemedMessageBox.warning(self, "No Storage Selected", "Please select a storage location before proceeding.")
+            if self.lock_storage:
+                ThemedMessageBox.warning(self, "Install Location Unavailable", "Could not determine the existing install location. Refresh the library and try again.")
+            else:
+                ThemedMessageBox.warning(self, "No Storage Selected", "Please select a storage location before proceeding.")
             return
         if self.selected_storage_path:
             try:

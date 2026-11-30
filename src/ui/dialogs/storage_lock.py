@@ -29,11 +29,20 @@ def resolve_locked_target(parent, app_id, preferred_library_path,
     Locking is purely flag-driven: with ``lock_storage`` falsy this always
     returns None (fresh-install flows stay unlocked even if the app happens
     to be installed already). With the flag set, the target resolves from
-    the game manager's known install location first, then the preferred
-    library path, then the first detected storage path.
+    the preferred library/install path first, then the game manager's known
+    install location. Never guess another library for an installed game.
     """
     if not lock_storage:
         return None
+
+    try:
+        from utils.paths import is_valid_download_directory
+        if preferred_library_path:
+            norm_pref = _normalize_to_library_root(preferred_library_path)
+            if norm_pref and is_valid_download_directory(norm_pref):
+                return os.path.realpath(norm_pref)
+    except Exception as e:
+        logger.debug(f"[StorageLock] preferred path check failed: {e}")
 
     app_id = str(app_id or "").strip()
     if app_id and app_id not in _NON_APP_IDS:
@@ -48,32 +57,13 @@ def resolve_locked_target(parent, app_id, preferred_library_path,
             get_game = getattr(gm, "get_game", None) if gm is not None else None
             if callable(get_game):
                 igame = get_game(app_id)
-                if isinstance(igame, dict) and igame.get("library_path"):
-                    return _normalize_to_library_root(igame["library_path"])
+                if isinstance(igame, dict):
+                    path = igame.get("library_path") or igame.get("install_path")
+                    if path:
+                        return _normalize_to_library_root(path)
         except Exception as e:
             logger.debug(f"[StorageLock] game_manager lookup failed: {e}")
 
-    try:
-        from utils.paths import is_valid_download_directory
-        if preferred_library_path:
-            norm_pref = _normalize_to_library_root(preferred_library_path)
-            if norm_pref and is_valid_download_directory(norm_pref):
-                return os.path.realpath(norm_pref)
-    except Exception as e:
-        logger.debug(f"[StorageLock] preferred path check failed: {e}")
-        try:
-            if preferred_library_path:
-                norm_pref = _normalize_to_library_root(preferred_library_path)
-                if norm_pref:
-                    return os.path.realpath(norm_pref)
-        except Exception:
-            pass
-
-    if storage_paths:
-        try:
-            return os.path.realpath(storage_paths[0])
-        except Exception:
-            return storage_paths[0]
     return None
 
 

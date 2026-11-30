@@ -886,6 +886,12 @@ class ModernDepotSelectionDialog(QDialog):
             self.selected_storage_path = _locked_target
             return
 
+        if self.lock_storage:
+            btn = QPushButton("Install location unavailable")
+            btn.setEnabled(False)
+            layout.addWidget(btn)
+            return
+
         ar, ag, ab = self.accent_r, self.accent_g, self.accent_b
         acc = self.accent_color
 
@@ -1574,6 +1580,12 @@ class ModernDepotSelectionDialog(QDialog):
     def get_dlc_only_mode(self) -> bool:
         """Returns whether DLC Only mode is active."""
         return self._dlc_only_mode
+
+    def accept(self) -> None:
+        if self.show_storage and self.lock_storage and not self.selected_storage_path:
+            ThemedMessageBox.warning(self, "Install Location Unavailable", "Could not determine the existing install location. Refresh the library and try again.")
+            return
+        super().accept()
 
     def get_selected_storage(self) -> Optional[str]:
         """Returns chosen storage library directory."""

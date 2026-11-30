@@ -486,7 +486,10 @@ class DepotSelectionDialog(
         # 2. Validate storage selection if enabled
         if self.show_storage:
             if not self.selected_storage_path:
-                ThemedMessageBox.warning(self, "No Storage Selected", "Please select a storage location before proceeding.")
+                if self.lock_storage:
+                    ThemedMessageBox.warning(self, "Install Location Unavailable", "Could not determine the existing install location. Refresh the library and try again.")
+                else:
+                    ThemedMessageBox.warning(self, "No Storage Selected", "Please select a storage location before proceeding.")
                 return
 
         # Ensure chosen storage library is registered in Steam libraryfolders.vdf (skip for standalone custom folders)

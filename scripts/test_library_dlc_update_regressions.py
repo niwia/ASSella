@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Regression tests for update context, DLC routing, and locked storage."""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from PyQt6.QtCore import Qt
+from ui.dialogs.library.actions import LibraryActionsMixin
+from ui.dialogs.storage_lock import resolve_locked_target
+
+
+class TestLibraryRegressions(unittest.TestCase):
+    def test_smart_update_preserves_context_and_queues_download(self):
+        host = MagicMock()
+        host._smart_runners = {}
+        host._smart_key_retry_apps = set()
+        original = {"appid": "42", "update_status": "update_available",
+                    "install_path": "/library/steamapps/common/game", "game_name": "Old"}
+        assembled = {"appid": "42", "game_name": "Live", "zip_path": "/manifest.zip",
+                     "_smart_update": True}
+        with patch("core.tasks.smart_update_task.SmartUpdateTask") as task_cls, \
+             patch("utils.main_thread.post_to_main_thread", side_effect=lambda f, *a: f(*a)):
+            task = task_cls.return_value
+            LibraryActionsMixin._handle_smart_update(host, "42", "Game", original, None, branch="public")
+            callback = task.finished.connect.call_args.args[0]
+            callback(assembled)
+        path, merged, dialog = host._submit_job.call_args.args
+        self.assertEqual(merged["install_path"], original["install_path"])
+        self.assertEqual(merged["game_name"], "Live")
+        host._active_fetches = set()
+        host.main_window = MagicMock()
+        LibraryActionsMixin._on_zip_parse_complete(host, merged, path, merged, dialog)
+        metadata = host.main_window.job_queue.add_job.call_args.args[1]
+        self.assertEqual(metadata["job_type"], "download")
+        self.assertEqual(metadata["install_path"], original["install_path"])
+
+    def test_pending_download_routes_only_recorded_dlc_games(self):
+        for dlc in (False, True):
+            with self.subTest(dlc=dlc), \
+                 patch("ui.dialogs.assella_pending_dialog.AssellaPendingDialog") as cls, \
+                 patch("utils.dlc_helpers.is_dlc_only_mode", return_value=dlc):
+                host = MagicMock()
+                dlg = cls.return_value
+                dlg.removed = False
+                dlg.download_requested = True
+                game = {"appid": "42"}
+                LibraryActionsMixin._show_pending_assella_dialog(host, game)
+                (host._handle_steam_tab_game_clicked if dlc else host._fetch_game_manifest).assert_called_once_with(game)
+                (host._fetch_game_manifest if dlc else host._handle_steam_tab_game_clicked).assert_not_called()
+
+    def test_installed_dlc_click_routes_to_discovery(self):
+        host = MagicMock()
+        host._refreshing = host._select_mode = host._dialog_open = False
+        host._active_tab = "library"
+        game = {"appid": "42"}
+        item = MagicMock()
+        item.data.return_value = game
+        with patch("utils.dlc_helpers.is_dlc_only_mode", return_value=True), \
+             patch("ui.dialogs.library.actions.QTimer.singleShot"):
+            LibraryActionsMixin._on_item_selected(host, item)
+        item.data.assert_called_once_with(Qt.ItemDataRole.UserRole)
+        host._handle_steam_tab_game_clicked.assert_called_once_with(game)
+        host._show_game_details_dialog.assert_not_called()
+
+    def test_locked_dialogs_reject_missing_install_location(self):
+        from ui.dialogs.modern_depot_selection import ModernDepotSelectionDialog
+
+        host = MagicMock()
+        host.show_storage = host.lock_storage = True
+        host.selected_storage_path = None
+        with patch("ui.dialogs.modern_depot_selection.ThemedMessageBox.warning") as warning:
+            ModernDepotSelectionDialog.accept(host)
+        self.assertEqual(warning.call_args.args[1], "Install Location Unavailable")
+
+    def test_locked_target_uses_install_path_and_never_guesses(self):
+        with tempfile.TemporaryDirectory() as root:
+            install = Path(root) / "steamapps" / "common" / "Game"
+            install.mkdir(parents=True)
+            with patch("utils.paths.is_valid_download_directory", return_value=True):
+                self.assertEqual(resolve_locked_target(None, "42", str(install), ["/wrong"], True), os.path.realpath(root))
+            parent = MagicMock()
+            parent.game_manager.get_game.return_value = {"install_path": str(install)}
+            self.assertEqual(resolve_locked_target(parent, "42", None, ["/wrong"], True), os.path.realpath(root))
+            self.assertIsNone(resolve_locked_target(None, "42", None, ["/wrong"], True))
+            self.assertIsNone(resolve_locked_target(None, "42", str(install), [], False))
+
+
+if __name__ == "__main__":
+    unittest.main()
