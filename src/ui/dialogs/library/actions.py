@@ -2571,6 +2571,7 @@ class LibraryActionsMixin:
         silently replaced with a stale full zip.
         """
         from core.tasks.smart_update_task import SmartUpdateTask
+        from utils.main_thread import post_to_main_thread
 
         app_id = str(app_id)
         branch = branch or game_data.get("branch") or morrenus_api.get_selected_branch(app_id)
@@ -2581,6 +2582,8 @@ class LibraryActionsMixin:
 
         task = SmartUpdateTask(app_id, name, branch=branch)
         self._smart_runners[app_id] = task
+
+        terminal_seen = threading.Event()
 
         def _drop_runner():
             if getattr(self, "_smart_runners", {}).get(app_id) is task:
@@ -2601,6 +2604,7 @@ class LibraryActionsMixin:
             if not assembled:
                 self._smart_update_failed(
                     name, dialog, "Smart Update returned no assembled data.",
+                    app_id=app_id,
                 )
                 return
             if hasattr(self, "_active_fetches"):
@@ -2613,13 +2617,13 @@ class LibraryActionsMixin:
                 self._submit_job(local_path, assembled, dialog)
             except RuntimeError as e:
                 logger.debug(f"[Smart Update] Could not submit assembled job: {e}")
-                self._smart_update_failed(name, dialog, str(e))
+                self._smart_update_failed(name, dialog, str(e), app_id=app_id)
 
         def _on_needs_keys(depot_ids: object) -> None:
             _drop_runner()
             ids = [str(d) for d in (depot_ids or []) if str(d).strip()]
             if not allow_key_repair or app_id in self._smart_key_retry_apps:
-                self._smart_keys_unavailable(name, dialog, ids)
+                self._smart_keys_unavailable(name, dialog, ids, app_id=app_id)
                 return
             self._smart_key_retry_apps.add(app_id)
             self._repair_smart_keys(app_id, name, game_data, dialog, branch, ids)
@@ -2627,7 +2631,7 @@ class LibraryActionsMixin:
         def _on_provider_error(message: str) -> None:
             _drop_runner()
             self._smart_key_retry_apps.discard(app_id)
-            self._smart_update_failed(name, dialog, str(message))
+            self._smart_update_failed(name, dialog, str(message), app_id=app_id)
 
         def _on_pics_error(message: str) -> None:
             _drop_runner()
@@ -2635,21 +2639,58 @@ class LibraryActionsMixin:
             self._smart_update_failed(
                 name, dialog,
                 f"Could not read the live Steam build for this game.\n\n{message}",
+                app_id=app_id,
             )
 
-        task.progress.connect(_on_progress)
-        task.finished.connect(_on_finished)
-        task.needs_keys.connect(_on_needs_keys)
-        task.provider_error.connect(_on_provider_error)
-        task.pics_error.connect(_on_pics_error)
-
-        try:
-            task.run()
-        except Exception as e:
+        def _on_crash(message: str) -> None:
             _drop_runner()
             self._smart_key_retry_apps.discard(app_id)
-            logger.error(f"[Smart Update] Task crashed for AppID {app_id}: {e}", exc_info=True)
-            self._smart_update_failed(name, dialog, f"Smart Update crashed: {e}")
+            self._smart_update_failed(name, dialog, message, app_id=app_id)
+
+        # SmartUpdateTask does live PICS + manifest generation. Run it in the
+        # executor, but keep every signal callback on the GUI thread: these
+        # receivers touch the button, overlay and dialogs.
+        def _post_progress(msg: str) -> None:
+            post_to_main_thread(_on_progress, msg)
+
+        def _post_finished(assembled: dict) -> None:
+            terminal_seen.set()
+            post_to_main_thread(_on_finished, assembled)
+
+        def _post_needs_keys(depot_ids: object) -> None:
+            terminal_seen.set()
+            post_to_main_thread(_on_needs_keys, depot_ids)
+
+        def _post_provider_error(message: str) -> None:
+            terminal_seen.set()
+            post_to_main_thread(_on_provider_error, message)
+
+        def _post_pics_error(message: str) -> None:
+            terminal_seen.set()
+            post_to_main_thread(_on_pics_error, message)
+
+        task.progress.connect(_post_progress)
+        task.finished.connect(_post_finished)
+        task.needs_keys.connect(_post_needs_keys)
+        task.provider_error.connect(_post_provider_error)
+        task.pics_error.connect(_post_pics_error)
+
+        def _run_task() -> None:
+            try:
+                task.run()
+            except Exception as e:
+                logger.error(
+                    f"[Smart Update] Task crashed for AppID {app_id}: {e}",
+                    exc_info=True,
+                )
+                if not terminal_seen.is_set():
+                    post_to_main_thread(_on_crash, f"Smart Update crashed: {e}")
+
+        try:
+            self.executor.submit(_run_task)
+        except Exception as e:
+            logger.error(f"[Smart Update] Could not start task for AppID {app_id}: {e}")
+            _on_crash(f"Smart Update could not start: {e}")
 
     def _repair_smart_keys(
         self, app_id: str, name: str, game_data: dict, dialog, branch: str,
@@ -2670,18 +2711,26 @@ class LibraryActionsMixin:
             overlay.set_label(f"Fetching depot keys from {provider_label}...")
 
         def _worker():
-            fpath, error = morrenus_api.download_manifest(app_id, branch=branch)
-            if fpath and not error:
-                try:
-                    from core.tasks.process_zip_task import ProcessZipTask
-                    ProcessZipTask().run(fpath)
-                except Exception as e:
-                    logger.error(
-                        f"[Smart Update] Could not import keys from {provider_label} bundle: {e}",
-                        exc_info=True,
-                    )
-                    error = f"The downloaded key bundle could not be parsed: {e}"
-            post_to_main_thread(lambda: _on_keys_ready(fpath, error))
+            fpath, error = None, ""
+            try:
+                fpath, error = morrenus_api.download_manifest(app_id, branch=branch)
+                if fpath and not error:
+                    try:
+                        from core.tasks.process_zip_task import ProcessZipTask
+                        ProcessZipTask().run(fpath)
+                    except Exception as e:
+                        logger.error(
+                            f"[Smart Update] Could not import keys from {provider_label} bundle: {e}",
+                            exc_info=True,
+                        )
+                        error = f"The downloaded key bundle could not be parsed: {e}"
+            except Exception as e:
+                logger.error(
+                    f"[Smart Update] Key fetch from {provider_label} failed for AppID {app_id}: {e}",
+                    exc_info=True,
+                )
+                error = f"The provider key fetch failed: {e}"
+            post_to_main_thread(_on_keys_ready, fpath, error)
 
         def _on_keys_ready(fpath: str, error: str) -> None:
             keys = {}
@@ -2708,6 +2757,7 @@ class LibraryActionsMixin:
                     f"ASSella asked {provider_label} for the depot keys Smart Update needs, "
                     f"but they were not available.\n\n{reason}{detail}\n\n"
                     "Try updating the provider or choose a different manifest provider in Settings.",
+                    app_id=app_id,
                 )
                 return
 
@@ -2720,7 +2770,12 @@ class LibraryActionsMixin:
 
         self.executor.submit(_worker)
 
-    def _reset_smart_button(self, dialog) -> None:
+    def _reset_smart_button(self, dialog, app_id: str = "") -> None:
+        # Drop the duplicate-request guard before recomputing the label:
+        # update_validate_button() returns early while the app is still in
+        # _active_fetches, leaving "Preparing Update..." on screen.
+        if app_id and hasattr(self, "_active_fetches"):
+            self._active_fetches.discard(str(app_id))
         try:
             if dialog and hasattr(dialog, "validate_btn") and dialog.validate_btn:
                 dialog.validate_btn.set_loading(False)
@@ -2732,8 +2787,8 @@ class LibraryActionsMixin:
         except Exception as e:
             logger.debug(f"[Smart Update] Could not reset the update button: {e}")
 
-    def _smart_update_failed(self, name: str, dialog, message: str) -> None:
-        self._reset_smart_button(dialog)
+    def _smart_update_failed(self, name: str, dialog, message: str, app_id: str = "") -> None:
+        self._reset_smart_button(dialog, app_id=app_id)
         self._dismiss_steam_loading_overlay()
         ThemedMessageBox.critical(
             self,
@@ -2741,10 +2796,10 @@ class LibraryActionsMixin:
             f"ASSella could not prepare the update for {name}.\n\n{message}",
         )
 
-    def _smart_keys_unavailable(self, name: str, dialog, missing_ids: list) -> None:
+    def _smart_keys_unavailable(self, name: str, dialog, missing_ids: list, app_id: str = "") -> None:
         from core.manifest_provider import get_active_provider_label
 
-        self._reset_smart_button(dialog)
+        self._reset_smart_button(dialog, app_id=app_id)
         self._dismiss_steam_loading_overlay()
         provider_label = get_active_provider_label(full=True)
         missing_text = ", ".join(str(d) for d in missing_ids)
