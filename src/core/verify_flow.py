@@ -54,11 +54,7 @@ ERROR = "error"
 
 
 def read_bundle_gids(zip_path: Any) -> Dict[str, str]:
-    """Read {depot_id: manifest_gid} from a cached manifest bundle zip.
-
-    Also merges standalone ``{depot}_{gid}.manifest`` files for already-known
-    depots (mirrors manifest_fetcher), so Tier-0 compares the full local set.
-    """
+    """Read manifest GIDs from the bundle itself, rejecting ambiguous depots."""
     local: Dict[str, str] = {}
     try:
         zp = Path(zip_path)
@@ -73,36 +69,14 @@ def read_bundle_gids(zip_path: Any) -> Dict[str, str]:
                     continue
                 parts = os.path.basename(name).replace(".manifest", "").split("_")
                 if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    if parts[0] in local and local[parts[0]] != parts[1]:
+                        logger.warning("[VerifyFlow] Conflicting bundle manifests for depot %s", parts[0])
+                        return {}
                     local[parts[0]] = parts[1]
     except Exception as e:
         logger.warning(f"[VerifyFlow] Failed to parse cached bundle {zp}: {e}")
         return {}
 
-    try:
-        from managers.depot_key_manager import DepotKeyManager
-        known: set = set(local.keys())
-        try:
-            known.update(DepotKeyManager().get_depot_keys(_app_of_zip(zp)).keys())
-        except Exception:
-            pass
-        try:
-            from utils.helpers import get_base_path
-            base = Path(get_base_path())
-        except Exception:
-            base = None
-        standalone_dirs = [Path(tempfile.gettempdir()) / "mistwalker_manifests"]
-        if base is not None:
-            standalone_dirs.append(base / "manifests")
-        for s_dir in standalone_dirs:
-            if not s_dir.exists():
-                continue
-            for mf in s_dir.glob("*.manifest"):
-                parts = mf.stem.split("_")
-                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                    if parts[0] in known:
-                        local[parts[0]] = parts[1]
-    except Exception as e:
-        logger.debug(f"[VerifyFlow] Standalone manifest scan failed: {e}")
     return local
 
 
@@ -345,6 +319,9 @@ def refresh_via_provider(
             logger.info(f"[VerifyFlow] Rewrote cached bundle {zp.name} with {len(new_files)} refreshed manifest(s)")
         except Exception as e:
             logger.warning(f"[VerifyFlow] Bundle rewrite failed (standalone copies saved): {e}")
+            failed.extend((did, f"Bundle rewrite failed: {e}") for did in new_files)
+            updated.clear()
+            return updated, failed
 
     # Remove replaced standalone copies so a stale {did}_{old}.manifest can
     # never shadow the refreshed one in a future merge (glob order is
@@ -397,6 +374,7 @@ class VerifyOutcome:
     kind: str
     local_zip: str = ""
     live_gids: Dict[str, str] = field(default_factory=dict)
+    target_gids: Dict[str, str] = field(default_factory=dict)
     failed: List[Tuple[str, str]] = field(default_factory=list)
     refreshable: List[Dict[str, Any]] = field(default_factory=list)
     hubcap_needed: List[Tuple[str, str, str]] = field(default_factory=list)
@@ -487,13 +465,16 @@ def resolve_verify_outcome(
             zip_exists = True
             zip_gids = read_bundle_gids(local_zip)
 
-    target_ids = [did for did in installed_gids if did in live_gids]
+    target_ids = list(installed_gids)
     if not target_ids:
-        target_ids = [did for did in zip_gids if did in live_gids]
-    if not target_ids:
-        target_ids = list(live_gids.keys())
-
-    entries = _target_entries(target_ids, live_gids, installed_gids or zip_gids)
+        return VerifyOutcome(ERROR, local_zip=local_zip,
+                             error="Cannot determine the installed depot selection.")
+    unresolved = sorted(did for did in target_ids if did not in live_gids)
+    if unresolved:
+        return VerifyOutcome(ERROR, local_zip=local_zip,
+                             error="No live manifest for installed depot(s): " + ", ".join(unresolved))
+    target_gids = {did: live_gids[did] for did in target_ids}
+    entries = _target_entries(target_ids, live_gids, installed_gids)
     if not entries:
         return VerifyOutcome(
             ERROR,
@@ -517,6 +498,7 @@ def resolve_verify_outcome(
             LOCAL,
             local_zip=local_zip,
             live_gids=live_gids,
+            target_gids=target_gids,
             source_label=_bundle_source_label(local_zip),
         )
 
@@ -530,6 +512,7 @@ def resolve_verify_outcome(
             KEY_BUNDLE,
             local_zip=local_zip,
             live_gids=live_gids,
+            target_gids=target_gids,
             refreshable=refreshable,
             hubcap_needed=missing_keys,
             source_label=_generator_source_label(),
@@ -542,6 +525,7 @@ def resolve_verify_outcome(
     _, failed = refresh_via_provider(app_id, branch, local_zip, refreshable)
     return VerifyOutcome(
         REFRESHED,
+        target_gids=target_gids,
         local_zip=local_zip,
         failed=failed,
         live_gids=live_gids,
@@ -666,11 +650,13 @@ class VerifySession:
         elif kind == OFFLINE:
             self._ask_offline()
         elif kind == LOCAL:
+            self._game_data["_verify_target_gids"] = dict(outcome.target_gids or {})
             self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
             self._game_data["_manifest_source_label"] = outcome.source_label or "the local bundle"
             self._submit_local()
         elif kind == REFRESHED:
             if not outcome.failed:
+                self._game_data["_verify_target_gids"] = dict(outcome.target_gids or {})
                 self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
                 self._game_data["_manifest_source_label"] = outcome.source_label or _generator_source_label()
                 self._submit_local()
@@ -701,12 +687,6 @@ class VerifySession:
         if choice == "retry":
             logger.info(f"[VerifyFlow] Retrying live lookup for AppID {self._app_id}")
             self._resolve_async()
-        elif choice == "local":
-            logger.warning(
-                f"[VerifyFlow] Offline verify for AppID {self._app_id} using possibly-stale local bundle"
-            )
-            self._game_data["_verify_offline_accepted"] = True
-            self._submit_local()
         else:
             logger.info(f"[VerifyFlow] User cancelled offline verify for AppID {self._app_id}")
             self._cancel()
@@ -720,22 +700,11 @@ class VerifySession:
         failed_ids = [str(did) for did, _ in failed]
         failed_desc = ", ".join(f"{did} ({err})" for did, err in failed)
         logger.warning(f"[VerifyFlow] Provider refresh failed for: {failed_desc}")
-        choice = self._host.ask(self._refresh_failed_prompt(failed_ids))
-        if choice == "local":
-            # Stash live GIDs minus the failed depots: the stage-2 live check
-            # then guards everything we claimed, without nagging about the
-            # depots the user explicitly accepted as stale.
-            self._game_data["_verify_live_gids"] = {
-                did: gid
-                for did, gid in (outcome.live_gids or {}).items()
-                if did not in failed_ids
-            }
-            self._submit_local()
-        else:
-            logger.info(
-                f"[VerifyFlow] User cancelled verify for AppID {self._app_id} after refresh failure"
-            )
-            self._cancel()
+        self._host.ask(self._refresh_failed_prompt(failed_ids))
+        logger.info(
+            f"[VerifyFlow] Verify cancelled for AppID {self._app_id} after refresh failure"
+        )
+        self._cancel()
 
     def _ask_key_bundle(self) -> None:
         outcome = self._outcome
@@ -747,6 +716,7 @@ class VerifySession:
             logger.info(f"[VerifyFlow] User approved key-bundle fetch for AppID {self._app_id}")
             # Stash live GIDs: stage 2 then checks the fetched bundle against
             # live Steam before it is used for verification.
+            self._game_data["_verify_target_gids"] = dict(outcome.target_gids or {})
             self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
             try:
                 from core.manifest_provider import get_active_provider_label
@@ -754,25 +724,6 @@ class VerifySession:
             except Exception as e:
                 logger.debug(f"[VerifyFlow] Could not label the key-bundle source: {e}")
             self._download_full()
-        elif choice == "without":
-            logger.info(
-                f"[VerifyFlow] Verifying AppID {self._app_id} without "
-                f"{len(outcome.hubcap_needed)} new depot(s)"
-            )
-            self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
-            self._game_data["_manifest_source_label"] = outcome.source_label or _bundle_source_label(outcome.local_zip)
-            if outcome.refreshable:
-                self._refresh_async()
-            elif Path(outcome.local_zip).exists():
-                self._submit_local()
-            else:
-                logger.warning("[VerifyFlow] No local bundle to verify without the missing depots")
-                self._host.warn(
-                    "Verify Failed",
-                    "ASSella has no local manifest bundle to verify without the "
-                    "missing depot keys.",
-                )
-                self._cancel()
         else:
             logger.info(
                 f"[VerifyFlow] User cancelled verify for AppID {self._app_id} at key-bundle choice"
@@ -821,15 +772,10 @@ class VerifySession:
             message=(
                 "Could not reach Steam PICS or SteamCMD to check for manifest updates, "
                 "so ASSella cannot confirm your local manifests are the latest.\n\n"
-                "You can retry, verify against your local manifests (files are "
-                "checked against the cached version), or cancel."
+                "Retry the lookup or cancel; latest verification requires live manifests."
             ),
-            choices=(
-                ("Retry", "retry"),
-                ("Use Local Manifests", "local"),
-                ("Cancel", "cancel"),
-            ),
-            default="local",
+            choices=(("Retry", "retry"), ("Cancel", "cancel")),
+            default="retry",
             severity="warning",
         )
 
@@ -841,11 +787,10 @@ class VerifySession:
                 "ASSella could not fetch the latest manifests for "
                 f"{len(failed_ids)} depot(s) ({', '.join(failed_ids)}) "
                 "from the configured manifest provider.\n\n"
-                "You can verify against your local manifests instead, but files "
-                "in those depots will be checked against the older version."
+                "Latest verification cannot continue until all required manifests are available."
             ),
-            choices=(("Verify With Local", "local"), ("Cancel", "cancel")),
-            default="local",
+            choices=(("Cancel", "cancel"),),
+            default="cancel",
             severity="warning",
         )
 
@@ -863,15 +808,14 @@ class VerifySession:
             kind=KEY_BUNDLE,
             title="New Depots Need Keys",
             message=(
-                f"'{self._name}' has {len(outcome.hubcap_needed)} new depot(s) "
-                f"since your last fetch: {new_desc}.\n\n"
+                f"'{self._name}' has {len(outcome.hubcap_needed)} required depot(s) "
+                f"without cached keys: {new_desc}.\n\n"
                 f"Their encryption keys are not cached. ASSella can fetch them from "
                 f"{provider_label}; that may use the provider's daily quota.\n\n"
                 "How do you want to verify?"
             ),
             choices=(
                 ("Fetch Keys && Verify", "fetch"),
-                ("Verify Without New Depots", "without"),
                 ("Cancel", "cancel"),
             ),
             default="fetch",

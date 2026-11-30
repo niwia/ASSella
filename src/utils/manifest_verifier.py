@@ -18,6 +18,7 @@ def verify_extracted_zip_manifest(
     parsed_zip_data: dict,
     is_update: bool = False,
     expected_gids: Optional[Dict[str, str]] = None,
+    require_expected: bool = False,
 ) -> Tuple[bool, str]:
     """
     Stage 2 Verification:
@@ -68,6 +69,10 @@ def verify_extracted_zip_manifest(
     # callers that have no per-depot plan.
     if expected_gids:
         expected = {str(k): str(v) for k, v in expected_gids.items()}
+        if require_expected:
+            missing = sorted(did for did in expected if did not in new_manifests)
+            if missing:
+                return (False, f"Required depot manifests are missing: {', '.join(missing[:8])}.")
         mismatched = sorted(
             did for did, gid in expected.items()
             if did in new_manifests and str(new_manifests[did]) != gid

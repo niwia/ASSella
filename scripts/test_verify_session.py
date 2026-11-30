@@ -132,13 +132,15 @@ def test_local_current_is_submitted():
     with tempfile.TemporaryDirectory() as tmp:
         host = FakeHost()
         resolver = FakeResolver(
-            VerifyOutcome(LOCAL, local_zip=_make_bundle(tmp), live_gids={"10": "100"})
+            VerifyOutcome(LOCAL, local_zip=_make_bundle(tmp), live_gids={"10": "100"},
+                          target_gids={"10": "100"})
         )
         session, game_data, local_zip = _session(tmp, host, resolver)
         session.start()
         check(host.async_calls == 1, "the session resolves once in the background")
         check(host.submitted == [(local_zip, game_data)], "the local bundle is submitted")
         check(game_data["_verify_live_gids"] == {"10": "100"}, "live GIDs are stashed for stage 2")
+        check(game_data["_verify_target_gids"] == {"10": "100"}, "required targets travel with the job")
         check(not host.asked, "no prompt is needed when the bundle matches")
 
 
@@ -221,9 +223,8 @@ def test_resolve_outcome_tiers():
                    return_value=_FakeKeyManager({"10": "k"})), \
              patch("core.verify_flow.refresh_via_provider", return_value=(["10"], [])):
             outcome = resolve_verify_outcome("123", "public", local_zip)
-            check(outcome.kind == REFRESHED
-                  and [e["depot_id"] for e in outcome.refreshable] == ["10"],
-                  "delisted installed depots fall back to the live target set")
+            check(outcome.kind == ERROR and "99" in outcome.error,
+                  "unresolved installed depots fail closed")
         with patch("core.verify_flow.read_installed_gids",
                    return_value={"10": "100", "20": "190"}), \
              patch("core.verify_flow.read_bundle_gids",
@@ -255,23 +256,22 @@ def test_offline_retry_then_local():
         session.start()
         check(len(host.asked) == 1 and host.asked[0].kind == OFFLINE,
               "the offline prompt is shown first")
-        check(host.asked[0].default == "local", "the safe local choice is focused")
+        check(host.asked[0].default == "retry", "retry is focused")
         check(len(resolver.calls) == 2, "Retry runs a second live lookup")
         check(host.submitted == [(local_zip, game_data)], "the retry result is submitted")
         check(host.cancelled == 0, "a retry is not a cancellation")
 
 
 def test_offline_local_marks_accepted():
-    print("=== offline local verify records that the user accepted staleness ===")
+    print("=== offline verification cannot silently use a stale bundle ===")
     with tempfile.TemporaryDirectory() as tmp:
         host = FakeHost(["local"])
         resolver = FakeResolver(VerifyOutcome(OFFLINE, local_zip=_make_bundle(tmp)))
         session, game_data, _ = _session(tmp, host, resolver)
         session.start()
-        check(game_data.get("_verify_offline_accepted") is True,
-              "the offline acceptance flag is set")
-        check(len(host.submitted) == 1, "the local bundle is submitted")
-        check(host.cancelled == 0, "the fetch is not cancelled")
+        check("_verify_offline_accepted" not in game_data, "no stale acceptance is recorded")
+        check(not host.submitted, "the local bundle is not submitted")
+        check(host.cancelled == 1, "the fetch is cancelled")
 
 
 def test_refresh_success_submits_local_bundle():
@@ -290,7 +290,7 @@ def test_refresh_success_submits_local_bundle():
 
 
 def test_refresh_failure_filters_failed_depots():
-    print("=== refresh failure asks before accepting the older depots ===")
+    print("=== refresh failure cancels instead of accepting older depots ===")
     with tempfile.TemporaryDirectory() as tmp:
         host = FakeHost(["local"])
         resolver = FakeResolver(
@@ -302,9 +302,8 @@ def test_refresh_failure_filters_failed_depots():
         session.start()
         check(len(host.asked) == 1 and host.asked[0].kind == REFRESHED,
               "the refresh-failure prompt is shown")
-        check(game_data["_verify_live_gids"] == {"10": "100"},
-              "only the depots that refreshed successfully stay guarded")
-        check(len(host.submitted) == 1, "the local bundle is submitted")
+        check("_verify_live_gids" not in game_data, "no partial live-GID claim is recorded")
+        check(not host.submitted and host.cancelled == 1, "the verify is cancelled")
 
 
 def test_refresh_failure_cancel_does_not_submit():
@@ -336,7 +335,7 @@ def test_hubcap_fetch_stashes_gids_and_downloads():
         check(len(host.asked) == 1 and host.asked[0].kind == HUBCAP,
               "the quota-costing Hubcap prompt is shown")
         check([value for _, value in host.asked[0].choices] ==
-              ["fetch", "without", "cancel"], "all three Hubcap choices are offered")
+              ["fetch", "cancel"], "only complete verification choices are offered")
         check(host.downloads == [game_data], "the full-manifest path is used")
         check(game_data["_verify_live_gids"] == {"20": "200"},
               "live GIDs guard the Hubcap bundle against ingestion lag")
@@ -344,7 +343,7 @@ def test_hubcap_fetch_stashes_gids_and_downloads():
 
 
 def test_hubcap_without_new_refreshes_then_submits():
-    print("=== 'without new depots' refreshes what it can, then verifies ===")
+    print("=== partial verification cannot be selected ===")
     with tempfile.TemporaryDirectory() as tmp:
         local_zip = _make_bundle(tmp)
         refreshable = [{"depot_id": "10", "current_manifest_id": "100"}]
@@ -359,16 +358,13 @@ def test_hubcap_without_new_refreshes_then_submits():
             tmp, host, resolver, refresher=refresher, local_zip=local_zip
         )
         session.start()
-        check(host.async_calls == 2, "resolution and refresh each run in the background")
-        check(refresher.calls and refresher.calls[0][3] is refreshable,
-              "the refreshable depots are passed to the provider")
-        check(host.submitted == [(local_zip, game_data)], "the bundle is submitted after refresh")
-        check(game_data["_verify_live_gids"] == {"10": "100", "20": "200"},
-              "all live GIDs are stashed before the best-effort refresh")
+        check(host.async_calls == 1, "no partial refresh is scheduled")
+        check(not refresher.calls, "no partial refresh runs")
+        check(not host.submitted and host.cancelled == 1, "partial verification is cancelled")
 
 
 def test_hubcap_without_new_without_refresh_submits_directly():
-    print("=== 'without new depots' with nothing refreshable submits directly ===")
+    print("=== missing keys cannot result in a partial verification ===")
     with tempfile.TemporaryDirectory() as tmp:
         host = FakeHost(["without"])
         refresher = FakeRefresher()
@@ -381,7 +377,7 @@ def test_hubcap_without_new_without_refresh_submits_directly():
         session.start()
         check(host.async_calls == 1, "no second async step is scheduled")
         check(not refresher.calls, "no pointless provider refresh runs")
-        check(host.submitted == [(local_zip, game_data)], "the local bundle is submitted")
+        check(not host.submitted and host.cancelled == 1, "partial verification is cancelled")
 
 
 def test_resolution_exception_warns_and_cancels():
@@ -411,7 +407,7 @@ def test_error_outcome_warns_and_cancels():
 
 
 def test_refresh_exception_still_submits():
-    print("=== a best-effort refresh failure still verifies the bundle ===")
+    print("=== a best-effort partial refresh is not offered ===")
     with tempfile.TemporaryDirectory() as tmp:
         host = FakeHost(["without"])
         refresher = FakeRefresher(error=RuntimeError("cdn down"))
@@ -423,9 +419,9 @@ def test_refresh_exception_still_submits():
         )
         session, game_data, local_zip = _session(tmp, host, resolver, refresher=refresher)
         session.start()
-        check(len(refresher.calls) == 1, "the refresh was attempted")
-        check(host.submitted == [(local_zip, game_data)], "verification still proceeds")
-        check(host.cancelled == 0, "the refresh error is not fatal")
+        check(not refresher.calls, "partial refresh is not attempted")
+        check(not host.submitted, "verification does not proceed")
+        check(host.cancelled == 1, "the request is cancelled")
 
 
 def test_offline_cancel_leaves_no_acceptance_flag():

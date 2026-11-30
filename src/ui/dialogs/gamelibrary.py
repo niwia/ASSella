@@ -403,6 +403,7 @@ class GameLibraryDialog(
 
         # --- Games List ---
         self.games_list = QListWidget()
+        self.games_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.games_list.setSpacing(2)
         layout.addWidget(self.games_list)
 

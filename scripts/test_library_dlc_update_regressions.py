@@ -53,7 +53,7 @@ class TestLibraryRegressions(unittest.TestCase):
                 (host._handle_steam_tab_game_clicked if dlc else host._fetch_game_manifest).assert_called_once_with(game)
                 (host._fetch_game_manifest if dlc else host._handle_steam_tab_game_clicked).assert_not_called()
 
-    def test_installed_dlc_click_routes_to_discovery(self):
+    def test_installed_dlc_click_keeps_game_details_access(self):
         host = MagicMock()
         host._refreshing = host._select_mode = host._dialog_open = False
         host._active_tab = "library"
@@ -64,8 +64,19 @@ class TestLibraryRegressions(unittest.TestCase):
              patch("ui.dialogs.library.actions.QTimer.singleShot"):
             LibraryActionsMixin._on_item_selected(host, item)
         item.data.assert_called_once_with(Qt.ItemDataRole.UserRole)
-        host._handle_steam_tab_game_clicked.assert_called_once_with(game)
-        host._show_game_details_dialog.assert_not_called()
+        host._show_game_details_dialog.assert_called_once_with(game)
+        host._handle_steam_tab_game_clicked.assert_not_called()
+
+    def test_pinned_verify_does_not_fall_back_to_branch_bundle(self):
+        host = MagicMock()
+        host._active_fetches = set()
+        host.settings.value.return_value = True
+        with patch("ui.dialogs.library.actions.ThemedMessageBox.warning") as warning:
+            LibraryActionsMixin._fetch_game_manifest(host, {"appid": "42"}, branch="public", is_verify=True)
+        warning.assert_called_once()
+        host._submit_job.assert_not_called()
+        host._start_verify_session.assert_not_called()
+        self.assertNotIn("42", host._active_fetches)
 
     def test_locked_dialogs_reject_missing_install_location(self):
         from ui.dialogs.modern_depot_selection import ModernDepotSelectionDialog
@@ -85,9 +96,18 @@ class TestLibraryRegressions(unittest.TestCase):
                 self.assertEqual(resolve_locked_target(None, "42", str(install), ["/wrong"], True), os.path.realpath(root))
             parent = MagicMock()
             parent.game_manager.get_game.return_value = {"install_path": str(install)}
-            self.assertEqual(resolve_locked_target(parent, "42", None, ["/wrong"], True), os.path.realpath(root))
+            with patch("utils.paths.is_valid_download_directory", return_value=True):
+                self.assertEqual(resolve_locked_target(parent, "42", None, ["/wrong"], True), os.path.realpath(root))
             self.assertIsNone(resolve_locked_target(None, "42", None, ["/wrong"], True))
             self.assertIsNone(resolve_locked_target(None, "42", str(install), [], False))
+
+    def test_locked_target_rejects_conflicting_or_unavailable_manager_path(self):
+        parent = MagicMock()
+        parent.game_manager.get_game.return_value = {"library_path": "/managed"}
+        with patch("utils.paths.is_valid_download_directory", return_value=True):
+            self.assertIsNone(resolve_locked_target(parent, "42", "/other", [], True))
+        with patch("utils.paths.is_valid_download_directory", side_effect=lambda path: path != "/managed"):
+            self.assertIsNone(resolve_locked_target(parent, "42", "/other", [], True))
 
 
 if __name__ == "__main__":
