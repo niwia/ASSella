@@ -3138,6 +3138,28 @@ class LibraryActionsMixin:
             metadata["selected_depots_list"] = list(verify_targets)
             metadata["manifest_overrides"] = dict(verify_targets)
 
+            # This branch skips the depot dialog, which is normally where the
+            # locked destination is resolved. Resolve it here instead so a
+            # manifest-only verify cannot fall back to an unrelated default
+            # library in TaskManager.
+            from ui.dialogs.storage_lock import resolve_locked_target
+
+            install_path = metadata.get("install_path") or metadata.get("library_path")
+            locked_library = resolve_locked_target(
+                self, appid, install_path, [], True
+            )
+            if not locked_library:
+                self._dismiss_steam_loading_overlay()
+                ThemedMessageBox.warning(
+                    self,
+                    "Verify Failed",
+                    "Cannot confirm the installed game location for this verify. "
+                    "Rescan the game library and try again.",
+                )
+                self._cancel_verify_fetch(appid, dialog)
+                return
+            metadata["library_path"] = locked_library
+
         if parsed_data and parsed_data.get("depots"):
             from ui.dialogs.depotselection import DepotSelectionDialog
             from utils.settings import get_settings

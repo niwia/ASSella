@@ -79,6 +79,38 @@ def read_bundle_gids(zip_path: Any) -> Dict[str, str]:
     return local
 
 
+def read_bundle_keys(zip_path: Any) -> Dict[str, str]:
+    """Read live depot AES keys from a bundle's LUA, ignoring sentinels.
+
+    A current manifest-only bundle has no LUA and therefore no keys; callers
+    must fall back to the cached key store. Lua bundles can still be verified
+    when the cache is empty because ``ProcessZipTask`` parses these keys.
+    """
+    keys: Dict[str, str] = {}
+    try:
+        from utils.lua_parsing import is_placeholder_key, is_real_key, iter_live_matches
+
+        zp = Path(zip_path)
+        if not zp.exists():
+            return keys
+        with zipfile.ZipFile(zp, "r") as zr:
+            for name in zr.namelist():
+                if not name.endswith(".lua"):
+                    continue
+                text = zr.read(name).decode("utf-8", errors="ignore")
+                for match in iter_live_matches(
+                    text,
+                    r'addappid\(\s*(\d+)\s*(?:,\s*\d+)?\s*,\s*["\']([^"\']+)["\']',
+                ):
+                    did, key = match.group(1), match.group(2)
+                    if is_real_key(key) and not is_placeholder_key(key):
+                        keys[did] = key
+    except Exception as e:
+        logger.warning("[VerifyFlow] Failed to parse bundle keys from %s: %s", zip_path, e)
+        return {}
+    return keys
+
+
 def _bundle_source_label(zip_path: Any) -> str:
     """Name the provider that actually supplied a cached bundle, if known."""
     try:
@@ -479,6 +511,37 @@ def resolve_verify_outcome(
         zip_gids.get(e["depot_id"]) == e["current_manifest_id"] for e in entries
     )
     if covered:
+        # A manifest-only bundle carries no keys of its own. If the cached key
+        # store is also empty, ProcessZipTask cannot rebuild the depot map and
+        # the job would die later with "No Depots Found". Fail here instead,
+        # before submitting a verify that cannot run.
+        from utils.lua_parsing import is_placeholder_key
+
+        bundle_keys = read_bundle_keys(local_zip)
+        covered_missing_keys = []
+        for e in entries:
+            did = e["depot_id"]
+            if bundle_keys.get(did):
+                continue
+            cached_key = cached_keys.get(did)
+            if cached_key and not is_placeholder_key(cached_key):
+                continue
+            covered_missing_keys.append(
+                (did, e["current_manifest_id"], e["name"])
+            )
+        if covered_missing_keys:
+            logger.warning(
+                "[VerifyFlow] Bundle covers %s live depot(s) for AppID %s but no depot key is available for %s",
+                len(entries), app_id, covered_missing_keys,
+            )
+            return VerifyOutcome(
+                KEY_BUNDLE,
+                local_zip=local_zip,
+                live_gids=live_gids,
+                target_gids=target_gids,
+                hubcap_needed=covered_missing_keys,
+                source_label=_generator_source_label(),
+            )
         logger.info(
             f"[VerifyFlow] Bundle covers {len(entries)} live depot(s) for AppID {app_id}; 0 fetch."
         )

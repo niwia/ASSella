@@ -8,7 +8,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
-from core.verify_flow import read_bundle_gids, resolve_verify_outcome, refresh_via_provider, ERROR
+from core.verify_flow import (
+    ERROR,
+    read_bundle_gids,
+    read_bundle_keys,
+    refresh_via_provider,
+    resolve_verify_outcome,
+)
 from utils.manifest_verifier import verify_extracted_zip_manifest
 
 
@@ -23,6 +29,20 @@ class VerifyAssuranceTests(unittest.TestCase):
             (root / 'mistwalker_manifests' / '10_200.manifest').write_bytes(b'new')
             with patch('tempfile.gettempdir', return_value=temp), patch('utils.helpers.get_base_path', return_value=root):
                 self.assertEqual(read_bundle_gids(bundle), {'10': '100'})
+
+    def test_bundle_keys_read_from_live_lua_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bundle = root / 'accela_fetch_123.zip'
+            key = 'a' * 64
+            with zipfile.ZipFile(bundle, 'w') as z:
+                z.writestr(
+                    '123.lua',
+                    f'addappid(10, 1, "{key}")\n'
+                    f'-- addappid(20, 1, "{key}")\n'
+                    'addappid(30, 1, "MISSING_KEY")\n',
+                )
+            self.assertEqual(read_bundle_keys(bundle), {'10': key})
 
     def test_stage2_rejects_missing_required_depot(self):
         with tempfile.TemporaryDirectory() as temp, patch('utils.helpers.get_base_path', return_value=Path(temp)), patch('utils.manifest_verifier.get_settings', return_value=None):

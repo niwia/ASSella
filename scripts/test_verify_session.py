@@ -189,13 +189,42 @@ def test_resolve_outcome_tiers():
              patch("core.verify_flow.extract_bundle_token", return_value=None), \
              patch("core.verify_flow.get_live_depots", return_value=({"10": {}}, {})), \
              patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}), \
+             patch("core.verify_flow.read_bundle_keys", return_value={}), \
+             patch("managers.depot_key_manager.DepotKeyManager",
+                   return_value=_FakeKeyManager({"10": "k"})):
+            outcome = resolve_verify_outcome("123", "public", local_zip)
+            check(outcome.kind == LOCAL and outcome.live_gids == {"10": "100"},
+                  "a current bundle resolves as local when its key is cached")
+            check(outcome.target_gids == {"10": "100"},
+                  "the installed target map travels with the local outcome")
+
+        with patch("core.verify_flow.read_installed_gids", return_value={"10": "100"}), \
+             patch("core.verify_flow.read_bundle_gids", return_value={"10": "100"}), \
+             patch("core.verify_flow.extract_bundle_token", return_value=None), \
+             patch("core.verify_flow.get_live_depots", return_value=({"10": {}}, {})), \
+             patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}), \
+             patch("core.verify_flow.read_bundle_keys", return_value={}), \
              patch("managers.depot_key_manager.DepotKeyManager",
                    return_value=_FakeKeyManager()):
             outcome = resolve_verify_outcome("123", "public", local_zip)
-            check(outcome.kind == LOCAL and outcome.live_gids == {"10": "100"},
-                  "a current bundle resolves as local")
+            check(outcome.kind == KEY_BUNDLE,
+                  "a covered bundle without any depot key asks for a key bundle")
+            check(outcome.hubcap_needed == [("10", "100", "Depot 10")],
+                  "the keyless covered depot is named in the prompt")
             check(outcome.target_gids == {"10": "100"},
-                  "the installed target map travels with the local outcome")
+                  "the covered keyless target still travels with the outcome")
+
+        with patch("core.verify_flow.read_installed_gids", return_value={"10": "100"}), \
+             patch("core.verify_flow.read_bundle_gids", return_value={"10": "100"}), \
+             patch("core.verify_flow.extract_bundle_token", return_value=None), \
+             patch("core.verify_flow.get_live_depots", return_value=({"10": {}}, {})), \
+             patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}), \
+             patch("core.verify_flow.read_bundle_keys", return_value={"10": "k"}), \
+             patch("managers.depot_key_manager.DepotKeyManager",
+                   return_value=_FakeKeyManager()):
+            outcome = resolve_verify_outcome("123", "public", local_zip)
+            check(outcome.kind == LOCAL,
+                  "a key inside the bundle's LUA is enough to verify locally")
 
         with patch("core.verify_flow.read_installed_gids", return_value={"10": "90"}), \
              patch("core.verify_flow.read_bundle_gids", return_value={"10": "90"}), \
