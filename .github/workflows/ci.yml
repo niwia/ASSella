@@ -226,6 +226,7 @@ jobs:
                        test_config_write_safety \
                        test_yaml_and_ratings_fixes \
                        test_build_identity \
+                       test_cef_store_injector \
                        test_nixos_and_gating_fixes test_wipe_sls_only \
                        test_deintegration; do
             echo "::group::$suite"

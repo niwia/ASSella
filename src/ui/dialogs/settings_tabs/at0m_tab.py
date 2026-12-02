@@ -213,6 +213,7 @@ class _StoreProbe(QThread):
                 "cef": store_patch.cef_status(),
                 "uran_active": store_patch.is_uran_managing_store(),
                 "sentinel": store_patch.is_cef_sentinel_present(),
+                "pipe_mode": store_patch.is_cef_pipe_mode_active(),
             })
         except Exception as e:  # noqa: BLE001 - never leave the card spinning
             self.done.emit({"error": str(e)})
@@ -225,8 +226,9 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
     card, cl = dialog._create_card_frame("Steam store button")
     blurb = QLabel(
         'Adds an "Add to at0-m" button to Steam Store pages. Uses Steam\'s '
-        ".cef-enable-remote-debugging file and steps back automatically when "
-        "Uran (Decky) is actively managing it."
+        ".cef-enable-remote-debugging file (Steam reads it at startup, so restart "
+        "Steam after enabling) and steps back automatically when Uran (Decky) is "
+        "actively managing it."
     )
     blurb.setWordWrap(True)
     blurb.setStyleSheet("color: #B8BEC9; font-size: 8.5pt; border: none; background: transparent;")
@@ -263,7 +265,12 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
     cl.addLayout(row)
 
     busy = {"guard": False}
-    last_probe = {"cef": None, "uran_active": False, "sentinel": store_patch.is_cef_sentinel_present()}
+    last_probe = {
+        "cef": None,
+        "uran_active": False,
+        "sentinel": store_patch.is_cef_sentinel_present(),
+        "pipe_mode": False,
+    }
 
     def master_on() -> bool:
         cb = getattr(dialog, "enable_at0m_checkbox", None)
@@ -294,6 +301,7 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
             last_probe["cef"] = data.get("cef")
             last_probe["uran_active"] = bool(data.get("uran_active"))
             last_probe["sentinel"] = bool(data.get("sentinel"))
+            last_probe["pipe_mode"] = bool(data.get("pipe_mode"))
 
         uran_active = bool(last_probe["uran_active"])
         sentinel = bool(last_probe["sentinel"])
@@ -302,6 +310,7 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
             cef=last_probe["cef"],
             uran_active=uran_active,
             sentinel_present=sentinel,
+            pipe_mode=last_probe["pipe_mode"],
         )
         colors = {"ok": "#7ee2a8", "warn": "#FFB74D", "muted": "#B8BEC9"}
         state.setText(text)
@@ -363,9 +372,22 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
                 return
         store_patch.set_enabled(value)
         if value and not last_probe["uran_active"]:
+            if not store_patch.is_cef_sentinel_present():
+                ok, msg = store_patch.set_cef_sentinel_enabled(True)
+                last_probe["sentinel"] = store_patch.is_cef_sentinel_present()
+                if not ok:
+                    ThemedMessageBox.warning(dialog, "CEF debugging", msg)
+                elif not (last_probe.get("cef") or {}).get("available"):
+                    ThemedMessageBox.information(dialog, "Steam store button", msg)
+            refresh_cef_btn(
+                uran_active=bool(last_probe["uran_active"]),
+                sentinel_present=bool(last_probe["sentinel"]),
+            )
             from utils.cef_store_injector import get_cef_injector
 
             get_cef_injector().start()
+            start_probe()
+            return
         paint()
 
     def on_cef_toggle() -> None:

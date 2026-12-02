@@ -18,6 +18,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,8 @@ CEF_SENTINEL_FILENAME = ".cef-enable-remote-debugging"
 
 _DECKY_RUNNING_TTL = 5.0
 _decky_running_cache: Tuple[float, bool] = (0.0, False)
+_PIPE_MODE_TTL = 5.0
+_pipe_mode_cache: Tuple[float, bool] = (0.0, False)
 
 
 def shared_settings_path() -> Path:
@@ -55,54 +58,104 @@ def set_enabled(value: bool) -> bool:
 
 # ------------------------------------------------------- .cef-enable-remote-debugging
 
-def get_cef_sentinel_path() -> Optional[Path]:
-    """Return Steam's .cef-enable-remote-debugging sentinel path, or None if Steam is not found."""
+def _sentinel_root_candidates() -> List[Path]:
+    """Return deduplicated existing Steam root directories."""
+    raw: List[Path] = []
     try:
         from core.steam_helpers import get_steam_env
 
         steam_path = get_steam_env().steam_path
-        if steam_path and Path(steam_path).is_dir():
-            return Path(steam_path) / CEF_SENTINEL_FILENAME
+        if steam_path:
+            raw.append(Path(steam_path))
     except Exception as e:
         logger.debug("[store_patch] get_steam_env failed: %s", e)
 
-    for candidate in (
-        Path.home() / ".local" / "share" / "Steam",
-        Path.home() / ".steam" / "steam",
-        Path.home() / ".var" / "app" / "com.valvesoftware.Steam" / "data" / "Steam",
-    ):
-        if candidate.is_dir():
-            return candidate / CEF_SENTINEL_FILENAME
-    return None
+    home = Path.home()
+    raw.extend([
+        home / ".local" / "share" / "Steam",
+        home / ".steam" / "steam",
+        home / ".steam" / "debian-installation",
+        home / ".var" / "app" / "com.valvesoftware.Steam" / "data" / "Steam",
+    ])
+
+    seen = set()
+    roots: List[Path] = []
+    for candidate in raw:
+        if not candidate.is_dir():
+            continue
+        try:
+            resolved = candidate.resolve()
+        except OSError as e:
+            logger.debug("[store_patch] resolve failed for %s: %s", candidate, e)
+            resolved = candidate
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        roots.append(candidate)
+    return roots
+
+
+def get_cef_sentinel_path() -> Optional[Path]:
+    """Return canonical Steam .cef-enable-remote-debugging sentinel path, or None if not found."""
+    roots = _sentinel_root_candidates()
+    return (roots[0] / CEF_SENTINEL_FILENAME) if roots else None
+
+
+def get_all_cef_sentinel_paths() -> List[Path]:
+    """Return .cef-enable-remote-debugging paths for all existing deduplicated Steam roots."""
+    return [root / CEF_SENTINEL_FILENAME for root in _sentinel_root_candidates()]
 
 
 def is_cef_sentinel_present() -> bool:
-    """Return True if .cef-enable-remote-debugging exists in Steam's root folder."""
-    path = get_cef_sentinel_path()
-    return bool(path and path.exists())
+    """Return True if .cef-enable-remote-debugging exists in any Steam root folder."""
+    return any(path.exists() for path in get_all_cef_sentinel_paths())
 
 
 def set_cef_sentinel_enabled(enabled: bool) -> Tuple[bool, str]:
-    """Create or remove .cef-enable-remote-debugging in Steam's root folder.
+    """Create or remove .cef-enable-remote-debugging across all existing Steam root folders.
 
     Returns ``(ok, message)``. Steam reads this sentinel at startup, so a
     restart is needed if Steam is already running.
     """
-    path = get_cef_sentinel_path()
-    if path is None:
+    paths = get_all_cef_sentinel_paths()
+    if not paths:
         return False, "Steam installation directory could not be located."
 
-    try:
-        if enabled:
-            path.touch(exist_ok=True)
-            return True, f"Created {path}. Restart Steam if it is already running."
-        if path.exists():
-            path.unlink()
-            return True, f"Removed {path}. Restart Steam to close the CEF port."
-        return True, "CEF debugging sentinel was already removed."
-    except OSError as e:
-        logger.warning("[store_patch] Failed to toggle %s: %s", path, e)
-        return False, f"Failed to update {path}: {e}"
+    if enabled:
+        succeeded: List[Path] = []
+        failed: List[Tuple[Path, str]] = []
+        for path in paths:
+            try:
+                path.touch(exist_ok=True)
+                succeeded.append(path)
+            except OSError as e:
+                logger.warning("[store_patch] Failed to create %s: %s", path, e)
+                failed.append((path, str(e)))
+        if not succeeded:
+            return False, f"Failed to create {failed[0][0]}: {failed[0][1]}"
+        if failed:
+            failed_list = ", ".join(str(p) for p, _ in failed)
+            return True, (
+                f"Created {succeeded[0]} (failed on {failed_list}). "
+                "Restart Steam if it is already running."
+            )
+        return True, f"Created {succeeded[0]}. Restart Steam if it is already running."
+
+    removed: List[Path] = []
+    failed_rm: List[Tuple[Path, str]] = []
+    for path in paths:
+        try:
+            if path.exists():
+                path.unlink()
+                removed.append(path)
+        except OSError as e:
+            logger.warning("[store_patch] Failed to remove %s: %s", path, e)
+            failed_rm.append((path, str(e)))
+    if failed_rm:
+        return False, f"Failed to remove {failed_rm[0][0]}: {failed_rm[0][1]}"
+    if removed:
+        return True, f"Removed {removed[0]}. Restart Steam to close the CEF port."
+    return True, "CEF debugging sentinel was already removed."
 
 
 # --------------------------------------------------------------- Uran gate
@@ -157,13 +210,65 @@ def is_uran_managing_store() -> bool:
         return False
 
 
+def is_cef_pipe_mode_active() -> bool:
+    """Fast cached /proc check for steamwebhelper running with --remote-debugging-pipe.
+
+    Diagnostic only (for example when Millennium forces pipe mode and keeps TCP
+    port 8080 closed).
+    """
+    global _pipe_mode_cache
+    if sys.platform != "linux":
+        return False
+    now = time.monotonic()
+    cached_at, cached_val = _pipe_mode_cache
+    if now - cached_at < _PIPE_MODE_TTL:
+        return cached_val
+
+    result = False
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                proc_dir = Path("/proc") / pid
+                comm = (proc_dir / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+                if comm != "steamwebhelper":
+                    continue
+                raw_cmd = (proc_dir / "cmdline").read_bytes()
+                args = raw_cmd.split(b"\x00")
+                if b"--remote-debugging-pipe" in args:
+                    result = True
+                    break
+            except OSError as e:
+                logger.debug("[store_patch] /proc/%s cmdline read skipped: %s", pid, e)
+                continue
+    except OSError as e:
+        logger.debug("[store_patch] /proc scan for pipe mode failed: %s", e)
+
+    _pipe_mode_cache = (now, result)
+    return result
+
+
 # --------------------------------------------------------------- detection
 
-def cef_status(timeout: float = 0.45) -> Dict[str, Any]:
-    """Look for Steam's CEF debugging port and a Store tab on it.
+def is_store_url(url: str) -> bool:
+    """Return True if *url* is an eligible store.steampowered.com page (excluding marketing popups)."""
+    try:
+        parsed = urlparse(str(url or ""))
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if (parsed.hostname or "").lower() != STORE_HOST:
+        return False
+    path = parsed.path or "/"
+    if path == "/marketingmessages/list" or path.startswith("/marketingmessages/list/"):
+        return False
+    return True
 
-    Network I/O: call from a background thread, never on the GUI thread.
-    """
+
+def _probe_cef_port(timeout: float = 0.45) -> Tuple[Optional[int], List[Dict[str, Any]]]:
+    """Probe CEF_PORTS and return ``(port, tabs)`` for the first responding port."""
     import requests
 
     for port in CEF_PORTS:
@@ -175,13 +280,36 @@ def cef_status(timeout: float = 0.45) -> Dict[str, Any]:
         except Exception as e:
             logger.debug("[store_patch] CEF probe on port %s failed: %s", port, e)
             continue
-        if not isinstance(tabs, list):
-            continue
+        if isinstance(tabs, list):
+            return port, [t for t in tabs if isinstance(t, dict)]
+    return None, []
+
+
+def cef_targets(timeout: float = 0.45) -> List[Dict[str, Any]]:
+    """Return all Steam Store CEF debugging targets from the active CEF port.
+
+    Network I/O: call from a background thread, never on the GUI thread.
+    """
+    _, tabs = _probe_cef_port(timeout=timeout)
+    return [
+        tab
+        for tab in tabs
+        if tab.get("webSocketDebuggerUrl") and is_store_url(str(tab.get("url", "")))
+    ]
+
+
+def cef_status(timeout: float = 0.45) -> Dict[str, Any]:
+    """Look for Steam's CEF debugging port and a Store tab on it.
+
+    Network I/O: call from a background thread, never on the GUI thread.
+    """
+    port, tabs = _probe_cef_port(timeout=timeout)
+    if port is not None:
         store_tab = next(
             (
                 tab
                 for tab in tabs
-                if STORE_HOST in str(tab.get("url", "")) and tab.get("webSocketDebuggerUrl")
+                if tab.get("webSocketDebuggerUrl") and is_store_url(str(tab.get("url", "")))
             ),
             None,
         )
@@ -231,6 +359,7 @@ def describe(
     cef: Optional[Dict[str, Any]] = None,
     uran_active: Optional[bool] = None,
     sentinel_present: Optional[bool] = None,
+    pipe_mode: Optional[bool] = None,
 ) -> Tuple[str, str]:
     """(state text, severity) for the settings card.
 
@@ -251,6 +380,12 @@ def describe(
     if cef is None:
         return ("Checking Steam CEF port…", "muted")
     if not cef.get("available"):
+        if pipe_mode:
+            return (
+                "On — Steam CEF is in pipe mode (--remote-debugging-pipe); "
+                "remove Millennium or pipe flags to open port 8080",
+                "warn",
+            )
         if sentinel_present is None:
             sentinel_present = is_cef_sentinel_present()
         if sentinel_present:
