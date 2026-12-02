@@ -66,6 +66,7 @@ class LuaToolsProvider(ManifestProvider):
         capabilities=frozenset({
             Capability.BUNDLE_DOWNLOAD,
             Capability.HEALTH,
+            Capability.LUA_SCRIPT,
         }),
     )
 
@@ -202,3 +203,23 @@ class LuaToolsProvider(ManifestProvider):
             return {"status": "unhealthy", "error": f"HTTP {resp.status_code}"}
         except Exception as e:
             return {"status": "unhealthy", "error": str(e)}
+
+    def download_lua(self, app_id, branch: str = "public") -> Tuple[Optional[str], Optional[str]]:
+        import zipfile
+
+        path, err = self.download_bundle(app_id, branch=branch)
+        if not path or err:
+            return None, err or "Could not fetch Lua from LuaTools."
+        try:
+            with zipfile.ZipFile(Path(path), "r") as zf:
+                luas = [n for n in zf.namelist() if n.endswith(".lua")]
+                if not luas:
+                    return None, f"LuaTools archive for {app_id} contains no .lua entry."
+                return zf.read(luas[0]).decode("utf-8", errors="ignore"), None
+        except (OSError, zipfile.BadZipFile) as e:
+            return None, f"Could not read LuaTools archive for {app_id}: {e}"
+        finally:
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError as cleanup_err:
+                logger.debug("[LuaTools] Could not remove temp archive %s: %s", path, cleanup_err)

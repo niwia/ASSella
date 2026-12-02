@@ -35,7 +35,7 @@ class Capability(str, Enum):
     HEALTH = "health"
     NATIVE_BRANCH = "native_branch"
     REQUEST_MISSING = "request_missing"
-    # Marker only for now: a provider that can serve Steam Workshop content.
+    LUA_SCRIPT = "lua_script"
     WORKSHOP = "workshop"
 
 
@@ -135,6 +135,20 @@ class ManifestProvider(ABC):
 
     def request_branch(self, app_id: Any, branch: str) -> Dict[str, Any]:
         raise self._unsupported(Capability.REQUEST_MISSING)
+
+    def download_lua(
+        self, app_id: Any, branch: str = "public"
+    ) -> Tuple[Optional[str], Optional[str]]:
+        raise self._unsupported(Capability.LUA_SCRIPT)
+
+    def fetch_workshop_manifest(
+        self,
+        published_file_id: Any,
+        *,
+        api_key: Optional[str] = None,
+        dest_dir: Optional[Path] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        raise self._unsupported(Capability.WORKSHOP)
 
 
 def normalize_bundle(path: Path, app_id: Any = "", branch: str = "public") -> Tuple[Path, Optional[str]]:

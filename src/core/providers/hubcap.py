@@ -29,6 +29,7 @@ class HubcapProvider(ManifestProvider):
             Capability.SEARCH,
             Capability.ACCOUNT_STATS,
             Capability.HEALTH,
+            Capability.LUA_SCRIPT,
             Capability.WORKSHOP,
         }),
     )
@@ -88,3 +89,30 @@ class HubcapProvider(ManifestProvider):
 
     def check_health(self, force: bool = False):
         return self._impl().check_health(force=force)
+
+    def download_lua(self, app_id, branch: str = "public"):
+        import zipfile
+        from pathlib import Path
+
+        path, err = self.download_bundle(app_id, branch=branch, force_update=False)
+        if not path or err:
+            return None, err or "Could not download Hubcap bundle for Lua."
+        try:
+            with zipfile.ZipFile(Path(path), "r") as zf:
+                luas = [n for n in zf.namelist() if n.endswith(".lua")]
+                if not luas:
+                    return None, f"Hubcap bundle for {app_id} contains no .lua entry."
+                return zf.read(luas[0]).decode("utf-8", errors="ignore"), None
+        except (OSError, zipfile.BadZipFile) as e:
+            return None, f"Could not extract Lua from Hubcap bundle: {e}"
+
+    def fetch_workshop_manifest(
+        self,
+        published_file_id: Any,
+        *,
+        api_key: Optional[str] = None,
+        dest_dir: Optional[Any] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        return self._impl().fetch_workshop_manifest(
+            published_file_id, api_key=api_key, dest_dir=dest_dir
+        )

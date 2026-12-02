@@ -97,6 +97,7 @@ class RyuuProvider(ManifestProvider):
             Capability.NATIVE_BRANCH,
             Capability.HEALTH,
             Capability.REQUEST_MISSING,
+            Capability.LUA_SCRIPT,
         }),
     )
     rate_limit = (1, _MIN_INTERVAL_SECONDS)
@@ -299,3 +300,30 @@ class RyuuProvider(ManifestProvider):
         if resp.status_code >= 500:
             return {"status": "unhealthy", "error": f"Ryuu returned HTTP {resp.status_code}"}
         return {"status": "healthy", "source": "ryuu"}
+
+    def download_lua(self, app_id, branch: str = "public"):
+        branch = branch or "public"
+        params: Dict[str, Any] = {"file_type": "lua"}
+        if branch != "public":
+            params["branch"] = branch
+
+        headers = self._headers(required=False)
+        url = f"{BASE_URL}/api/download/{app_id}"
+        resp = self._request("GET", url, headers=headers, params=params, stream=False)
+        if resp.status_code in (401, 403) and headers:
+            try:
+                resp.close()
+            except Exception as close_err:
+                logger.debug("[Ryuu] could not close rejected response: %s", close_err)
+            resp = self._request("GET", url, params=params, stream=False, headers={})
+
+        body = resp.content or b""
+        self._raise_for_status(resp, body)
+        ctype = str(resp.headers.get("Content-Type", "")).lower()
+        if "application/json" in ctype or "text/html" in ctype:
+            return None, f"Ryuu returned non-Lua payload ({ctype or 'unknown'})"
+
+        text = body.decode("utf-8", errors="ignore")
+        if "addappid(" not in text and not text.lstrip().startswith("--"):
+            return None, f"Ryuu Lua payload for {app_id} appears invalid."
+        return text, None

@@ -127,7 +127,7 @@ def _bundle_source_label(zip_path: Any) -> str:
 def _generator_source_label() -> str:
     """Name the configured manifest generator(s), not a hardcoded Hubcap."""
     try:
-        from core.at0m import get_manifest_generator_label
+        from core.manifest_provider import get_manifest_generator_label
         return get_manifest_generator_label()
     except Exception:
         return "the configured manifest provider"
@@ -253,10 +253,8 @@ def refresh_via_provider(
     manifests are written to the standalone dirs AND spliced into the cached
     zip (old GID files replaced), mirroring manifest_fetcher.
     """
-    from core import morrenus_api
+    from core import manifest_provider
 
-    if generate_fn is None:
-        generate_fn = morrenus_api.generate_single_manifest
     if key_lookup is None:
         def key_lookup(did: str) -> Optional[str]:
             try:
@@ -278,28 +276,54 @@ def refresh_via_provider(
     failed: List[Tuple[str, str]] = []
     new_files: Dict[str, Tuple[str, str, bytes]] = {}
 
-    for entry in refresh_list:
-        did = str(entry["depot_id"])
-        mid = str(entry["current_manifest_id"])
-        old_mid = str(entry.get("cached_manifest_id") or "")
-        key = key_lookup(did)
-        try:
-            raw_bytes, gen_err = generate_fn(did, mid, depot_key=key)
-        except TypeError:
-            # Test doubles / older signatures without depot_key
-            try:
-                raw_bytes, gen_err = generate_fn(did, mid)
-            except Exception as e:
-                raw_bytes, gen_err = None, str(e)
-        except Exception as e:
-            raw_bytes, gen_err = None, str(e)
-        if raw_bytes:
+    if generate_fn is None:
+        batch_items = [
+            (
+                str(entry["depot_id"]),
+                str(entry["current_manifest_id"]),
+                key_lookup(str(entry["depot_id"])),
+            )
+            for entry in refresh_list
+        ]
+        meta_by_depot = {
+            str(entry["depot_id"]): (
+                str(entry["current_manifest_id"]),
+                str(entry.get("cached_manifest_id") or ""),
+            )
+            for entry in refresh_list
+        }
+        succeeded, batch_failed = manifest_provider.generate_manifests_batch(batch_items)
+        for did, raw_bytes in succeeded.items():
+            mid, old_mid = meta_by_depot[did]
             new_files[did] = (mid, old_mid, raw_bytes)
             updated.append(did)
             logger.info(f"[VerifyFlow] Refreshed manifest for depot {did} (GID {mid}) via provider")
-        else:
-            failed.append((did, gen_err or "unknown error"))
+        for did, gen_err in batch_failed:
+            failed.append((did, gen_err))
             logger.warning(f"[VerifyFlow] Provider refresh failed for depot {did}: {gen_err}")
+    else:
+        for entry in refresh_list:
+            did = str(entry["depot_id"])
+            mid = str(entry["current_manifest_id"])
+            old_mid = str(entry.get("cached_manifest_id") or "")
+            key = key_lookup(did)
+            try:
+                raw_bytes, gen_err = generate_fn(did, mid, depot_key=key)
+            except TypeError:
+                # Test doubles / older signatures without depot_key
+                try:
+                    raw_bytes, gen_err = generate_fn(did, mid)
+                except Exception as e:
+                    raw_bytes, gen_err = None, str(e)
+            except Exception as e:
+                raw_bytes, gen_err = None, str(e)
+            if raw_bytes:
+                new_files[did] = (mid, old_mid, raw_bytes)
+                updated.append(did)
+                logger.info(f"[VerifyFlow] Refreshed manifest for depot {did} (GID {mid}) via provider")
+            else:
+                failed.append((did, gen_err or "unknown error"))
+                logger.warning(f"[VerifyFlow] Provider refresh failed for depot {did}: {gen_err}")
 
     for did, (mid, _, m_bytes) in new_files.items():
         for m_dir in manifest_dirs:

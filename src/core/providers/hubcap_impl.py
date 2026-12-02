@@ -935,3 +935,75 @@ def get_hubcap_depot_keys(force: bool = False, allow_network: bool = False) -> D
             f"depot as still missing a key, so the bundle refetch will be skipped."
         )
     return index.to_dict()
+
+
+def fetch_workshop_manifest(
+    published_file_id: Union[str, int],
+    api_key: Optional[str] = None,
+    dest_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Fetch a workshop manifest and root AppKey from Hubcap /generate/workshopmanifest/{wid}."""
+    wid_str = str(published_file_id).strip()
+    if not api_key:
+        settings = get_settings()
+        if settings:
+            api_key = settings.value("morrenus_api_key", "", type=str)
+
+    if not api_key:
+        return None, "Hubcap API key not configured for workshop manifest fetch."
+
+    hubcap_url = f"{BASE_URL}/generate/workshopmanifest/{wid_str}"
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    try:
+        from utils.isp_bypass import execute_hubcap_request
+
+        r = execute_hubcap_request(get_session(), "GET", hubcap_url, headers=headers, timeout=30)
+        if r.status_code != 200:
+            return None, f"Hubcap workshop API returned HTTP {r.status_code}: {r.text[:120]}"
+
+        appid = r.headers.get("X-App-Id")
+        manifest_id = r.headers.get("X-Manifest-Id")
+        depot_key = r.headers.get("X-Depot-Key")
+        if not appid or not manifest_id:
+            return None, "Missing X-App-Id or X-Manifest-Id headers from Hubcap workshop response"
+
+        from utils.helpers import get_base_path
+        from utils.paths import Paths
+
+        target_dir = Path(dest_dir or (get_base_path() / "manifests"))
+        target_dir.mkdir(parents=True, exist_ok=True)
+        mf = target_dir / f"{appid}_{manifest_id}.manifest"
+        mf.write_bytes(r.content)
+
+        if depot_key:
+            workshop_keys_file = Paths.workshop_keys()
+            known_keys: Dict[str, str] = {}
+            if workshop_keys_file.exists():
+                try:
+                    for line in workshop_keys_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        parts = line.strip().split(";")
+                        if len(parts) >= 2:
+                            known_keys[parts[0].strip()] = parts[1].strip()
+                except Exception as e:
+                    logger.debug(f"[Hubcap] Could not read {workshop_keys_file}: {e}")
+            if appid not in known_keys:
+                try:
+                    workshop_keys_file.parent.mkdir(parents=True, exist_ok=True)
+                    with open(workshop_keys_file, "a", encoding="utf-8") as f:
+                        f.write(f"{appid};{depot_key}\n")
+                    logger.info(f"Learned and saved depot key for App {appid} to {workshop_keys_file}")
+                except Exception as e:
+                    logger.warning(f"Could not append to {workshop_keys_file}: {e}")
+
+        logger.info(f"[Workshop/Hubcap] SUCCESS: Retrieved workshop manifest {appid}_{manifest_id}.manifest")
+        return {
+            "appid": appid,
+            "manifest_id": manifest_id,
+            "depot_key": depot_key,
+            "manifest_path": str(mf),
+        }, None
+    except Exception as e:
+        err_msg = _handle_request_exception(e, f"Workshop manifest {wid_str}")
+        logger.error(f"[Workshop/Hubcap] {err_msg}")
+        return None, err_msg

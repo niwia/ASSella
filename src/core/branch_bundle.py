@@ -169,15 +169,17 @@ def build_branch_bundle(
 
     generated: Dict[str, bytes] = {}
     failed = []
-    for depot_id, gid in to_generate.items():
-        raw, err = morrenus_api.generate_single_manifest(depot_id, gid)
-        if raw and not err:
-            generated[f"{depot_id}_{gid}.manifest"] = raw
-        else:
-            # Keep the branch GID in the lua anyway: DownloadDepotsTask retries the
-            # generation on demand for the depots the user actually selects.
-            failed.append(depot_id)
-            logger.warning(f"[BranchBundle] /generate/manifest failed for depot {depot_id} gid {gid}: {err}")
+    batch_items = [(depot_id, gid, None) for depot_id, gid in to_generate.items()]
+    succeeded, batch_failed = morrenus_api.generate_manifests_batch(batch_items)
+    for depot_id, raw in succeeded.items():
+        gid = to_generate[depot_id]
+        generated[f"{depot_id}_{gid}.manifest"] = raw
+    for depot_id, err in batch_failed:
+        # Keep the branch GID in the lua anyway: DownloadDepotsTask retries the
+        # generation on demand for the depots the user actually selects.
+        gid = to_generate.get(depot_id, "?")
+        failed.append(depot_id)
+        logger.warning(f"[BranchBundle] /generate/manifest failed for depot {depot_id} gid {gid}: {err}")
 
     # ── 4. Write the branch bundle ─────────────────────────────────────────
     branch_lua = _rewrite_lua(lua_text, new_gids, new_sizes, dropped)

@@ -65,8 +65,8 @@ class DownloadWorkshopTask(QObject):
 
     def fetch_manifest(self, wid: str, api_key: str):
         try:
-            from core import at0m
-            result, err = at0m.fetch_workshop_manifest(wid, api_key=api_key, dest_dir=self.manifests_dir)
+            from core import manifest_provider
+            result, err = manifest_provider.fetch_workshop_manifest(wid, api_key=api_key, dest_dir=self.manifests_dir)
             if result and not err:
                 return result
             if err:
@@ -370,8 +370,11 @@ class DownloadWorkshopTask(QObject):
                 self.log(f"  [OK] App ID     : {appid}\n  [OK] Manifest ID: {manifest_id}\n  [OK] Manifest   : {manifest_path}")
 
                 if not depot_key:
-                    from core.at0m import _lookup_cached_depot_key
-                    depot_key = _lookup_cached_depot_key(appid)
+                    try:
+                        from managers.depot_key_manager import DepotKeyManager
+                        depot_key = DepotKeyManager.get_instance().get_depot_key(str(appid))
+                    except Exception as key_err:
+                        logger.debug(f"[DownloadWorkshopTask] DepotKeyManager lookup failed for {appid}: {key_err}")
 
                 if not depot_key:
                     if self.key_exists(appid):

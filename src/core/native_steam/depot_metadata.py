@@ -62,8 +62,9 @@ def fetch_depot_metadata(
         except Exception as e:
             logger.debug("[DepotMetadata] Error reading cached_luas: %s", e)
 
-    # 2. If not cached (or refresh requested/stale), fetch the manifest bundle
-    # through the provider facade (never a hardcoded Hubcap call).
+    # 2. If not cached (or refresh requested/stale), fetch via the provider facade.
+    # Lightweight providers (Ryuu / LuaTools) can serve just the .lua script;
+    # Hubcap downloads the bundle so we also capture manifest GIDs in one pass.
     if not lua_txt:
         try:
             from core import morrenus_api
@@ -72,28 +73,37 @@ def fetch_depot_metadata(
                 appid_str,
             )
             branch = morrenus_api.get_selected_branch(appid_str)
-            zip_path, err = morrenus_api.download_manifest(appid_str, branch=branch)
-            if zip_path and os.path.exists(zip_path):
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    lua_files = [f for f in zf.namelist() if f.endswith(".lua")]
-                    manifest_files = [f for f in zf.namelist() if f.endswith(".manifest")]
+            active_pid = morrenus_api.active_provider_id()
+            if active_pid in ("ryuu", "luatools"):
+                lua_txt, err = morrenus_api.download_lua(
+                    appid_str, branch=branch, use_cache=False
+                )
+                if err and not lua_txt:
+                    logger.warning("[DepotMetadata] Lua download failed (%s); trying bundle fallback.", err)
 
-                    if lua_files:
-                        lua_txt = zf.read(lua_files[0]).decode("utf-8", errors="ignore")
-                        try:
-                            cached_lua.parent.mkdir(parents=True, exist_ok=True)
-                            cached_lua.write_text(lua_txt, encoding="utf-8")
-                            logger.info("[DepotMetadata] Saved Lua to cache: %s", cached_lua)
-                        except Exception as e:
-                            logger.debug("[DepotMetadata] Could not save Lua to cache: %s", e)
+            if not lua_txt:
+                zip_path, err = morrenus_api.download_manifest(appid_str, branch=branch)
+                if zip_path and os.path.exists(zip_path):
+                    with zipfile.ZipFile(zip_path, "r") as zf:
+                        lua_files = [f for f in zf.namelist() if f.endswith(".lua")]
+                        manifest_files = [f for f in zf.namelist() if f.endswith(".manifest")]
 
-                    for mf in manifest_files:
-                        base = os.path.basename(mf).replace(".manifest", "")
-                        parts = base.split("_")
-                        if len(parts) == 2:
-                            manifest_gids.setdefault(parts[0], parts[1])
-            else:
-                logger.warning("[DepotMetadata] Manifest download failed: %s", err)
+                        if lua_files:
+                            lua_txt = zf.read(lua_files[0]).decode("utf-8", errors="ignore")
+                            try:
+                                cached_lua.parent.mkdir(parents=True, exist_ok=True)
+                                cached_lua.write_text(lua_txt, encoding="utf-8")
+                                logger.info("[DepotMetadata] Saved Lua to cache: %s", cached_lua)
+                            except Exception as e:
+                                logger.debug("[DepotMetadata] Could not save Lua to cache: %s", e)
+
+                        for mf in manifest_files:
+                            base = os.path.basename(mf).replace(".manifest", "")
+                            parts = base.split("_")
+                            if len(parts) == 2:
+                                manifest_gids.setdefault(parts[0], parts[1])
+                else:
+                    logger.warning("[DepotMetadata] Manifest download failed: %s", err)
         except Exception as e:
             logger.exception("[DepotMetadata] Manifest provider fetch error: %s", e)
 
