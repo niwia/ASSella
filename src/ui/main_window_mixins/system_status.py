@@ -455,10 +455,10 @@ class MainWindowSystemStatusMixin:
         def _worker():
             try:
                 from core.steamdb_scraper import ByparrManager, cffi_requests, verify_steamdb_status
-                from utils.network_status import is_internet_available
+                from utils.network_status import is_hard_offline
 
                 has_solver = ByparrManager.is_available() or bool(cffi_requests)
-                if not is_internet_available():
+                if is_hard_offline():
                     ok, provider = False, "Offline"
                 else:
                     ok, provider = verify_steamdb_status(timeout_seconds=5)

@@ -52,6 +52,14 @@ HUBCAP = KEY_BUNDLE
 ERROR = "error"
 
 
+def _has_usable_key(keys: Dict[str, str], depot_id: str) -> bool:
+    """True only for a real 64-hex AES key, never a placeholder."""
+    from utils.lua_parsing import is_placeholder_key, is_real_key
+
+    value = keys.get(depot_id)
+    return bool(is_real_key(value) and not is_placeholder_key(value))
+
+
 def read_bundle_gids(zip_path: Any) -> Dict[str, str]:
     """Read manifest GIDs from the bundle itself, rejecting ambiguous depots."""
     local: Dict[str, str] = {}
@@ -85,26 +93,33 @@ def read_bundle_keys(zip_path: Any) -> Dict[str, str]:
     A current manifest-only bundle has no LUA and therefore no keys; callers
     must fall back to the cached key store. Lua bundles can still be verified
     when the cache is empty because ``ProcessZipTask`` parses these keys.
+
+    Only the first LUA member is read, matching ``ProcessZipTask``: a key in a
+    later LUA member would never reach the downloader and must not make the
+    bundle look locally usable.
     """
     keys: Dict[str, str] = {}
     try:
         from utils.lua_parsing import is_placeholder_key, is_real_key, iter_live_matches
+        from utils.steam_manifest import tolerant_read_zip_member
 
         zp = Path(zip_path)
         if not zp.exists():
             return keys
         with zipfile.ZipFile(zp, "r") as zr:
-            for name in zr.namelist():
-                if not name.endswith(".lua"):
-                    continue
-                text = zr.read(name).decode("utf-8", errors="ignore")
-                for match in iter_live_matches(
-                    text,
-                    r'addappid\(\s*(\d+)\s*(?:,\s*\d+)?\s*,\s*["\']([^"\']+)["\']',
-                ):
-                    did, key = match.group(1), match.group(2)
-                    if is_real_key(key) and not is_placeholder_key(key):
-                        keys[did] = key
+            lua_files = [name for name in zr.namelist() if name.endswith(".lua")]
+            if not lua_files:
+                return keys
+            text = tolerant_read_zip_member(
+                zr, lua_files[0], zip_path=zp
+            ).decode("utf-8", errors="ignore")
+            for match in iter_live_matches(
+                text,
+                r'addappid\(\s*(\d+)\s*(?:,\s*\d+)?\s*,\s*["\']([^"\']+)["\']',
+            ):
+                did, key = match.group(1), match.group(2)
+                if is_real_key(key) and not is_placeholder_key(key):
+                    keys[did] = key
     except Exception as e:
         logger.warning("[VerifyFlow] Failed to parse bundle keys from %s: %s", zip_path, e)
         return {}
@@ -539,16 +554,11 @@ def resolve_verify_outcome(
         # store is also empty, ProcessZipTask cannot rebuild the depot map and
         # the job would die later with "No Depots Found". Fail here instead,
         # before submitting a verify that cannot run.
-        from utils.lua_parsing import is_placeholder_key
-
         bundle_keys = read_bundle_keys(local_zip)
         covered_missing_keys = []
         for e in entries:
             did = e["depot_id"]
-            if bundle_keys.get(did):
-                continue
-            cached_key = cached_keys.get(did)
-            if cached_key and not is_placeholder_key(cached_key):
+            if _has_usable_key(bundle_keys, did) or _has_usable_key(cached_keys, did):
                 continue
             covered_missing_keys.append(
                 (did, e["current_manifest_id"], e["name"])
@@ -579,9 +589,11 @@ def resolve_verify_outcome(
 
     missing_keys = [
         (e["depot_id"], e["current_manifest_id"], e["name"])
-        for e in entries if not cached_keys.get(e["depot_id"])
+        for e in entries if not _has_usable_key(cached_keys, e["depot_id"])
     ]
-    refreshable = [e for e in entries if cached_keys.get(e["depot_id"])]
+    refreshable = [
+        e for e in entries if _has_usable_key(cached_keys, e["depot_id"])
+    ]
     if missing_keys:
         return VerifyOutcome(
             KEY_BUNDLE,

@@ -146,6 +146,7 @@ class ManifestControllerTests(unittest.TestCase):
             self.assertEqual(res["manifest_id"], "999888777")
             self.assertEqual(res["title"], "Cool Mod")
             self.assertTrue(Path(res["manifest_path"]).is_file())
+            self.assertTrue(Path(str(res["manifest_path"]) + ".sha").is_file())
             mock_gen.assert_called_once()
             mock_ws_providers.assert_not_called()
 
@@ -184,11 +185,92 @@ class ManifestControllerTests(unittest.TestCase):
             ), patch.object(
                 self.mp, "providers_with", return_value=[fake_hubcap]
             ):
-                res, err = self.mp.fetch_workshop_manifest("12345", api_key="k", dest_dir=base)
+                res, err = self.mp.fetch_workshop_manifest("12345", dest_dir=base)
 
             self.assertIsNone(err)
             self.assertEqual(res["title"], "Cool Mod")
             fake_hubcap.fetch_workshop_manifest.assert_called_once()
+
+    def test_fetch_workshop_manifest_requires_consent_even_with_api_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws_keys = base / "db" / "workshop_keys.txt"
+
+            fake_resp = MagicMock()
+            fake_resp.status_code = 200
+            fake_resp.json.return_value = {
+                "response": {
+                    "publishedfiledetails": [
+                        {"consumer_app_id": "4000", "hcontent_file": "999888777", "title": "Cool Mod"}
+                    ]
+                }
+            }
+            fake_hubcap = MagicMock()
+            fake_hubcap.meta.id = "hubcap"
+            fake_hubcap.fetch_workshop_manifest.return_value = (
+                {
+                    "appid": "4000",
+                    "manifest_id": "999888777",
+                    "depot_key": "b" * 64,
+                    "manifest_path": str(base / "4000_999888777.manifest"),
+                },
+                None,
+            )
+
+            # Explicit api_key must NOT bypass consent when external provider is primary.
+            with patch("utils.network_status.is_internet_available", return_value=True), patch(
+                "utils.paths.Paths.workshop_keys", return_value=ws_keys
+            ), patch("utils.helpers.get_base_path", return_value=base), patch(
+                "requests.post", return_value=fake_resp
+            ), patch.object(
+                self.mp, "external_provider_is_primary", return_value=True
+            ), patch.object(
+                self.mp, "active_provider_id", return_value="ryuu"
+            ), patch.object(
+                self.mp, "has_hubcap_api_key", return_value=False
+            ), patch.object(
+                self.mp, "providers_with", return_value=[fake_hubcap]
+            ):
+                self.mp._HUBCAP_FALLBACK_DECISIONS.clear()
+                self.mp.set_hubcap_fallback_prompt(lambda _reason: False)
+                res_denied, err_denied = self.mp.fetch_workshop_manifest(
+                    "12345", api_key="k", dest_dir=base
+                )
+                self.assertIsNone(res_denied)
+                self.assertIn("declined", (err_denied or "").lower())
+                fake_hubcap.fetch_workshop_manifest.assert_not_called()
+
+                self.mp._HUBCAP_FALLBACK_DECISIONS.clear()
+                self.mp.set_hubcap_fallback_prompt(lambda _reason: True)
+                res_ok, err_ok = self.mp.fetch_workshop_manifest(
+                    "12345", api_key="k", dest_dir=base
+                )
+                self.assertIsNone(err_ok)
+                self.assertEqual(res_ok["title"], "Cool Mod")
+                fake_hubcap.fetch_workshop_manifest.assert_called_once()
+
+            # Without any key at all, fail cleanly without prompting.
+            fake_hubcap.fetch_workshop_manifest.reset_mock()
+            with patch("utils.network_status.is_internet_available", return_value=True), patch(
+                "utils.paths.Paths.workshop_keys", return_value=ws_keys
+            ), patch("utils.helpers.get_base_path", return_value=base), patch(
+                "requests.post", return_value=fake_resp
+            ), patch.object(
+                self.mp, "external_provider_is_primary", return_value=True
+            ), patch.object(
+                self.mp, "active_provider_id", return_value="ryuu"
+            ), patch.object(
+                self.mp, "has_hubcap_api_key", return_value=False
+            ), patch.object(
+                self.mp, "providers_with", return_value=[fake_hubcap]
+            ):
+                self.mp._HUBCAP_FALLBACK_DECISIONS.clear()
+                res_nokey, err_nokey = self.mp.fetch_workshop_manifest(
+                    "12345", api_key=None, dest_dir=base
+                )
+                self.assertIsNone(res_nokey)
+                self.assertIn("no hubcap api key", (err_nokey or "").lower())
+                fake_hubcap.fetch_workshop_manifest.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -26,10 +26,15 @@ _LUA_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
 
 
 def _is_network_available() -> bool:
-    """Quick pre-flight check using the shared DNS-free connectivity gate."""
-    from utils.network_status import is_internet_available
+    """Attempt the check unless connectivity is confirmed hard-down.
 
-    return is_internet_available()
+    The soft probe is only a hint (captive portals, dead DNS, blocked ICMP all
+    produce false negatives); only :func:`utils.network_status.is_hard_offline`
+    is a veto. Otherwise a user with flaky DNS would never get update checks.
+    """
+    from utils.network_status import is_hard_offline
+
+    return not is_hard_offline()
 
 def _get_batched_get_product_info():
     """Lazily import the PICS batch product-info fetcher.

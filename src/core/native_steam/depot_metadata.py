@@ -39,13 +39,17 @@ def fetch_depot_metadata(
     from core.tasks.process_zip_task import ProcessZipTask
     from managers.depot_key_manager import DepotKeyManager
 
+    from core import morrenus_api
+
+    branch = morrenus_api.get_selected_branch(appid_str) or "public"
     cached_lua = Path(get_base_path()) / "cached_luas" / f"{appid_str}.lua"
     lua_txt = None
     cached_txt = None
     cache_is_stale = False
 
-    # 1. Try reading from cached_luas/{appid}.lua
-    if cached_lua.exists():
+    # 1. Try reading from cached_luas/{appid}.lua (public branch only, so a cached
+    # public Lua never shadows a selected beta/staging branch).
+    if branch == "public" and cached_lua.exists():
         try:
             cached_txt = cached_lua.read_text(encoding="utf-8", errors="ignore")
             age = time.time() - cached_lua.stat().st_mtime
@@ -67,12 +71,10 @@ def fetch_depot_metadata(
     # Hubcap downloads the bundle so we also capture manifest GIDs in one pass.
     if not lua_txt:
         try:
-            from core import morrenus_api
             logger.info(
                 "[DepotMetadata] Resolving Lua metadata from the active provider for %s...",
                 appid_str,
             )
-            branch = morrenus_api.get_selected_branch(appid_str)
             active_pid = morrenus_api.active_provider_id()
             if active_pid in ("ryuu", "luatools"):
                 lua_txt, err = morrenus_api.download_lua(
@@ -90,20 +92,23 @@ def fetch_depot_metadata(
 
                         if lua_files:
                             lua_txt = zf.read(lua_files[0]).decode("utf-8", errors="ignore")
-                            try:
-                                cached_lua.parent.mkdir(parents=True, exist_ok=True)
-                                cached_lua.write_text(lua_txt, encoding="utf-8")
-                                logger.info("[DepotMetadata] Saved Lua to cache: %s", cached_lua)
-                            except Exception as e:
-                                logger.debug("[DepotMetadata] Could not save Lua to cache: %s", e)
+                            if branch == "public":
+                                try:
+                                    cached_lua.parent.mkdir(parents=True, exist_ok=True)
+                                    cached_lua.write_text(lua_txt, encoding="utf-8")
+                                    logger.info("[DepotMetadata] Saved Lua to cache: %s", cached_lua)
+                                except Exception as e:
+                                    logger.debug("[DepotMetadata] Could not save Lua to cache: %s", e)
 
                         for mf in manifest_files:
+                            # Bundle members are "{depot}_{gid}.manifest"; anything
+                            # else (valve/extra files) is not a selectable depot manifest.
                             base = os.path.basename(mf).replace(".manifest", "")
                             parts = base.split("_")
                             if len(parts) == 2:
                                 manifest_gids.setdefault(parts[0], parts[1])
-                else:
-                    logger.warning("[DepotMetadata] Manifest download failed: %s", err)
+                            else:
+                                logger.debug("[DepotMetadata] Ignoring bundle member: %s", mf)
         except Exception as e:
             logger.exception("[DepotMetadata] Manifest provider fetch error: %s", e)
 

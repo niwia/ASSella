@@ -589,9 +589,9 @@ def resolve_doh(domain: str = TARGET_DOMAIN) -> Optional[str]:
     Resolves a domain name to an IPv4 string using Cloudflare or Google DoH over HTTPS.
     Returns resolved IP string or None if resolution fails.
     """
-    from utils.network_status import is_internet_available
+    from utils.network_status import is_hard_offline
 
-    if not is_internet_available():
+    if is_hard_offline():
         return None
 
     ctx = ssl.create_default_context()
@@ -666,9 +666,17 @@ def execute_provider_request(
     """
     global connection_status, _direct_connection_failed, _last_direct_check_time
 
-    from utils.network_status import is_internet_available
+    settings = get_settings()
+    mode = "auto"
+    if settings:
+        mode = settings.value("isp_bypass_mode", "auto", type=str)
 
-    if not is_internet_available():
+    # Explicit bypass/proxy modes route around normal ISP/firewall blocks and
+    # must not be vetoed by public anycast probes; only abort upfront when the
+    # local network stack itself is confirmed down (ENETUNREACH/mark_network_offline).
+    from utils.network_status import is_hard_offline
+
+    if mode not in ("tor", "proxy", "custom_proxy") and is_hard_offline():
         connection_status = "Offline"
         raise requests.exceptions.ConnectionError(
             f"Offline (no internet connectivity) for {provider_label} ({url})."
@@ -689,11 +697,6 @@ def execute_provider_request(
     # 3. Enforce the provider's declared ceiling sequentially
     max_requests, per_seconds = rate_limit or (3, 3.05)
     _enforce_rate_limit(domain, max_requests=max_requests, per_seconds=per_seconds)
-
-    settings = get_settings()
-    mode = "auto"
-    if settings:
-        mode = settings.value("isp_bypass_mode", "auto", type=str)
 
     # --- Mode: Explicit Single Gateway Selections ---
     if mode == "direct" or mode == "disabled":
@@ -781,11 +784,14 @@ def execute_provider_request(
             requests.exceptions.SSLError,
             requests.exceptions.HTTPError,
         ) as e:
-            if not is_internet_available(force=True):
-                connection_status = "Offline"
-                raise requests.exceptions.ConnectionError(
-                    f"Offline (no internet connectivity) for {provider_label} ({url})."
-                ) from e
+            # Never mask SSL/HTTP/provider failures as "Offline", and never block
+            # DoH/Wirecutter/Tor fallback merely because 1.1.1.1/8.8.8.8 timed out.
+            if isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+                if is_hard_offline(force=True):
+                    connection_status = "Offline"
+                    raise requests.exceptions.ConnectionError(
+                        f"Offline (no internet connectivity) for {provider_label} ({url})."
+                    ) from e
             _direct_connection_failed = True
             _last_direct_check_time = now
             logger.warning(f"[ISPBypass] Direct request to {url} failed: {e}. Initiating automatic DoH fallback...")

@@ -589,6 +589,38 @@ class GameLibraryDialog(
         if not game_data:
             game_data = {"appid": appid_str, "game_name": f"App {appid_str}", "is_installed": False, "installed": False}
 
+        # Hydrate install_path/library_path/source when opened from Recent, DB, or an
+        # in-memory record created without a full library scan. This also revalidates
+        # an existing path, so a stale row cannot point Game Details (or Verify) at a
+        # library root or another game's folder.
+        if isinstance(game_data, dict):
+            try:
+                from utils.game_modes import resolve_installed_game_location
+
+                resolved = resolve_installed_game_location(appid_str, game_data)
+                if resolved:
+                    game_data = dict(game_data)
+                    for key, val in resolved.items():
+                        if val is not None and (key not in game_data or not game_data.get(key) or key in ("is_installed", "installed", "install_path", "library_path", "source")):
+                            game_data[key] = val
+                elif game_data.get("install_path") or game_data.get("is_installed"):
+                    game_data = dict(game_data)
+                    for key in (
+                        "install_path",
+                        "install_dir",
+                        "library_path",
+                        "appmanifest_path",
+                        "accela_marker_path",
+                        "depot_downloader_path",
+                        "is_standalone",
+                        "is_accela_install",
+                    ):
+                        game_data.pop(key, None)
+                    game_data["is_installed"] = False
+                    game_data["installed"] = False
+            except Exception as e:
+                logger.debug(f"[GameLibrary] Could not resolve install path for {appid_str}: {e}")
+
         self._show_game_details_dialog(game_data)
 
     def _on_rating_updated(self, appid: str = "*") -> None:

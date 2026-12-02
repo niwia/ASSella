@@ -95,6 +95,9 @@ class FakeResolver:
         return outcome
 
 
+_TEST_KEY = "1234567890abcdef" * 4
+
+
 def _make_bundle(tmp):
     path = Path(tmp) / "accela_fetch_123.zip"
     path.write_bytes(b"not a real zip; the fake resolver never reads it")
@@ -191,7 +194,7 @@ def test_resolve_outcome_tiers():
              patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}), \
              patch("core.verify_flow.read_bundle_keys", return_value={}), \
              patch("managers.depot_key_manager.DepotKeyManager",
-                   return_value=_FakeKeyManager({"10": "k"})):
+                   return_value=_FakeKeyManager({"10": _TEST_KEY})):
             outcome = resolve_verify_outcome("123", "public", local_zip)
             check(outcome.kind == LOCAL and outcome.live_gids == {"10": "100"},
                   "a current bundle resolves as local when its key is cached")
@@ -219,7 +222,7 @@ def test_resolve_outcome_tiers():
              patch("core.verify_flow.extract_bundle_token", return_value=None), \
              patch("core.verify_flow.get_live_depots", return_value=({"10": {}}, {})), \
              patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}), \
-             patch("core.verify_flow.read_bundle_keys", return_value={"10": "k"}), \
+             patch("core.verify_flow.read_bundle_keys", return_value={"10": _TEST_KEY}), \
              patch("managers.depot_key_manager.DepotKeyManager",
                    return_value=_FakeKeyManager()):
             outcome = resolve_verify_outcome("123", "public", local_zip)
@@ -232,7 +235,7 @@ def test_resolve_outcome_tiers():
              patch("core.verify_flow.get_live_depots", return_value=({"10": {}}, {})), \
              patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}), \
              patch("managers.depot_key_manager.DepotKeyManager",
-                   return_value=_FakeKeyManager({"10": "k"})), \
+                   return_value=_FakeKeyManager({"10": _TEST_KEY})), \
              patch("core.verify_flow.refresh_via_provider",
                    return_value=(["10"], [("10", "cdn down")])) as refresh:
             outcome = resolve_verify_outcome("123", "public", local_zip)
@@ -251,7 +254,7 @@ def test_resolve_outcome_tiers():
              patch("core.verify_flow.get_live_depots", return_value=({"10": {}}, {})), \
              patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}), \
              patch("managers.depot_key_manager.DepotKeyManager",
-                   return_value=_FakeKeyManager({"10": "k"})), \
+                   return_value=_FakeKeyManager({"10": _TEST_KEY})), \
              patch("core.verify_flow.refresh_via_provider", return_value=(["10"], [])):
             outcome = resolve_verify_outcome("123", "public", local_zip)
             check(outcome.kind == ERROR and "99" in outcome.error,
@@ -265,13 +268,38 @@ def test_resolve_outcome_tiers():
              patch("core.verify_flow.resolve_live_gids",
                    return_value={"10": "100", "20": "200"}), \
              patch("managers.depot_key_manager.DepotKeyManager",
-                   return_value=_FakeKeyManager({"10": "k"})):
+                   return_value=_FakeKeyManager({"10": _TEST_KEY})):
             outcome = resolve_verify_outcome("123", "public", local_zip)
             check(outcome.kind == KEY_BUNDLE, "a missing key asks for a provider bundle")
             check(outcome.hubcap_needed == [("20", "200", "Depot 20")],
                   "only the keyless new depot is kept for the prompt")
             check(outcome.target_gids == {"10": "100", "20": "200"},
                   "both installed depots are required targets")
+
+        # Placeholder / malformed keys must never make a bundle look usable.
+        for bad_key in ("MISSING_KEY", "short", "UNKNOWN", "0"):
+            with patch("core.verify_flow.read_installed_gids", return_value={"10": "100"}), \
+                 patch("core.verify_flow.read_bundle_gids", return_value={"10": "100"}), \
+                 patch("core.verify_flow.extract_bundle_token", return_value=None), \
+                 patch("core.verify_flow.get_live_depots", return_value=({"10": {}}, {})), \
+                 patch("core.verify_flow.resolve_live_gids", return_value={"10": "100"}), \
+                 patch("core.verify_flow.read_bundle_keys", return_value={"10": bad_key}), \
+                 patch("managers.depot_key_manager.DepotKeyManager",
+                       return_value=_FakeKeyManager({"10": bad_key})):
+                outcome = resolve_verify_outcome("123", "public", local_zip)
+                check(outcome.kind == KEY_BUNDLE,
+                      f"placeholder/invalid key {bad_key!r} triggers key-bundle prompt")
+
+        # Only the first .lua member counts when validating bundle keys.
+        import zipfile
+        from core.verify_flow import read_bundle_keys
+        multi_lua = Path(tmp) / "multi_lua.zip"
+        with zipfile.ZipFile(multi_lua, "w") as zf:
+            zf.writestr("01_main.lua", 'addappid(10, 0, "MISSING_KEY")\n')
+            zf.writestr("02_extra.lua", f'addappid(10, 0, "{_TEST_KEY}")\n')
+        parsed_multi = read_bundle_keys(multi_lua)
+        check("10" not in parsed_multi,
+              "read_bundle_keys ignores keys only present in later .lua members")
 
 
 def test_offline_retry_then_local():

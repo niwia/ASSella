@@ -41,8 +41,31 @@ from utils.yaml_config_manager import (
 logger = logging.getLogger(__name__)
 
 
+def _ensure_dialog_install_path(dialog) -> Optional[str]:
+    """Resolve and cache ``dialog.game_data['install_path']`` on demand."""
+    gd = getattr(dialog, "game_data", None)
+    if not isinstance(gd, dict):
+        return None
+    p = gd.get("install_path")
+    if p and os.path.isdir(str(p)):
+        return str(p)
+    try:
+        from utils.game_modes import resolve_installed_game_location
+
+        resolved = resolve_installed_game_location(getattr(dialog, "appid", ""), gd)
+        if resolved and resolved.get("install_path") and os.path.isdir(str(resolved["install_path"])):
+            for key, val in resolved.items():
+                if val is not None and (key not in gd or not gd.get(key) or key in ("is_installed", "installed", "install_path", "library_path", "source")):
+                    gd[key] = val
+            return str(resolved["install_path"])
+    except Exception as e:
+        logger.debug(f"[InfoTab] Could not resolve install path for {getattr(dialog, 'appid', '')}: {e}")
+    return str(p) if p else None
+
+
 def _install_drive_label(dialog) -> str:
     """Which drive the game is on ("Primary", "SD Card", ...)."""
+    _ensure_dialog_install_path(dialog)
     path = dialog.game_data.get("library_path") or dialog.game_data.get("install_path") or ""
     if not path:
         return "Not found"
@@ -207,14 +230,9 @@ def init_info_tab(dialog) -> None:
     dialog.folder_tile.update_state(False, dialog.accent_color, inactive_sub=_install_drive_label(dialog))
 
     def _open_game_folder():
-        p = dialog.game_data.get("install_path")
+        p = _ensure_dialog_install_path(dialog)
         if not p or not os.path.isdir(p):
-            if _is_vapor_mode(dialog):
-                from utils.plugin_games import get_atom_game_install_path
-                resolved = get_atom_game_install_path(dialog.appid)
-                if resolved:
-                    p = resolved
-                    dialog.game_data["install_path"] = resolved
+            logger.info(f"[InfoTab] Game folder not found for AppID {dialog.appid}: {p!r}")
         if hasattr(dialog, "parent_window") and dialog.parent_window:
             dialog.parent_window._open_folder(p)
 
@@ -804,7 +822,8 @@ def update_validate_button(dialog) -> None:
         palette.setColor(QPalette.ColorRole.Highlight, base_qcolor)
         dialog.validate_btn.setPalette(palette)
 
-    is_installed = dialog.game_data.get("is_installed", True) and bool(dialog.game_data.get("install_path"))
+    resolved_path = _ensure_dialog_install_path(dialog)
+    is_installed = bool(resolved_path and os.path.isdir(resolved_path)) and dialog.game_data.get("is_installed", True)
 
     if not is_installed:
         dialog.validate_btn.setText("Install Game")
@@ -1381,14 +1400,7 @@ def update_eos_btn_state(dialog) -> None:
             dialog.eos_exp_tile.setToolTip("Not available in DLC-Only mode")
         return
 
-    install_path = dialog.game_data.get("install_path")
-    if not install_path or not os.path.exists(install_path):
-        if _is_vapor_mode(dialog):
-            from utils.plugin_games import get_atom_game_install_path
-            resolved = get_atom_game_install_path(dialog.appid)
-            if resolved and os.path.exists(resolved):
-                install_path = resolved
-                dialog.game_data["install_path"] = resolved
+    install_path = _ensure_dialog_install_path(dialog)
 
     # EOS status requires an existing installation folder
     if not install_path or not os.path.exists(install_path):
@@ -1604,14 +1616,7 @@ def on_bypass_btn_clicked(dialog) -> None:
 
     current_bypass_exe = extract_bypass_exe(cur_opt)
 
-    install_path = dialog.game_data.get("install_path")
-    if not install_path or not os.path.exists(install_path):
-        if _is_vapor_mode(dialog):
-            from utils.plugin_games import get_atom_game_install_path
-            resolved = get_atom_game_install_path(dialog.appid)
-            if resolved and os.path.exists(resolved):
-                install_path = resolved
-                dialog.game_data["install_path"] = resolved
+    install_path = _ensure_dialog_install_path(dialog)
 
     if (not install_path or not os.path.isdir(install_path)) and not current_bypass_exe:
         ThemedMessageBox.warning(dialog, "Folder Not Found", "Game installation folder could not be located on disk.")

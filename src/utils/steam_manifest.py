@@ -1,9 +1,10 @@
+import hashlib
 import logging
 import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, Union
+from typing import Any, Dict, Iterable, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -362,3 +363,32 @@ def safe_extract_zip(zip_path: str, dest_dir: str) -> int:
                     raise
 
     return len(members)
+
+
+def save_manifest_with_sidecar(
+    depot_id: Union[str, int],
+    manifest_id: Union[str, int],
+    manifest_bytes: bytes,
+    output_dir: Union[str, Path],
+) -> Tuple[Path, Path]:
+    """Write {depot}_{gid}.manifest plus its 20-byte SHA-1 sidecar.
+
+    DepotDownloader and ASSella's delta patching both expect the *raw* digest
+    (not hex) next to the manifest, so the sidecar is always written here --
+    never by callers, which is why this lives in one place.
+    """
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    manifest_file = out_path / f"{depot_id}_{manifest_id}.manifest"
+    sha_file = out_path / f"{depot_id}_{manifest_id}.manifest.sha"
+
+    with open(manifest_file, "wb") as f:
+        f.write(manifest_bytes)
+
+    sha1_digest = hashlib.sha1(manifest_bytes).digest()
+    with open(sha_file, "wb") as f:
+        f.write(sha1_digest)
+
+    logger.info(f"Saved manifest to {manifest_file} (SHA sidecar: {sha_file.name})")
+    return manifest_file, sha_file

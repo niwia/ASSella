@@ -49,6 +49,63 @@ def _is_verify_request(game_data: dict) -> bool:
     return bool(game_data.get("_is_verify") or game_data.get("_operation") == "verify")
 
 
+def _resolve_verify_install_dir(parent: Any, app_id: str, game_data: Optional[dict]) -> Optional[str]:
+    """Return the existing on-disk game install directory for Verify, or None.
+
+    Unlike ``resolve_locked_target`` (which normalizes to a Steam library root),
+    this confirms the game folder itself exists on disk and belongs to *app_id*,
+    so Verify cannot run against a deleted install, a library root, another
+    game's folder, or the global ``depots/{appid}.depot`` cache.
+    """
+    gd = game_data if isinstance(game_data, dict) else {}
+    try:
+        from utils.game_modes import resolve_installed_game_location
+    except Exception as e:
+        logger.debug(f"[Library] Verify install-dir resolver unavailable for {app_id}: {e}")
+        return None
+
+    candidates = []
+    inst = gd.get("install_path")
+    if inst:
+        candidates.append(str(inst))
+    try:
+        gm = getattr(parent, "game_manager", None)
+        get_game = getattr(gm, "get_game", None) if gm is not None else None
+        if callable(get_game):
+            igame = get_game(str(app_id))
+            if isinstance(igame, dict):
+                gm_inst = igame.get("install_path")
+                if gm_inst and str(gm_inst) not in candidates:
+                    candidates.append(str(gm_inst))
+    except Exception as e:
+        logger.debug(f"[Library] Verify install dir game_manager lookup failed for {app_id}: {e}")
+
+    for candidate in candidates:
+        try:
+            resolved = resolve_installed_game_location(
+                app_id, {**gd, "install_path": candidate}
+            )
+            res_path = resolved.get("install_path") if isinstance(resolved, dict) else None
+            if res_path and os.path.isdir(str(res_path)):
+                return str(res_path)
+        except Exception as e:
+            logger.debug(
+                f"[Library] Verify install dir validation failed for {app_id} "
+                f"at {candidate}: {e}"
+            )
+
+    if not candidates:
+        try:
+            resolved = resolve_installed_game_location(app_id, gd)
+            res_path = resolved.get("install_path") if isinstance(resolved, dict) else None
+            if res_path and os.path.isdir(str(res_path)):
+                return str(res_path)
+        except Exception as e:
+            logger.debug(f"[Library] Verify install dir discovery failed for {app_id}: {e}")
+
+    return None
+
+
 class DepotSelection(NamedTuple):
     """Outcome of resolving which depots a game should download.
 
@@ -2564,6 +2621,21 @@ class LibraryActionsMixin:
         choices, and calls back into this dialog only to render a prompt or
         submit the result. No continuation state is kept in the mixin.
         """
+        verified_dir = _resolve_verify_install_dir(self, app_id, game_data)
+        if not verified_dir:
+            self._dismiss_steam_loading_overlay()
+            ThemedMessageBox.warning(
+                self,
+                "Verify Failed",
+                "Cannot confirm the installed game directory for this verify. "
+                "Rescan the game library and try again.",
+            )
+            self._cancel_verify_fetch(app_id, dialog)
+            return
+        if not game_data.get("install_path") or not os.path.isdir(str(game_data.get("install_path"))):
+            game_data = dict(game_data)
+            game_data["install_path"] = verified_dir
+
         from core.verify_flow import VerifySession
 
         host = _LibraryVerifyHost(self, app_id, branch, name, dialog)
@@ -3139,14 +3211,18 @@ class LibraryActionsMixin:
             metadata["manifest_overrides"] = dict(verify_targets)
 
             # This branch skips the depot dialog, which is normally where the
-            # locked destination is resolved. Resolve it here instead so a
-            # manifest-only verify cannot fall back to an unrelated default
-            # library in TaskManager.
+            # locked destination is resolved. Require BOTH a valid locked
+            # library root AND a real existing game directory on disk so a
+            # manifest-only verify cannot run against an uninstalled folder or
+            # global depots/{appid}.depot fallback.
             from ui.dialogs.storage_lock import resolve_locked_target
 
+            verified_dir = _resolve_verify_install_dir(self, appid, metadata)
             install_path = metadata.get("install_path") or metadata.get("library_path")
-            locked_library = resolve_locked_target(
-                self, appid, install_path, [], True
+            locked_library = (
+                resolve_locked_target(self, appid, install_path, [], True)
+                if verified_dir
+                else None
             )
             if not locked_library:
                 self._dismiss_steam_loading_overlay()
@@ -3158,6 +3234,7 @@ class LibraryActionsMixin:
                 )
                 self._cancel_verify_fetch(appid, dialog)
                 return
+            metadata["install_path"] = verified_dir
             metadata["library_path"] = locked_library
 
         if parsed_data and parsed_data.get("depots"):

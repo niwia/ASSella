@@ -968,13 +968,12 @@ def fetch_workshop_manifest(
         if not appid or not manifest_id:
             return None, "Missing X-App-Id or X-Manifest-Id headers from Hubcap workshop response"
 
+        from utils.steam_manifest import save_manifest_with_sidecar
         from utils.helpers import get_base_path
         from utils.paths import Paths
 
         target_dir = Path(dest_dir or (get_base_path() / "manifests"))
-        target_dir.mkdir(parents=True, exist_ok=True)
-        mf = target_dir / f"{appid}_{manifest_id}.manifest"
-        mf.write_bytes(r.content)
+        mf, _ = save_manifest_with_sidecar(appid, manifest_id, r.content, target_dir)
 
         if depot_key:
             workshop_keys_file = Paths.workshop_keys()

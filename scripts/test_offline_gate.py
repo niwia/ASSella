@@ -57,6 +57,55 @@ class OfflineGateTests(unittest.TestCase):
             self.assertTrue(network_status.is_internet_available())
             self.assertEqual(calls, [("1.1.1.1", 443), ("8.8.8.8", 443)])
 
+    def test_ehostunreach_still_tries_second_endpoint(self):
+        calls = []
+
+        def _fake_conn(addr, timeout=1.2):
+            calls.append(addr)
+            if addr[0] == "1.1.1.1":
+                raise OSError(errno.EHOSTUNREACH, "No route to host")
+            cm = MagicMock()
+            cm.__enter__.return_value = MagicMock()
+            cm.__exit__.return_value = False
+            return cm
+
+        with patch("utils.network_status._get_configured_proxy_endpoint", return_value=None), patch(
+            "utils.network_status.socket.create_connection", side_effect=_fake_conn
+        ):
+            self.assertTrue(network_status.is_internet_available())
+            self.assertEqual(calls, [("1.1.1.1", 443), ("8.8.8.8", 443)])
+
+    def test_probe_timeout_is_not_hard_offline_and_allows_direct_and_doh(self):
+        import requests
+        from utils import isp_bypass
+
+        with patch("utils.network_status._get_configured_proxy_endpoint", return_value=None), patch(
+            "utils.network_status.socket.create_connection", side_effect=TimeoutError("timed out")
+        ):
+            self.assertFalse(network_status.is_internet_available())
+            self.assertFalse(network_status.is_hard_offline())
+
+        fake_ok = MagicMock()
+        fake_ok.status_code = 200
+        fake_ok.headers = {"content-type": "application/json"}
+        fake_ok.content = b'{"ok": true}'
+        fake_ok.text = '{"ok": true}'
+
+        session = MagicMock()
+        # Direct hits SSLError; DoH fallback must still run rather than failing as "Offline"
+        session.request.side_effect = [requests.exceptions.SSLError("tls fail"), fake_ok]
+        isp_bypass._direct_connection_failed = False
+        isp_bypass._last_direct_check_time = 0.0
+        with patch.object(isp_bypass, "get_settings", return_value=None), patch.object(
+            isp_bypass, "resolve_doh", return_value="1.2.3.4"
+        ) as mock_doh:
+            resp = isp_bypass.execute_provider_request(
+                session, "GET", "https://hubcapmanifest.com/api/v1/health"
+            )
+            self.assertIs(resp, fake_ok)
+            mock_doh.assert_called_once()
+            self.assertEqual(session.request.call_count, 2)
+
     def test_mark_network_offline_trips_cache(self):
         cm = MagicMock()
         cm.__enter__.return_value = MagicMock()
@@ -138,6 +187,29 @@ class OfflineGateTests(unittest.TestCase):
                 )
                 mock_url.assert_not_called()
 
+
+    def test_hard_offline_vetoes_update_checks_but_not_soft_probe(self):
+        from core.tasks import manifest_check_task
+
+        # Soft probe says offline but networking is merely blocked: the update
+        # check must still be attempted (HTTPS may well work).
+        with patch("utils.network_status._get_configured_proxy_endpoint", return_value=None), patch(
+            "utils.network_status.socket.create_connection", side_effect=TimeoutError("timed out")
+        ):
+            self.assertFalse(network_status.is_internet_available())
+            self.assertTrue(manifest_check_task._is_network_available())
+
+        network_status.reset_connectivity_cache()
+        network_status.mark_network_offline()
+        with patch("utils.network_status.socket.create_connection") as mock_conn:
+            self.assertFalse(manifest_check_task._is_network_available())
+            mock_conn.assert_not_called()
+
+    def test_mark_network_offline_is_hard_offline(self):
+        network_status.mark_network_offline()
+        with patch("utils.network_status.socket.create_connection") as mock_conn:
+            self.assertTrue(network_status.is_hard_offline())
+            mock_conn.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,9 +11,13 @@ Keep this logic here, not copy-pasted per call site, so the guard
 (at0m_update_checker) can never drift apart again.
 """
 
+import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 def is_accela_managed(game: Any) -> bool:
@@ -160,3 +164,367 @@ def is_atom_managed(game: Any) -> bool:
         or game.get("is_plugin_game")
         or game.get("source") == "at0-m"
     )
+
+
+_ACCELA_MARKER_NAMES = (
+    ".assella",
+    ".ASSELLA",
+    ".ACCELA",
+    ".DepotDownloader",
+    ".accela",
+    ".depotdownloader",
+)
+
+
+def find_accela_marker(game_path: Optional[str]) -> Optional[str]:
+    """Return the path to the ACCELA/ASSella marker inside ``game_path``, if present."""
+    if not game_path:
+        return None
+    for marker_name in _ACCELA_MARKER_NAMES:
+        candidate = os.path.join(str(game_path), marker_name)
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def _canonical_path(path: Any) -> str:
+    """Return a case-normalised real path, or an empty string for bad input."""
+    try:
+        return os.path.normcase(os.path.realpath(str(path)))
+    except (OSError, TypeError, ValueError):
+        return ""
+
+
+def _steam_library_roots() -> list:
+    """Configured Steam library roots, with discovery failures treated as none."""
+    try:
+        from core.steam_helpers import get_steam_libraries
+
+        return [str(root) for root in (get_steam_libraries() or []) if root]
+    except Exception as e:
+        logger.debug(f"[GameModes] Steam library discovery failed: {e}")
+        return []
+
+
+def _library_root_for_game_dir(path: str) -> Optional[str]:
+    """Derive the library root from a ``<root>/steamapps/common/<game>`` path."""
+    try:
+        parts = Path(os.path.realpath(str(path))).parts
+    except (OSError, TypeError, ValueError):
+        return None
+    for idx in range(len(parts) - 1):
+        if parts[idx: idx + 2] == ("steamapps", "common"):
+            return str(Path(*parts[:idx])) if idx > 0 else os.sep
+    return None
+
+
+def _is_steam_library_root(path: str) -> bool:
+    """True when *path* is a Steam library root rather than a game folder."""
+    target = _canonical_path(path)
+    if not target:
+        return False
+    for root in _steam_library_roots():
+        if target == _canonical_path(root):
+            return True
+    return False
+
+
+def _acf_app_identity(acf_path: str) -> Tuple[str, str]:
+    """Return ``(appid, installdir)`` declared by an ACF, best effort.
+
+    ``parse_acf_file`` only surfaces InstalledDepots on its fallback path, so
+    the identity fields are read directly. A named appid that does not match
+    means the ACF belongs to another app and cannot vouch for the folder.
+    """
+    try:
+        with open(acf_path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+    except OSError as e:
+        logger.debug(f"[GameModes] Could not read ACF {acf_path}: {e}")
+        return "", ""
+    match_appid = re.search(r'"appid"\s+"(\d+)"', content)
+    match_dir = re.search(r'"installdir"\s+"([^"]*)"', content)
+    return (
+        match_appid.group(1) if match_appid else "",
+        match_dir.group(1).strip() if match_dir else "",
+    )
+
+
+def _acf_for_game_dir(appid: str, path: str) -> Optional[str]:
+    """Return the appmanifest for *appid* that owns *path*, if one exists.
+
+    The ACF must live in the same library as the game folder. Checking only
+    ``appmanifest_{appid}.acf`` across every library would let a leftover ACF
+    in one library vouch for a same-named folder in another.
+    """
+    target = _canonical_path(path)
+    if not target:
+        return None
+    folder = os.path.basename(os.path.normpath(str(path)))
+    if not folder:
+        return None
+
+    roots = _steam_library_roots()
+    derived_root = _library_root_for_game_dir(path)
+    if derived_root and _canonical_path(derived_root) not in {
+        _canonical_path(root) for root in roots
+    }:
+        roots.append(derived_root)
+
+    for root in roots:
+        acf_path = os.path.join(root, "steamapps", f"appmanifest_{appid}.acf")
+        expected_dir = os.path.join(root, "steamapps", "common", folder)
+        if _canonical_path(expected_dir) != target or not os.path.isfile(acf_path):
+            continue
+        acf_appid, acf_installdir = _acf_app_identity(acf_path)
+        if acf_appid and acf_appid != str(appid):
+            continue
+        if acf_installdir and os.path.normcase(acf_installdir) != os.path.normcase(folder):
+            continue
+        return acf_path
+    return None
+
+def _existing_install_evidence(
+    appid: str, path: str
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """Return (owned_by_appid, accela_marker, matching_acf) for *path*.
+
+    A path is trusted only when it is not a library root and either its
+    ACCELA metadata names this appid, an ACCELA marker exists (legacy installs
+    have no metadata), or the ACF in the same library identifies this appid.
+    """
+    if not path or not os.path.isdir(str(path)) or _is_steam_library_root(path):
+        return False, None, None
+
+    try:
+        from utils.assella_metadata import load_accela_metadata
+
+        meta = load_accela_metadata(str(path))
+    except Exception as e:
+        logger.debug(f"[GameModes] Could not read ACCELA metadata at {path}: {e}")
+        meta = None
+    marker = find_accela_marker(str(path))
+    if isinstance(meta, dict):
+        meta_appid = str(meta.get("appid") or "").strip()
+        if meta_appid:
+            return meta_appid == str(appid), marker, None
+    if marker:
+        return True, marker, None
+    acf_path = _acf_for_game_dir(str(appid), str(path))
+    return bool(acf_path), None, acf_path
+
+
+def resolve_installed_game_location(
+    appid: Any,
+    game_data: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Best-effort discovery of an installed game directory on disk.
+
+    Used when opening Game Details from Recent / DB / History before or without
+    a full library scan (or when ``install_path`` was omitted on ``game_data``).
+    Returns a metadata subset (possibly empty) containing ``install_path`` and
+    supporting fields when an existing install folder is found.
+    """
+    appid_str = str(appid or "").strip()
+    if not appid_str or not appid_str.isdigit():
+        return {}
+
+    gd = dict(game_data) if isinstance(game_data, dict) else {}
+    existing_path = gd.get("install_path")
+    if existing_path and os.path.isdir(str(existing_path)):
+        resolved_dir = str(existing_path)
+        owned, marker, acf_path = _existing_install_evidence(appid_str, resolved_dir)
+        if owned:
+            out: Dict[str, Any] = {
+                "install_path": resolved_dir,
+                "install_dir": gd.get("install_dir") or os.path.basename(resolved_dir),
+                "is_installed": True,
+                "installed": True,
+            }
+            if not gd.get("library_path"):
+                parts = Path(os.path.normpath(resolved_dir)).parts
+                for idx in range(len(parts) - 2):
+                    if parts[idx: idx + 2] == ("steamapps", "common"):
+                        out["library_path"] = str(Path(*parts[:idx])) if idx > 0 else os.sep
+                        break
+                else:
+                    out["library_path"] = resolved_dir
+            if marker:
+                out["accela_marker_path"] = marker
+                out["depot_downloader_path"] = marker
+            if acf_path:
+                out["appmanifest_path"] = acf_path
+            if marker and not (
+                gd.get("is_atom") or gd.get("is_vapor") or gd.get("is_plugin_game")
+            ):
+                out["is_accela_install"] = True
+            elif acf_path:
+                out["is_accela_install"] = False
+            if not gd.get("source") or gd.get("source") in ("database", "history"):
+                out["source"] = "ACCELA" if marker else "Steam"
+            return out
+
+    # 1. Standalone Custom Folder records in SQLite DB
+    try:
+        from managers.db_manager import DatabaseManager
+
+        s_info = DatabaseManager().get_standalone_games().get(appid_str)
+        if isinstance(s_info, dict):
+            inst_path = str(s_info.get("install_path") or "").strip()
+            if inst_path and os.path.isdir(inst_path):
+                out = {
+                    "install_path": inst_path,
+                    "library_path": inst_path,
+                    "install_dir": os.path.basename(inst_path),
+                    "is_standalone": True,
+                    "is_accela_install": True,
+                    "source": "Standalone",
+                    "is_installed": True,
+                    "installed": True,
+                }
+                if s_info.get("buildid"):
+                    out["buildid"] = str(s_info["buildid"])
+                return out
+    except Exception as e:
+        logger.debug(f"[GameModes] Standalone lookup failed for {appid_str}: {e}")
+
+    # 2. Steam libraries (ACF manifest first, then physical ACCELA marker in common/<installdir>)
+    try:
+        from core.steam_helpers import get_steam_libraries
+        from utils.steam_acf import parse_acf_file
+
+        libraries = get_steam_libraries() or []
+    except Exception as e:
+        logger.debug(f"[GameModes] Steam library discovery failed: {e}")
+        libraries = []
+
+    acf_library: Optional[str] = None
+    acf_path_found: Optional[str] = None
+    acf_installdir: str = ""
+    acf_buildid: str = ""
+    acf_name: str = ""
+
+    for lib in libraries:
+        candidate_acf = os.path.join(lib, "steamapps", f"appmanifest_{appid_str}.acf")
+        if os.path.isfile(candidate_acf):
+            acf_library = lib
+            acf_path_found = candidate_acf
+            try:
+                parsed = parse_acf_file(candidate_acf)
+                app_state = parsed.get("AppState") if isinstance(parsed, dict) else None
+                if not isinstance(app_state, dict):
+                    app_state = parsed if isinstance(parsed, dict) else {}
+                acf_appid = str(app_state.get("appid") or "").strip()
+                if acf_appid and acf_appid != appid_str:
+                    acf_library = None
+                    acf_path_found = None
+                    continue
+                acf_installdir = str(app_state.get("installdir") or "").strip()
+                acf_buildid = str(app_state.get("buildid") or "").strip()
+                acf_name = str(app_state.get("name") or "").strip()
+            except Exception as e:
+                logger.debug(f"[GameModes] Failed to parse ACF {candidate_acf}: {e}")
+            break
+
+
+    candidate_dirs: list[str] = []
+    for raw_name in (
+        acf_installdir,
+        gd.get("installdir"),
+        gd.get("install_dir"),
+    ):
+        val = str(raw_name or "").strip()
+        if val and val not in candidate_dirs:
+            candidate_dirs.append(val)
+
+    game_name_val = str(gd.get("game_name") or gd.get("name") or acf_name or "").strip()
+    if game_name_val and game_name_val != f"App {appid_str}":
+        try:
+            from utils.steam_manifest import get_install_folder_name
+
+            sanitized = get_install_folder_name({"game_name": game_name_val, "appid": appid_str})
+            if sanitized and sanitized not in candidate_dirs:
+                candidate_dirs.append(sanitized)
+        except Exception as e:
+            logger.debug(f"[GameModes] Could not sanitize folder name for {appid_str}: {e}")
+
+    if libraries and candidate_dirs:
+        from utils.assella_metadata import load_accela_metadata
+
+        ordered_libs = (
+            [acf_library] + [lib for lib in libraries if lib != acf_library]
+            if acf_library
+            else list(libraries)
+        )
+        for lib in ordered_libs:
+            common_dir = os.path.join(lib, "steamapps", "common")
+            if not os.path.isdir(common_dir):
+                continue
+            for folder_name in candidate_dirs:
+                target_dir = os.path.join(common_dir, folder_name)
+                if not os.path.isdir(target_dir):
+                    continue
+                marker = find_accela_marker(target_dir)
+                meta = load_accela_metadata(target_dir) if marker else None
+                meta_appid = str(meta.get("appid") or "").strip() if isinstance(meta, dict) else ""
+                if meta_appid and meta_appid != appid_str:
+                    continue
+                lib_has_acf = bool(
+                    acf_path_found
+                    and _canonical_path(lib) == _canonical_path(acf_library)
+                )
+                if not lib_has_acf and not marker:
+                    continue
+
+                is_atom_flag = bool(
+                    gd.get("is_atom") or gd.get("is_vapor") or gd.get("is_plugin_game")
+                )
+                out = {
+                    "install_path": target_dir,
+                    "library_path": lib,
+                    "install_dir": folder_name,
+                    "is_installed": True,
+                    "installed": True,
+                }
+                if lib_has_acf:
+                    out["appmanifest_path"] = acf_path_found
+                    if acf_buildid:
+                        out["buildid"] = acf_buildid
+                if marker:
+                    out["accela_marker_path"] = marker
+                    out["depot_downloader_path"] = marker
+                    out["is_accela_install"] = True
+                    out["source"] = "ACCELA"
+                elif is_atom_flag:
+                    out["source"] = gd.get("source") or "at0-m"
+                elif lib_has_acf:
+                    out["is_accela_install"] = False
+                    if not gd.get("source") or gd.get("source") in ("database", "history"):
+                        out["source"] = "Steam"
+                return out
+
+    # 3. AT0-M / plugin library fallback
+    try:
+        from utils.plugin_games import get_atom_game_install_info
+
+        atom_info = get_atom_game_install_info(appid_str)
+        if isinstance(atom_info, dict) and atom_info.get("install_path"):
+            atom_path = str(atom_info["install_path"])
+            if os.path.isdir(atom_path):
+                return {
+                    "install_path": atom_path,
+                    "library_path": atom_info.get("library_path") or "",
+                    "install_dir": atom_info.get("installdir") or os.path.basename(atom_path),
+                    "appmanifest_path": atom_info.get("appmanifest_path") or "",
+                    "buildid": atom_info.get("buildid") or gd.get("buildid") or "",
+                    "is_atom": True,
+                    "is_vapor": True,
+                    "is_plugin_game": True,
+                    "source": "at0-m",
+                    "is_installed": True,
+                    "installed": True,
+                }
+    except Exception as e:
+        logger.debug(f"[GameModes] AT0-M path lookup failed for {appid_str}: {e}")
+
+    return {}

@@ -630,8 +630,59 @@ class PostInstallMixin:
                             self._apply_install_buildid_and_pin(
                                 settings, appid, sel_b, final_bid, is_stale_or_rollback
                             )
+                            if final_bid:
+                                self.game_data["buildid"] = str(final_bid)
+                            if sel_b:
+                                self.game_data["installed_branch"] = sel_b
                     except Exception as e:
                         logger.error(f"Failed to upsert app info on job completion: {e}")
+
+                    if self.current_dest_path and self.game_data:
+                        try:
+                            from utils.game_modes import find_accela_marker, resolve_install_layout
+                            from utils.paths import normalize_to_library_root
+
+                            is_standalone_inst, game_dir = resolve_install_layout(
+                                self.current_dest_path, self.game_data
+                            )
+                            if game_dir and os.path.isdir(game_dir):
+                                self.game_data["install_path"] = game_dir
+                                self.game_data["install_dir"] = os.path.basename(game_dir)
+                                self.game_data["is_installed"] = True
+                                self.game_data["installed"] = True
+                                if is_standalone_inst:
+                                    self.game_data["library_path"] = game_dir
+                                    self.game_data["is_standalone"] = True
+                                    self.game_data["is_accela_install"] = True
+                                    self.game_data["source"] = "Standalone"
+                                else:
+                                    lib_root = (
+                                        normalize_to_library_root(self.current_dest_path)
+                                        or self.current_dest_path
+                                    )
+                                    self.game_data["library_path"] = lib_root
+                                    marker = find_accela_marker(game_dir)
+                                    if marker:
+                                        self.game_data["accela_marker_path"] = marker
+                                        self.game_data["depot_downloader_path"] = marker
+                                        self.game_data["is_accela_install"] = True
+                                        if not (
+                                            self.game_data.get("is_atom")
+                                            or self.game_data.get("is_vapor")
+                                            or self.game_data.get("is_plugin_game")
+                                        ):
+                                            self.game_data["source"] = (
+                                                self.game_data.get("source") or "ACCELA"
+                                            )
+                                    acf_candidate = os.path.join(
+                                        lib_root, "steamapps", f"appmanifest_{appid}.acf"
+                                    )
+                                    if os.path.isfile(acf_candidate):
+                                        self.game_data["appmanifest_path"] = acf_candidate
+                        except Exception as _path_err:
+                            logger.debug(
+                                f"[PostInstall] Could not populate install_path metadata: {_path_err}"
+                            )
 
                     # If game is managed via AT0-M (either pre-existing, or requested via register_at0m / is_atom),
                     # ensure its depot keys, installdir, and AppID are synced with SLSsteam config.yaml and plugin_library.json

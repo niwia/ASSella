@@ -369,5 +369,24 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(facade_health.call_args.kwargs["provider_id"], "hubcap")
 
 
+
+class WorkshopConsentTests(unittest.TestCase):
+    """Explicit Hubcap consent must survive every facade hop."""
+
+    def test_at0m_facade_forwards_force_hubcap(self):
+        from core import at0m, manifest_provider
+
+        with patch.object(
+            manifest_provider, "fetch_workshop_manifest", return_value=({}, None)
+        ) as facade:
+            at0m.fetch_workshop_manifest(12345, api_key="k", force_hubcap=True)
+        self.assertTrue(facade.call_args.kwargs["force_hubcap"])
+
+        with patch.object(
+            manifest_provider, "fetch_workshop_manifest", return_value=({}, None)
+        ) as facade:
+            at0m.fetch_workshop_manifest(12345)
+        self.assertFalse(facade.call_args.kwargs["force_hubcap"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

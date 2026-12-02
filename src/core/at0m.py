@@ -24,12 +24,13 @@ import sys
 import io
 import time
 import zipfile
-import hashlib
 import binascii
 import logging
 import threading
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Union, List
+
+from utils.steam_manifest import save_manifest_with_sidecar
 
 import requests
 import sqlite3
@@ -958,12 +959,18 @@ def fetch_workshop_manifest(
     published_file_id: Union[str, int],
     api_key: Optional[str] = None,
     dest_dir: Optional[Union[str, Path]] = None,
+    force_hubcap: bool = False,
 ) -> Tuple[Optional[Dict], Optional[str]]:
-    """Compatibility wrapper: routes Workshop manifest acquisition through manifest_provider."""
+    """Compatibility wrapper: routes Workshop manifest acquisition through manifest_provider.
+
+    ``force_hubcap`` is the explicit user consent for Hubcap, so it must reach the
+    gate that asks for it; dropping it here silently turned explicit consent into
+    an unconsented fallback.
+    """
     from core import manifest_provider
 
     return manifest_provider.fetch_workshop_manifest(
-        published_file_id, api_key=api_key, dest_dir=dest_dir
+        published_file_id, api_key=api_key, dest_dir=dest_dir, force_hubcap=force_hubcap
     )
 
 
@@ -1020,32 +1027,6 @@ def fetch_manifests_by_build_id(
     return results
 
 
-def save_manifest_with_sidecar(
-    depot_id: Union[str, int],
-    manifest_id: Union[str, int],
-    manifest_bytes: bytes,
-    output_dir: Union[str, Path],
-) -> Tuple[Path, Path]:
-    """
-    Saves {depot_id}_{manifest_id}.manifest and its 20-byte SHA-1 sidecar
-    {depot_id}_{manifest_id}.manifest.sha to the specified directory.
-    """
-    out_path = Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-
-    manifest_file = out_path / f"{depot_id}_{manifest_id}.manifest"
-    sha_file = out_path / f"{depot_id}_{manifest_id}.manifest.sha"
-
-    with open(manifest_file, "wb") as f:
-        f.write(manifest_bytes)
-
-    # Compute standard raw 20-byte SHA-1 digest for DepotDownloader / ASSella delta patching
-    sha1_digest = hashlib.sha1(manifest_bytes).digest()
-    with open(sha_file, "wb") as f:
-        f.write(sha1_digest)
-
-    logger.info(f"Saved manifest to {manifest_file} (SHA sidecar: {sha_file.name})")
-    return manifest_file, sha_file
 
 
 def fetch_and_install_manifest_for_update(

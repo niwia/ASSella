@@ -214,14 +214,14 @@ def set_hubcap_fallback_prompt(prompt: Optional[Callable[[str], bool]]) -> None:
         _HUBCAP_FALLBACK_DECISIONS.clear()
 
 
-def request_hubcap_fallback(reason: str) -> bool:
+def request_hubcap_fallback(reason: str, *, key_present: bool = False) -> bool:
     """Ask whether Hubcap may be used, gated on a configured API key.
 
     One answer is remembered per active provider so a parallel depot fetch does
     not stack identical dialogs. There is no prompt in headless/test contexts,
     so the answer there is always ``False``.
     """
-    if not has_hubcap_api_key():
+    if not (key_present or has_hubcap_api_key()):
         return False
 
     provider_id = active_provider_id()
@@ -671,6 +671,7 @@ def fetch_workshop_manifest(
     published_file_id: Any,
     api_key: Optional[str] = None,
     dest_dir: Optional[Any] = None,
+    force_hubcap: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Resolve and fetch a Steam Workshop item manifest through the controller.
 
@@ -683,10 +684,10 @@ def fetch_workshop_manifest(
     """
     import requests
     from utils.helpers import get_base_path
-    from utils.network_status import is_internet_available
+    from utils.network_status import is_hard_offline
     from utils.paths import Paths
 
-    if not is_internet_available():
+    if is_hard_offline():
         return None, "Offline (no internet connectivity)."
 
     wid_str = str(published_file_id).strip()
@@ -740,13 +741,18 @@ def fetch_workshop_manifest(
 
                 if consumer_app and hcontent and hcontent != "0" and depot_key:
                     raw_bytes, err = generate_single_manifest(
-                        consumer_app, hcontent, depot_key=depot_key
+                        consumer_app,
+                        hcontent,
+                        depot_key=depot_key,
+                        force_hubcap=force_hubcap,
                     )
                     if raw_bytes and not err:
+                        from utils.steam_manifest import save_manifest_with_sidecar
+
                         target_dir = Path(dest_dir or (get_base_path() / "manifests"))
-                        target_dir.mkdir(parents=True, exist_ok=True)
-                        mf = target_dir / f"{consumer_app}_{hcontent}.manifest"
-                        mf.write_bytes(raw_bytes)
+                        mf, _ = save_manifest_with_sidecar(
+                            consumer_app, hcontent, raw_bytes, target_dir
+                        )
                         logger.info("[Workshop] Fetched workshop manifest %s via single-manifest pipeline.", mf.name)
                         return {
                             "appid": consumer_app,
@@ -764,12 +770,13 @@ def fetch_workshop_manifest(
 
     last_error: Optional[str] = None
     for provider in ws_providers:
-        if provider.meta.id == "hubcap" and external_provider_is_primary() and not api_key:
-            if not has_hubcap_api_key():
+        if provider.meta.id == "hubcap" and not force_hubcap and external_provider_is_primary():
+            if not api_key and not has_hubcap_api_key():
                 last_error = "Hubcap workshop fallback is unavailable because no Hubcap API key is configured."
                 continue
             if not request_hubcap_fallback(
-                f"Workshop item {wid_str} needs a root AppKey or manifest from Hubcap."
+                f"Workshop item {wid_str} needs a root AppKey or manifest from Hubcap.",
+                key_present=bool(api_key),
             ):
                 last_error = "Hubcap fallback was declined."
                 continue

@@ -22,15 +22,18 @@ logger = logging.getLogger(__name__)
 _PROBE_ENDPOINTS = (("1.1.1.1", 443), ("8.8.8.8", 443))
 _ONLINE_CACHE_TTL = 15.0
 _OFFLINE_CACHE_TTL = 20.0
+# EHOSTUNREACH can occur on a single filtered host (e.g. 1.1.1.1 blackholed)
+# while the secondary endpoint still succeeds; only interface/route-down errors
+# short-circuit the remaining probe endpoints.
 _IMMEDIATE_OFFLINE_ERRNOS = {
     getattr(errno, "ENETUNREACH", -1),
-    getattr(errno, "EHOSTUNREACH", -1),
     getattr(errno, "EADDRNOTAVAIL", -1),
 }
 
 _probe_lock = threading.Lock()
 _last_probe_result: Optional[bool] = None
 _last_probe_time: float = 0.0
+_last_probe_hard_offline: bool = False
 _logged_offline: bool = False
 
 
@@ -79,19 +82,21 @@ def _tcp_probe(host: str, port: int, timeout: float) -> Tuple[bool, Optional[int
 
 def reset_connectivity_cache() -> None:
     """Clear the cached connectivity probe result."""
-    global _last_probe_result, _last_probe_time, _logged_offline
+    global _last_probe_result, _last_probe_time, _last_probe_hard_offline, _logged_offline
     with _probe_lock:
         _last_probe_result = None
         _last_probe_time = 0.0
+        _last_probe_hard_offline = False
         _logged_offline = False
 
 
 def mark_network_offline() -> None:
     """Trip the offline circuit-breaker immediately after a confirmed offline error."""
-    global _last_probe_result, _last_probe_time, _logged_offline
+    global _last_probe_result, _last_probe_time, _last_probe_hard_offline, _logged_offline
     with _probe_lock:
         _last_probe_result = False
         _last_probe_time = time.monotonic()
+        _last_probe_hard_offline = True
         if not _logged_offline:
             _logged_offline = True
             logger.info(
@@ -101,13 +106,13 @@ def mark_network_offline() -> None:
 
 
 def is_internet_available(force: bool = False, timeout: float = 1.2) -> bool:
-    """Fast, DNS-free connectivity gate with a short-TTL shared cache.
+    """Fast, DNS-free connectivity hint with a short-TTL shared cache.
 
     Probes public anycast IPs (1.1.1.1:443, 8.8.8.8:443) directly over TCP so
     an offline machine fails in <= ~2s (or <1ms on ENETUNREACH) instead of
     blocking for 60-75s inside glibc's socket.getaddrinfo().
     """
-    global _last_probe_result, _last_probe_time, _logged_offline
+    global _last_probe_result, _last_probe_time, _last_probe_hard_offline, _logged_offline
 
     with _probe_lock:
         now = time.monotonic()
@@ -116,9 +121,12 @@ def is_internet_available(force: bool = False, timeout: float = 1.2) -> bool:
             if (now - _last_probe_time) < ttl:
                 return _last_probe_result
 
+        hard_offline = False
         proxy_ep = _get_configured_proxy_endpoint()
         if proxy_ep is not None:
-            ok, _ = _tcp_probe(proxy_ep[0], proxy_ep[1], min(timeout, 1.5))
+            ok, err_no = _tcp_probe(proxy_ep[0], proxy_ep[1], min(timeout, 1.5))
+            if not ok and err_no in _IMMEDIATE_OFFLINE_ERRNOS:
+                hard_offline = True
         else:
             ok = False
             for idx, (host, port) in enumerate(_PROBE_ENDPOINTS):
@@ -127,19 +135,38 @@ def is_internet_available(force: bool = False, timeout: float = 1.2) -> bool:
                 if ok:
                     break
                 if err_no in _IMMEDIATE_OFFLINE_ERRNOS:
+                    hard_offline = True
                     break
 
         _last_probe_result = ok
         _last_probe_time = time.monotonic()
+        _last_probe_hard_offline = bool(not ok and hard_offline)
         if ok:
             _logged_offline = False
         elif not _logged_offline:
             _logged_offline = True
             logger.info(
-                "[Network] No internet connectivity detected; skipping background network requests for %ds.",
+                "[Network] Connectivity probe failed (hard_offline=%s); "
+                "background network tasks paused for %ds.",
+                _last_probe_hard_offline,
                 int(_OFFLINE_CACHE_TTL),
             )
         return ok
+
+
+def is_hard_offline(force: bool = False, timeout: float = 1.2) -> bool:
+    """True only when local networking is confirmed unreachable.
+
+    Unlike ``is_internet_available()`` (which returns False when 1.1.1.1/8.8.8.8
+    are blocked by a firewall or captive portal), this returns True only when
+    ``mark_network_offline()`` was tripped or the kernel returned ENETUNREACH /
+    EADDRNOTAVAIL, so direct HTTPS and DoH/Tor/proxy bypass modes are not vetoed
+    by blocked public DNS IPs.
+    """
+    if is_internet_available(force=force, timeout=timeout):
+        return False
+    with _probe_lock:
+        return bool(_last_probe_hard_offline)
 
 
 def run_connection_check(force: bool = False, provider_id: str = "hubcap") -> Tuple[bool, bool, str]:

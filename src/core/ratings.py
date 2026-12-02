@@ -438,6 +438,11 @@ def _worker_loop() -> None:
             break
 
         try:
+            from utils.network_status import is_hard_offline
+
+            if is_hard_offline():
+                continue
+
             logger.debug(f"ProtonDB fetch: {appid}")
             url  = f"https://www.protondb.com/api/v1/reports/summaries/{appid}.json"
             tier = "unknown"
@@ -526,11 +531,6 @@ def prefetch_protondb_for_appids(appids: list) -> None:
     Enqueue ProtonDB fetches for a list of appids that are NOT yet cached.
     Called once after the library list is drawn — zero cost at widget-init time.
     """
-    from utils.network_status import is_internet_available
-
-    if not is_internet_available():
-        return
-
     now   = time.time()
     cache = _load_protondb_cache()
     count = 0

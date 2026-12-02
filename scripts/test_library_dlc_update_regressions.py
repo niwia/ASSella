@@ -15,6 +15,16 @@ from ui.dialogs.library.actions import LibraryActionsMixin
 from ui.dialogs.storage_lock import resolve_locked_target
 
 
+def _write_accela_marker(game_dir, appid):
+    """Create the ACCELA metadata that proves *game_dir* belongs to *appid*."""
+    meta_dir = Path(game_dir) / ".DepotDownloader"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    (meta_dir / "metadata.json").write_text(
+        '{"appid": "%s", "game_name": "Test Game"}' % appid, encoding="utf-8"
+    )
+    return Path(game_dir)
+
+
 class TestLibraryRegressions(unittest.TestCase):
     def test_smart_update_preserves_context_and_queues_download(self):
         host = MagicMock()
@@ -47,6 +57,7 @@ class TestLibraryRegressions(unittest.TestCase):
             (root / "depots" / "42.depot").write_text("10: 100\n", encoding="utf-8")
             install = root / "steamapps" / "common" / "Test Game"
             install.mkdir(parents=True)
+            _write_accela_marker(install, "42")
             bundle = root / "accela_fetch_42.zip"
             with zipfile.ZipFile(bundle, "w") as z:
                 z.writestr("10_100.manifest", b"manifest")
@@ -191,6 +202,276 @@ class TestLibraryRegressions(unittest.TestCase):
             self.assertIsNone(resolve_locked_target(parent, "42", "/other", [], True))
         with patch("utils.paths.is_valid_download_directory", side_effect=lambda path: path != "/managed"):
             self.assertIsNone(resolve_locked_target(parent, "42", "/other", [], True))
+
+    def test_verify_rejects_deleted_game_dir_even_when_library_root_exists(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            deleted_game = root_path / "steamapps" / "common" / "DeletedGame"
+            # Library root exists, game subfolder does NOT exist.
+            host = MagicMock()
+            host._active_fetches = set()
+            host.game_manager = None
+            game = {
+                "appid": "42",
+                "game_name": "DeletedGame",
+                "library_path": str(root_path),
+                "install_path": str(deleted_game),
+                "_operation": "verify",
+            }
+            with patch("ui.dialogs.library.actions.ThemedMessageBox.warning") as warning, \
+                 patch("utils.game_modes.resolve_installed_game_location", return_value={}):
+                LibraryActionsMixin._start_verify_session(
+                    host, "42", "public", "DeletedGame", game, None, str(root_path / "b.zip")
+                )
+            warning.assert_called_once()
+            self.assertEqual(warning.call_args.args[1], "Verify Failed")
+            host._cancel_verify_fetch.assert_called_once()
+
+            # Manifest-only verify completion must also reject when game dir is gone.
+            bundle = root_path / "bundle.zip"
+            with zipfile.ZipFile(bundle, "w") as z:
+                z.writestr("10_100.manifest", b"manifest")
+            parsed = {"appid": "42", "manifests": {"10": "100"}, "depots": {}, "buildid": "1"}
+            game["_verify_target_gids"] = {"10": "100"}
+            host2 = MagicMock()
+            host2._active_fetches = set()
+            host2.game_manager = None
+            host2.main_window = MagicMock()
+            with patch("ui.dialogs.library.actions.ThemedMessageBox.warning") as warning2, \
+                 patch("utils.game_modes.resolve_installed_game_location", return_value={}), \
+                 patch("utils.paths.is_valid_download_directory", return_value=True):
+                LibraryActionsMixin._on_zip_parse_complete(
+                    host2, parsed, str(bundle), game, None, None
+                )
+            warning2.assert_called_once()
+            self.assertEqual(warning2.call_args.args[1], "Verify Failed")
+            host2._cancel_verify_fetch.assert_called_once()
+            host2.main_window.job_queue.add_job.assert_not_called()
+
+    def test_resolve_installed_game_location_recovers_recent_details_path(self):
+        from utils.game_modes import resolve_installed_game_location
+        from ui.dialogs.game_details.info_tab import _ensure_dialog_install_path
+
+        with tempfile.TemporaryDirectory() as root:
+            lib = Path(root) / "SteamLibrary"
+            game_dir = lib / "steamapps" / "common" / "Hela"
+            meta_dir = game_dir / ".DepotDownloader"
+            meta_dir.mkdir(parents=True)
+            (meta_dir / "metadata.json").write_text(
+                '{"appid": "3161310", "game_name": "Hela: of Mice & Magic"}',
+                encoding="utf-8",
+            )
+
+            class _FakeDB:
+                def get_standalone_games(self):
+                    return {}
+
+            # Even without appmanifest_.acf yet (ACF-Independent mode), a DB/History
+            # fallback dict with install_path=None recovers the real Steam folder.
+            stale_data = {
+                "appid": "3161310",
+                "game_name": "Hela",
+                "is_installed": False,
+                "installed": False,
+                "install_path": None,
+                "source": "history",
+            }
+            with patch("managers.db_manager.DatabaseManager", return_value=_FakeDB()), patch(
+                "core.steam_helpers.get_steam_libraries", return_value=[str(lib)]
+            ), patch("utils.plugin_games.get_atom_game_install_info", return_value=None):
+                resolved = resolve_installed_game_location("3161310", stale_data)
+                self.assertEqual(resolved.get("install_path"), str(game_dir))
+                self.assertEqual(resolved.get("library_path"), str(lib))
+                self.assertTrue(resolved.get("is_installed"))
+                self.assertTrue(resolved.get("is_accela_install"))
+
+                dialog = MagicMock()
+                dialog.appid = "3161310"
+                dialog.game_data = dict(stale_data)
+                found_path = _ensure_dialog_install_path(dialog)
+                self.assertEqual(found_path, str(game_dir))
+                self.assertEqual(dialog.game_data.get("install_path"), str(game_dir))
+                self.assertTrue(dialog.game_data.get("is_installed"))
+
+
+    # ── install-location ownership validation ────────────────────────────────
+
+    def test_resolver_rejects_library_root_as_install_path(self):
+        from utils.game_modes import resolve_installed_game_location
+
+        with tempfile.TemporaryDirectory() as root:
+            lib = Path(root) / "SteamLibrary"
+            (lib / "steamapps" / "common").mkdir(parents=True)
+            with patch("managers.db_manager.DatabaseManager") as db_cls, \
+                 patch("core.steam_helpers.get_steam_libraries", return_value=[str(lib)]), \
+                 patch("utils.plugin_games.get_atom_game_install_info", return_value=None):
+                db_cls.return_value.get_standalone_games.return_value = {}
+                resolved = resolve_installed_game_location(
+                    "42", {"appid": "42", "install_path": str(lib), "library_path": str(lib)}
+                )
+            self.assertEqual(resolved, {})
+
+            # The game folder inside that library is still a valid install only
+            # when it carries its own evidence.
+            game_dir = lib / "steamapps" / "common" / "Real Game"
+            game_dir.mkdir(parents=True)
+            with patch("managers.db_manager.DatabaseManager") as db_cls, \
+                 patch("core.steam_helpers.get_steam_libraries", return_value=[str(lib)]), \
+                 patch("utils.plugin_games.get_atom_game_install_info", return_value=None):
+                db_cls.return_value.get_standalone_games.return_value = {}
+                bare = resolve_installed_game_location(
+                    "42", {"appid": "42", "install_path": str(game_dir)}
+                )
+            self.assertEqual(bare, {})
+
+            _write_accela_marker(game_dir, "42")
+            with patch("managers.db_manager.DatabaseManager") as db_cls, \
+                 patch("core.steam_helpers.get_steam_libraries", return_value=[str(lib)]), \
+                 patch("utils.plugin_games.get_atom_game_install_info", return_value=None):
+                db_cls.return_value.get_standalone_games.return_value = {}
+                owned = resolve_installed_game_location(
+                    "42", {"appid": "42", "install_path": str(game_dir)}
+                )
+            self.assertEqual(owned.get("install_path"), str(game_dir))
+            self.assertTrue(owned.get("is_installed"))
+
+    def test_resolver_rejects_folder_owned_by_another_app(self):
+        from utils.game_modes import resolve_installed_game_location
+
+        with tempfile.TemporaryDirectory() as root:
+            lib = Path(root) / "SteamLibrary"
+            game_dir = lib / "steamapps" / "common" / "Other Game"
+            game_dir.mkdir(parents=True)
+            _write_accela_marker(game_dir, "999")
+            with patch("managers.db_manager.DatabaseManager") as db_cls, \
+                 patch("core.steam_helpers.get_steam_libraries", return_value=[str(lib)]), \
+                 patch("utils.plugin_games.get_atom_game_install_info", return_value=None):
+                db_cls.return_value.get_standalone_games.return_value = {}
+                resolved = resolve_installed_game_location(
+                    "42", {"appid": "42", "install_path": str(game_dir)}
+                )
+            self.assertEqual(resolved, {})
+
+    def test_resolver_accepts_acf_owned_game_folder(self):
+        from utils.game_modes import resolve_installed_game_location
+
+        with tempfile.TemporaryDirectory() as root:
+            lib = Path(root) / "SteamLibrary"
+            game_dir = lib / "steamapps" / "common" / "Acf Game"
+            game_dir.mkdir(parents=True)
+            (lib / "steamapps" / "appmanifest_42.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"42"\n\t"installdir"\t\t"Acf Game"\n'
+                '\t"buildid"\t\t"1234"\n}\n',
+                encoding="utf-8",
+            )
+            with patch("managers.db_manager.DatabaseManager") as db_cls, \
+                 patch("core.steam_helpers.get_steam_libraries", return_value=[str(lib)]), \
+                 patch("utils.plugin_games.get_atom_game_install_info", return_value=None):
+                db_cls.return_value.get_standalone_games.return_value = {}
+                resolved = resolve_installed_game_location(
+                    "42", {"appid": "42", "install_path": str(game_dir)}
+                )
+            self.assertEqual(resolved.get("install_path"), str(game_dir))
+            self.assertEqual(
+                resolved.get("appmanifest_path"),
+                str(lib / "steamapps" / "appmanifest_42.acf"),
+            )
+            self.assertEqual(resolved.get("library_path"), str(lib))
+
+    def test_resolver_rejects_acf_from_a_different_appid(self):
+        from utils.game_modes import resolve_installed_game_location
+
+        with tempfile.TemporaryDirectory() as root:
+            lib = Path(root) / "SteamLibrary"
+            game_dir = lib / "steamapps" / "common" / "Borrowed Game"
+            game_dir.mkdir(parents=True)
+            (lib / "steamapps" / "appmanifest_42.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"777"\n\t"installdir"\t\t"Borrowed Game"\n}\n',
+                encoding="utf-8",
+            )
+            with patch("managers.db_manager.DatabaseManager") as db_cls, \
+                 patch("core.steam_helpers.get_steam_libraries", return_value=[str(lib)]), \
+                 patch("utils.plugin_games.get_atom_game_install_info", return_value=None):
+                db_cls.return_value.get_standalone_games.return_value = {}
+                resolved = resolve_installed_game_location(
+                    "42", {"appid": "42", "install_path": str(game_dir)}
+                )
+            self.assertEqual(resolved, {})
+
+    def test_verify_rejects_library_root_install_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            lib = Path(root) / "SteamLibrary"
+            (lib / "steamapps" / "common").mkdir(parents=True)
+            host = MagicMock()
+            host._active_fetches = set()
+            host.game_manager = None
+            game = {
+                "appid": "42",
+                "game_name": "Game",
+                "library_path": str(lib),
+                "install_path": str(lib),
+                "_operation": "verify",
+            }
+            with patch("ui.dialogs.library.actions.ThemedMessageBox.warning") as warning, \
+                 patch("core.steam_helpers.get_steam_libraries", return_value=[str(lib)]), \
+                 patch("managers.db_manager.DatabaseManager") as db_cls, \
+                 patch("utils.plugin_games.get_atom_game_install_info", return_value=None):
+                db_cls.return_value.get_standalone_games.return_value = {}
+                LibraryActionsMixin._start_verify_session(
+                    host, "42", "public", "Game", game, None, str(lib / "b.zip")
+                )
+            warning.assert_called_once()
+            self.assertEqual(warning.call_args.args[1], "Verify Failed")
+            host._cancel_verify_fetch.assert_called_once()
+
+    def test_show_details_for_appid_hydrates_install_path(self):
+        from ui.dialogs.gamelibrary import GameLibraryDialog
+
+        with tempfile.TemporaryDirectory() as root:
+            lib = Path(root) / "SteamLibrary"
+            game_dir = lib / "steamapps" / "common" / "Hydrated Game"
+            game_dir.mkdir(parents=True)
+            _write_accela_marker(game_dir, "42")
+
+            library = GameLibraryDialog.__new__(GameLibraryDialog)
+            library.game_manager = MagicMock()
+            library.game_manager.get_game.return_value = {
+                "appid": "42",
+                "game_name": "Hydrated Game",
+                "install_path": str(game_dir),
+                "library_path": str(lib),
+            }
+            library._show_game_details_dialog = MagicMock()
+            with patch("core.steam_helpers.get_steam_libraries", return_value=[str(lib)]):
+                library._show_details_for_appid("42")
+            shown = library._show_game_details_dialog.call_args.args[0]
+            self.assertEqual(shown.get("install_path"), str(game_dir))
+            self.assertTrue(shown.get("is_installed"))
+
+    def test_show_details_for_appid_drops_stale_library_root(self):
+        from ui.dialogs.gamelibrary import GameLibraryDialog
+
+        with tempfile.TemporaryDirectory() as root:
+            lib = Path(root) / "SteamLibrary"
+            (lib / "steamapps" / "common").mkdir(parents=True)
+
+            library = GameLibraryDialog.__new__(GameLibraryDialog)
+            library.game_manager = MagicMock()
+            library.game_manager.get_game.return_value = {
+                "appid": "42",
+                "game_name": "Stale Game",
+                "install_path": str(lib),
+                "library_path": str(lib),
+            }
+            library._show_game_details_dialog = MagicMock()
+            with patch("core.steam_helpers.get_steam_libraries", return_value=[str(lib)]), \
+                 patch("managers.db_manager.DatabaseManager") as db_cls, \
+                 patch("utils.plugin_games.get_atom_game_install_info", return_value=None):
+                db_cls.return_value.get_standalone_games.return_value = {}
+                library._show_details_for_appid("42")
+            shown = library._show_game_details_dialog.call_args.args[0]
+            self.assertNotEqual(shown.get("install_path"), str(lib))
+            self.assertFalse(shown.get("is_installed"))
 
 
 if __name__ == "__main__":
