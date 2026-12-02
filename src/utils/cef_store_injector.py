@@ -179,9 +179,15 @@ def _build_inject_script() -> str:
       return true;
     }}
 
+    function hasForeignUranWrapper() {{
+      var u = document.getElementById('Uran-btns');
+      return !!(u && !u.hasAttribute('data-assella-appid'));
+    }}
+
     function injectFromState() {{
       var S = getState();
       if (!S.appId) return;
+      if (hasForeignUranWrapper()) return;
       var existing = findExisting();
       if (existing) {{
         if (updateExisting(existing)) return;
@@ -201,6 +207,7 @@ def _build_inject_script() -> str:
         window.__assellaObserverInstalled = true;
         var mo = new MutationObserver(function() {{
           if (!window.__assellaStoreState || !window.__assellaStoreState.appId) return;
+          if (hasForeignUranWrapper()) return;
           var cur = findExisting();
           if (!cur) window.__assellaInjectFromState();
           else updateExisting(cur);
@@ -353,6 +360,7 @@ class _TargetSession:
     top_frame_id: Optional[str] = None
     ready_probe_id: Optional[int] = None
     frame_tree_probe_id: Optional[int] = None
+    navigated: bool = False
     msg_id: int = 0
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -580,10 +588,10 @@ class CefStoreInjector:
             if session.frame_tree_probe_id is not None and msg_id == session.frame_tree_probe_id:
                 session.frame_tree_probe_id = None
                 frame = ((data.get("result") or {}).get("frameTree") or {}).get("frame") or {}
-                if frame.get("id"):
+                if frame.get("id") and not session.top_frame_id:
                     session.top_frame_id = str(frame["id"])
                 frame_url = str(frame.get("url") or "")
-                if frame_url:
+                if frame_url and not session.navigated:
                     session.current_url = frame_url
                     new_appid = _extract_appid(frame_url)
                     if new_appid != session.current_appid:
@@ -611,6 +619,7 @@ class CefStoreInjector:
             frame = params.get("frame") or {}
             if frame.get("parentId"):
                 return
+            session.navigated = True
             if frame.get("id"):
                 session.top_frame_id = str(frame["id"])
             nav_url = str(frame.get("url") or "")
@@ -629,6 +638,7 @@ class CefStoreInjector:
             frame_id = params.get("frameId")
             if session.top_frame_id and frame_id and str(frame_id) != session.top_frame_id:
                 return
+            session.navigated = True
             nav_url = str(params.get("url") or "")
             session.current_url = nav_url
             new_appid = _extract_appid(nav_url)

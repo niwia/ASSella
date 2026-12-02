@@ -301,6 +301,26 @@ async def _run_async_injector_tests() -> None:
             "tab 2 synced to In at0-m Library when tab 1 added same AppID",
         )
 
+        # Stale Page.getFrameTree reply arriving AFTER Page.frameNavigated must NOT revert AppID
+        ws1.sent.clear()
+        ws1.push_message({
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "main-frame", "url": "https://store.steampowered.com/app/888/"}},
+        })
+        await asyncio.sleep(0.02)
+        ft_probe_id = injector._sessions["ws://127.0.0.1:8080/page/1"].frame_tree_probe_id
+        # Simulate a late Page.getFrameTree response with an older URL (app 620)
+        if ft_probe_id is not None:
+            ws1.push_message({
+                "id": ft_probe_id,
+                "result": {"frameTree": {"frame": {"id": "main-frame", "url": "https://store.steampowered.com/app/620/"}}},
+            })
+            await asyncio.sleep(0.02)
+        check(
+            injector._sessions["ws://127.0.0.1:8080/page/1"].current_appid == "888",
+            "late Page.getFrameTree reply does not overwrite newer navigation AppID",
+        )
+
         # Navigation mid-load on tab 1: navigate to 440 (loading), then before load finishes navigate to 570
         ws1.sent.clear()
         ws1.push_message({
@@ -544,23 +564,29 @@ vm.createContext(ctx);
 vm.runInContext(process.env.STATE_JS + '\n' + process.env.INJECT_JS, ctx);
 if (observedTarget !== docEl) throw new Error('expected observer on documentElement');
 
-// 2. Mount body with #queueActionsCtn and an unrelated #Uran-btns, trigger observer
+// 2. Mount body with #queueActionsCtn, trigger observer
 doc.body = makeEl('body');
 docEl.appendChild(doc.body);
 const queue = makeEl('div', 'queueActionsCtn');
-const uranBtn = makeEl('div', 'Uran-btns');
 doc.body.appendChild(queue);
-doc.body.appendChild(uranBtn);
 observerCb();
 if (!queue.querySelector('[data-assella-appid]')) throw new Error('expected button injected into queueActionsCtn');
 
-// 3. Run removal, then fire observer again -> button stays removed and #Uran-btns survives
+// 3. Run removal, then fire observer again -> button stays removed
 vm.runInContext(process.env.REMOVE_JS, ctx);
 observerCb();
 if (doc.querySelector('[data-assella-appid]')) throw new Error('button recreated after removal');
-if (!doc.getElementById('Uran-btns')) throw new Error('Uran-btns was unexpectedly removed');
 
-// 4. Verify Big Picture and .apphub_OtherSiteInfo fallbacks
+// 4. If a foreign #Uran-btns exists (without data-assella-appid), do NOT inject a second button or delete it
+const uranBtn = makeEl('div', 'Uran-btns');
+doc.body.appendChild(uranBtn);
+vm.runInContext(process.env.STATE_JS + '\nwindow.__assellaInjectFromState();', ctx);
+observerCb();
+if (doc.querySelector('[data-assella-appid]')) throw new Error('injected second button alongside foreign #Uran-btns');
+if (!doc.getElementById('Uran-btns')) throw new Error('foreign #Uran-btns was removed');
+
+// 5. Verify Big Picture and .apphub_OtherSiteInfo fallbacks when #Uran-btns is absent
+uranBtn.remove();
 queue.remove();
 const bp = makeEl('div', 'FeatureTarget_interest-buttons');
 doc.body.appendChild(bp);
@@ -658,15 +684,18 @@ def test_at0m_tab_explicit_toggle_creates_sentinel() -> None:
             )
             dialog.at0m_store_toggle.setChecked(False)
             dialog.at0m_store_toggle.setChecked(True)
+            for probe in list(getattr(dialog, "_at0m_store_probes", [])):
+                probe.wait(2000)
+            app.processEvents()
+            for probe in list(getattr(dialog, "_at0m_store_probes", [])):
+                probe.wait(2000)
+            app.processEvents()
             check(
                 store_patch.is_cef_sentinel_present(),
-                "explicitly toggling Store button on creates sentinel",
+                "explicitly toggling Store button on creates sentinel via worker",
             )
             check(dummy_inj.started, "explicit toggle starts CefStoreInjector")
             check(bool(info_calls), "informs user to restart Steam when CEF port is not open")
-
-            for probe in getattr(dialog, "_at0m_store_probes", []):
-                probe.wait(2000)
         finally:
             Path.home = real_home  # type: ignore[method-assign]
             steam_helpers.get_steam_env = real_get_steam_env

@@ -219,6 +219,26 @@ class _StoreProbe(QThread):
             self.done.emit({"error": str(e)})
 
 
+class _SentinelWorker(QThread):
+    """Background worker to create or remove .cef-enable-remote-debugging off the GUI thread."""
+
+    done = pyqtSignal(bool, str, bool)
+
+    def __init__(self, parent, enabled: bool) -> None:
+        super().__init__(parent)
+        self._enabled = bool(enabled)
+
+    def run(self):
+        try:
+            from utils import store_patch
+
+            ok, msg = store_patch.set_cef_sentinel_enabled(self._enabled)
+            present = store_patch.is_cef_sentinel_present()
+            self.done.emit(bool(ok), str(msg), bool(present))
+        except Exception as e:  # noqa: BLE001 - report failure cleanly
+            self.done.emit(False, str(e), False)
+
+
 def _build_store_card(dialog, layout, cfg_path) -> None:
     """Steam Store button: shared switch, .cef-enable-remote-debugging, and Uran gate."""
     from utils import store_patch
@@ -355,6 +375,31 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
         ] + [probe]
         probe.start()
 
+    def run_sentinel_toggle(want: bool, *, quiet_if_already_open: bool = False) -> None:
+        worker = _SentinelWorker(dialog, want)
+
+        def on_done(ok: bool, msg: str, present: bool) -> None:
+            if sip.isdeleted(dialog):
+                return
+            last_probe["sentinel"] = present
+            refresh_cef_btn(
+                uran_active=bool(last_probe["uran_active"]),
+                sentinel_present=present,
+            )
+            if not ok:
+                ThemedMessageBox.warning(dialog, "CEF debugging", msg)
+            elif not quiet_if_already_open or not (last_probe.get("cef") or {}).get("available"):
+                title = "Steam store button" if quiet_if_already_open else "CEF debugging"
+                ThemedMessageBox.information(dialog, title, msg)
+            start_probe()
+
+        worker.done.connect(on_done)
+        worker.finished.connect(worker.deleteLater)
+        dialog._at0m_store_probes = [
+            j for j in getattr(dialog, "_at0m_store_probes", []) if not sip.isdeleted(j)
+        ] + [worker]
+        worker.start()
+
     def on_toggled(value: bool) -> None:
         if busy["guard"]:
             return
@@ -372,33 +417,19 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
                 return
         store_patch.set_enabled(value)
         if value and not last_probe["uran_active"]:
-            if not store_patch.is_cef_sentinel_present():
-                ok, msg = store_patch.set_cef_sentinel_enabled(True)
-                last_probe["sentinel"] = store_patch.is_cef_sentinel_present()
-                if not ok:
-                    ThemedMessageBox.warning(dialog, "CEF debugging", msg)
-                elif not (last_probe.get("cef") or {}).get("available"):
-                    ThemedMessageBox.information(dialog, "Steam store button", msg)
-            refresh_cef_btn(
-                uran_active=bool(last_probe["uran_active"]),
-                sentinel_present=bool(last_probe["sentinel"]),
-            )
             from utils.cef_store_injector import get_cef_injector
 
             get_cef_injector().start()
+            if not last_probe["sentinel"]:
+                run_sentinel_toggle(True, quiet_if_already_open=True)
+                return
             start_probe()
             return
         paint()
 
     def on_cef_toggle() -> None:
-        want = not store_patch.is_cef_sentinel_present()
-        ok, msg = store_patch.set_cef_sentinel_enabled(want)
-        last_probe["sentinel"] = store_patch.is_cef_sentinel_present()
-        if ok:
-            ThemedMessageBox.information(dialog, "CEF debugging", msg)
-        else:
-            ThemedMessageBox.warning(dialog, "CEF debugging", msg)
-        start_probe()
+        want = not bool(last_probe["sentinel"])
+        run_sentinel_toggle(want, quiet_if_already_open=False)
 
     toggle.toggled.connect(on_toggled)
     check_btn.clicked.connect(start_probe)
