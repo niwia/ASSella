@@ -585,6 +585,15 @@ observerCb();
 if (doc.querySelector('[data-assella-appid]')) throw new Error('injected second button alongside foreign #Uran-btns');
 if (!doc.getElementById('Uran-btns')) throw new Error('foreign #Uran-btns was removed');
 
+// 4b. Reverse order: ASSella injects first, then Uran inserts #Uran-btns -> ASSella removes only its own wrapper
+uranBtn.remove();
+vm.runInContext(process.env.STATE_JS + '\nwindow.__assellaInjectFromState();', ctx);
+if (!queue.querySelector('[data-assella-appid]')) throw new Error('expected ASSella button before Uran arrived');
+doc.body.appendChild(uranBtn);
+observerCb();
+if (doc.querySelector('[data-assella-appid]')) throw new Error('ASSella wrapper remained after Uran took over');
+if (!doc.getElementById('Uran-btns')) throw new Error('Uran-btns was removed during takeover');
+
 // 5. Verify Big Picture and .apphub_OtherSiteInfo fallbacks when #Uran-btns is absent
 uranBtn.remove();
 queue.remove();

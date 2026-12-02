@@ -184,10 +184,18 @@ def _build_inject_script() -> str:
       return !!(u && !u.hasAttribute('data-assella-appid'));
     }}
 
+    function removeAssellaWrappers() {{
+      var s = document.querySelectorAll('#assella-purchase-slot, [data-assella-appid]');
+      for (var i = 0; i < s.length; i++) s[i].remove();
+    }}
+
     function injectFromState() {{
       var S = getState();
       if (!S.appId) return;
-      if (hasForeignUranWrapper()) return;
+      if (hasForeignUranWrapper()) {{
+        removeAssellaWrappers();
+        return;
+      }}
       var existing = findExisting();
       if (existing) {{
         if (updateExisting(existing)) return;
@@ -207,7 +215,10 @@ def _build_inject_script() -> str:
         window.__assellaObserverInstalled = true;
         var mo = new MutationObserver(function() {{
           if (!window.__assellaStoreState || !window.__assellaStoreState.appId) return;
-          if (hasForeignUranWrapper()) return;
+          if (hasForeignUranWrapper()) {{
+            removeAssellaWrappers();
+            return;
+          }}
           var cur = findExisting();
           if (!cur) window.__assellaInjectFromState();
           else updateExisting(cur);
