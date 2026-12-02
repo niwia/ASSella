@@ -59,6 +59,10 @@ class StatusPagerWidget(QFrame):
                     with open(local_path, "r", encoding="utf-8") as f:
                         data = json.load(f)
                 else:
+                    from utils.network_status import is_internet_available
+
+                    if not is_internet_available():
+                        return
                     req = urllib.request.Request(
                         url,
                         headers={"User-Agent": "ASSella-Client", "Cache-Control": "no-cache"},

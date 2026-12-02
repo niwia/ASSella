@@ -26,35 +26,10 @@ _LUA_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
 
 
 def _is_network_available() -> bool:
-    """Quick pre-flight check: probe Steam store to verify internet connectivity.
-    Returns True if network is reachable, False otherwise.
-    Uses lightweight HEAD requests with short 3s timeout.
-    """
-    import urllib.request
-    import urllib.error
-    try:
-        req = urllib.request.Request(
-            "https://store.steampowered.com",
-            method="HEAD",
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            return resp.status < 500
-    except urllib.error.HTTPError:
-        # Any HTTP response from Steam means connectivity is active
-        return True
-    except Exception:
-        # Secondary fallback probe
-        try:
-            req = urllib.request.Request(
-                "https://1.1.1.1",
-                method="HEAD",
-                headers={"User-Agent": "Mozilla/5.0"},
-            )
-            with urllib.request.urlopen(req, timeout=2):
-                return True
-        except Exception:
-            return False
+    """Quick pre-flight check using the shared DNS-free connectivity gate."""
+    from utils.network_status import is_internet_available
+
+    return is_internet_available()
 
 def _get_batched_get_product_info():
     """Lazily import the PICS batch product-info fetcher.

@@ -589,6 +589,11 @@ def resolve_doh(domain: str = TARGET_DOMAIN) -> Optional[str]:
     Resolves a domain name to an IPv4 string using Cloudflare or Google DoH over HTTPS.
     Returns resolved IP string or None if resolution fails.
     """
+    from utils.network_status import is_internet_available
+
+    if not is_internet_available():
+        return None
+
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -660,6 +665,14 @@ def execute_provider_request(
     keep Hubcap-specific worker behaviour off other providers.
     """
     global connection_status, _direct_connection_failed, _last_direct_check_time
+
+    from utils.network_status import is_internet_available
+
+    if not is_internet_available():
+        connection_status = "Offline"
+        raise requests.exceptions.ConnectionError(
+            f"Offline (no internet connectivity) for {provider_label} ({url})."
+        )
 
     # 1. Warn on non-GET/HEAD methods (the worker only proxies GET/HEAD)
     method_upper = method.upper()
@@ -768,6 +781,11 @@ def execute_provider_request(
             requests.exceptions.SSLError,
             requests.exceptions.HTTPError,
         ) as e:
+            if not is_internet_available(force=True):
+                connection_status = "Offline"
+                raise requests.exceptions.ConnectionError(
+                    f"Offline (no internet connectivity) for {provider_label} ({url})."
+                ) from e
             _direct_connection_failed = True
             _last_direct_check_time = now
             logger.warning(f"[ISPBypass] Direct request to {url} failed: {e}. Initiating automatic DoH fallback...")

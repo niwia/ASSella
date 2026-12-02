@@ -234,6 +234,14 @@ def sync_denuvo_cache_and_config(main_window=None, force: bool = False) -> dict:
     error_msg    = None
 
     if should_fetch:
+        from utils.network_status import is_internet_available
+
+        if not is_internet_available(force=force):
+            should_fetch = False
+            success = False
+            error_msg = "Offline (no internet connectivity)"
+
+    if should_fetch:
         logger.info("Fetching Denuvo statuses from remote API...")
         url = "https://lhvknkrfhehcclzlabsl.supabase.co/rest/v1/games"
         token = (
@@ -518,6 +526,11 @@ def prefetch_protondb_for_appids(appids: list) -> None:
     Enqueue ProtonDB fetches for a list of appids that are NOT yet cached.
     Called once after the library list is drawn — zero cost at widget-init time.
     """
+    from utils.network_status import is_internet_available
+
+    if not is_internet_available():
+        return
+
     now   = time.time()
     cache = _load_protondb_cache()
     count = 0

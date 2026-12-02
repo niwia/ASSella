@@ -832,6 +832,11 @@ def get_all_dlcs_for_app(appid: str, game_data: Optional[dict] = None, allow_net
     if not allow_network:
         return list(results_by_id.values())
 
+    from utils.network_status import is_internet_available
+
+    if not is_internet_available():
+        return list(results_by_id.values())
+
     # Fetch from Steam Store API (handles uninstalled/owned games with 64+ DLCs like 4678800)
     try:
         import urllib.request
@@ -1329,7 +1334,11 @@ def purge_and_sanitize_for_dlc_only(
 
 
 def sync_dlc_only_sls_config(
-    config_path: Path, appid: str, game_name: str, game_data: Optional[dict] = None
+    config_path: Path,
+    appid: str,
+    game_name: str,
+    game_data: Optional[dict] = None,
+    allow_network: bool = True,
 ) -> bool:
     """
     Syncs a game to SLSsteam config.yaml based on DLC-only mode status.
@@ -1350,7 +1359,7 @@ def sync_dlc_only_sls_config(
 
     appid_str = str(appid).strip()
     dlc_mode = is_dlc_only_mode(appid_str)
-    dlc_list = get_all_dlcs_for_app(appid_str, game_data, allow_network=dlc_mode)
+    dlc_list = get_all_dlcs_for_app(appid_str, game_data, allow_network=dlc_mode and allow_network)
 
     if dlc_mode:
         install_path = (game_data.get("install_path") or game_data.get("dest_path")) if game_data else None

@@ -281,6 +281,10 @@ def fetch_template(url: str = TEMPLATE_SOURCE_URL) -> str:
     cache_path = _template_cache_path()
 
     try:
+        from utils.network_status import is_internet_available
+
+        if not is_internet_available():
+            raise ConnectionError("offline (no internet connectivity)")
         raw = _fetch_url(url, min(TEMPLATE_TIMEOUT, 8))
         tmpl = extract_template_yaml(raw)
         if tmpl and len(tmpl) > 200:

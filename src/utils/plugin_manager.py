@@ -280,6 +280,11 @@ def _http_get_bytes(
     then the system curl (verified). There is deliberately no "insecure"
     fallback: an unverifiable connection counts as unreachable.
     """
+    from utils.network_status import is_internet_available
+
+    if not is_internet_available():
+        raise ConnectionError(f"{url}: offline (no internet connectivity)")
+
     req_headers = {"User-Agent": HTTP_USER_AGENT}
     if headers:
         req_headers.update(headers)
@@ -434,6 +439,11 @@ def _published_hashes() -> Set[str]:
 
 def _fetch_remote_manifest() -> Tuple[Optional[Dict[str, Any]], Optional[str], str]:
     """Try every source. Returns (manifest, base_url, problem)."""
+    from utils.network_status import is_internet_available
+
+    if not is_internet_available():
+        return None, None, "offline (no internet connectivity)"
+
     cached = _read_json(get_cached_manifest_path())
     cached_serial = _manifest_serial(cached) if cached and cached.get("_verified") else 0
     problems = []

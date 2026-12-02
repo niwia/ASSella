@@ -87,7 +87,7 @@ class GameManagerConfigSyncMixin:
             game_name = game.get("game_name", "")
             if appid and appid not in ("0", "N/A", "unknown"):
                 if sync_dlc_only_sls_config(
-                    config_path, str(appid), game_name, game_data=game
+                    config_path, str(appid), game_name, game_data=game, allow_network=False
                 ):
                     added_count += 1
 

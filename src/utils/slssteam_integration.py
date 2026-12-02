@@ -470,6 +470,12 @@ def check_slssteam_binary_is_latest(force_refresh: bool = False, cached_only: bo
         return result
 
     # ── 2. Fetch latest GitHub release metadata ────────────────────────────
+    from utils.network_status import is_internet_available
+
+    if not is_internet_available(force=force_refresh):
+        result["error"] = "Offline (no internet connectivity)"
+        return result
+
     try:
         req = urllib.request.Request(
             "https://api.github.com/repos/AceSLS/SLSsteam/releases/latest",

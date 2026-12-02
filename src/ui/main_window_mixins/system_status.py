@@ -455,9 +455,13 @@ class MainWindowSystemStatusMixin:
         def _worker():
             try:
                 from core.steamdb_scraper import ByparrManager, cffi_requests, verify_steamdb_status
+                from utils.network_status import is_internet_available
 
                 has_solver = ByparrManager.is_available() or bool(cffi_requests)
-                ok, provider = verify_steamdb_status(timeout_seconds=5)
+                if not is_internet_available():
+                    ok, provider = False, "Offline"
+                else:
+                    ok, provider = verify_steamdb_status(timeout_seconds=5)
                 logger.info(f"[SteamDB Visor] verify_steamdb_status result: {ok} ({provider})")
                 self._main_thread_callable.emit(lambda: self._on_steamdb_status_result(ok, provider, has_solver))
             except Exception as e:
