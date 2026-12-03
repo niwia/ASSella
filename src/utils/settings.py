@@ -169,20 +169,24 @@ def check_and_apply_halloween_theme(settings: QSettings) -> bool:
 
 
 def check_and_apply_christmas_theme(settings: QSettings) -> bool:
-    """Auto-activates Christmas theme once per year if launched between Dec 20 and Dec 26.
+    """Auto-activates Christmas theme once per year if launched between Dec 15 (00:01) and Dec 27.
 
     The key 'christmas_auto_applied_year' stores the year it was triggered. If the user
     manually changes their theme afterwards, it never reverts back for that year.
     """
     try:
-        from datetime import date
-        today = date.today()
-        # Active window: December 20 through December 26 (inclusive)
-        in_christmas_window = (today.month == 12 and 20 <= today.day <= 26)
+        from datetime import datetime
+        now = datetime.now()
+        # Active window: December 15 after 00:01 through December 27 (inclusive)
+        in_christmas_window = (
+            now.month == 12
+            and (now.day > 15 or (now.day == 15 and (now.hour > 0 or now.minute >= 1)))
+            and now.day <= 27
+        )
         if in_christmas_window:
             applied_year = settings.value("christmas_auto_applied_year", 0, type=int)
-            if applied_year != today.year:
-                settings.setValue("christmas_auto_applied_year", today.year)
+            if applied_year != now.year:
+                settings.setValue("christmas_auto_applied_year", now.year)
                 settings.setValue("material_preset", "christmas")
                 settings.setValue("accent_color", "#e63946")
                 settings.setValue("background_color", "#0c1311")

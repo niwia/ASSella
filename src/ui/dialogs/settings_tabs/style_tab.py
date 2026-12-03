@@ -264,7 +264,7 @@ def create_style_tab(dialog) -> QWidget:
     cur_preset = dialog.settings.value("material_preset", "ocean", type=str)
     if cur_preset == "christmas":
         dialog.remember_origins_checkbox.setChecked(False)
-        dialog.remember_origins_checkbox.setLocked(True, "Disabled when Christmas(beta) theme is active.")
+        dialog.remember_origins_checkbox.setLocked(True, "Disabled when Christmas theme is active.")
     disp_layout.addWidget(dialog.remember_origins_checkbox)
 
     dialog.simplify_denuvo_status_checkbox = create_checkbox_setting(
@@ -386,7 +386,7 @@ def on_preset_changed(dialog, index: int) -> None:
         if hasattr(dialog, "remember_origins_checkbox") and dialog.remember_origins_checkbox:
             if preset_type == "christmas":
                 dialog.remember_origins_checkbox.setChecked(False)
-                dialog.remember_origins_checkbox.setLocked(True, "Disabled when Christmas(beta) theme is active.")
+                dialog.remember_origins_checkbox.setLocked(True, "Disabled when Christmas theme is active.")
             else:
                 dialog.remember_origins_checkbox.setLocked(False)
                 orig_origins = dialog.settings.value("remember_origins", False, type=bool)
