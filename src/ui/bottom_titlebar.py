@@ -81,10 +81,19 @@ class BottomTitleBar(QFrame):
         self.maximize_button: Optional[QPushButton] = None
         self.close_button: Optional[QPushButton] = None
 
+        from ui.theme import TitlebarSnowState
+        self._snow_state = TitlebarSnowState(bin_count=48)
+        self._snow_timer = QTimer(self)
+        self._snow_timer.setInterval(60)  # ~16 FPS — negligible CPU
+        self._snow_timer.timeout.connect(self._tick_snow)
+        self._last_hover_x: Optional[float] = None
+        self.setMouseTracking(True)
+
         self._setup_ui()
         self._apply_style()
         self._update_button_styles()
         self._update_button_colors()
+        self._sync_snow_timer()
         logger.debug("CustomTitleBar initialized.")
 
     def _setup_ui(self) -> None:
@@ -302,6 +311,26 @@ class BottomTitleBar(QFrame):
         if self.search_controller:
             self.search_controller._apply_style()
         self.refresh_search_mode()
+        self._sync_snow_timer()
+
+    def _sync_snow_timer(self) -> None:
+        is_xmas = get_settings().value("material_preset", "ocean", type=str) == "christmas"
+        if is_xmas and not self._snow_timer.isActive():
+            self._snow_timer.start()
+        elif not is_xmas and self._snow_timer.isActive():
+            self._snow_timer.stop()
+
+    def _tick_snow(self) -> None:
+        if not self.isVisible() or self.window().isMinimized():
+            return
+        self._snow_state.step(0.06, float(self.width()), float(self.height()))
+        self.update()
+
+    def add_snow_at(self, x_norm: float, amount: float = 0.35) -> None:
+        self._snow_state.accumulate_at(x_norm, amount)
+
+    def shake_snow(self, dx: float, dy: float) -> None:
+        self._snow_state.shake(dx, dy)
 
     def _update_title_logo(self) -> None:
         """Render the custom SVG title logo tinted with the active accent color."""
@@ -331,7 +360,11 @@ class BottomTitleBar(QFrame):
                 if rw and rw.isVisible():
                     occupied.append((float(rw.geometry().left() - 6), float(self.width())))
                 draw_christmas_titlebar(
-                    painter, self.width(), self.height(), occupied_ranges=occupied
+                    painter,
+                    self.width(),
+                    self.height(),
+                    occupied_ranges=occupied,
+                    state=self._snow_state,
                 )
         except Exception as e:
             logger.debug(f"Titlebar holiday snow overlay skipped: {e}")
@@ -349,7 +382,7 @@ class BottomTitleBar(QFrame):
 
         button_style = f"""
             QPushButton {{
-                background-color: {bg_color.name()};
+                background-color: transparent;
                 border: none;
                 border-radius: 3px;
                 padding: 1px;
@@ -561,6 +594,17 @@ class BottomTitleBar(QFrame):
             window.startSystemMove()
 
         event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        """Gentle snow-shake impulse when sweeping across the titlebar (helpful on Wayland)."""
+        if self._snow_timer.isActive():
+            x = float(event.position().x())
+            if self._last_hover_x is not None:
+                dx = x - self._last_hover_x
+                if abs(dx) >= 12.0:
+                    self._snow_state.shake(dx * 0.45, 0.0)
+            self._last_hover_x = x
+        super().mouseMoveEvent(event)
 
     def show_update_indicator(self, show: bool) -> None:
         """Blink the version label when an update is available."""
