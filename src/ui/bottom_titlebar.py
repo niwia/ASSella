@@ -97,6 +97,8 @@ class BottomTitleBar(QFrame):
 
         left_widget = self._create_left_section()
         right_widget = self._create_right_section()
+        self._left_widget = left_widget
+        self._right_widget = right_widget
 
         self.title_label = QLabel()
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -317,7 +319,20 @@ class BottomTitleBar(QFrame):
             if settings.value("material_preset", "ocean", type=str) == "christmas":
                 painter = QPainter(self)
                 from ui.theme import draw_christmas_titlebar
-                draw_christmas_titlebar(painter, self.width(), self.height())
+                occupied = []
+                lw = getattr(self, "_left_widget", None)
+                if lw and lw.isVisible():
+                    occupied.append((0.0, float(lw.geometry().right() + 6)))
+                sc = getattr(self, "search_controller", None)
+                if sc and getattr(sc, "input", None) and sc.input.isVisible():
+                    sr = sc.input.geometry()
+                    occupied.append((float(sr.left() - 6), float(sr.right() + 6)))
+                rw = getattr(self, "_right_widget", None)
+                if rw and rw.isVisible():
+                    occupied.append((float(rw.geometry().left() - 6), float(self.width())))
+                draw_christmas_titlebar(
+                    painter, self.width(), self.height(), occupied_ranges=occupied
+                )
         except Exception as e:
             logger.debug(f"Titlebar holiday snow overlay skipped: {e}")
 

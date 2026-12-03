@@ -16,6 +16,7 @@ from utils.paths import Paths
 
 logger = logging.getLogger(__name__)
 _fonts_registered: bool = False
+_last_applied_stylesheet: str = ""
 
 
 def normal_palette_colors(
@@ -555,11 +556,19 @@ def _apply_stylesheet(
             height: 0px;
         }}
     """
-    app.setStyleSheet(style_sheet)
+    global _last_applied_stylesheet
+    stylesheet_changed = style_sheet != _last_applied_stylesheet
+    if stylesheet_changed:
+        app.setStyleSheet(style_sheet)
+        _last_applied_stylesheet = style_sheet
     active_font = font or app.font()
     for widget in app.topLevelWidgets():
-        widget.setFont(active_font)
-        widget.update()
+        font_attr = getattr(widget, "font", None)
+        current_font = font_attr() if callable(font_attr) else font_attr
+        if current_font != active_font:
+            widget.setFont(active_font)
+        if stylesheet_changed:
+            widget.update()
 
 
 def _resolve_font_path(font_resource: Union[str, Path]) -> Path:
@@ -672,7 +681,8 @@ def apply_font(
     if font and font.family():
         font_family = font.family()
         logger.debug(f"Using requested user font: {font_family}")
-        app.setFont(font)
+        if app.font() != font:
+            app.setFont(font)
         return True, font_family
 
     target_size = font.pointSize() if (font and font.pointSize() > 0) else 10
@@ -744,67 +754,133 @@ def update_appearance(
     return font_ok, font_info
 
 
-def draw_christmas_titlebar(painter, w: int, h: int) -> None:
-    """Renders organic dripping snow layer along the top edge of the titlebar."""
-    from PyQt6.QtGui import QPainterPath, QColor, QPen, QPainter
+def draw_christmas_titlebar(
+    painter,
+    w: int,
+    h: int,
+    occupied_ranges: Optional[list] = None,
+) -> None:
+    """Render soft, rounded snow along the top edge that drips only in empty gaps."""
+    import math
+    from PyQt6.QtGui import QPainterPath, QColor, QPen, QPainter, QLinearGradient
     from PyQt6.QtCore import Qt
+
+    if w <= 0 or h <= 0:
+        return
+
+    # Merge & clamp occupied X-ranges so snow stays thin over icons/text
+    merged: list[tuple[float, float]] = []
+    if occupied_ranges:
+        cleaned = sorted(
+            (max(0.0, float(a)), min(float(w), float(b)))
+            for a, b in occupied_ranges
+            if b > a
+        )
+        for a, b in cleaned:
+            if merged and a <= merged[-1][1] + 4.0:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+
+    def _gap_factor(x_pos: float) -> float:
+        """0.0 inside occupied zones, smoothly ramping to 1.0 in open gaps."""
+        if not merged:
+            return 1.0
+        ramp = 18.0
+        factor = 1.0
+        for a, b in merged:
+            if a <= x_pos <= b:
+                return 0.0
+            dist = (a - x_pos) if x_pos < a else (x_pos - b)
+            if dist < ramp:
+                t = dist / ramp
+                # Smoothstep
+                s = t * t * (3.0 - 2.0 * t)
+                if s < factor:
+                    factor = s
+        return factor
 
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
     snow = QPainterPath()
-    snow.moveTo(0, 0)
-    snow.lineTo(0, 3.0)
+    snow.moveTo(0.0, 0.0)
+    snow.lineTo(0.0, 2.2)
 
-    # Varied, natural dripping pattern: (span_width, drip_depth)
-    drip_offsets = (
-        (16.0, 4.5), (14.0, 9.5), (20.0, 3.0), (12.0, 13.0),
-        (26.0, 4.0), (15.0, 8.0), (32.0, 3.5), (11.0, 11.5),
-        (18.0, 5.0), (22.0, 14.0), (28.0, 3.0), (13.0, 7.5),
-        (17.0, 12.0), (24.0, 4.0), (19.0, 8.5), (10.0, 10.0),
+    # Soft, varied pillowy snowdrifts (span_width, drift_depth)
+    drift_patterns = (
+        (22.0, 5.5), (18.0, 10.0), (26.0, 4.5), (16.0, 12.5),
+        (28.0, 6.0), (20.0, 9.5), (30.0, 5.0), (17.0, 11.5),
+        (24.0, 6.5), (21.0, 13.0), (27.0, 4.8), (19.0, 8.8),
     )
 
+    max_drip_y = max(4.0, float(h - 6))
     x = 0.0
     idx = 0
-    num_patterns = len(drip_offsets)
+    num_patterns = len(drift_patterns)
+    drip_tips: list[tuple[float, float, float]] = []
 
     while x < w:
-        span_w, drip_len = drip_offsets[idx % num_patterns]
+        span_w, drip_len = drift_patterns[idx % num_patterns]
         idx += 1
         nx = min(float(w), x + span_w)
         actual_span = nx - x
         mid_x = x + actual_span * 0.50
 
-        base_y = 2.5 + (idx % 3) * 0.7
-        tip_y = min(float(h - 8), base_y + drip_len)
+        g_start = _gap_factor(x)
+        g_mid = _gap_factor(mid_x)
+        g_end = _gap_factor(nx)
 
-        # Smooth organic drip curve down to tip and back up
+        # Thin, gentle crust (1.6-2.8px) over icons/text; deep soft drifts in open gaps
+        base_start = 1.8 + 0.5 * math.sin(x * 0.09) + g_start * 1.4
+        base_end = 1.8 + 0.5 * math.sin(nx * 0.09) + g_end * 1.4
+        crust_ripple = 2.4 + 0.6 * ((idx % 2) * 0.5)
+        tip_y = min(max_drip_y, crust_ripple + g_mid * drip_len)
+
+        # Wide, pillowy cubic curves (soft rounded lobes instead of sharp teeth)
         snow.cubicTo(
-            x + actual_span * 0.25, base_y + (tip_y - base_y) * 0.65,
-            mid_x - 1.2, tip_y,
+            x + actual_span * 0.22, base_start + (tip_y - base_start) * 0.45,
+            mid_x - actual_span * 0.22, tip_y,
             mid_x, tip_y,
         )
         snow.cubicTo(
-            mid_x + 1.2, tip_y,
-            nx - actual_span * 0.25, base_y + (tip_y - base_y) * 0.65,
-            nx, base_y,
+            mid_x + actual_span * 0.22, tip_y,
+            nx - actual_span * 0.22, base_end + (tip_y - base_end) * 0.45,
+            nx, base_end,
         )
+
+        if g_mid > 0.72 and drip_len >= 10.0 and (idx % 3 == 0):
+            drip_tips.append((mid_x, tip_y, g_mid))
         x = nx
 
-    snow.lineTo(w, 0)
+    snow.lineTo(float(w), 0.0)
     snow.closeSubpath()
 
-    # Soft cool shadow / frost rim underneath the drips
-    painter.setPen(QPen(QColor(180, 215, 245, 140), 1.5))
+    # Soft cool frost shadow rim beneath the snow
+    painter.setPen(QPen(QColor(170, 208, 242, 115), 2.0))
     painter.drawPath(snow)
 
-    # Crisp white snow fill
+    # Soft snow gradient: crisp white at top -> subtle cool ice-white at drift tips
+    grad = QLinearGradient(0.0, 0.0, 0.0, max_drip_y)
+    grad.setColorAt(0.0, QColor(255, 255, 255, 248))
+    grad.setColorAt(0.55, QColor(248, 252, 255, 242))
+    grad.setColorAt(1.0, QColor(226, 240, 255, 232))
+
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#FFFFFF"))
+    painter.setBrush(grad)
     painter.drawPath(snow)
 
     # Subtle glisten line along the top window seam
-    painter.setPen(QPen(QColor(255, 255, 255, 220), 1.0))
+    painter.setPen(QPen(QColor(255, 255, 255, 225), 1.0))
     painter.drawLine(0, 0, w, 0)
+
+    # Tiny soft snow specks below deep open-gap drifts
+    if drip_tips:
+        painter.setPen(Qt.PenStyle.NoPen)
+        for tx, ty, gm in drip_tips:
+            dot_y = min(float(h - 2), ty + 2.8)
+            if dot_y > ty + 1.2:
+                painter.setBrush(QColor(240, 248, 255, int(170 * gm)))
+                painter.drawEllipse(int(round(tx - 1.2)), int(round(dot_y - 1.2)), 3, 3)
 
     painter.restore()

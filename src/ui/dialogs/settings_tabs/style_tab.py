@@ -545,9 +545,10 @@ def save_style_settings(dialog) -> bool:
     if style_changed:
         if dialog.main_window and hasattr(dialog.main_window, "ui_state"):
             dialog.main_window.ui_state.apply_style_settings()
-        if hasattr(dialog, "current_font"):
-            dialog.setFont(dialog.current_font)
-        dialog.update()
+        if not getattr(dialog, "_closing_saved", False):
+            if hasattr(dialog, "current_font"):
+                dialog.setFont(dialog.current_font)
+            dialog.update()
 
     return True
 

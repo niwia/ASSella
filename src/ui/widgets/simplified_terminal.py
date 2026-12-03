@@ -106,13 +106,13 @@ class SimplifiedTerminalWidget(QWidget):
 
     def init_ui(self):
         self.layout = QStackedLayout(self)
-        self.layout.setContentsMargins(5, 0, 0, 0)
+        self.layout.setContentsMargins(0, 0, 0, 0)
         self.layout.setSpacing(4)
 
         # --- VIEW 0: IDLE STATE (3-Column Dashboard) ---
         self.idle_widget = QWidget()
         idle_layout = QHBoxLayout(self.idle_widget)
-        idle_layout.setContentsMargins(15, 0, 15, 0)
+        idle_layout.setContentsMargins(0, 0, 0, 0)
         idle_layout.setSpacing(8)
 
         panel_style = """
