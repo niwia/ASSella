@@ -1393,6 +1393,7 @@ def run_boot_config_check() -> None:
             return
 
         new_keys = set()
+        removed_keys = set()
         issues = []
         try:
             raw_hpp = get_boot_template()
@@ -1410,6 +1411,7 @@ def run_boot_config_check() -> None:
 
             issues = validate_config(config_path, key_types)
             new_keys = set(template_data) - set(old_data)
+            removed_keys = set(old_data) - set(template_data) - set(KNOWN_PLUGIN_KEYS.keys())
         except Exception as net_err:
             boot_issues = [f"[Network] Could not fetch template: {net_err}"]
             issues = validate_config(config_path, {})
@@ -1420,11 +1422,19 @@ def run_boot_config_check() -> None:
                 boot_status = "optimal"
             return
 
-        if issues or new_keys:
+        if issues or new_keys or removed_keys:
             boot_status = "needs_fix"
             boot_issues = issues[:]
             if new_keys:
                 boot_issues.append(f"Missing {len(new_keys)} upstream default key(s).")
+            unreported_removed = [
+                k for k in sorted(removed_keys)
+                if not any(f"'{k}'" in iss for iss in issues)
+            ]
+            if unreported_removed:
+                boot_issues.append(
+                    f"No longer in upstream key list ({len(unreported_removed)}): {', '.join(unreported_removed)}"
+                )
         else:
             boot_status = "optimal"
     except Exception as e:
@@ -1496,25 +1506,44 @@ def check_config_status(config_path: Optional[Path] = None, online: bool = True)
 
     issues = validate_config(config_path, key_types)
     new_keys = set()
+    removed_keys = set()
     if template_yaml:
         try:
             tmpl_reader = SimpleYAMLReader(key_types, lenient=False)
             template_data = tmpl_reader.parse(template_yaml)
             new_keys = set(template_data) - set(old_data)
+            removed_keys = set(old_data) - set(template_data) - set(KNOWN_PLUGIN_KEYS.keys())
         except Exception:
             pass
 
     details = []
     if new_keys:
         details.append(f"Missing {len(new_keys)} upstream default setting(s): {', '.join(sorted(new_keys))}")
+    unreported_removed = [
+        k for k in sorted(removed_keys)
+        if not any(f"'{k}'" in iss for iss in issues)
+    ]
+    if unreported_removed:
+        still_mentioned = any(k in template_yaml for k in unreported_removed)
+        label = (
+            "No longer in upstream key list"
+            if still_mentioned
+            else "Removed/deprecated upstream setting(s) still present"
+        )
+        details.append(f"{label} ({len(unreported_removed)}): {', '.join(unreported_removed)}")
     if issues:
         details.extend(issues)
 
     elapsed = time.time() - t0
     if details:
         summary = f"Issues detected ({len(details)} item{'s' if len(details) != 1 else ''})"
-        if new_keys and not issues:
-            summary = f"{len(new_keys)} new upstream setting{'s' if len(new_keys) != 1 else ''} available"
+        if (new_keys or removed_keys) and not issues:
+            if new_keys and removed_keys:
+                summary = f"{len(new_keys)} new, {len(removed_keys)} removed upstream setting(s)"
+            elif new_keys:
+                summary = f"{len(new_keys)} new upstream setting{'s' if len(new_keys) != 1 else ''} available"
+            else:
+                summary = f"{len(removed_keys)} removed upstream setting{'s' if len(removed_keys) != 1 else ''} detected"
         logger.info(f"Config check completed in {elapsed:.2f}s: {summary} ({details})")
         return True, summary, details
     else:
@@ -1567,6 +1596,8 @@ def repair_and_sync_config(
                 local_tmpl_path = Path(__file__).resolve().parent.parent.parent / "SLSsteam" / "config.yaml"
             if local_tmpl_path.exists():
                 template_yaml = local_tmpl_path.read_text(encoding="utf-8")
+            else:
+                template_yaml = get_bundled_or_cached_template() or ""
 
         if not template_yaml:
             return False, "Could not obtain a valid SLSsteam template.", None
@@ -1583,6 +1614,7 @@ def repair_and_sync_config(
 
         issues = validate_config(config_path, key_types)
         new_keys = set(template_data) - set(old_data)
+        removed_keys = set(old_data) - set(template_data) - set(KNOWN_PLUGIN_KEYS.keys())
 
         # Merge
         merged = merge_config(template_yaml, old_data, key_types)
@@ -1608,6 +1640,8 @@ def repair_and_sync_config(
         msg = "Successfully repaired and synchronized config.yaml."
         if new_keys:
             msg += f" Added {len(new_keys)} new key(s)."
+        if removed_keys:
+            msg += f" Removed {len(removed_keys)} obsolete key(s): {', '.join(sorted(removed_keys))}."
         if issues:
             msg += f" Fixed {len(issues)} issue(s)."
 
