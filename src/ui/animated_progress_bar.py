@@ -174,7 +174,10 @@ class AnimatedProgressBar(QProgressBar):
         # 1. Background Track (if applicable)
         if anim_mode not in no_capsule_modes:
             track_path = QPainterPath()
-            track_path.addRoundedRect(QRectF(0, 0, w, h), r, r)
+            if anim_mode == "santa":
+                track_path.addRect(QRectF(0, 0, w, h))
+            else:
+                track_path.addRoundedRect(QRectF(0, 0, w, h), r, r)
 
             if anim_mode == "pacman":
                 painter.fillPath(track_path, QColor(0, 0, 0, 255))
@@ -1454,8 +1457,3 @@ class AnimatedProgressBar(QProgressBar):
                 painter.drawEllipse(QPointF(fx, fy), rad, rad)
 
         painter.restore()
-
-        # Clean frosty-gold capsule outline drawn on top
-        painter.setPen(QPen(QColor(255, 213, 79, 85), 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(track_path)
