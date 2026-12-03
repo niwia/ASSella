@@ -825,14 +825,18 @@ class At0mUpdateChecker(QObject):
                 total = len(all_games)
                 logger.info(f"[At0mChecker] Starting check for {total} AT0-M / DLC game(s)...")
 
+                from core.native_steam.steam_manifest_pinning import get_manifest_ids, is_atom_game_pinned_in_config
+                from utils.yaml_config_manager import get_user_config_path
+
+                cfg_manifest_ids = get_manifest_ids(get_user_config_path())
                 settings = get_settings()
                 for idx, (aid, ginfo) in enumerate(all_games.items()):
                     if self._cancel_requested:
                         logger.info("[At0mChecker] Scan cancelled.")
                         break
 
-                    if settings.value(f"pin_build/{aid}", False, type=bool):
-                        logger.debug(f"[At0mChecker] Skipping pinned build game {aid}")
+                    if is_atom_game_pinned_in_config(aid, game_data=ginfo, manifest_ids=cfg_manifest_ids):
+                        logger.debug(f"[At0mChecker] Skipping pinned build game {aid} (ManifestIds in config.yaml)")
                         continue
                     if not force_refresh and settings.value(f"exclude_from_update_all/{aid}", False, type=bool):
                         logger.debug(f"[At0mChecker] Skipping excluded game {aid}")

@@ -20,7 +20,6 @@ from typing import Dict, Any, List, Optional, Tuple, Callable
 
 from core.native_steam.steam_manifest_pinning import (
     resolve_pinned_manifests,
-    set_manifest_ids,
 )
 
 logger = logging.getLogger(__name__)
@@ -372,14 +371,10 @@ def perform_steam_handoff(
         dlc_appids = list(selected_dlc_apps)
     patch_ok = task_helper._patch_config(
         config_path, appid, game_name, active_keys, selected_depots=selected_depots,
-        game_data=game_data, dlc_appids=dlc_appids,
+        game_data=game_data, dlc_appids=dlc_appids, pinned_manifests=pinned_manifests,
     )
     if not patch_ok:
         return False, "Failed to patch SLSsteam config.yaml."
-
-    # If pinned, write ManifestIds section
-    if pinned_manifests:
-        set_manifest_ids(config_path, pinned_manifests, comment=f"{game_name} Pinned Build")
 
     # 7. Wait for license event
     _emit("Waiting for Steam license propagation...")

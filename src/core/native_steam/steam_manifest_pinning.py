@@ -204,10 +204,19 @@ def resolve_pinned_manifests(game_data: Dict[str, Any], appid: str) -> Dict[str,
 
     # 2. Check explicit manifest_overrides in game_data. GID 0 means
     # "unknown" in an adopted ACF and must never be pinned.
+    # When explicit overrides are provided (e.g. Voices / Build Selector),
+    # treat them as authoritative and never supplement with stale/latest
+    # GIDs from game_data, ACF, .DepotDownloader, or Hubcap zips.
     overrides = game_data.get("manifest_overrides") or {}
     for d, gid in overrides.items():
         if d and str(gid).isdigit() and int(str(gid)) > 0:
             manifest_map[str(d)] = str(gid)
+
+    if manifest_map:
+        logger.info(
+            f"[ManifestPinning] Resolved {len(manifest_map)} explicit pinned manifest(s) for {appid_str}: {manifest_map}"
+        )
+        return manifest_map
 
     # 3. Check depots structure in game_data
     gd_depots = game_data.get("depots")
@@ -304,4 +313,86 @@ def resolve_pinned_manifests(game_data: Dict[str, Any], appid: str) -> Dict[str,
         )
 
     return manifest_map
+
+
+def get_atom_game_depot_ids(appid: str, game_data: Optional[Dict[str, Any]] = None) -> set:
+    """Collect non-shared depot IDs belonging to an AT0-M game (from plugin_library, game_data, and ACF)."""
+    appid_str = str(appid).strip()
+    depots = set()
+
+    try:
+        from utils.plugin_games import get_plugin_game, SHARED_REDISTS
+    except Exception:
+        SHARED_REDISTS = set()
+        get_plugin_game = None
+
+    if get_plugin_game is not None:
+        try:
+            rec = get_plugin_game(appid_str)
+            if isinstance(rec, dict):
+                for d in rec.get("depots") or []:
+                    ds = str(d).strip()
+                    if ds.isdigit() and ds != appid_str and ds not in SHARED_REDISTS:
+                        depots.add(ds)
+        except Exception as e:
+            logger.debug(f"[ManifestPinning] plugin_library depot lookup failed for {appid_str}: {e}")
+
+    if isinstance(game_data, dict):
+        raw_deps = game_data.get("depots")
+        if isinstance(raw_deps, dict):
+            for d in raw_deps.keys():
+                ds = str(d).strip()
+                if ds.isdigit() and ds != appid_str and ds not in SHARED_REDISTS:
+                    depots.add(ds)
+        elif isinstance(raw_deps, (list, tuple, set)):
+            for d in raw_deps:
+                ds = str(d).strip()
+                if ds.isdigit() and ds != appid_str and ds not in SHARED_REDISTS:
+                    depots.add(ds)
+
+    try:
+        from utils.steam_acf import find_appmanifest_path, parse_acf_file
+        acf_path = find_appmanifest_path(game_data or {}, appid_str)
+        if acf_path and os.path.exists(acf_path):
+            acf_data = parse_acf_file(acf_path)
+            for d in (acf_data.get("AppState", {}).get("InstalledDepots") or {}).keys():
+                ds = str(d).strip()
+                if ds.isdigit() and ds != appid_str and ds not in SHARED_REDISTS:
+                    depots.add(ds)
+    except Exception as e:
+        logger.debug(f"[ManifestPinning] ACF depot lookup failed for {appid_str}: {e}")
+
+    return depots
+
+
+def is_atom_game_pinned_in_config(
+    appid: str,
+    game_data: Optional[Dict[str, Any]] = None,
+    config_path: Optional[Path] = None,
+    manifest_ids: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Pure read-only predicate: True if any non-shared depot of an AT0-M game is pinned in ManifestIds."""
+    appid_str = str(appid).strip()
+    if not appid_str:
+        return False
+
+    if manifest_ids is None:
+        if config_path is None:
+            try:
+                from utils.yaml_config_manager import get_user_config_path
+                config_path = get_user_config_path()
+            except Exception as e:
+                logger.debug(f"[ManifestPinning] Could not resolve config path: {e}")
+                return False
+        manifest_ids = get_manifest_ids(Path(config_path))
+
+    if not manifest_ids:
+        return False
+
+    game_depots = get_atom_game_depot_ids(appid_str, game_data=game_data)
+    for d in game_depots:
+        gid = manifest_ids.get(d)
+        if gid and str(gid).isdigit() and int(str(gid)) > 0:
+            return True
+    return False
 

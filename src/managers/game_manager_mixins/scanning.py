@@ -1081,21 +1081,45 @@ class GameManagerScanningMixin:
 
             if (is_vapor or is_plugin_game) and not is_accela_install:
                 at0m_status = UPDATE_STATUS.get("AT0M", "at0m")
+                is_at0m_pinned = False
                 if appid and appid not in ("0", "N/A", "unknown"):
                     try:
-                        from managers.db_manager import DatabaseManager
+                        from core.native_steam.steam_manifest_pinning import get_manifest_ids, is_atom_game_pinned_in_config
+                        from utils.yaml_config_manager import get_user_config_path
 
-                        stat = DatabaseManager().get_at0m_update_status(appid)
-                        if stat and stat.get("status") in (
-                            "update_available",
-                            "key_pending",
-                        ):
-                            at0m_status = stat["status"]
-                            game_data["at0m_update_details"] = stat
+                        cfg_path = get_user_config_path()
+                        cfg_mtime = cfg_path.stat().st_mtime if cfg_path.exists() else None
+                        cache_entry = getattr(self, "_scan_manifest_ids_cache", None)
+                        if cache_entry is None or cache_entry[0] != cfg_mtime:
+                            cached_mids = get_manifest_ids(cfg_path) if cfg_mtime is not None else {}
+                            self._scan_manifest_ids_cache = (cfg_mtime, cached_mids)
+                        else:
+                            cached_mids = cache_entry[1]
+
+                        is_at0m_pinned = is_atom_game_pinned_in_config(
+                            appid, game_data=game_data, manifest_ids=cached_mids
+                        )
+                        if is_at0m_pinned:
+                            game_data["pin_build"] = True
                     except Exception as e:
                         logger.debug(
-                            f"  AT0-M update status lookup failed for {appid}: {e}"
+                            f"  AT0-M ManifestIds pin check failed for {appid}: {e}"
                         )
+                    if not is_at0m_pinned:
+                        try:
+                            from managers.db_manager import DatabaseManager
+
+                            stat = DatabaseManager().get_at0m_update_status(appid)
+                            if stat and stat.get("status") in (
+                                "update_available",
+                                "key_pending",
+                            ):
+                                at0m_status = stat["status"]
+                                game_data["at0m_update_details"] = stat
+                        except Exception as e:
+                            logger.debug(
+                                f"  AT0-M update status lookup failed for {appid}: {e}"
+                            )
                 game_data["update_status"] = at0m_status
                 game_data["installed_branch"] = "public"
                 game_data["selected_branch"] = "public"

@@ -207,14 +207,25 @@ class NativeSteamDownloadTask(QObject):
         sls_log = self._get_sls_log_path()
         log_offset = sls_log.stat().st_size if sls_log.exists() else 0
 
-        # 3. Patch config.yaml (BEFORE deploying plugins)
+        # 3. Resolve pinned manifests (if any) and patch config.yaml in ONE atomic pass
+        pinned_manifests: Dict[str, str] = {}
+        try:
+            from core.native_steam.steam_manifest_pinning import resolve_pinned_manifests
+            pinned_manifests = resolve_pinned_manifests(game_data, appid)
+            if pinned_manifests:
+                self.progress.emit(
+                    f"[Native Steam] Pinning {len(pinned_manifests)} depot manifest(s) for build stability..."
+                )
+        except Exception as e:
+            logger.warning(f"[NativeSteamDL] Error resolving pinned manifests: {e}")
+
         from utils.dlc_helpers import is_dlc_only_mode, get_all_dlcs_for_app
         is_dlc = is_dlc_only_mode(appid) or bool(game_data.get("is_dlc_only"))
         discovered_dlcs = get_all_dlcs_for_app(appid, game_data, allow_network=not is_dlc)
         dlc_appids = [str(item["dlc_appid"]) for item in discovered_dlcs if item.get("dlc_appid")]
         patch_ok = self._patch_config(
             config_path, appid, game_name, depot_keys, selected_depots=selected_depots,
-            game_data=game_data, dlc_appids=dlc_appids,
+            game_data=game_data, dlc_appids=dlc_appids, pinned_manifests=pinned_manifests,
         )
         if not patch_ok:
             msg = "Failed to patch SLSsteam config.yaml."
@@ -228,21 +239,6 @@ class NativeSteamDownloadTask(QObject):
                 + ", ".join(self.unkeyed_depots)
             )
         self.progress.emit("[Native Steam] config.yaml patched with depot keys")
-
-        # 3b. Check and apply pinned manifest GIDs (for recommended/pinned builds)
-        try:
-            from core.native_steam.steam_manifest_pinning import (
-                resolve_pinned_manifests,
-                set_manifest_ids,
-            )
-            pinned_manifests = resolve_pinned_manifests(game_data, appid)
-            if pinned_manifests:
-                self.progress.emit(
-                    f"[Native Steam] Pinning {len(pinned_manifests)} depot manifest(s) for build stability..."
-                )
-                set_manifest_ids(config_path, pinned_manifests, comment=f"{game_name} Pinned Build")
-        except Exception as e:
-            logger.warning(f"[NativeSteamDL] Error applying pinned manifests: {e}")
 
         if not self._is_running:
             self._cleanup_failure()
@@ -691,6 +687,7 @@ class NativeSteamDownloadTask(QObject):
         selected_depots: Optional[List[str]] = None,
         game_data: Optional[Dict[str, Any]] = None,
         dlc_appids: Optional[List[str]] = None,
+        pinned_manifests: Optional[Dict[str, str]] = None,
     ) -> bool:
         """
         Patch SLSsteam config.yaml in a single atomic write with:
@@ -1067,6 +1064,38 @@ class NativeSteamDownloadTask(QObject):
                             )
             except Exception as e:
                 logger.debug(f"[NativeSteamDL] Could not query DepotKeyManager for DLC tokens: {e}")
+
+        # 4c. Format ManifestIds (for pinned/Voices builds) in the same single atomic pass.
+        # Clear any stale pins belonging to this game's non-shared depots first so switching
+        # pinned builds (e.g. Build A -> Build B with different depots) never leaves old pins.
+        if pinned_manifests:
+            try:
+                from core.native_steam.steam_manifest_pinning import get_atom_game_depot_ids
+                stale_depots = (
+                    get_atom_game_depot_ids(appid_str, game_data=game_data)
+                    | {str(d).strip() for d in (new_depot_ids or []) if str(d).strip().isdigit()}
+                ) - set(shared_redists)
+                stale_depots.discard(appid_str)
+                for old_did in stale_depots:
+                    pattern_mid = re.compile(
+                        rf"^[ \t]*['\"]?{re.escape(old_did)}['\"]?[ \t]*:[ \t]*[^\r\n#]+(?:#[^\r\n]*)?$",
+                        re.MULTILINE,
+                    )
+                    content, _ = _remove_entry_in_memory(content, "ManifestIds", pattern_mid)
+            except Exception as e:
+                logger.debug(f"[NativeSteamDL] Could not clear stale ManifestIds for {appid_str}: {e}")
+
+            pin_comment = f"{game_name} Pinned Build".strip()
+            for did, gid in sorted(
+                pinned_manifests.items(),
+                key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0,
+            ):
+                did_s = str(did).strip()
+                gid_s = str(gid).strip()
+                if did_s.isdigit() and gid_s.isdigit() and int(gid_s) > 0:
+                    content, _ = _add_map_item_in_memory(
+                        content, "ManifestIds", did_s, gid_s, pin_comment
+                    )
 
         # 5. Write atomically in a single pass to avoid multiple reload notifications
         if not _atomic_write(config_path, content):
