@@ -46,8 +46,8 @@ def _read() -> Dict[str, Any]:
 
 
 def is_enabled() -> bool:
-    """The switch as Uran/ASSella wrote it. Defaults to on, like Uran does."""
-    return bool(_read().get(SETTING_KEY, True))
+    """The switch as Uran/ASSella wrote it. Defaults to off for explicit opt-in."""
+    return bool(_read().get(SETTING_KEY, False))
 
 
 def set_enabled(value: bool) -> bool:

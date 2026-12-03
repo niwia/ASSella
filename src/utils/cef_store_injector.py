@@ -417,20 +417,29 @@ class CefStoreInjector:
         self._thread.start()
 
     def stop(self) -> None:
+        """Stop polling and remove the injected button before closing sessions."""
         self._stop_event.set()
         if self._loop and not self._loop.is_closed():
             try:
-                asyncio.run_coroutine_threadsafe(self._shutdown_targets(), self._loop)
+                asyncio.run_coroutine_threadsafe(
+                    self._shutdown_targets(remove_buttons=True), self._loop
+                )
             except Exception as e:
                 logger.debug("[CefStoreInjector] stop cleanup skipped: %s", e)
 
-    async def _shutdown_targets(self) -> None:
+    async def _shutdown_targets(self, remove_buttons: bool = False) -> None:
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        if remove_buttons:
+            for session in sessions:
+                try:
+                    await self._remove(session)
+                except Exception as e:
+                    logger.debug("[CefStoreInjector] session DOM cleanup skipped: %s", e)
         tasks = list(self._target_tasks.values())
         self._target_tasks.clear()
         for task in tasks:
             task.cancel()
-        sessions = list(self._sessions.values())
-        self._sessions.clear()
         for session in sessions:
             try:
                 await session.ws.close()

@@ -183,6 +183,13 @@ def test_multi_root_sentinel_and_describe() -> None:
                 check(len(paths) == 2, f"deduplicates symlinked Steam roots (got {len(paths)})")
                 check(not store_patch.is_cef_sentinel_present(), "sentinel initially absent")
 
+                real_read = store_patch._read
+                store_patch._read = lambda: {}
+                try:
+                    check(not store_patch.is_enabled(), "store button defaults off without an explicit setting")
+                finally:
+                    store_patch._read = real_read
+
                 # Presence in non-canonical root alone still counts as present
                 (root_deb / store_patch.CEF_SENTINEL_FILENAME).touch()
                 check(
@@ -392,7 +399,12 @@ async def _run_async_injector_tests() -> None:
             "keeps surviving target open",
         )
 
-        await injector._shutdown_targets()
+        ws1.sent.clear()
+        await injector._shutdown_targets(remove_buttons=True)
+        check(
+            any("#assella-purchase-slot" in e and ".remove()" in e for e in ws1.eval_expressions()),
+            "shutdown can remove the injected button before closing the socket",
+        )
         check(ws1.closed, "shutdown closes remaining target WebSocket")
     finally:
         store_patch.cef_targets = real_cef_targets
@@ -654,12 +666,16 @@ def test_at0m_tab_explicit_toggle_creates_sentinel() -> None:
 
         class _DummyInjector:
             started = False
+            stopped = False
 
             def start(self) -> None:
                 self.started = True
 
+            def stop(self) -> None:
+                self.stopped = True
+
         dummy_inj = _DummyInjector()
-        enabled_state = {"val": True}
+        enabled_state = {"val": False}
         info_calls: List[str] = []
 
         Path.home = staticmethod(lambda: home)  # type: ignore[method-assign]
@@ -688,10 +704,13 @@ def test_at0m_tab_explicit_toggle_creates_sentinel() -> None:
         try:
             _build_store_card(dialog, layout, cfg_path)
             check(
-                not store_patch.is_cef_sentinel_present(),
-                "building card with default enabled=True does NOT auto-create sentinel",
+                not dialog.at0m_store_toggle.isChecked(),
+                "store button defaults off for explicit opt-in",
             )
-            dialog.at0m_store_toggle.setChecked(False)
+            check(
+                not store_patch.is_cef_sentinel_present(),
+                "building card with default off does NOT auto-create sentinel",
+            )
             dialog.at0m_store_toggle.setChecked(True)
             for probe in list(getattr(dialog, "_at0m_store_probes", [])):
                 probe.wait(2000)
@@ -704,7 +723,19 @@ def test_at0m_tab_explicit_toggle_creates_sentinel() -> None:
                 "explicitly toggling Store button on creates sentinel via worker",
             )
             check(dummy_inj.started, "explicit toggle starts CefStoreInjector")
-            check(bool(info_calls), "informs user to restart Steam when CEF port is not open")
+            check(any("Restart Steam" in c for c in info_calls),
+                  "informs user to restart Steam when CEF port is not open")
+            dialog.at0m_store_toggle.setChecked(False)
+            app.processEvents()
+            for probe in list(getattr(dialog, "_at0m_store_probes", [])):
+                try:
+                    probe.wait(2000)
+                except RuntimeError:
+                    pass
+            app.processEvents()
+            check(dummy_inj.stopped, "turning Store button off stops CefStoreInjector immediately")
+            check(any("still enabled" in c for c in info_calls),
+                  "warns that CEF debugging remains enabled after hiding the button")
         finally:
             Path.home = real_home  # type: ignore[method-assign]
             steam_helpers.get_steam_env = real_get_steam_env

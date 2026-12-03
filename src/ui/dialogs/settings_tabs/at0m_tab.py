@@ -245,10 +245,10 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
 
     card, cl = dialog._create_card_frame("Steam store button")
     blurb = QLabel(
-        'Adds an "Add to at0-m" button to Steam Store pages. Uses Steam\'s '
-        ".cef-enable-remote-debugging file (Steam reads it at startup, so restart "
-        "Steam after enabling) and steps back automatically when Uran (Decky) is "
-        "actively managing it."
+        'Adds an "Add to at0-m" button to Steam Store pages. Turning this on '
+        "creates Steam's .cef-enable-remote-debugging file and starts the injector; "
+        "restart Steam once after that. Steps back automatically when Uran (Decky) "
+        "is actively managing it."
     )
     blurb.setWordWrap(True)
     blurb.setStyleSheet("color: #B8BEC9; font-size: 8.5pt; border: none; background: transparent;")
@@ -257,7 +257,7 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
     toggle = create_checkbox_setting(
         "Show the button inside Steam",
         store_patch.SETTING_KEY,
-        True,
+        False,
         None,
         tooltip="Shared with Uran and Epsilon. Managed by ASSella when Decky/Uran is not active.",
         show_description=False,
@@ -310,6 +310,9 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
         elif uran_active:
             cef_btn.setEnabled(False)
             cef_btn.setToolTip("Managed by Uran (Decky is running)")
+        elif toggle.isChecked():
+            cef_btn.setEnabled(False)
+            cef_btn.setToolTip("Turn off the Store button before disabling CEF debugging")
         else:
             cef_btn.setEnabled(True)
             cef_btn.setToolTip("Toggle Steam's .cef-enable-remote-debugging file (restart Steam to apply)")
@@ -382,6 +385,13 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
             if sip.isdeleted(dialog):
                 return
             last_probe["sentinel"] = present
+            if not ok and quiet_if_already_open:
+                busy["guard"] = True
+                try:
+                    toggle.setChecked(False)
+                finally:
+                    busy["guard"] = False
+                store_patch.set_enabled(False)
             refresh_cef_btn(
                 uran_active=bool(last_probe["uran_active"]),
                 sentinel_present=present,
@@ -415,17 +425,33 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
                 ThemedMessageBox.information(dialog, "Steam store button", reasons[0])
                 paint()
                 return
+
+        from utils.cef_store_injector import get_cef_injector
+
         store_patch.set_enabled(value)
         if value and not last_probe["uran_active"]:
-            from utils.cef_store_injector import get_cef_injector
-
             get_cef_injector().start()
             if not last_probe["sentinel"]:
+                state.setText("On — restart Steam to show the button")
                 run_sentinel_toggle(True, quiet_if_already_open=True)
                 return
             start_probe()
             return
-        paint()
+
+        # Stop polling immediately and remove the DOM button before the next probe.
+        try:
+            get_cef_injector().stop()
+        except Exception as e:
+            logger.debug("[at0m_tab] Store injector stop failed: %s", e)
+        if last_probe["sentinel"]:
+            ThemedMessageBox.information(
+                dialog,
+                "Steam store button",
+                "Button hidden. CEF debugging is still enabled because other tools "
+                "may be using it. Use 'Disable CEF debugging' to close Steam's "
+                "debugging port.",
+            )
+        start_probe()
 
     def on_cef_toggle() -> None:
         want = not bool(last_probe["sentinel"])
