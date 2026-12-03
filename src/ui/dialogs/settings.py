@@ -727,6 +727,7 @@ class SettingsDialog(QDialog):
             elif not self._snow_engine.is_running():
                 self._snow_engine.start()
             painter = QPainter(self)
+            painter.setOpacity(0.20)
             self._snow_engine.paint(painter, self.width(), self.height())
         else:
             if hasattr(self, "_snow_engine") and self._snow_engine and self._snow_engine.is_running():
