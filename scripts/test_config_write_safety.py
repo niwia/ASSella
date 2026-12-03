@@ -425,6 +425,57 @@ def test_repair_keeps_every_container_the_user_filled():
     )
 
 
+def test_removed_upstream_key_detected_and_repaired() -> None:
+    print("=== removed upstream key is flagged, removed on repair, and named ===")
+    from unittest.mock import patch
+    import utils.assfixer as assfixer
+
+    tmpl = (
+        "API: yes\n"
+        "Plugins: yes\n"
+        "LogLevels: 0x2\n"
+        "AdditionalApps:\n"
+        "  # - 123\n"
+        "ManifestIds:\n"
+        "  # 456: 789\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / "config.yaml"
+        cfg.write_text(
+            "API: yes\n"
+            "Plugins: yes\n"
+            "LogLevels: 0x2\n"
+            "SmartTickets: 0x1\n"
+            "AdditionalApps:\n"
+            "  - 123 # KeepApp\n"
+            "ManifestIds:\n"
+            "  456: 789 # KeepPin\n"
+            "AdditionalDepots:\n"
+            "  - 456\n"
+            "DecryptionKeys:\n"
+            "  456: " + ("a" * 64) + "\n",
+            encoding="utf-8",
+        )
+        with patch.object(assfixer, "get_bundled_or_cached_template", return_value=tmpl):
+            needs_fix, summary, details = assfixer.check_config_status(cfg, online=False)
+            check(needs_fix, f"SmartTickets flagged as needing repair ({summary})")
+            st_hits = [d for d in details if "SmartTickets" in d]
+            check(len(st_hits) == 1, f"SmartTickets reported once without duplicate (got {st_hits})")
+            check(
+                not any("AdditionalDepots" in d or "DecryptionKeys" in d for d in details),
+                f"plugin keys are not flagged ({details})",
+            )
+
+            ok, msg, _ = assfixer.repair_and_sync_config(cfg, online=False)
+            check(ok, f"offline repair succeeded: {msg}")
+            check("SmartTickets" in msg, f"repair message names removed key: {msg}")
+
+        repaired = cfg.read_text(encoding="utf-8")
+        check("SmartTickets" not in repaired, "SmartTickets removed from repaired config")
+        check("123" in repaired, "AdditionalApps preserved on repair")
+        check("456: 789" in repaired, "ManifestIds preserved on repair")
+
+
 def main() -> int:
     test_boolean_comment_separator()
     test_boolean_never_touches_nested_key()
@@ -441,6 +492,7 @@ def main() -> int:
     test_removal_never_crosses_a_section_boundary()
     test_write_outcomes_distinguish_refusal_from_presence()
     test_repair_keeps_every_container_the_user_filled()
+    test_removed_upstream_key_detected_and_repaired()
 
     print("\n--------------------------------------------------")
     print(f"Results: {passed} passed, {len(failed)} failed")
