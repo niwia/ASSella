@@ -1066,35 +1066,54 @@ class NativeSteamDownloadTask(QObject):
                 logger.debug(f"[NativeSteamDL] Could not query DepotKeyManager for DLC tokens: {e}")
 
         # 4c. Format ManifestIds (for pinned/Voices builds) in the same single atomic pass.
-        # Clear any stale pins belonging to this game's non-shared depots first so switching
-        # pinned builds (e.g. Build A -> Build B with different depots) never leaves old pins.
         if pinned_manifests:
-            try:
-                from core.native_steam.steam_manifest_pinning import get_atom_game_depot_ids
-                stale_depots = (
-                    get_atom_game_depot_ids(appid_str, game_data=game_data)
-                    | {str(d).strip() for d in (new_depot_ids or []) if str(d).strip().isdigit()}
-                ) - set(shared_redists)
-                stale_depots.discard(appid_str)
-                for old_did in stale_depots:
-                    pattern_mid = re.compile(
-                        rf"^[ \t]*['\"]?{re.escape(old_did)}['\"]?[ \t]*:[ \t]*[^\r\n#]+(?:#[^\r\n]*)?$",
-                        re.MULTILINE,
-                    )
-                    content, _ = _remove_entry_in_memory(content, "ManifestIds", pattern_mid)
-            except Exception as e:
-                logger.debug(f"[NativeSteamDL] Could not clear stale ManifestIds for {appid_str}: {e}")
+            from core.native_steam.steam_manifest_pinning import (
+                get_atom_game_depot_ids,
+                normalize_manifest_overrides,
+            )
 
-            pin_comment = f"{game_name} Pinned Build".strip()
-            for did, gid in sorted(
-                pinned_manifests.items(),
-                key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0,
-            ):
-                did_s = str(did).strip()
-                gid_s = str(gid).strip()
-                if did_s.isdigit() and gid_s.isdigit() and int(gid_s) > 0:
+            pins = normalize_manifest_overrides(pinned_manifests)
+            if pins:
+                # Clear stale pins belonging to this game's non-shared depots first
+                # so switching pinned builds (A -> B with different depots) never
+                # leaves older GIDs behind.
+                try:
+                    stale_depots = (
+                        get_atom_game_depot_ids(appid_str, game_data=game_data)
+                        | {str(d).strip() for d in (new_depot_ids or []) if str(d).strip().isdigit()}
+                    ) - set(shared_redists)
+                    stale_depots.discard(appid_str)
+                    for old_did in stale_depots:
+                        pattern_mid = re.compile(
+                            rf"^[ \t]*['\"]?{re.escape(old_did)}['\"]?[ \t]*:[ \t]*[^\r\n#]+(?:#[^\r\n]*)?$",
+                            re.MULTILINE,
+                        )
+                        content, _ = _remove_entry_in_memory(content, "ManifestIds", pattern_mid)
+                except Exception as e:
+                    logger.debug(f"[NativeSteamDL] Could not clear stale ManifestIds for {appid_str}: {e}")
+
+                # A pinned install with uncovered depots still fetches the live
+                # manifest for them; surface that instead of silently mixing builds.
+                try:
+                    selected = {
+                        str(d).strip()
+                        for d in (new_depot_ids or [])
+                        if str(d).strip().isdigit()
+                    }
+                    selected.discard(appid_str)
+                    uncovered = selected - set(pins) - set(shared_redists)
+                    if uncovered:
+                        logger.warning(
+                            f"[NativeSteamDL] {len(uncovered)} selected depot(s) have no pinned manifest for "
+                            f"{appid_str}; Steam will fetch the latest build for: {sorted(uncovered)}"
+                        )
+                except Exception as e:
+                    logger.debug(f"[NativeSteamDL] Pin coverage check failed for {appid_str}: {e}")
+
+                pin_comment = f"{game_name} Pinned Build".strip()
+                for did in sorted(pins, key=int):
                     content, _ = _add_map_item_in_memory(
-                        content, "ManifestIds", did_s, gid_s, pin_comment
+                        content, "ManifestIds", did, pins[did], pin_comment
                     )
 
         # 5. Write atomically in a single pass to avoid multiple reload notifications

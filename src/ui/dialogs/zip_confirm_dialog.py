@@ -1886,13 +1886,17 @@ class ZipImportConfirmationDialog(QDialog):
                 except Exception as _pl_err:
                     logger.debug(f"[ZipConfirmDialog] Failed to update plugin_library.json: {_pl_err}")
 
-                SLSBridge.notify_reload()
-
-            # 5. Check pinned manifests if rollback / pin is selected
+            # 5. Apply pinned manifests before the reload notification so Steam/SLSsteam
+            # never observe a reload with stale or missing ManifestIds.
+            pin_applied = False
             if self.pin_checkbox.isChecked() or self.result_data.get("intent") in ("Rollback", "Downgrade"):
                 pinned_manifests = resolve_pinned_manifests(game_data, appid_str)
                 if pinned_manifests:
-                    set_manifest_ids(cfg_path, pinned_manifests, comment=f"{game_name} Pinned Build")
+                    if set_manifest_ids(cfg_path, pinned_manifests, comment=f"{game_name} Pinned Build"):
+                        pin_applied = True
+
+            if missing_keys or missing_depots or pin_applied:
+                SLSBridge.notify_reload()
 
         except Exception as e:
             logger.error(f"[ZipConfirmDialog] Error performing smart AT0-M injection: {e}", exc_info=True)

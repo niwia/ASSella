@@ -304,5 +304,56 @@ class TestDatabaseManagerAndCachedTab(unittest.TestCase):
         self.assertFalse(tab._cancel_token.is_set())
 
 
+class TestAt0mManifestPinningConfigFirst(unittest.TestCase):
+    def test_normalize_manifest_overrides(self):
+        from core.native_steam.steam_manifest_pinning import normalize_manifest_overrides
+
+        self.assertEqual(normalize_manifest_overrides(None), {})
+        self.assertEqual(normalize_manifest_overrides({"1": "0"}), {})
+        self.assertEqual(normalize_manifest_overrides({"1": 0}), {})
+        self.assertEqual(
+            normalize_manifest_overrides(
+                {
+                    " 1 ": " 22 ",
+                    "2": {"manifest_id": "33"},
+                    "3": {"gid": 44},
+                    "4": "abc",
+                    "x": "1",
+                }
+            ),
+            {"1": "22", "2": "33", "3": "44"},
+        )
+
+    def test_explicit_overrides_are_authoritative(self):
+        import tempfile
+        from core.native_steam import steam_manifest_pinning as mp
+
+        with tempfile.TemporaryDirectory() as td:
+            acf = Path(td) / "appmanifest_99.acf"
+            acf.write_text('"AppState" {}\n', encoding="utf-8")
+            with patch.object(mp, "get_settings") as gs,                  patch.object(mp, "get_manifest_ids", return_value={}),                  patch("utils.steam_acf.find_appmanifest_path", return_value=str(acf)),                  patch("utils.steam_acf.parse_acf_file", return_value={"AppState": {"InstalledDepots": {"111": {"manifest": "999"}, "222": {"manifest": "777"}}}}),                  patch("utils.plugin_games.get_plugin_game", return_value=None),                  patch("utils.helpers.get_base_path", return_value=td):
+                gs.return_value.value.return_value = False
+                res = mp.resolve_pinned_manifests(
+                    {"pin_build": True, "manifest_overrides": {"111": "222"}}, "99"
+                )
+        self.assertEqual(res, {"111": "222"})
+
+    def test_config_pins_are_detected_and_seeded(self):
+        import tempfile
+        from core.native_steam import steam_manifest_pinning as mp
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.yaml"
+            cfg.write_text("Plugins: yes\n", encoding="utf-8")
+            self.assertTrue(mp.set_manifest_ids(cfg, {"111": "222"}, comment="Pinned"))
+            with patch.object(mp, "get_settings") as gs,                  patch("utils.yaml_config_manager.get_user_config_path", return_value=cfg),                  patch("utils.plugin_games.get_plugin_game", return_value={"depots": ["111"]}),                  patch("utils.steam_acf.find_appmanifest_path", return_value=None),                  patch("utils.helpers.get_base_path", return_value=td):
+                gs.return_value.value.return_value = False
+                pinned = mp.is_atom_game_pinned_in_config("42", game_data={"depots": {"111": {}}})
+                res = mp.resolve_pinned_manifests({}, "42")
+        self.assertTrue(pinned)
+        self.assertEqual(res, {"111": "222"})
+        gs.return_value.setValue.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

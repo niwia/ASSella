@@ -1088,11 +1088,15 @@ class GameManagerScanningMixin:
                         from utils.yaml_config_manager import get_user_config_path
 
                         cfg_path = get_user_config_path()
-                        cfg_mtime = cfg_path.stat().st_mtime if cfg_path.exists() else None
+                        try:
+                            cfg_mtime = cfg_path.stat().st_mtime if cfg_path is not None else None
+                        except OSError:
+                            cfg_mtime = None
+                        cache_key = (str(cfg_path), cfg_mtime)
                         cache_entry = getattr(self, "_scan_manifest_ids_cache", None)
-                        if cache_entry is None or cache_entry[0] != cfg_mtime:
+                        if cache_entry is None or cache_entry[0] != cache_key:
                             cached_mids = get_manifest_ids(cfg_path) if cfg_mtime is not None else {}
-                            self._scan_manifest_ids_cache = (cfg_mtime, cached_mids)
+                            self._scan_manifest_ids_cache = (cache_key, cached_mids)
                         else:
                             cached_mids = cache_entry[1]
 

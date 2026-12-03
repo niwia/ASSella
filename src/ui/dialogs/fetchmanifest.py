@@ -1465,6 +1465,10 @@ class FetchManifestDialog(QDialog):
         pin_build = False
         pinned_bid = ""
         manifest_overrides = {}
+        try:
+            from core.native_steam.steam_manifest_pinning import normalize_manifest_overrides
+        except Exception:
+            normalize_manifest_overrides = None
         rec = None
         try:
             from managers.voices_manager import VoicesManager
@@ -1515,11 +1519,11 @@ class FetchManifestDialog(QDialog):
                                 }
                         except Exception as _e:
                             logger.warning(f"Failed to resolve SteamDB depots for {rec_bid}: {_e}")
-                    resolved_overrides = {
-                        str(d).strip(): str(m).strip()
-                        for d, m in rec_overrides.items()
-                        if str(d).strip().isdigit() and m and str(m).strip().isdigit() and int(str(m).strip()) > 0
-                    }
+                    resolved_overrides = (
+                        normalize_manifest_overrides(rec_overrides)
+                        if normalize_manifest_overrides
+                        else dict(rec_overrides or {})
+                    )
                     if not resolved_overrides:
                         reply = ThemedMessageBox.question(
                             self,
@@ -1558,19 +1562,11 @@ class FetchManifestDialog(QDialog):
                     if b_dlg.exec():
                         chosen_bid = b_dlg.get_selected_build_id()
                         chosen_overrides = b_dlg.get_patch_depots() or {}
-                        resolved_browse = {
-                            str(d).strip(): (
-                                str(info.get("manifest_id") or info.get("gid", "")).strip()
-                                if isinstance(info, dict)
-                                else str(info).strip()
-                            )
-                            for d, info in chosen_overrides.items()
-                            if info
-                        }
-                        resolved_browse = {
-                            d: m for d, m in resolved_browse.items()
-                            if d.isdigit() and m.isdigit() and int(m) > 0
-                        }
+                        resolved_browse = (
+                            normalize_manifest_overrides(chosen_overrides)
+                            if normalize_manifest_overrides
+                            else dict(chosen_overrides or {})
+                        )
                         if chosen_bid and resolved_browse:
                             pin_build = True
                             pinned_bid = str(chosen_bid).strip()
