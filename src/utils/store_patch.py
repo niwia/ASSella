@@ -194,17 +194,59 @@ def is_decky_running() -> bool:
     return result
 
 
-def is_uran_managing_store() -> bool:
-    """True when Uran is installed, Decky is actively running, and Uran's store toggle is on."""
+def resolve_store_button_state() -> Dict[str, Any]:
+    """Resolve the effective Store-button setting and who may draw the button.
+
+    Uran's settings are authoritative when it is installed, because both
+    projects share the same toggle. ``owner`` is ``"uran"`` only while Decky
+    is actively running, so ASSella can take over when Uran is installed but
+    inactive instead of leaving the Store page with no button.
+    """
+    installed = False
+    decky_running = False
+    enabled = False
+    source = "default"
     try:
         from utils import companions
 
-        uran = companions.uran_info()
-        if not uran.get("installed"):
-            return False
-        if not is_decky_running():
-            return False
-        return bool((uran.get("settings") or {}).get(SETTING_KEY, True))
+        info = companions.uran_info()
+        installed = bool(info.get("installed"))
+        if installed:
+            enabled = bool((info.get("settings") or {}).get(SETTING_KEY, True))
+            source = "uran"
+            decky_running = bool(is_decky_running())
+        else:
+            raw = _read()
+            if SETTING_KEY in raw:
+                enabled = bool(raw.get(SETTING_KEY))
+                source = "shared"
+    except Exception as e:
+        logger.debug("[store_patch] resolve_store_button_state failed: %s", e)
+        raw = _read()
+        if SETTING_KEY in raw:
+            enabled = bool(raw.get(SETTING_KEY))
+            source = "shared"
+
+    if not enabled:
+        owner = "none"
+    elif installed and decky_running:
+        owner = "uran"
+    else:
+        owner = "assella"
+
+    return {
+        "enabled": enabled,
+        "owner": owner,
+        "source": source,
+        "uran_installed": installed,
+        "decky_running": decky_running,
+    }
+
+
+def is_uran_managing_store() -> bool:
+    """True when Uran is installed, Decky is actively running, and Uran's store toggle is on."""
+    try:
+        return resolve_store_button_state()["owner"] == "uran"
     except Exception as e:
         logger.debug("[store_patch] is_uran_managing_store check failed: %s", e)
         return False
@@ -360,6 +402,7 @@ def describe(
     uran_active: Optional[bool] = None,
     sentinel_present: Optional[bool] = None,
     pipe_mode: Optional[bool] = None,
+    enabled: Optional[bool] = None,
 ) -> Tuple[str, str]:
     """(state text, severity) for the settings card.
 
@@ -375,7 +418,9 @@ def describe(
                 return (f"Managed by Uran (Decky) — CEF {cef['port']} with Store page open", "ok")
             return (f"Managed by Uran (Decky) — CEF {cef['port']} found", "muted")
         return ("Managed by Uran (Decky is running)", "muted")
-    if not is_enabled():
+    if enabled is None:
+        enabled = bool(resolve_store_button_state()["enabled"])
+    if not enabled:
         return ("Off — no button is drawn inside Steam", "muted")
     if cef is None:
         return ("Checking Steam CEF port…", "muted")

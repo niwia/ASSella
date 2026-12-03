@@ -1,9 +1,9 @@
 """Standalone CEF WebSocket injector for Steam's Store webview.
 
 Connects directly to Steam's CEF remote debugging port (8080-8082) when
-``store_patch.is_enabled()`` is True and Uran (Decky) is not already managing
-the Store button. Injects an "Add to at0-m" button into Steam Store pages and
-triggers ASSella's AT0-M registration when clicked.
+``store_patch.resolve_store_button_state()`` says ASSella owns the Store button.
+Injects an "Add to at0-m" button into Steam Store pages and triggers ASSella's
+AT0-M registration when clicked.
 """
 
 from __future__ import annotations
@@ -460,11 +460,7 @@ class CefStoreInjector:
 
         if not get_settings().value("at0m_enabled", False, type=bool):
             return False
-        if not store_patch.is_enabled():
-            return False
-        if store_patch.is_uran_managing_store():
-            return False
-        return True
+        return store_patch.resolve_store_button_state()["owner"] == "assella"
 
     def _is_app_added(self, appid: str) -> bool:
         try:

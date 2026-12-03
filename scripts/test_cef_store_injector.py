@@ -190,6 +190,48 @@ def test_multi_root_sentinel_and_describe() -> None:
                 finally:
                     store_patch._read = real_read
 
+                from utils import companions
+
+                real_uran_info = companions.uran_info
+                real_decky = store_patch.is_decky_running
+                try:
+                    companions.uran_info = lambda: {"installed": False, "settings": {}}
+                    store_patch._read = lambda: {}
+                    state = store_patch.resolve_store_button_state()
+                    check(not state["enabled"] and state["owner"] == "none",
+                          "no Uran and no setting leaves the Store button off")
+
+                    store_patch._read = lambda: {store_patch.SETTING_KEY: True}
+                    state = store_patch.resolve_store_button_state()
+                    check(state["enabled"] and state["owner"] == "assella",
+                          "ASSella owns the shared toggle when Uran is absent")
+
+                    companions.uran_info = lambda: {
+                        "installed": True,
+                        "settings": {store_patch.SETTING_KEY: True},
+                    }
+                    store_patch.is_decky_running = lambda: False
+                    state = store_patch.resolve_store_button_state()
+                    check(state["enabled"] and state["owner"] == "assella",
+                          "ASSella covers Uran's enabled setting when Decky is down")
+
+                    store_patch.is_decky_running = lambda: True
+                    state = store_patch.resolve_store_button_state()
+                    check(state["enabled"] and state["owner"] == "uran",
+                          "Uran owns the Store button while Decky is running")
+
+                    companions.uran_info = lambda: {
+                        "installed": True,
+                        "settings": {store_patch.SETTING_KEY: False},
+                    }
+                    state = store_patch.resolve_store_button_state()
+                    check(not state["enabled"] and state["owner"] == "none",
+                          "Uran's explicit off wins while Decky is running")
+                finally:
+                    companions.uran_info = real_uran_info
+                    store_patch.is_decky_running = real_decky
+                    store_patch._read = real_read
+
                 # Presence in non-canonical root alone still counts as present
                 (root_deb / store_patch.CEF_SENTINEL_FILENAME).touch()
                 check(
@@ -223,6 +265,7 @@ def test_multi_root_sentinel_and_describe() -> None:
             uran_active=False,
             sentinel_present=True,
             pipe_mode=True,
+            enabled=True,
         )
         check(sev == "warn" and "--remote-debugging-pipe" in text, "describe reports pipe mode conflict")
     finally:
@@ -649,6 +692,7 @@ def test_at0m_tab_explicit_toggle_creates_sentinel() -> None:
 
         real_home = Path.home
         real_is_enabled = store_patch.is_enabled
+        real_resolve = store_patch.resolve_store_button_state
         real_set_enabled = store_patch.set_enabled
         real_is_uran = store_patch.is_uran_managing_store
         real_cef_status = store_patch.cef_status
@@ -676,11 +720,29 @@ def test_at0m_tab_explicit_toggle_creates_sentinel() -> None:
 
         dummy_inj = _DummyInjector()
         enabled_state = {"val": False}
+        uran_active_state = {"val": False}
         info_calls: List[str] = []
+
+        def fake_resolve():
+            on = bool(enabled_state["val"])
+            if not on:
+                owner = "none"
+            elif uran_active_state["val"]:
+                owner = "uran"
+            else:
+                owner = "assella"
+            return {
+                "enabled": on,
+                "owner": owner,
+                "source": "uran" if uran_active_state["val"] else "shared",
+                "uran_installed": bool(uran_active_state["val"]),
+                "decky_running": bool(uran_active_state["val"]),
+            }
 
         Path.home = staticmethod(lambda: home)  # type: ignore[method-assign]
         steam_helpers.get_steam_env = lambda: _FakeEnv()
         store_patch.is_enabled = lambda: enabled_state["val"]
+        store_patch.resolve_store_button_state = fake_resolve
         store_patch.set_enabled = lambda v: enabled_state.__setitem__("val", bool(v)) or True
         store_patch.is_uran_managing_store = lambda: False
         store_patch.cef_status = lambda timeout=0.45: {"available": False, "port": None, "store_tab": False, "targets": 0}
@@ -736,10 +798,30 @@ def test_at0m_tab_explicit_toggle_creates_sentinel() -> None:
             check(dummy_inj.stopped, "turning Store button off stops CefStoreInjector immediately")
             check(any("still enabled" in c for c in info_calls),
                   "warns that CEF debugging remains enabled after hiding the button")
+
+            enabled_state["val"] = True
+            uran_active_state["val"] = True
+            uran_dialog = _FakeDialog()
+            uran_layout = QVBoxLayout(uran_dialog)
+            _build_store_card(uran_dialog, uran_layout, cfg_path)
+            check(uran_dialog.at0m_store_toggle.isChecked(),
+                  "Store toggle reflects Uran's enabled setting")
+            check(not uran_dialog.at0m_store_toggle.isEnabled(),
+                  "ASSella disables its toggle while Uran owns the button")
+            check("Uran" in uran_dialog.at0m_store_toggle.toolTip(),
+                  "Store toggle explains that Uran is managing it")
+            for probe in list(getattr(uran_dialog, "_at0m_store_probes", [])):
+                try:
+                    probe.wait(2000)
+                except RuntimeError:
+                    pass
+                app.processEvents()
+            uran_dialog.deleteLater()
         finally:
             Path.home = real_home  # type: ignore[method-assign]
             steam_helpers.get_steam_env = real_get_steam_env
             store_patch.is_enabled = real_is_enabled
+            store_patch.resolve_store_button_state = real_resolve
             store_patch.set_enabled = real_set_enabled
             store_patch.is_uran_managing_store = real_is_uran
             store_patch.cef_status = real_cef_status

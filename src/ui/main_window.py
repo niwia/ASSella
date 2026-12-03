@@ -403,10 +403,10 @@ class MainWindow(
             from utils.cef_store_injector import get_cef_injector
             from utils.settings import get_settings
 
+            state = store_patch.resolve_store_button_state()
             if (
                 get_settings().value("at0m_enabled", False, type=bool)
-                and store_patch.is_enabled()
-                and not store_patch.is_uran_managing_store()
+                and state["owner"] == "assella"
             ):
                 get_cef_injector().start()
         except Exception as e:

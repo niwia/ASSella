@@ -209,9 +209,11 @@ class _StoreProbe(QThread):
         try:
             from utils import store_patch
 
+            state = store_patch.resolve_store_button_state()
             self.done.emit({
                 "cef": store_patch.cef_status(),
-                "uran_active": store_patch.is_uran_managing_store(),
+                "uran_active": state["owner"] == "uran",
+                "state": state,
                 "sentinel": store_patch.is_cef_sentinel_present(),
                 "pipe_mode": store_patch.is_cef_pipe_mode_active(),
             })
@@ -262,7 +264,8 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
         tooltip="Shared with Uran and Epsilon. Managed by ASSella when Decky/Uran is not active.",
         show_description=False,
     )
-    toggle.setChecked(store_patch.is_enabled())
+    initial_state = store_patch.resolve_store_button_state()
+    toggle.setChecked(bool(initial_state["enabled"]))
     dialog.at0m_store_toggle = toggle
     cl.addWidget(toggle)
 
@@ -287,7 +290,8 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
     busy = {"guard": False}
     last_probe = {
         "cef": None,
-        "uran_active": False,
+        "uran_active": bool(initial_state["owner"] == "uran"),
+        "state": initial_state,
         "sentinel": store_patch.is_cef_sentinel_present(),
         "pipe_mode": False,
     }
@@ -322,11 +326,14 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
             return
         if isinstance(data, dict) and "error" not in data:
             last_probe["cef"] = data.get("cef")
+            last_probe["state"] = data.get("state") or last_probe["state"]
             last_probe["uran_active"] = bool(data.get("uran_active"))
             last_probe["sentinel"] = bool(data.get("sentinel"))
             last_probe["pipe_mode"] = bool(data.get("pipe_mode"))
 
-        uran_active = bool(last_probe["uran_active"])
+        state_info = last_probe.get("state") or {}
+        enabled = bool(state_info.get("enabled", False))
+        uran_active = state_info.get("owner") == "uran"
         sentinel = bool(last_probe["sentinel"])
         text, severity = store_patch.describe(
             master_on(),
@@ -334,6 +341,7 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
             uran_active=uran_active,
             sentinel_present=sentinel,
             pipe_mode=last_probe["pipe_mode"],
+            enabled=enabled,
         )
         colors = {"ok": "#7ee2a8", "warn": "#FFB74D", "muted": "#B8BEC9"}
         state.setText(text)
@@ -341,23 +349,28 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
             f"color: {colors.get(severity, '#B8BEC9')}; font-size: 8.5pt;"
             " border: none; background: transparent;"
         )
-        apply_guard(uran_active=uran_active)
+        apply_guard(uran_active=uran_active, enabled=enabled)
         refresh_cef_btn(uran_active=uran_active, sentinel_present=sentinel)
 
-    def apply_guard(uran_active: Optional[bool] = None) -> None:
+    def apply_guard(
+        uran_active: Optional[bool] = None,
+        enabled: Optional[bool] = None,
+    ) -> None:
         """AT0-M off or Uran active gates ASSella's own controls."""
         if uran_active is None:
             uran_active = bool(last_probe["uran_active"])
+        if enabled is None:
+            enabled = bool((last_probe.get("state") or {}).get("enabled", False))
+
+        busy["guard"] = True
+        try:
+            toggle.setChecked(enabled)
+        finally:
+            busy["guard"] = False
+
         if not master_on():
-            if store_patch.is_enabled():
-                store_patch.set_enabled(False)
-            busy["guard"] = True
-            try:
-                toggle.setChecked(False)
-                toggle.setEnabled(False)
-                toggle.setToolTip("Enable the at0-m engine first")
-            finally:
-                busy["guard"] = False
+            toggle.setEnabled(False)
+            toggle.setToolTip("Enable the at0-m engine first")
             return
         if uran_active:
             toggle.setEnabled(False)
@@ -462,7 +475,10 @@ def _build_store_card(dialog, layout, cfg_path) -> None:
     cef_btn.clicked.connect(on_cef_toggle)
 
     apply_guard()
-    refresh_cef_btn(uran_active=False, sentinel_present=last_probe["sentinel"])
+    refresh_cef_btn(
+        uran_active=bool(initial_state["owner"] == "uran"),
+        sentinel_present=last_probe["sentinel"],
+    )
     start_probe()
     layout.addWidget(card)
 
