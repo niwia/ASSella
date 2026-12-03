@@ -355,5 +355,178 @@ class TestAt0mManifestPinningConfigFirst(unittest.TestCase):
         gs.return_value.setValue.assert_not_called()
 
 
+class TestDuplicateInstallDetection(unittest.TestCase):
+    """Two folders, one AppID: Steam's folder is the one that answers.
+
+    The log that motivated this showed AppID 3812600 ping-ponging between two
+    AdditionalApps comment spellings on every boot. Both folders were real,
+    both had an ACCELA marker, and the scan order decided which title won -
+    so each boot rewrote config.yaml twice and the watcher reloaded after
+    each write. These tests pin the decision to the ACF, not to scan order.
+    """
+
+    APPID = "3812600"
+
+    def _make_library(self, td: str, installdir: str, folders) -> str:
+        root = Path(td)
+        (root / "steamapps").mkdir(parents=True, exist_ok=True)
+        (root / "steamapps" / f"appmanifest_{self.APPID}.acf").write_text(
+            f'"AppState"\n{{\n\t"appid"\t\t"{self.APPID}"\n'
+            f'\t"name"\t\t"ReStory: Chill Electronics Repairs"\n'
+            f'\t"installdir"\t\t"{installdir}"\n}}\n',
+            encoding="utf-8",
+        )
+        for folder in folders:
+            (root / "steamapps" / "common" / folder).mkdir(parents=True, exist_ok=True)
+        return str(root)
+
+    def test_installdir_parsing(self):
+        import tempfile
+        from utils.steam_install_paths import read_acf_installdir
+
+        with tempfile.TemporaryDirectory() as td:
+            acf = Path(td) / "a.acf"
+            acf.write_text('"AppState"\n{\n\t"installdir"\t\t"Restory"\n}\n', encoding="utf-8")
+            self.assertEqual(read_acf_installdir(str(acf)), "Restory")
+
+            # A different key that ends in the same word must not answer.
+            acf.write_text('"AppState"\n{\n\t"xinstalldir"\t\t"Wrong"\n}\n', encoding="utf-8")
+            self.assertIsNone(read_acf_installdir(str(acf)))
+
+            acf.write_text('"AppState"\n{\n}\n', encoding="utf-8")
+            self.assertIsNone(read_acf_installdir(str(acf)))
+            self.assertIsNone(read_acf_installdir(str(Path(td) / "missing.acf")))
+
+    def test_tracked_install_is_the_acf_folder_not_the_scan_order(self):
+        import tempfile
+        from utils.steam_install_paths import is_install_tracked_by_steam
+
+        with tempfile.TemporaryDirectory() as td:
+            lib = self._make_library(td, "Restory", ["Restory", "ReStory Chill Electronics Repairs"])
+            common = os.path.join(lib, "steamapps", "common")
+            self.assertTrue(
+                is_install_tracked_by_steam(
+                    os.path.join(common, "Restory"), self.APPID, library_path=lib
+                )
+            )
+            self.assertFalse(
+                is_install_tracked_by_steam(
+                    os.path.join(common, "ReStory Chill Electronics Repairs"),
+                    self.APPID,
+                    library_path=lib,
+                )
+            )
+            # No ACF: the question has no answer and must not be guessed.
+            self.assertIsNone(
+                is_install_tracked_by_steam(os.path.join(common, "Restory"), self.APPID)
+            )
+
+    def test_prefer_tracked_install_is_order_independent(self):
+        from managers.game_manager import GameManager
+
+        tracked = {"game_name": "ReStory: Chill Electronics Repairs", "is_acf_tracked": True}
+        duplicate = {"game_name": "ReStory Chill Electronics Repairs", "is_acf_tracked": False}
+        self.assertIs(GameManager._prefer_tracked_install(duplicate, tracked), tracked)
+        self.assertIs(GameManager._prefer_tracked_install(tracked, duplicate), tracked)
+        # A duplicate always loses to a folder that has an ACF, even though
+        # neither row could be confirmed as the tracked one.
+        uncomparable = {}
+        self.assertIs(GameManager._prefer_tracked_install(duplicate, uncomparable), uncomparable)
+        self.assertIs(GameManager._prefer_tracked_install(uncomparable, duplicate), uncomparable)
+        # Neither row known: the earlier row is kept rather than shuffled.
+        unknown = {"game_name": "Restory", "is_acf_tracked": None}
+        self.assertIs(GameManager._prefer_tracked_install(unknown, duplicate), unknown)
+        # Known-duplicate first, unknown second: the unknown row wins, because
+        # a duplicate is only ever outranked by a row it cannot contradict.
+        self.assertIs(GameManager._prefer_tracked_install(duplicate, unknown), unknown)
+        # Two rows that both claim Steam's folder: the earlier one is kept.
+        self.assertIs(GameManager._prefer_tracked_install(tracked, dict(tracked)), tracked)
+
+    def test_sync_skips_the_duplicate_install(self):
+        from managers.game_manager import GameManager
+
+        gm = GameManager()
+        gm.games = [
+            {
+                "appid": self.APPID,
+                "game_name": "ReStory: Chill Electronics Repairs",
+                "is_accela_install": True,
+                "install_path": "/lib/steamapps/common/Restory",
+                "is_acf_tracked": True,
+            },
+            {
+                "appid": self.APPID,
+                "game_name": "ReStory Chill Electronics Repairs",
+                "is_accela_install": True,
+                "install_path": "/lib/steamapps/common/ReStory Chill Electronics Repairs",
+                "is_acf_tracked": False,
+            },
+        ]
+
+        calls = []
+
+        def fake_sync(config_path, appid, name, game_data=None):
+            calls.append((appid, name))
+            return True
+
+        fake_path = MagicMock()
+        fake_path.exists.return_value = True
+        with patch("managers.game_manager_mixins.config_sync.is_slssteam_mode_enabled", return_value=True), patch(
+            "managers.game_manager_mixins.config_sync.get_user_config_path", return_value=fake_path
+        ), patch("utils.dlc_helpers.sync_dlc_only_sls_config", side_effect=fake_sync):
+            gm._sync_games_to_slssteam_config()
+
+        # One AppID, one write: the comment cannot be rewritten by the copy.
+        self.assertEqual(calls, [(self.APPID, "ReStory: Chill Electronics Repairs")])
+
+    def test_duplicate_badge_and_banner(self):
+        from PyQt6.QtWidgets import QLabel, QVBoxLayout, QWidget
+
+        from ui.dialogs.library.widgets import GameItemWidget
+
+        base = {
+            "appid": self.APPID,
+            "game_name": "ReStory Chill Electronics Repairs",
+            "source": "ACCELA",
+            "accela_marker_path": "/lib/steamapps/common/ReStory Chill Electronics Repairs/.assella",
+            "install_path": "/lib/steamapps/common/ReStory Chill Electronics Repairs",
+            "library_path": "/lib",
+            "acf_install_dir": "Restory",
+            "update_status": "up_to_date",
+        }
+        dup = GameItemWidget(dict(base, is_acf_tracked=False), "10 GB", "#a1c9fd", "#121214")
+        self.assertFalse(dup.duplicate_badge.isHidden())
+        self.assertEqual(dup.duplicate_badge.text(), "Duplicate install")
+        self.assertIn("Restory", dup.duplicate_badge.toolTip())
+
+        tracked = GameItemWidget(dict(base, is_acf_tracked=True), "10 GB", "#a1c9fd", "#121214")
+        self.assertTrue(tracked.duplicate_badge.isHidden())
+
+        # No ACF at all: nothing is claimed, so nothing is badged.
+        unknown = GameItemWidget(dict(base, is_acf_tracked=None), "10 GB", "#a1c9fd", "#121214")
+        self.assertTrue(unknown.duplicate_badge.isHidden())
+
+        # The details banner names both folders and stays off for the tracked one.
+        from ui.dialogs.game_details import info_tab
+
+        class _FakeDialog:
+            pass
+
+        for is_tracked, expect_banner in ((False, True), (True, False)):
+            dlg = _FakeDialog()
+            dlg.game_data = dict(base, is_acf_tracked=is_tracked)
+            host = QWidget()
+            host_layout = QVBoxLayout(host)
+            info_tab._append_duplicate_install_banner(dlg, host_layout)
+            self.assertEqual(bool(host_layout.count()), expect_banner)
+            if not expect_banner:
+                continue
+            texts = [lbl.text() for lbl in host.findChildren(QLabel)]
+            joined = " ".join(texts)
+            self.assertIn("Duplicate install of this game", joined)
+            self.assertIn("/lib/steamapps/common/Restory", joined)
+            self.assertIn("ReStory Chill Electronics Repairs", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

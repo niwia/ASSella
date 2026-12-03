@@ -16,6 +16,12 @@ from core.steam_helpers import (
     get_steam_libraries,
 )
 from managers.game_manager_mixins.updates import UPDATE_STATUS
+from utils.steam_install_paths import (
+    ACF_INSTALL_DIR_KEY,
+    TRACKED_INSTALL_KEY,
+    is_install_tracked_by_steam,
+    read_acf_installdir,
+)
 from utils.helpers import get_base_path
 from utils.settings import get_settings
 from utils.task_runner import TaskRunner
@@ -240,11 +246,36 @@ class GameManagerScanningMixin:
         self.filtered_games.clear()
         self._apply_filters()
 
-        self._games_by_appid = {
-            g["appid"]: g
-            for g in self.games
-            if g.get("appid") not in ("0", "N/A", "unknown", None)
-        }
+        self._games_by_appid = {}
+        duplicate_installs = 0
+        for g in self.games:
+            appid = g.get("appid")
+            if appid in ("0", "N/A", "unknown", None):
+                continue
+            existing = self._games_by_appid.get(appid)
+            if existing is None:
+                self._games_by_appid[appid] = g
+                continue
+            duplicate_installs += 1
+            # Two folders claim this AppID. Everything that looks a game up by
+            # AppID (update checks, uninstall, the details dialog) has to land
+            # on the folder Steam tracks, whichever row came first.
+            keep = _prefer_tracked_install(existing, g)
+            self._games_by_appid[appid] = keep
+            logger.warning(
+                "Duplicate install of AppID %s: '%s' and '%s'. Steam tracks '%s'; "
+                "the other folder is ignored for updates, launching and "
+                "AdditionalApps.",
+                appid,
+                existing.get("game_name"),
+                g.get("game_name"),
+                keep.get("game_name"),
+            )
+        if duplicate_installs:
+            logger.info(
+                "%s installed folder(s) duplicate an AppID already in the library",
+                duplicate_installs,
+            )
         logger.debug(f"Rebuilt _games_by_appid with {len(self._games_by_appid)} entries")
 
         try:
@@ -269,6 +300,24 @@ class GameManagerScanningMixin:
         )
 
         return games_found
+
+    @staticmethod
+    def _prefer_tracked_install(first, second):
+        """Pick the row Steam itself tracks when two folders claim one AppID.
+
+        `is_acf_tracked` is decided per row against the ACF's installdir, so
+        this is not a tie-break on scan order: only False is a positive
+        finding ("an ACF says this is somebody else's folder"), and it loses
+        to anything else. True vs True (two libraries, one ACF each) and
+        unknown vs unknown (no ACF at all) are not wrong, so the earlier row
+        is kept rather than shuffled.
+        """
+        first_tracked = first.get(TRACKED_INSTALL_KEY)
+        second_tracked = second.get(TRACKED_INSTALL_KEY)
+        if first_tracked is False and second_tracked is not False:
+            return second
+        return first
+
 
     def _calculate_pending_sizes_async(self):
         """
@@ -659,6 +708,16 @@ class GameManagerScanningMixin:
                 library_path, game_name, acf_cache=acf_cache
             )
 
+            # The ACF names the folder Steam launches and updates. A second
+            # folder with the same AppID is a duplicate/orphaned copy, and
+            # which of the two the scan found first is not a reason to prefer
+            # it: see utils.steam_install_paths.
+            acf_installdir = (
+                read_acf_installdir(appmanifest_path)
+                if appmanifest_path and os.path.exists(appmanifest_path)
+                else None
+            )
+
             marker_path = marker_path or self._get_accela_marker_path(game_path)
 
             try:
@@ -882,6 +941,12 @@ class GameManagerScanningMixin:
                 "depot_downloader_path": marker_path or "",
                 "accela_marker_path": marker_path or "",
                 "appmanifest_path": appmanifest_path or "",
+                # Which folder Steam actually launches and updates. None
+                # when there is no ACF to compare against.
+                ACF_INSTALL_DIR_KEY: acf_installdir,
+                TRACKED_INSTALL_KEY: is_install_tracked_by_steam(
+                    game_path, appid, installdir=acf_installdir
+                ),
                 "is_dlc_only": is_dlc_only,
             }
 
@@ -1259,6 +1324,16 @@ class GameManagerScanningMixin:
                                 or game_data.get("game_name")
                                 or ""
                             ),
+                        )
+                    elif game_data.get(TRACKED_INSTALL_KEY) is False:
+                        # The ACF describes the folder Steam tracks, not this
+                        # one. Applying its title here is what made a
+                        # duplicate folder rename the game (and rewrite the
+                        # AdditionalApps comment) on every scan.
+                        logger.info(
+                            f"'{game_data.get('game_name')}' is a duplicate install of "
+                            f"AppID {aid_val} (Steam tracks '{acf_name}'); keeping the "
+                            "tracked folder's title"
                         )
                     else:
                         game_data["game_name"] = acf_name

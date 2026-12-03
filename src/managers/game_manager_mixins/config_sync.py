@@ -76,6 +76,14 @@ class GameManagerConfigSyncMixin:
         from utils.dlc_helpers import sync_dlc_only_sls_config
 
         added_count = 0
+        # One AppID, one comment. Two folders that claim the same AppID (a
+        # renamed install next to its copy) would otherwise each write their
+        # own spelling of the title, in scan order, on every boot: each write
+        # is a separate commit and the watcher reloads config.yaml after each
+        # one. The first row for an AppID is the one the scan marked as
+        # Steam's (see utils.steam_install_paths); anything after it is a
+        # duplicate and must not get a say in the title.
+        synced_appids = set()
         for game in self.games:
             if not game.get("is_accela_install"):
                 continue
@@ -86,8 +94,16 @@ class GameManagerConfigSyncMixin:
             appid = game.get("appid")
             game_name = game.get("game_name", "")
             if appid and appid not in ("0", "N/A", "unknown"):
+                appid_str = str(appid)
+                if appid_str in synced_appids:
+                    logger.info(
+                        f"Skipping duplicate install of AppID {appid_str} "
+                        f"({game.get('install_path') or game_name}) for AdditionalApps"
+                    )
+                    continue
+                synced_appids.add(appid_str)
                 if sync_dlc_only_sls_config(
-                    config_path, str(appid), game_name, game_data=game
+                    config_path, appid_str, game_name, game_data=game
                 ):
                     added_count += 1
 
