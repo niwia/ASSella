@@ -184,10 +184,10 @@ def check_and_apply_christmas_theme(settings: QSettings) -> bool:
             if applied_year != today.year:
                 settings.setValue("christmas_auto_applied_year", today.year)
                 settings.setValue("material_preset", "christmas")
-                settings.setValue("accent_color", "#FF334B")
-                settings.setValue("background_color", "#0b0e14")
-                settings.setValue("user_accent_color", "#FF334B")
-                settings.setValue("user_background_color", "#0b0e14")
+                settings.setValue("accent_color", "#e63946")
+                settings.setValue("background_color", "#0c1311")
+                settings.setValue("user_accent_color", "#e63946")
+                settings.setValue("user_background_color", "#0c1311")
                 settings.sync()
                 return True
     except Exception as e:

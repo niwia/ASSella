@@ -151,16 +151,8 @@ class MiniSwitchToggle(QWidget):
         h = self.height()
 
         try:
-            from utils.settings import get_settings
-
-            s = get_settings()
-            is_christmas = s.value(
-                "material_preset", "ocean", type=str
-            ) == "christmas" or s.value("accent_color", "", type=str).lower() in (
-                "#e53935",
-                "#d32f2f",
-                "#ff334b",
-            )
+            from ui.theme import is_christmas_theme
+            is_christmas = is_christmas_theme()
         except Exception as e:
             logger.debug(f"[MiniSwitchToggle] Theme preset lookup failed: {e}")
             is_christmas = False

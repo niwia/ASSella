@@ -52,12 +52,13 @@ class DepotCheckboxDelegate(QStyledItemDelegate):
         custom_lit = settings.value("theme_checkbox_lit", "", type=str)
 
         path_unlit, path_lit = None, None
+        from ui.theme import is_christmas_theme
         if custom_unlit and custom_lit and os.path.exists(custom_unlit) and os.path.exists(custom_lit):
             path_unlit, path_lit = custom_unlit, custom_lit
         elif preset == "halloween" or str(accent).lower() in ("#ffb77d", "#ff7518"):
             if os.path.exists(unlit_svg) and os.path.exists(lit_svg):
                 path_unlit, path_lit = unlit_svg, lit_svg
-        elif preset == "christmas" or str(accent).lower() in ("#e53935", "#d32f2f"):
+        elif is_christmas_theme(settings):
             if os.path.exists(christmas_unlit_svg) and os.path.exists(christmas_lit_svg):
                 path_unlit, path_lit = christmas_unlit_svg, christmas_lit_svg
 

@@ -1650,7 +1650,15 @@ class MainWindow(
         if preset == "christmas":
             if not hasattr(self, "_snow_engine") or self._snow_engine is None:
                 from ui.particles.snow_engine import SnowEngine
-                self._snow_engine = SnowEngine(self, flake_count=100)
+                self._snow_engine = SnowEngine(
+                    self,
+                    flake_count=100,
+                    on_flake_landed=lambda x_norm, amt: (
+                        self.bottom_titlebar.add_snow_at(x_norm, amt)
+                        if getattr(self, "bottom_titlebar", None)
+                        else None
+                    ),
+                )
                 self._snow_engine.start()
             elif not self._snow_engine.is_running():
                 self._snow_engine.start()
@@ -1658,6 +1666,20 @@ class MainWindow(
         else:
             if hasattr(self, "_snow_engine") and self._snow_engine and self._snow_engine.is_running():
                 self._snow_engine.stop()
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        pos = event.pos()
+        prev = getattr(self, "_last_window_pos", None)
+        self._last_window_pos = pos
+        if prev is None:
+            return
+        dx = float(pos.x() - prev.x())
+        dy = float(pos.y() - prev.y())
+        if getattr(self, "_snow_engine", None) and self._snow_engine.is_running():
+            self._snow_engine.apply_window_impulse(dx, dy)
+            if getattr(self, "bottom_titlebar", None):
+                self.bottom_titlebar.shake_snow(dx, dy)
 
     def reposition_titlebar(self, position: str) -> None:
         """Dynamically reposition the titlebar without restart."""
