@@ -527,6 +527,118 @@ class TestDuplicateInstallDetection(unittest.TestCase):
             self.assertIn("/lib/steamapps/common/Restory", joined)
             self.assertIn("ReStory Chill Electronics Repairs", joined)
 
+    def test_scan_marks_a_metadata_resolved_duplicate(self):
+        """The production path that crashed: a copy with only metadata, no ACF.
+
+        The duplicate folder is not named by the ACF, so its manifest cannot
+        be found by folder name - the AppID arrives from ACCELA metadata
+        instead. That row used to reach the duplicate fold with
+        `_prefer_tracked_install` looked up as a module-level name (NameError)
+        and, before the ACF installdir was read by AppID, it stayed
+        unclassified and could win `_games_by_appid`.
+        """
+        import json
+        import tempfile
+
+        from utils.settings import get_settings
+
+        settings = get_settings()
+        old = settings.value("experimental_acf_independent", False, type=bool)
+        old_sls = settings.value("enable_slssteam_mode", False, type=bool)
+        settings.setValue("experimental_acf_independent", True)
+        settings.setValue("enable_slssteam_mode", False)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                lib = self._make_library(
+                    td, "Restory", ["Restory", "ReStory Chill Electronics Repairs"]
+                )
+                common = Path(lib) / "steamapps" / "common"
+                for folder in ("Restory", "ReStory Chill Electronics Repairs"):
+                    # The scan ignores marker-only folders, so the copy needs
+                    # real content to be discovered at all.
+                    (common / folder / "game.exe").write_bytes(b"x" * 16)
+                    marker = common / folder / ".assella"
+                    marker.mkdir()
+                    (marker / "metadata.json").write_text(
+                        json.dumps({"appid": self.APPID, "game_name": folder}),
+                        encoding="utf-8",
+                    )
+
+                from managers.game_manager import GameManager
+                import managers.game_manager_mixins.scanning as scanning
+
+                gm = GameManager()
+                with patch.object(scanning, "get_steam_libraries", return_value=[lib]), patch.object(
+                    scanning, "find_steam_install", return_value=lib
+                ), patch.object(
+                    GameManager, "_get_owned_steam_appids", return_value=set()
+                ), patch.object(
+                    GameManager, "_get_sls_additional_apps", return_value=set()
+                ), patch.object(
+                    GameManager, "_calculate_pending_sizes_async"
+                ), patch(
+                    "utils.update_status_cache.get_update_status_cache"
+                ):
+                    gm._perform_scan()
+
+                by_name = {g["game_name"]: g for g in gm.games}
+                self.assertFalse(by_name["ReStory Chill Electronics Repairs"]["is_acf_tracked"])
+                self.assertTrue(by_name["ReStory: Chill Electronics Repairs"]["is_acf_tracked"])
+                self.assertEqual(
+                    gm._games_by_appid[self.APPID]["game_name"],
+                    "ReStory: Chill Electronics Repairs",
+                )
+        finally:
+            settings.setValue("experimental_acf_independent", old)
+            settings.setValue("enable_slssteam_mode", old_sls)
+
+    def test_sync_uses_the_tracked_row_even_when_the_copy_sorts_first(self):
+        """Sync must take `_games_by_appid`, not whichever row it meets first.
+
+        `self.games` is sorted by display name, and "ReStory Chill..." sorts
+        before "ReStory: Chill..." because a space is below a colon. If sync
+        trusted that order it would write the duplicate's spelling and the
+        tracked title would be clobbered - the ping-pong from the log, just
+        with a stable (and still wrong) winner.
+        """
+        from managers.game_manager import GameManager
+
+        gm = GameManager()
+        tracked = {
+            "appid": self.APPID,
+            "game_name": "ReStory: Chill Electronics Repairs",
+            "is_accela_install": True,
+            "install_path": "/lib/steamapps/common/Restory",
+            "is_acf_tracked": True,
+        }
+        duplicate = {
+            "appid": self.APPID,
+            "game_name": "ReStory Chill Electronics Repairs",
+            "is_accela_install": True,
+            "install_path": "/lib/steamapps/common/ReStory Chill Electronics Repairs",
+            "is_acf_tracked": False,
+        }
+        gm.games = [duplicate, tracked]
+        gm._games_by_appid = {self.APPID: tracked}
+
+        calls = []
+
+        def fake_sync(config_path, appid, name, game_data=None):
+            calls.append((appid, name, (game_data or {}).get("install_path")))
+            return True
+
+        fake_path = MagicMock()
+        fake_path.exists.return_value = True
+        with patch("managers.game_manager_mixins.config_sync.is_slssteam_mode_enabled", return_value=True), patch(
+            "managers.game_manager_mixins.config_sync.get_user_config_path", return_value=fake_path
+        ), patch("utils.dlc_helpers.sync_dlc_only_sls_config", side_effect=fake_sync):
+            gm._sync_games_to_slssteam_config()
+
+        self.assertEqual(
+            calls,
+            [(self.APPID, "ReStory: Chill Electronics Repairs", "/lib/steamapps/common/Restory")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

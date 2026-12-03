@@ -76,13 +76,14 @@ class GameManagerConfigSyncMixin:
         from utils.dlc_helpers import sync_dlc_only_sls_config
 
         added_count = 0
-        # One AppID, one comment. Two folders that claim the same AppID (a
-        # renamed install next to its copy) would otherwise each write their
-        # own spelling of the title, in scan order, on every boot: each write
-        # is a separate commit and the watcher reloads config.yaml after each
-        # one. The first row for an AppID is the one the scan marked as
-        # Steam's (see utils.steam_install_paths); anything after it is a
-        # duplicate and must not get a say in the title.
+        # One AppID, one comment, and the title comes from the folder Steam
+        # tracks. Two folders can claim the same AppID (a renamed install
+        # next to its copy), and they sort differently by name, so taking
+        # the first row would let the duplicate win whenever it happens to
+        # sort first - and each boot would rewrite the comment and wake the
+        # watcher. `_games_by_appid` holds the row the scan preferred (see
+        # utils.steam_install_paths); the filtered list is only needed to
+        # respect what is currently shown.
         synced_appids = set()
         for game in self.games:
             if not game.get("is_accela_install"):
@@ -92,18 +93,23 @@ class GameManagerConfigSyncMixin:
             if game.get("is_standalone"):
                 continue
             appid = game.get("appid")
-            game_name = game.get("game_name", "")
             if appid and appid not in ("0", "N/A", "unknown"):
                 appid_str = str(appid)
                 if appid_str in synced_appids:
-                    logger.info(
-                        f"Skipping duplicate install of AppID {appid_str} "
-                        f"({game.get('install_path') or game_name}) for AdditionalApps"
-                    )
                     continue
                 synced_appids.add(appid_str)
+                # Title and DLC data come from Steam's folder, even when the
+                # row being iterated is its duplicate.
+                source = getattr(self, "_games_by_appid", {}).get(appid_str) or game
+                if source is not game:
+                    logger.info(
+                        f"Using Steam's copy of AppID {appid_str} "
+                        f"({source.get('game_name')}) instead of "
+                        f"{game.get('install_path') or game.get('game_name')}"
+                    )
+                game_name = source.get("game_name", "")
                 if sync_dlc_only_sls_config(
-                    config_path, appid_str, game_name, game_data=game
+                    config_path, appid_str, game_name, game_data=source
                 ):
                     added_count += 1
 

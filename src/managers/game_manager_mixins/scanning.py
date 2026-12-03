@@ -260,7 +260,7 @@ class GameManagerScanningMixin:
             # Two folders claim this AppID. Everything that looks a game up by
             # AppID (update checks, uninstall, the details dialog) has to land
             # on the folder Steam tracks, whichever row came first.
-            keep = _prefer_tracked_install(existing, g)
+            keep = self._prefer_tracked_install(existing, g)
             self._games_by_appid[appid] = keep
             logger.warning(
                 "Duplicate install of AppID %s: '%s' and '%s'. Steam tracks '%s'; "
@@ -744,6 +744,16 @@ class GameManagerScanningMixin:
                     logger.info(
                         f"Resolved AppID {appid} from ACCELA metadata fallback for '{game_name}'"
                     )
+
+            if not acf_installdir and acf_cache and appid:
+                # The folder-name lookup missed but an ACF for this AppID
+                # exists: it belongs to the folder Steam tracks, and only its
+                # installdir is wanted here, to tell this folder apart.
+                # `appmanifest_path` stays empty on purpose - an ACF write
+                # must not be sent to another folder's manifest.
+                cached_acf = acf_cache.get(f"appid:{str(appid).strip()}")
+                if cached_acf:
+                    acf_installdir = cached_acf[1]
 
             if not appid:
                 logger.warning(
