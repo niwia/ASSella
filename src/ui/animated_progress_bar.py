@@ -6,6 +6,7 @@ from PyQt6.QtGui import (
     QPainterPath,
     QColor,
     QLinearGradient,
+    QRadialGradient,
     QBrush,
     QPen,
     QPolygonF,
@@ -209,10 +210,7 @@ class AnimatedProgressBar(QProgressBar):
                 painter.setPen(QPen(QColor(255, 117, 24, 70), 1))
                 painter.drawPath(track_path)
             elif anim_mode == "santa":
-                painter.fillPath(track_path, QColor(10, 16, 28, 250))
-                painter.setPen(QPen(QColor(229, 57, 53, 90), 1))
-                painter.drawPath(track_path)
-                self._draw_snowy_village(painter, w, h)
+                self._draw_christmas_express_backdrop(painter, track_path, w, h)
             else:
                 painter.fillPath(track_path, QColor(255, 255, 255, 20))
                 painter.setPen(QPen(QColor(255, 255, 255, 35), 1))
@@ -247,6 +245,9 @@ class AnimatedProgressBar(QProgressBar):
                 self._draw_mario_runner(painter, 10.0, h)
             elif anim_mode == "shinobi":
                 self._draw_shinobi_duel(painter, 12.0, h, clashing=False)
+            elif anim_mode == "santa":
+                self._draw_christmas_express_train(painter, track_path, 22.0, w, h, idling=True)
+                self._draw_christmas_express_foreground(painter, track_path, w, h)
             return
 
         progress_fraction = max(0.0, min(1.0, (val - min_v) / float(max_v - min_v)))
@@ -261,8 +262,6 @@ class AnimatedProgressBar(QProgressBar):
             self._draw_mario_coins_ahead(painter, prog_w + 10, w - 6, h)
         elif anim_mode == "pokemon" and prog_w < w - 6:
             self._draw_pokemon_tall_grass(painter, prog_w + 6, w - 4, h)
-        elif anim_mode == "santa" and prog_w < w - 6:
-            self._draw_santa_snow_ahead(painter, prog_w + 12, w - 6, h)
 
         # 4. Fill Progress Path
         clip_path = QPainterPath()
@@ -317,7 +316,7 @@ class AnimatedProgressBar(QProgressBar):
             pumpkin_grad.setColorAt(1.0, QColor(255, 140, 20, 255))
             painter.fillPath(clip_path, pumpkin_grad)
         elif anim_mode == "santa":
-            self._draw_santa_stardust_trail(painter, prog_w, h)
+            pass  # Drawn as coaches + locomotive below so the headlight extends past prog_w
         else:
             grad = QLinearGradient(0, 0, prog_w, 0)
             grad.setColorAt(0.0, accent_color)
@@ -364,7 +363,9 @@ class AnimatedProgressBar(QProgressBar):
         elif anim_mode == "lantern":
             self._draw_lantern(painter, edge_x, h)
         elif anim_mode == "santa":
-            self._draw_santa_sleigh(painter, min(w - 6.0, prog_w), h)
+            nose_x = min(w - 7.0, prog_w)
+            self._draw_christmas_express_train(painter, track_path, nose_x, w, h, idling=False)
+            self._draw_christmas_express_foreground(painter, track_path, w, h)
 
     # -------------------------------------------------------------
     # Pac-Man Implementation
@@ -1035,132 +1036,426 @@ class AnimatedProgressBar(QProgressBar):
         ]))
 
     # -------------------------------------------------------------
-    # Santa in Sleigh & Snowy Village Implementation
+    # Christmas Express Train Implementation
     # -------------------------------------------------------------
-    def _draw_snowy_village(self, painter: QPainter, w: float, h: float) -> None:
-        house_widths = [14.0, 18.0, 12.0, 16.0, 20.0, 15.0]
-        house_heights = [7.0, 9.0, 6.0, 8.5, 7.5, 9.5]
-        cur_x = 0.0
+    def _draw_christmas_express_backdrop(
+        self, painter: QPainter, track_path: QPainterPath, w: float, h: float
+    ) -> None:
+        """Night sky, twinkling stars, parallax snowy pines, rails, and station lantern."""
+        painter.save()
+        painter.setClipPath(track_path)
+
+        # 1. Midnight winter sky gradient
+        sky_grad = QLinearGradient(0, 0, 0, h)
+        sky_grad.setColorAt(0.0, QColor("#07101f"))
+        sky_grad.setColorAt(0.65, QColor("#10233d"))
+        sky_grad.setColorAt(1.0, QColor("#1c3554"))
+        painter.fillPath(track_path, sky_grad)
+
+        # 2. Twinkling stars in the upper sky
+        painter.setPen(Qt.PenStyle.NoPen)
+        star_x = 10.0
         idx = 0
-        while cur_x < w:
-            hw = house_widths[idx % len(house_widths)]
-            hh = house_heights[idx % len(house_heights)]
-            # Cottage silhouette
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(18, 24, 38, 230))
-            painter.drawRect(QRectF(cur_x, h - hh, hw, hh))
-            # Chimney with smoking puffs
-            chim_x = cur_x + hw * 0.7
-            chim_h = 3.5
-            painter.setBrush(QColor(45, 25, 25, 240))
-            painter.drawRect(QRectF(chim_x, h - hh - chim_h, 2.5, chim_h))
-            smoke_y = h - hh - chim_h - 2.5 - (math.sin(self._phase * 0.12 + idx) * 1.5)
-            painter.setBrush(QColor(230, 240, 255, 170))
-            painter.drawEllipse(QRectF(chim_x - 0.5, smoke_y, 3.5, 3.0))
-            # Snow cap on roof
-            roof = QPainterPath()
-            roof.moveTo(cur_x - 1.0, h - hh + 1.0)
-            roof.lineTo(cur_x + hw / 2.0, h - hh - 2.5)
-            roof.lineTo(cur_x + hw + 1.0, h - hh + 1.0)
-            painter.strokePath(
-                roof,
-                QPen(QColor(245, 250, 255, 240), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap),
-            )
-            # Warm glowing window
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#FFE082"))
-            painter.drawRect(QRectF(cur_x + 3.0, h - hh + 2.0, 2.5, 2.5))
-            cur_x += hw + 3.0
+        while star_x < w - 12.0:
+            twinkle = 0.45 + 0.55 * math.sin(self._phase * 0.14 + idx * 1.9)
+            sy = 2.0 + ((idx * 17) % 5) * 0.9
+            alpha = int(95 + twinkle * 150)
+            col = QColor(255, 245, 200, alpha) if idx % 3 == 0 else QColor(210, 232, 255, alpha)
+            painter.setBrush(col)
+            r_star = 0.65 + (0.35 if idx % 4 == 0 else 0.0)
+            painter.drawEllipse(QPointF(star_x, sy), r_star, r_star)
+            star_x += 17.0 + (idx % 3) * 6.0
             idx += 1
 
-    def _draw_santa_snow_ahead(self, painter: QPainter, start_x: float, end_x: float, h: float) -> None:
+        rail_y = h - 2.2
+
+        # 3. Distant pine silhouette layer (slow parallax)
+        far_step = 18.0
+        far_scroll = (self._phase * 0.22) % far_step
+        tx = -far_scroll
+        t_idx = 0
+        while tx < w + far_step:
+            th = 5.5 + (t_idx % 3) * 1.4
+            tw = 6.0
+            tree = QPolygonF([
+                QPointF(tx, rail_y),
+                QPointF(tx + tw * 0.5, rail_y - th),
+                QPointF(tx + tw, rail_y),
+            ])
+            painter.setBrush(QColor(15, 36, 56, 210))
+            painter.drawPolygon(tree)
+            tx += far_step
+            t_idx += 1
+
+        # 4. Foreground snow-capped pine trees (faster parallax)
+        near_step = 26.0
+        near_scroll = (self._phase * 0.55) % near_step
+        tx = -near_scroll + 5.0
+        t_idx = 0
+        while tx < w + near_step:
+            th = 7.5 + (t_idx % 3) * 1.3
+            tw = 7.6
+            # Dark evergreen body
+            tree = QPolygonF([
+                QPointF(tx, rail_y),
+                QPointF(tx + tw * 0.5, rail_y - th),
+                QPointF(tx + tw, rail_y),
+            ])
+            painter.setBrush(QColor("#143b2d"))
+            painter.drawPolygon(tree)
+
+            # Snow cap on upper third of tree
+            snow_cap = QPolygonF([
+                QPointF(tx + tw * 0.26, rail_y - th * 0.52),
+                QPointF(tx + tw * 0.5, rail_y - th),
+                QPointF(tx + tw * 0.74, rail_y - th * 0.52),
+            ])
+            painter.setBrush(QColor(235, 246, 255, 220))
+            painter.drawPolygon(snow_cap)
+
+            # Occasional decorated Christmas tree with twinkling ornaments
+            if t_idx % 3 == 1:
+                orb_colors = (QColor("#ff5252"), QColor("#ffd740"), QColor("#40c4ff"))
+                for oi, (ox, oy) in enumerate(((0.5, 0.85), (0.38, 0.42), (0.62, 0.28))):
+                    pulse = 0.6 + 0.4 * math.sin(self._phase * 0.22 + t_idx + oi * 2.1)
+                    c = QColor(orb_colors[oi])
+                    c.setAlpha(int(150 + pulse * 105))
+                    painter.setBrush(c)
+                    painter.drawEllipse(
+                        QPointF(tx + tw * ox, rail_y - th * oy), 0.75, 0.75
+                    )
+
+            tx += near_step
+            t_idx += 1
+
+        # 5. Snowy ground + railway ties + steel rail
+        painter.setBrush(QColor(225, 238, 250, 215))
+        painter.drawRect(QRectF(0.0, rail_y, w, h - rail_y))
+
+        # Scrolling wooden sleepers (ties)
+        tie_step = 7.0
+        tie_scroll = (self._phase * 0.9) % tie_step
+        painter.setBrush(QColor("#4e342e"))
+        x_tie = -tie_scroll
+        while x_tie < w:
+            painter.drawRect(QRectF(x_tie, rail_y + 0.5, 2.5, 1.4))
+            x_tie += tie_step
+
+        # Top steel rail gleam
+        painter.setPen(QPen(QColor("#b0bec5"), 0.9))
+        painter.drawLine(QPointF(0.0, rail_y), QPointF(w, rail_y))
+
+        # 6. Destination North Pole lantern at the right end
+        lan_x = w - 7.5
+        lan_y = rail_y - 6.5
+        painter.setPen(QPen(QColor("#b71c1c"), 1.2))
+        painter.drawLine(QPointF(lan_x, rail_y), QPointF(lan_x, lan_y))
+
+        # Soft warm lantern halo
+        glow_pulse = 0.85 + 0.15 * math.sin(self._phase * 0.16)
+        lantern_glow = QRadialGradient(lan_x, lan_y, 7.5 * glow_pulse)
+        lantern_glow.setColorAt(0.0, QColor(255, 224, 130, 175))
+        lantern_glow.setColorAt(0.5, QColor(255, 183, 77, 65))
+        lantern_glow.setColorAt(1.0, QColor(255, 183, 77, 0))
         painter.setPen(Qt.PenStyle.NoPen)
-        cur_x = start_x
-        step = 16.0
-        while cur_x < end_x:
-            shift_y = math.sin(self._phase * 0.08 + cur_x * 0.2) * 3.0
-            py = (h / 2.0) + shift_y
-            painter.setBrush(QColor(255, 255, 255, 170))
-            painter.drawEllipse(QPointF(cur_x, py), 1.2, 1.2)
-            cur_x += step
+        painter.setBrush(lantern_glow)
+        painter.drawEllipse(QPointF(lan_x, lan_y), 7.5, 7.5)
 
-    def _draw_santa_stardust_trail(self, painter: QPainter, prog_w: float, h: float) -> None:
-        # Festive ruby red to warm gold stardust gradient fill
-        festive_grad = QLinearGradient(0, 0, prog_w, 0)
-        festive_grad.setColorAt(0.0, QColor(140, 15, 20, 200))
-        festive_grad.setColorAt(0.65, QColor(198, 40, 40, 230))
-        festive_grad.setColorAt(1.0, QColor(255, 213, 79, 255))
-        clip_path = QPainterPath()
-        clip_path.addRoundedRect(QRectF(0, 0, prog_w, h), h / 2.0, h / 2.0)
-        painter.fillPath(clip_path, festive_grad)
+        painter.setBrush(QColor("#fff59d"))
+        painter.drawEllipse(QPointF(lan_x, lan_y), 1.4, 1.4)
 
-        # Golden sparkling stardust particles flowing behind Santa
+        painter.restore()
+
+    def _draw_christmas_express_train(
+        self,
+        painter: QPainter,
+        track_path: QPainterPath,
+        nose_x: float,
+        w: float,
+        h: float,
+        idling: bool = False,
+    ) -> None:
+        """Draw headlight beam, connected coaches/gift cars, steam locomotive, and steam."""
+        painter.save()
+        painter.setClipPath(track_path)
+
+        rail_y = h - 2.2
+        speed = 0.0 if idling else 1.0
+        clack = math.sin(self._phase * 0.65) * 0.35 * speed
+
+        # 1. Warm golden headlight beam projecting ahead into the snow
+        beam_len = 34.0
+        lamp_x = nose_x - 1.5
+        lamp_y = rail_y - 5.2 + clack
+        beam_poly = QPolygonF([
+            QPointF(lamp_x, lamp_y - 0.8),
+            QPointF(lamp_x + beam_len, lamp_y - 5.5),
+            QPointF(lamp_x + beam_len, rail_y + 0.5),
+            QPointF(lamp_x, lamp_y + 1.0),
+        ])
+        beam_grad = QLinearGradient(lamp_x, 0.0, lamp_x + beam_len, 0.0)
+        beam_grad.setColorAt(0.0, QColor(255, 241, 168, 175))
+        beam_grad.setColorAt(0.45, QColor(255, 224, 130, 75))
+        beam_grad.setColorAt(1.0, QColor(255, 224, 130, 0))
         painter.setPen(Qt.PenStyle.NoPen)
-        spacing = 10.0
-        cur_x = max(6.0, prog_w - 45.0)
-        while cur_x < prog_w - 6.0:
-            sparkle_phase = self._phase * 0.15 + cur_x
-            sy = (h / 2.0) + math.sin(sparkle_phase) * 3.5
-            rad = 1.0 + (math.sin(sparkle_phase * 1.5) + 1.0) * 0.5
-            painter.setBrush(QColor(255, 245, 180, 220))
-            painter.drawEllipse(QPointF(cur_x, sy), rad, rad)
-            cur_x += spacing
+        painter.setBrush(beam_grad)
+        painter.drawPolygon(beam_poly)
 
-    def _draw_santa_sleigh(self, painter: QPainter, edge_x: float, h: float) -> None:
-        cy = (h / 2.0) - 2.0 + math.sin(self._phase * 0.12) * 1.2
+        # 2. Trailing Coaches (progress fill)
+        loco_w = 22.0
+        loco_rear = nose_x - loco_w
+        car_w = 20.0
+        car_gap = 2.5
+        car_right = loco_rear - car_gap
+        car_idx = 0
 
-        # 1. Golden Sleigh Runners
-        painter.setPen(QPen(QColor("#FFD54F"), 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawLine(QPointF(edge_x - 22.0, cy + 5.0), QPointF(edge_x - 9.0, cy + 5.0))
-        painter.drawLine(QPointF(edge_x - 9.0, cy + 5.0), QPointF(edge_x - 6.0, cy + 2.0))
+        if not idling:
+            while car_right > -car_w:
+                car_left = car_right - car_w
+                car_bob = math.sin(self._phase * 0.65 - (car_idx + 1) * 0.9) * 0.3
+                self._draw_train_coupler(painter, car_right, car_right + car_gap, rail_y - 2.5 + car_bob)
 
-        # 2. Sleigh Body
-        sleigh = QPainterPath()
-        sleigh.moveTo(edge_x - 21.0, cy + 4.0)
-        sleigh.lineTo(edge_x - 10.0, cy + 4.0)
-        sleigh.lineTo(edge_x - 8.0, cy)
-        sleigh.lineTo(edge_x - 14.0, cy - 2.0)
-        sleigh.lineTo(edge_x - 22.0, cy)
-        sleigh.closeSubpath()
+                if car_idx % 3 == 1:
+                    self._draw_gift_flatcar(painter, car_left, car_w, rail_y, car_bob, car_idx)
+                else:
+                    self._draw_passenger_coach(painter, car_left, car_w, rail_y, car_bob, car_idx)
+
+                car_right = car_left - car_gap
+                car_idx += 1
+
+        # 3. Steam Locomotive at progress head
+        self._draw_steam_locomotive(painter, nose_x, loco_w, rail_y, clack, idling)
+
+        painter.restore()
+
+    def _draw_train_coupler(self, painter: QPainter, x1: float, x2: float, y: float) -> None:
+        painter.setPen(QPen(QColor("#ffd54f"), 1.1))
+        painter.drawLine(QPointF(x1, y), QPointF(x2, y))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.fillPath(sleigh, QColor("#D32F2F"))
 
-        # 3. Green Toy Sack
-        painter.setBrush(QColor("#2E7D32"))
-        painter.drawEllipse(QRectF(edge_x - 21.0, cy - 4.5, 6.0, 5.0))
+    def _draw_passenger_coach(
+        self, painter: QPainter, x: float, cw: float, rail_y: float, bob: float, idx: int
+    ) -> None:
+        top_y = rail_y - 8.6 + bob
+        body_h = 6.8
 
-        # 4. Santa Face & Beard
-        painter.setBrush(QColor("#FFCDD2"))
-        painter.drawEllipse(QRectF(edge_x - 15.0, cy - 4.0, 4.0, 4.0))
-        painter.setBrush(QColor("#FFFFFF"))
-        painter.drawEllipse(QRectF(edge_x - 15.0, cy - 2.0, 4.0, 3.0))
-
-        # 5. Santa Hat & Pom-pom
-        hat = QPainterPath()
-        hat.moveTo(edge_x - 15.0, cy - 3.0)
-        hat.lineTo(edge_x - 13.0, cy - 7.5)
-        hat.lineTo(edge_x - 11.0, cy - 3.0)
-        hat.closeSubpath()
-        painter.fillPath(hat, QColor("#D32F2F"))
-        painter.setBrush(QColor("#FFFFFF"))
-        painter.drawEllipse(QRectF(edge_x - 14.0, cy - 8.5, 2.2, 2.2))
-
-        # 6. Golden Reins
-        painter.setPen(QPen(QColor("#FFD54F"), 0.8))
-        painter.drawLine(QPointF(edge_x - 8.0, cy), QPointF(edge_x - 2.0, cy - 1.0))
-
-        # 7. Reindeer (Rudolph)
+        # Subtle warm underglow on the snowy track below the coach
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#795548"))
-        painter.drawEllipse(QRectF(edge_x - 3.0, cy - 2.0, 5.0, 4.0))
-        painter.drawEllipse(QRectF(edge_x + 1.0, cy - 5.0, 3.5, 3.5))
+        painter.setBrush(QColor(255, 200, 90, 38))
+        painter.drawRect(QRectF(x + 1.0, rail_y - 0.5, cw - 2.0, 2.0))
 
-        # Antlers
-        painter.setPen(QPen(QColor("#4E342E"), 0.8))
-        painter.drawLine(QPointF(edge_x + 2.0, cy - 5.0), QPointF(edge_x + 1.0, cy - 8.0))
-        painter.drawLine(QPointF(edge_x + 3.0, cy - 5.0), QPointF(edge_x + 4.0, cy - 8.0))
+        # Crimson coach body with vertical shading
+        body_grad = QLinearGradient(0, top_y, 0, top_y + body_h)
+        body_grad.setColorAt(0.0, QColor("#d32f2f"))
+        body_grad.setColorAt(1.0, QColor("#8e1116"))
+        painter.setBrush(body_grad)
+        painter.drawRoundedRect(QRectF(x, top_y, cw, body_h), 1.2, 1.2)
 
-        # Glowing Red Nose (Rudolph)
+        # Gold lower trim stripe
+        painter.setBrush(QColor("#ffd54f"))
+        painter.drawRect(QRectF(x + 0.5, top_y + body_h - 1.5, cw - 1.0, 0.9))
+
+        # Warm glowing passenger windows (3 per coach)
+        for wi in range(3):
+            wx = x + 2.3 + wi * 5.6
+            wy = top_y + 1.5
+            flicker = 235 + int(20 * math.sin(self._phase * 0.25 + idx * 1.7 + wi))
+            painter.setBrush(QColor(255, flicker, 130, 245))
+            painter.drawRoundedRect(QRectF(wx, wy, 4.0, 3.0), 0.7, 0.7)
+            painter.setBrush(QColor(255, 252, 220, 210))
+            painter.drawRect(QRectF(wx + 0.8, wy + 0.5, 2.4, 1.5))
+
+        # Snow-frosted roof
+        painter.setBrush(QColor("#e8f4ff"))
+        painter.drawRoundedRect(QRectF(x - 0.6, top_y - 1.3, cw + 1.2, 1.5), 0.8, 0.8)
+
+        # Twinkling fairy lights along the roofline
+        bulb_colors = (QColor("#ffd740"), QColor("#69f0ae"), QColor("#ff5252"), QColor("#40c4ff"))
+        for bi in range(4):
+            bx = x + 2.2 + bi * 5.0
+            c = QColor(bulb_colors[(bi + idx) % len(bulb_colors)])
+            pulse = 0.55 + 0.45 * math.sin(self._phase * 0.28 + bi * 1.6 + idx)
+            c.setAlpha(int(140 + pulse * 115))
+            painter.setBrush(c)
+            painter.drawEllipse(QPointF(bx, top_y + 0.2), 0.75, 0.75)
+
+        # Wheels
+        self._draw_train_wheel(painter, x + 4.0, rail_y - 1.3, 1.35)
+        self._draw_train_wheel(painter, x + cw - 4.0, rail_y - 1.3, 1.35)
+
+    def _draw_gift_flatcar(
+        self, painter: QPainter, x: float, cw: float, rail_y: float, bob: float, idx: int
+    ) -> None:
+        bed_y = rail_y - 3.6 + bob
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#FF1744"))
-        painter.drawEllipse(QRectF(edge_x + 4.0, cy - 4.0, 1.8, 1.8))
+
+        # Forest-green flatbed chassis with gold rail
+        painter.setBrush(QColor("#1b5e20"))
+        painter.drawRoundedRect(QRectF(x, bed_y, cw, 2.1), 0.6, 0.6)
+        painter.setBrush(QColor("#ffd54f"))
+        painter.drawRect(QRectF(x + 0.5, bed_y + 0.4, cw - 1.0, 0.6))
+
+        # Stacked Christmas presents with ribbons
+        gifts = [
+            (x + 2.0, bed_y - 4.2, 4.6, 4.2, "#e53935", "#ffd54f"),
+            (x + 7.2, bed_y - 5.2, 5.2, 5.2, "#2e7d32", "#ff5252"),
+            (x + 13.0, bed_y - 3.8, 4.8, 3.8, "#1e88e5", "#fff59d"),
+            (x + 5.2, bed_y - 7.3, 3.8, 3.1, "#fbc02d", "#d32f2f"),
+        ]
+        for gx, gy, gw, gh, box_col, rib_col in gifts:
+            painter.setBrush(QColor(box_col))
+            painter.drawRoundedRect(QRectF(gx, gy, gw, gh), 0.5, 0.5)
+            painter.setBrush(QColor(rib_col))
+            painter.drawRect(QRectF(gx + gw * 0.5 - 0.4, gy, 0.8, gh))
+            painter.drawRect(QRectF(gx, gy + gh * 0.5 - 0.35, gw, 0.7))
+
+        # Wheels
+        self._draw_train_wheel(painter, x + 4.0, rail_y - 1.3, 1.35)
+        self._draw_train_wheel(painter, x + cw - 4.0, rail_y - 1.3, 1.35)
+
+    def _draw_steam_locomotive(
+        self,
+        painter: QPainter,
+        nose_x: float,
+        lw: float,
+        rail_y: float,
+        bob: float,
+        idling: bool,
+    ) -> None:
+        rear_x = nose_x - lw
+        painter.setPen(Qt.PenStyle.NoPen)
+
+        # 1. Animated rising & drifting steam puffs from smokestack
+        stack_x = nose_x - 5.5
+        stack_top_y = rail_y - 10.6 + bob
+        for i in range(5):
+            life = ((self._phase * (0.045 if not idling else 0.03) + i * 0.2) % 1.0)
+            px = stack_x - life * (22.0 if not idling else 8.0)
+            py = stack_top_y - 0.8 - life * 2.6 + math.sin(life * 5.0 + i) * 0.6
+            pr = 1.3 + life * 2.4
+            alpha = int((1.0 - life) * (1.0 - life) * 205)
+            painter.setBrush(QColor(240, 248, 255, alpha))
+            painter.drawEllipse(QPointF(px, py), pr, pr * 0.82)
+
+        # 2. Cowcatcher (brass wedge at front)
+        cowcatcher = QPolygonF([
+            QPointF(nose_x - 2.5, rail_y - 1.0 + bob),
+            QPointF(nose_x + 1.2, rail_y - 0.6 + bob),
+            QPointF(nose_x - 2.5, rail_y - 3.6 + bob),
+        ])
+        painter.setBrush(QColor("#ffd54f"))
+        painter.drawPolygon(cowcatcher)
+
+        # 3. Smokestack (flared black chimney + gold rim)
+        stack = QPolygonF([
+            QPointF(stack_x - 1.1, rail_y - 7.5 + bob),
+            QPointF(stack_x + 1.1, rail_y - 7.5 + bob),
+            QPointF(stack_x + 1.8, stack_top_y),
+            QPointF(stack_x - 1.8, stack_top_y),
+        ])
+        painter.setBrush(QColor("#212121"))
+        painter.drawPolygon(stack)
+        painter.setBrush(QColor("#ffd54f"))
+        painter.drawRect(QRectF(stack_x - 1.9, stack_top_y, 3.8, 0.8))
+
+        # Steam dome behind stack
+        painter.setBrush(QColor("#ffd54f"))
+        painter.drawEllipse(QPointF(nose_x - 10.5, rail_y - 7.6 + bob), 1.6, 1.4)
+
+        # 4. Boiler body (crimson with glossy top highlight)
+        boiler_rect = QRectF(rear_x + 7.5, rail_y - 7.8 + bob, lw - 9.5, 5.2)
+        boiler_grad = QLinearGradient(0, boiler_rect.top(), 0, boiler_rect.bottom())
+        boiler_grad.setColorAt(0.0, QColor("#ef5350"))
+        boiler_grad.setColorAt(0.45, QColor("#c62828"))
+        boiler_grad.setColorAt(1.0, QColor("#7f0000"))
+        painter.setBrush(boiler_grad)
+        painter.drawRoundedRect(boiler_rect, 1.5, 1.5)
+
+        # Black smokebox nose + brass boiler bands
+        painter.setBrush(QColor("#263238"))
+        painter.drawRoundedRect(QRectF(nose_x - 4.8, rail_y - 7.8 + bob, 3.0, 5.2), 1.0, 1.0)
+        painter.setBrush(QColor("#ffd54f"))
+        painter.drawRect(QRectF(nose_x - 5.2, rail_y - 7.8 + bob, 0.7, 5.2))
+        painter.drawRect(QRectF(nose_x - 9.2, rail_y - 7.8 + bob, 0.7, 5.2))
+
+        # Tiny Christmas wreath with red bow on the boiler side
+        painter.setPen(QPen(QColor("#2e7d32"), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QPointF(nose_x - 7.2, rail_y - 5.2 + bob), 1.3, 1.3)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#ff1744"))
+        painter.drawEllipse(QPointF(nose_x - 7.2, rail_y - 3.9 + bob), 0.65, 0.65)
+
+        # 5. Engineer Cab (rear of locomotive)
+        cab_rect = QRectF(rear_x, rail_y - 9.6 + bob, 8.2, 7.2)
+        painter.setBrush(QColor("#b71c1c"))
+        painter.drawRoundedRect(cab_rect, 1.0, 1.0)
+        # Warm glowing cab window
+        painter.setBrush(QColor("#ffe082"))
+        painter.drawRoundedRect(QRectF(rear_x + 1.8, rail_y - 8.1 + bob, 4.4, 3.1), 0.7, 0.7)
+        # Snow-topped cab roof
+        painter.setBrush(QColor("#e8f4ff"))
+        painter.drawRoundedRect(QRectF(rear_x - 0.8, rail_y - 10.6 + bob, 9.8, 1.3), 0.6, 0.6)
+
+        # 6. Chassis + Glowing Front Headlamp
+        painter.setBrush(QColor("#212121"))
+        painter.drawRect(QRectF(rear_x + 0.5, rail_y - 2.9 + bob, lw - 2.5, 1.4))
+        painter.setBrush(QColor("#fff9c4"))
+        painter.drawEllipse(QPointF(nose_x - 1.6, rail_y - 5.5 + bob), 1.25, 1.25)
+
+        # 7. Drive Wheels + Orbiting Brass Connecting Rod
+        w1_x = rear_x + 3.8
+        w2_x = rear_x + 9.2
+        w3_x = nose_x - 5.2
+        self._draw_train_wheel(painter, w1_x, rail_y - 1.7, 1.85, crimson=True)
+        self._draw_train_wheel(painter, w2_x, rail_y - 1.7, 1.85, crimson=True)
+        self._draw_train_wheel(painter, w3_x, rail_y - 1.2, 1.25, crimson=False)
+
+        angle = 0.0 if idling else self._phase * 0.42
+        rod_dx = math.cos(angle) * 0.9
+        rod_dy = math.sin(angle) * 0.9
+        painter.setPen(QPen(QColor("#ffd54f"), 0.95, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(
+            QPointF(w1_x + rod_dx, rail_y - 1.7 + rod_dy),
+            QPointF(w2_x + rod_dx, rail_y - 1.7 + rod_dy),
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+
+    def _draw_train_wheel(
+        self, painter: QPainter, cx: float, cy: float, radius: float, crimson: bool = False
+    ) -> None:
+        painter.setPen(QPen(QColor("#cfd8dc"), 0.65))
+        painter.setBrush(QColor("#b71c1c") if crimson else QColor("#263238"))
+        painter.drawEllipse(QPointF(cx, cy), radius, radius)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#ffd54f"))
+        painter.drawEllipse(QPointF(cx, cy), radius * 0.35, radius * 0.35)
+
+    def _draw_christmas_express_foreground(
+        self, painter: QPainter, track_path: QPainterPath, w: float, h: float
+    ) -> None:
+        """Foreground drifting snowfall across the entire bar + crisp capsule border."""
+        painter.save()
+        painter.setClipPath(track_path)
+        painter.setPen(Qt.PenStyle.NoPen)
+
+        # Two-depth diagonal snowfall (drifting left to match train velocity)
+        for layer in range(2):
+            count = max(12, int(w / (24.0 if layer == 0 else 36.0)))
+            speed_x = 0.55 if layer == 0 else 1.05
+            speed_y = 0.22 if layer == 0 else 0.42
+            rad = 0.7 if layer == 0 else 1.15
+            alpha = 135 if layer == 0 else 215
+            painter.setBrush(QColor(255, 255, 255, alpha))
+
+            for i in range(count):
+                fx = ((i * 53.7 + layer * 19.3) - self._phase * speed_x) % (w + 6.0) - 3.0
+                fy = ((i * 29.1 + layer * 7.7) + self._phase * speed_y) % (h + 4.0) - 2.0
+                painter.drawEllipse(QPointF(fx, fy), rad, rad)
+
+        painter.restore()
+
+        # Clean frosty-gold capsule outline drawn on top
+        painter.setPen(QPen(QColor(255, 213, 79, 85), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(track_path)
