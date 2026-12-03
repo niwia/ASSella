@@ -125,7 +125,8 @@ def _has_steam_appmanifest(game: Dict[str, Any]) -> bool:
         return os.path.isfile(
             os.path.join(str(library_path), "steamapps", f"appmanifest_{appid}.acf")
         )
-    except OSError:
+    except OSError as e:
+        logger.debug(f"[GameModes] ACF existence check failed for {appid}: {e}")
         return False
 
 
@@ -191,7 +192,8 @@ def _canonical_path(path: Any) -> str:
     """Return a case-normalised real path, or an empty string for bad input."""
     try:
         return os.path.normcase(os.path.realpath(str(path)))
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError) as e:
+        logger.debug(f"[GameModes] Path canonicalization failed for {path!r}: {e}")
         return ""
 
 
@@ -210,7 +212,8 @@ def _library_root_for_game_dir(path: str) -> Optional[str]:
     """Derive the library root from a ``<root>/steamapps/common/<game>`` path."""
     try:
         parts = Path(os.path.realpath(str(path))).parts
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError) as e:
+        logger.debug(f"[GameModes] Could not resolve library root for {path!r}: {e}")
         return None
     for idx in range(len(parts) - 1):
         if parts[idx: idx + 2] == ("steamapps", "common"):
