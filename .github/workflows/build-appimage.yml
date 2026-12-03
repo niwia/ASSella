@@ -55,6 +55,8 @@ jobs:
 
       - name: Determine Release Channel & Metadata
         id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME:-}"
           if [ -z "$TAG" ] || [ "$TAG" = "beta" ] || [ "$TAG" = "canary" ] || [ "$TAG" = "main" ]; then
@@ -87,6 +89,12 @@ jobs:
             PUBLISH="${{ github.event.inputs.publish }}"
           elif echo "${{ github.ref }}" | grep -q '^refs/tags/'; then
             PUBLISH="true"
+            # Publishing a draft creates the tag, so this run is the duplicate of the
+            # release that just went out. Don't rebuild-publish over it.
+            if gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null | grep -q false; then
+              echo "Release $TAG is already published; skipping duplicate publish."
+              PUBLISH="false"
+            fi
           fi
 
           case "$CHANNEL" in

@@ -2,7 +2,7 @@ name: Mirror Release to Cloudflare R2
 
 on:
   release:
-    types: [published, edited]
+    types: [published]
   workflow_dispatch:
     inputs:
       channel:
