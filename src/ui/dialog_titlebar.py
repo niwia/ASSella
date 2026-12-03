@@ -100,7 +100,17 @@ class DialogTitleBar(QFrame):
             if settings.value("material_preset", "ocean", type=str) == "christmas":
                 painter = QPainter(self)
                 from ui.theme import draw_christmas_titlebar
-                draw_christmas_titlebar(painter, self.width(), self.height())
+                occupied = []
+                if self.title_label and self.title_label.isVisible() and self.title_label.text():
+                    tr = self.title_label.geometry()
+                    occupied.append((0.0, float(tr.right() + 8)))
+                btns = [b for b in (self.minimize_btn, self.maximize_btn, self.close_btn) if b and b.isVisible()]
+                if btns:
+                    leftmost = min(b.geometry().left() for b in btns)
+                    occupied.append((float(leftmost - 6), float(self.width())))
+                draw_christmas_titlebar(
+                    painter, self.width(), self.height(), occupied_ranges=occupied
+                )
         except Exception as e:
             logger.debug(f"Dialog titlebar holiday snow overlay skipped: {e}")
 
