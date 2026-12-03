@@ -783,82 +783,69 @@ def update_appearance(
 
 
 class TitlebarSnowState:
-    """Lightweight 1D snow-heightfield + falling clump state for a titlebar."""
+    """1D snow-heightfield + falling clump state (retains organic bumps without flattening)."""
 
-    def __init__(self, bin_count: int = 48):
+    def __init__(self, bin_count: int = 56):
         import math
         self.bin_count = bin_count
-        # Start with a gentle organic base crust (1.6..3.2px) so it looks settled on boot
-        self.bins = [
-            2.2 + 0.9 * math.sin(i * 0.45) + 0.4 * math.sin(i * 1.1)
+        # Uneven natural base crust (1.2..3.6px) + persistent organic bump profile
+        self._bump_profile = [
+            0.55 * math.sin(i * 0.73) + 0.35 * math.sin(i * 1.61) + 0.20 * math.cos(i * 2.9)
             for i in range(bin_count)
         ]
-        # Falling snow clumps: [x_norm, y_px, vx_px, vy_px, radius, alpha]
+        self.bins = [2.0 + max(0.0, self._bump_profile[i] * 1.2) for i in range(bin_count)]
+        # Falling clumps: [x_norm, y_px, vx_px, vy_px, radius, alpha]
         self.clumps: list[list[float]] = []
-        self.phase: float = 0.0
 
-    def accumulate_at(self, x_norm: float, amount: float = 0.35) -> None:
-        """Add snow where a flake lands, smooth neighbors, and shed heavy drifts."""
+    def accumulate_at(self, x_norm: float, amount: float = 0.30) -> None:
         idx = max(0, min(self.bin_count - 1, int(x_norm * self.bin_count)))
-        self.bins[idx] = min(11.5, self.bins[idx] + amount)
+        self.bins[idx] = min(9.5, self.bins[idx] + amount)
+        # Mild local neighbor blend ONLY on impact (keeps natural mounds intact)
         if idx > 0:
-            self.bins[idx - 1] = min(11.5, self.bins[idx - 1] + amount * 0.45)
+            self.bins[idx - 1] = min(9.5, self.bins[idx - 1] + amount * 0.35)
         if idx < self.bin_count - 1:
-            self.bins[idx + 1] = min(11.5, self.bins[idx + 1] + amount * 0.45)
+            self.bins[idx + 1] = min(9.5, self.bins[idx + 1] + amount * 0.35)
 
-        # If a drift gets tall, break off a small clump that falls down the titlebar
-        if self.bins[idx] >= 9.8 and len(self.clumps) < 18:
-            self._shed_from_bin(idx, drop_amount=2.6, vx=0.0)
+        if self.bins[idx] >= 8.2 and len(self.clumps) < 18:
+            self._shed_from_bin(idx, drop_amount=2.2, vx=0.0)
 
     def shake(self, dx: float, dy: float) -> None:
-        """Dislodge snow clumps when the window is dragged or shaken."""
         import random
         speed = abs(dx) + abs(dy)
         if speed < 6.0:
             return
-        shed_count = min(4, int(speed // 12) + 1)
-        for _ in range(shed_count):
+        for _ in range(min(4, int(speed // 12) + 1)):
             if len(self.clumps) >= 24:
                 break
             idx = random.randrange(self.bin_count)
-            if self.bins[idx] > 3.2:
+            if self.bins[idx] > 2.8:
                 self._shed_from_bin(
                     idx,
-                    drop_amount=min(2.2, self.bins[idx] - 1.8),
-                    vx=max(-45.0, min(45.0, -dx * 1.6)),
+                    drop_amount=min(2.0, self.bins[idx] - 1.5),
+                    vx=max(-45.0, min(45.0, -dx * 1.5)),
                 )
 
     def _shed_from_bin(self, idx: int, drop_amount: float, vx: float) -> None:
         import random
-        self.bins[idx] = max(1.5, self.bins[idx] - drop_amount)
+        self.bins[idx] = max(1.4, self.bins[idx] - drop_amount)
         x_norm = (idx + 0.5) / self.bin_count
         self.clumps.append([
             x_norm,
             self.bins[idx] + 1.0,
             vx + random.uniform(-8.0, 8.0),
-            random.uniform(14.0, 28.0),
-            random.uniform(1.4, 2.6),
-            225.0,
+            random.uniform(12.0, 24.0),
+            random.uniform(1.2, 2.3),
+            210.0,
         ])
 
     def step(self, dt: float, width: float, height: float) -> None:
-        """Advance twinkle phase, gentle relaxation, and falling clumps."""
-        self.phase = (self.phase + dt * 2.2) % 62.83185
-
-        # Gentle lateral settling so piles stay smooth and pillowy
-        b = self.bins
-        n = self.bin_count
-        for i in range(1, n - 1):
-            b[i] = b[i] * 0.96 + (b[i - 1] + b[i + 1]) * 0.02
-
-        # Advance falling clumps
         if self.clumps and width > 0:
             alive = []
             for c in self.clumps:
                 c[0] += (c[2] * dt) / width
                 c[1] += c[3] * dt
-                c[3] += 45.0 * dt  # subtle gravity
-                c[5] -= 190.0 * dt  # fade out before bottom edge
+                c[3] += 40.0 * dt
+                c[5] -= 185.0 * dt
                 if c[1] < height + 2.0 and c[5] > 8.0 and 0.0 <= c[0] <= 1.0:
                     alive.append(c)
             self.clumps = alive
@@ -870,12 +857,11 @@ def draw_christmas_titlebar(
     h: int,
     occupied_ranges: Optional[list] = None,
     state: Optional[TitlebarSnowState] = None,
-    show_lights: bool = True,
 ) -> None:
-    """Render dynamic accumulating snowdrifts, icicles, sloughing clumps, and fairy lights."""
+    """Render soft, uneven, slightly flaky/watery snow along the top edge."""
     import math
     from PyQt6.QtGui import (
-        QPainterPath, QColor, QPen, QPainter, QLinearGradient, QRadialGradient, QBrush
+        QPainterPath, QColor, QPainter, QLinearGradient, QRadialGradient, QBrush
     )
     from PyQt6.QtCore import Qt, QPointF
 
@@ -895,19 +881,10 @@ def draw_christmas_titlebar(
             else:
                 merged.append((a, b))
 
-    open_gaps: list[tuple[float, float]] = []
-    cursor = 0.0
-    for a, b in merged:
-        if a - cursor >= 28.0:
-            open_gaps.append((cursor, a))
-        cursor = max(cursor, b)
-    if float(w) - cursor >= 28.0:
-        open_gaps.append((cursor, float(w)))
-
     def _gap_factor(x_pos: float) -> float:
         if not merged:
             return 1.0
-        ramp = 22.0
+        ramp = 26.0
         factor = 1.0
         for a, b in merged:
             if a <= x_pos <= b:
@@ -921,134 +898,143 @@ def draw_christmas_titlebar(
         return factor
 
     def _sample_depth(x_pos: float) -> float:
+        ripple = (
+            1.15 * math.sin(x_pos * 0.065)
+            + 0.70 * math.sin(x_pos * 0.145 + 1.1)
+            + 0.40 * math.cos(x_pos * 0.29)
+        )
         if state is None:
-            w_val = (
-                0.5 * math.sin(x_pos * 0.047)
-                + 0.32 * math.sin(x_pos * 0.113)
-                + 0.18 * math.sin(x_pos * 0.211)
-            )
-            return 2.5 + 5.0 * ((w_val + 1.0) * 0.5)
+            return max(1.2, 3.6 + ripple)
         pos = (x_pos / max(1.0, float(w))) * (state.bin_count - 1)
         i0 = max(0, min(state.bin_count - 1, int(pos)))
         i1 = min(state.bin_count - 1, i0 + 1)
         frac = pos - i0
-        return state.bins[i0] * (1.0 - frac) + state.bins[i1] * frac
-
-    def _build_drift_path(depth_scale: float, x_offset: float, max_y: float) -> QPainterPath:
-        pts: list[tuple[float, float]] = []
-        steps = 48
-        for i in range(steps + 1):
-            cx = (i / steps) * float(w)
-            g = _gap_factor(cx)
-            raw_d = _sample_depth(max(0.0, min(float(w), cx + x_offset)))
-            # Thin crust over icons/text; full dynamic accumulation in open gaps
-            y = min(max_y, 1.3 + (raw_d * 0.18) + raw_d * 0.88 * depth_scale * g)
-            pts.append((cx, y))
-
-        path = QPainterPath()
-        path.moveTo(0.0, 0.0)
-        path.lineTo(pts[0][0], pts[0][1])
-        for i in range(len(pts) - 1):
-            x0, y0 = pts[i]
-            x1, y1 = pts[i + 1]
-            path.quadTo(x0, y0, (x0 + x1) * 0.5, (y0 + y1) * 0.5)
-        path.lineTo(pts[-1][0], pts[-1][1])
-        path.lineTo(float(w), 0.0)
-        path.closeSubpath()
-        return path
+        base = state.bins[i0] * (1.0 - frac) + state.bins[i1] * frac
+        return max(1.2, base + ripple)
 
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    max_snow_y = max(6.0, float(h) * 0.44)
-    phase = state.phase if state else 0.0
-
-    # 1. Translucent icicles in open gaps
-    for gx1, gx2 in open_gaps:
-        span = gx2 - gx1
-        count = max(1, min(6, int(span // 42)))
-        for i in range(count):
-            t = (i + 0.5) / count
-            ix = gx1 + span * t + math.sin(i * 2.7 + gx1) * 5.0
-            if ix < gx1 + 10 or ix > gx2 - 10:
-                continue
-            icicle_w = 2.5 + (i % 3) * 0.65
-            icicle_len = min(float(h - 5), 8.0 + ((i * 7 + int(gx1)) % 9))
-
-            ice = QPainterPath()
-            ice.moveTo(ix - icicle_w, 2.0)
-            ice.quadTo(ix - icicle_w * 0.35, icicle_len * 0.6, ix, icicle_len)
-            ice.quadTo(ix + icicle_w * 0.35, icicle_len * 0.6, ix + icicle_w, 2.0)
-            ice.closeSubpath()
-
-            ice_grad = QLinearGradient(ix, 2.0, ix, icicle_len)
-            ice_grad.setColorAt(0.0, QColor(225, 244, 255, 195))
-            ice_grad.setColorAt(0.6, QColor(185, 224, 252, 140))
-            ice_grad.setColorAt(1.0, QColor(255, 255, 255, 40))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(ice_grad)
-            painter.drawPath(ice)
-
-            painter.setPen(QPen(QColor(255, 255, 255, 125), 0.7))
-            painter.drawLine(QPointF(ix - icicle_w * 0.35, 3.0), QPointF(ix - 0.3, icicle_len * 0.75))
-
-    # 2. Back frost layer + front snow layer
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor(168, 206, 240, 95))
-    painter.drawPath(_build_drift_path(depth_scale=1.16, x_offset=14.0, max_y=max_snow_y + 2.0))
 
-    snow_grad = QLinearGradient(0.0, 0.0, 0.0, max_snow_y)
-    snow_grad.setColorAt(0.0, QColor(255, 255, 255, 250))
-    snow_grad.setColorAt(0.65, QColor(244, 250, 255, 240))
-    snow_grad.setColorAt(1.0, QColor(214, 232, 250, 220))
+    max_y = max(6.0, min(12.0, float(h) * 0.36))
+    steps = 64
+    contour: list[tuple[float, float, float]] = []
+
+    for i in range(steps + 1):
+        cx = (i / steps) * float(w)
+        g = _gap_factor(cx)
+        d = _sample_depth(cx)
+        # Subtle frost over icons, soft uneven drift in open gaps
+        y = min(max_y, 0.9 + (d * 0.14) + d * 0.86 * g)
+        contour.append((cx, y, g))
+
+    def _path_from_pts(pts: list[tuple[float, float]]) -> QPainterPath:
+        p = QPainterPath()
+        p.moveTo(0.0, 0.0)
+        p.lineTo(pts[0][0], pts[0][1])
+        for i in range(len(pts) - 1):
+            x0, y0 = pts[i]
+            x1, y1 = pts[i + 1]
+            p.quadTo(x0, y0, (x0 + x1) * 0.5, (y0 + y1) * 0.5)
+        p.lineTo(pts[-1][0], pts[-1][1])
+        p.lineTo(float(w), 0.0)
+        p.closeSubpath()
+        return p
+
+    # 1. Translucent watery/frosty halo layer slightly below the snow
+    melt_pts = [(cx, min(float(h - 3), y + 1.8 * g)) for cx, y, g in contour]
+    melt_grad = QLinearGradient(0.0, 0.0, 0.0, max_y + 2.5)
+    melt_grad.setColorAt(0.0, QColor(200, 232, 255, 75))
+    melt_grad.setColorAt(0.65, QColor(180, 220, 250, 50))
+    melt_grad.setColorAt(1.0, QColor(180, 220, 250, 0))
+    painter.setBrush(melt_grad)
+    painter.drawPath(_path_from_pts(melt_pts))
+
+    # 2. Main snow body: crisp white at top, slightly translucent frosty-watery at edge
+    main_pts = [(cx, y) for cx, y, _ in contour]
+    snow_grad = QLinearGradient(0.0, 0.0, 0.0, max_y)
+    snow_grad.setColorAt(0.0, QColor(255, 255, 255, 238))
+    snow_grad.setColorAt(0.55, QColor(242, 250, 255, 205))
+    snow_grad.setColorAt(1.0, QColor(215, 236, 255, 130))
     painter.setBrush(snow_grad)
-    painter.drawPath(_build_drift_path(depth_scale=1.0, x_offset=0.0, max_y=max_snow_y))
+    painter.drawPath(_path_from_pts(main_pts))
 
-    # 3. Falling sloughed snow clumps
+    # 3. Flaky / powdery edge breakup: soft radial puffs & subtle watery glints along contour
+    for idx, (cx, y, g) in enumerate(contour):
+        if g < 0.25:
+            continue
+        puff_r = 2.0 + ((idx * 17) % 10) * 0.24
+        offset_y = ((idx * 13) % 5) * 0.35 - 0.5
+        py = y + offset_y
+        alpha = int((85 + ((idx * 29) % 75)) * g)
+        puff = QRadialGradient(cx, py, puff_r)
+        puff.setColorAt(0.0, QColor(248, 252, 255, alpha))
+        puff.setColorAt(0.55, QColor(225, 242, 255, int(alpha * 0.5)))
+        puff.setColorAt(1.0, QColor(225, 242, 255, 0))
+        painter.setBrush(QBrush(puff))
+        painter.drawEllipse(QPointF(cx, py), puff_r, puff_r * 0.85)
+
+        if g > 0.7 and y > 6.2 and (idx % 7 == 0):
+            drop_y = min(float(h - 2), y + 2.4)
+            painter.setBrush(QColor(215, 238, 255, int(95 * g)))
+            painter.drawEllipse(QPointF(cx, drop_y), 1.3, 1.8)
+
+    # 4. Falling sloughed snow clumps
     if state and state.clumps:
-        painter.setPen(Qt.PenStyle.NoPen)
         for x_norm, cy, _vx, _vy, rad, alpha in state.clumps:
             cx = x_norm * float(w)
-            painter.setBrush(QColor(242, 249, 255, int(max(0, min(255, alpha)))))
+            painter.setBrush(QColor(240, 248, 255, int(max(0, min(255, alpha)))))
             painter.drawEllipse(QPointF(cx, cy), rad, rad)
 
-    # 4. Warm twinkling fairy lights draped across open gaps
-    if show_lights and open_gaps:
-        bulb_palette = (
-            QColor(255, 212, 102),  # Champagne gold
-            QColor(240, 78, 92),    # Holly red
-            QColor(72, 214, 138),   # Pine green
-            QColor(125, 208, 255),  # Ice blue
-        )
-        wire_pen = QPen(QColor(35, 52, 42, 165), 1.0)
-        bulb_idx = 0
-
-        for gx1, gx2 in open_gaps:
-            span = gx2 - gx1
-            sag = min(float(h) * 0.34, 6.0 + span * 0.025)
-            wire = QPainterPath()
-            wire.moveTo(gx1 + 4.0, 2.5)
-            wire.quadTo((gx1 + gx2) * 0.5, 2.5 + sag * 2.0, gx2 - 4.0, 2.5)
-            painter.setPen(wire_pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(wire)
-
-            bulbs = max(2, min(8, int(span // 34)))
-            for i in range(bulbs):
-                pt = wire.pointAtPercent((i + 0.5) / bulbs)
-                col = bulb_palette[bulb_idx % len(bulb_palette)]
-                twinkle = 0.72 + 0.28 * math.sin(phase + bulb_idx * 1.4)
-                bulb_idx += 1
-
-                halo_r = 7.5
-                halo = QRadialGradient(pt, halo_r)
-                halo.setColorAt(0.0, QColor(col.red(), col.green(), col.blue(), int(155 * twinkle)))
-                halo.setColorAt(0.45, QColor(col.red(), col.green(), col.blue(), int(55 * twinkle)))
-                halo.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), 0))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(halo))
-                painter.drawEllipse(pt, halo_r, halo_r)
-
-                painter.setBrush(QColor(255, 250, 235, int(240 * twinkle)))
-                painter.drawEllipse(pt, 1.8, 1.8)
-
     painter.restore()
+
+
+def paint_christmas_pill_toggle(
+    painter,
+    w: int,
+    h: int,
+    checked: bool,
+    circle_pos: float,
+    knob_diameter: float,
+) -> None:
+    """Paint a festive pill toggle (frosted midnight OFF, holly-red + subtle candy sheen ON)."""
+    from PyQt6.QtCore import QRectF, Qt
+    from PyQt6.QtGui import QColor, QLinearGradient, QPainterPath, QPen
+
+    radius = h / 2.0
+    track_rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+    track_path = QPainterPath()
+    track_path.addRoundedRect(track_rect, radius, radius)
+
+    painter.save()
+    painter.setClipPath(track_path)
+    if checked:
+        grad = QLinearGradient(0, 0, w, h)
+        grad.setColorAt(0.0, QColor("#e63946"))
+        grad.setColorAt(1.0, QColor("#b81d2c"))
+        painter.fillRect(track_rect, grad)
+
+        painter.save()
+        painter.translate(w / 2.0, h / 2.0)
+        painter.rotate(-35.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 38))
+        for sx in range(-w, w, 10):
+            painter.drawRect(sx, -h, 4, h * 2)
+        painter.restore()
+    else:
+        painter.fillRect(track_rect, QColor("#18202c"))
+    painter.restore()
+
+    rim_col = QColor(255, 214, 138, 125) if checked else QColor(207, 230, 255, 65)
+    painter.setPen(QPen(rim_col, 1.1))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawRoundedRect(track_rect, radius, radius)
+
+    knob_y = (h - knob_diameter) / 2.0
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(0, 0, 0, 55))
+    painter.drawEllipse(QRectF(circle_pos, knob_y + 1.0, knob_diameter, knob_diameter))
+
+    painter.setBrush(QColor("#ffffff"))
+    painter.drawEllipse(QRectF(circle_pos, knob_y, knob_diameter, knob_diameter))
