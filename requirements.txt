@@ -48,11 +48,11 @@ pycryptodomex==3.24.0
     # via steam
 pygments==2.21.0
     # via rich
-pyqt6==6.11.0
+pyqt6==6.12.1
     # via -r requirements.in
-pyqt6-qt6==6.11.2
+pyqt6-qt6==6.12.1
     # via pyqt6
-pyqt6-sip==13.13.0
+pyqt6-sip==13.13.1
     # via pyqt6
 pysocks==1.7.1
     # via -r requirements.in
@@ -70,7 +70,7 @@ typing-extensions==4.16.0
     # via beautifulsoup4
 urllib3==2.8.0
     # via requests
-vdf @ git+https://github.com/solsticegamestudios/vdf.git@v4.0
+vdf @ git+https://github.com/solsticegamestudios/vdf.git@fb88ea7e38a85476743f5601b0c80d5715034623
     # via
     #   -r requirements.in
     #   steam

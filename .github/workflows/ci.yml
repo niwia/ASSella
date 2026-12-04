@@ -126,14 +126,15 @@ jobs:
       # Bump deliberately and re-check the wording after upgrading.
       - name: Unresolved Import Gate (ty)
         run: |
-          pip install "ty==0.0.86"
+          pip install "ty==1.1.0"
           ty --version
           echo "Checking for unresolved internal module member imports..."
           # "Module X has no member Y" only: this is the cross-module bug
-          # class. Bare "Cannot resolve imported module" hits are runtime
-          # sys.path cases (morrenus_api, db_manager) that are not defects,
-          # and PyQt6 lacks the stubs ty expects, so both are filtered out.
-          if ty check src/ --python "$(which python3)" 2>&1 | grep "error\[unresolved-import\]: Module " | grep -v "PyQt6"; then
+          # class. Bare "Cannot resolve imported module" / `import-not-found`
+          # hits are runtime sys.path cases (morrenus_api, db_manager) that are
+          # not defects, and PyQt6 lacks the stubs ty expects, so both are
+          # filtered out.
+          if ty check src/ --python "$(which python3)" 2>&1 | grep "error\[missing-module-member\]" | grep -v "PyQt6"; then
             echo "::error::Unresolved import detected above!"
             exit 1
           fi
