@@ -147,6 +147,7 @@ class TaskManager(
         self.is_download_paused = False
         self.is_cancelling = False
         self._download_probe_in_flight = False
+        self._handoff_probe_in_flight = False
         # A task may report a failure both through its own ``error`` signal and
         # through the worker's (the task re-raises). Show the dialog once.
         self._error_reported_for_job = False
@@ -1853,6 +1854,16 @@ class TaskManager(
             )
             return
 
+        # A second handoff click while the probe is still running would queue a
+        # second continuation and re-prompt the platform mismatch dialog.
+        if getattr(self, "_handoff_probe_in_flight", False):
+            logger.warning(
+                f"[TaskManager] Ignoring duplicate handoff for {app_id_str}: "
+                "the platform compatibility probe for the running handoff is still in progress."
+            )
+            return
+        self._handoff_probe_in_flight = True
+
         def _probe_handoff_mismatch():
             try:
                 from core.native_steam.compat_tool import (
@@ -1869,6 +1880,7 @@ class TaskManager(
                 return False, {}
 
         def _on_handoff_probe_done(res):
+            self._handoff_probe_in_flight = False
             is_mm, mm_det = res if isinstance(res, tuple) and len(res) == 2 else (False, {})
             self._continue_native_steam_handoff(
                 app_id_str=app_id_str,
@@ -1883,6 +1895,7 @@ class TaskManager(
             )
 
         def _on_handoff_probe_err(err):
+            self._handoff_probe_in_flight = False
             logger.debug(f"[TaskManager] Handoff mismatch probe error: {err}")
             self._continue_native_steam_handoff(
                 app_id_str=app_id_str,
@@ -1897,11 +1910,17 @@ class TaskManager(
             )
 
         self._handoff_probe_runner = TaskRunner(self)
-        self._handoff_probe_runner.run(
-            _probe_handoff_mismatch,
-            on_finished=_on_handoff_probe_done,
-            on_error=_on_handoff_probe_err,
-        )
+        try:
+            self._handoff_probe_runner.run(
+                _probe_handoff_mismatch,
+                on_finished=_on_handoff_probe_done,
+                on_error=_on_handoff_probe_err,
+            )
+        except Exception:
+            self._handoff_probe_in_flight = False
+            logger.exception("[TaskManager] Could not start the handoff mismatch probe")
+            self._job_failed = True
+            self.job_finished()
 
     @_job_continuation
     def _continue_native_steam_handoff(
@@ -2322,6 +2341,7 @@ class TaskManager(
         self.download_task = None
         self.is_cancelling = False
         self._download_probe_in_flight = False
+        self._handoff_probe_in_flight = False
         self._error_reported_for_job = False
         self._job_failed = False
         self._finalize_error = None

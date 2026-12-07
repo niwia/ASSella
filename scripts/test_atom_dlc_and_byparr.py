@@ -784,5 +784,38 @@ Lobster = {
         mock_handoff.assert_not_called()
         print("  [PASS] Async continuation failure/cancel guards verified")
 
+    def test_13_duplicate_handoff_probe_is_ignored(self):
+        """Double-clicking a handoff must not queue a second platform-mismatch prompt."""
+        from managers.task_manager import TaskManager
+
+        busy = MagicMock()
+        busy._handoff_probe_in_flight = True
+        with patch("managers.task_manager.TaskRunner") as mock_runner:
+            TaskManager.start_native_steam_handoff(
+                busy, app_id="5039370", game_name="SubSurvival", platform_checked=False
+            )
+        mock_runner.assert_not_called()
+        busy._continue_native_steam_handoff.assert_not_called()
+
+        free = MagicMock()
+        free._handoff_probe_in_flight = False
+        with patch("managers.task_manager.TaskRunner") as mock_runner:
+            TaskManager.start_native_steam_handoff(
+                free, app_id="5039370", game_name="SubSurvival", platform_checked=False
+            )
+        mock_runner.assert_called_once()
+        self.assertTrue(free._handoff_probe_in_flight)
+        free._continue_native_steam_handoff.assert_not_called()
+
+        # platform_checked=True comes from FetchManifestDialog, which already asked;
+        # it must never be blocked by a probe flag from an unrelated handoff.
+        checked = MagicMock()
+        checked._handoff_probe_in_flight = True
+        TaskManager.start_native_steam_handoff(
+            checked, app_id="5039370", game_name="SubSurvival", platform_checked=True
+        )
+        checked._continue_native_steam_handoff.assert_called_once()
+        print("  [PASS] Duplicate handoff probe ignored, platform_checked bypass preserved")
+
 if __name__ == "__main__":
     unittest.main()

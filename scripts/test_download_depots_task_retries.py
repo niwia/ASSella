@@ -625,6 +625,28 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         self.assertFalse(bad_magic)
         self.assertIn("validator unavailable", msg_bad)
 
+    def test_14_zip_container_is_never_a_manifest(self):
+        """ZIP downloads are containers: the .manifest member is what gets validated."""
+        import io as _io
+        import zipfile as _zipfile
+        from utils.manifest_resolver import validate_manifest_reason
+
+        member_bytes = b"\xd0\x17\xf6\x71" + b"\x00" * 16
+        buf = _io.BytesIO()
+        with _zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("111_22.manifest", member_bytes)
+        container = buf.getvalue()
+
+        ok_zip, reason_zip = validate_manifest_reason(container)
+        self.assertFalse(ok_zip, "a ZIP container must never validate as a manifest")
+        self.assertIn("parse error", reason_zip)
+
+        # The download pipeline unwraps the container before validating, so the
+        # member it extracts is unaffected by the check above.
+        from core.at0m import unpack_and_process_manifest
+        self.assertEqual(unpack_and_process_manifest(container), member_bytes)
+        print("  [PASS] ZIP container rejected as manifest, member extraction unaffected")
+
 
 if __name__ == "__main__":
     unittest.main()
