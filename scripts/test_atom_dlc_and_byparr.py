@@ -855,5 +855,66 @@ Lobster = {
         live.job_finished.assert_not_called()
         print("  [PASS] Cancel during probe closes the job; no double/phantom finish")
 
+    def test_15_workshop_stop_takes_down_the_whole_process_tree(self):
+        """A Workshop cancel must not orphan DepotDownloader children."""
+        import signal as _signal
+        import subprocess as _sp
+        import sys as _sys
+        import time as _time
+
+        from core.tasks.download_workshop_task import DownloadWorkshopTask
+
+        if DownloadWorkshopTask._process_tree is None:
+            self.skipTest("psutil unavailable")
+
+        def _alive(pid):
+            try:
+                os.kill(pid, 0)
+                return True
+            except OSError:
+                return False
+
+        code = (
+            "import subprocess,sys,time; "
+            "c=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
+            "print(c.pid, flush=True); time.sleep(60)"
+        )
+        proc = _sp.Popen([_sys.executable, "-c", code], stdout=_sp.PIPE, text=True)
+        child_pid = 0
+        try:
+            # Wait for the child announcement without blocking forever.
+            deadline = _time.time() + 20
+            while _time.time() < deadline and proc.poll() is None:
+                line = proc.stdout.readline()
+                if line.strip().isdigit():
+                    child_pid = int(line.strip())
+                    break
+            self.assertTrue(child_pid, "harness child process never started")
+
+            task = DownloadWorkshopTask()
+            task.process = proc
+            # Pause the tree first: a SIGSTOPped downloader ignores nothing, it just
+            # never runs its SIGTERM handler, which is the case that stranded children.
+            os.kill(child_pid, _signal.SIGSTOP)
+            os.kill(proc.pid, _signal.SIGSTOP)
+
+            DownloadWorkshopTask.stop(task)
+            try:
+                proc.wait(timeout=10)
+            except _sp.TimeoutExpired:
+                self.fail("stop() left the downloader running")
+            _time.sleep(0.7)
+            self.assertFalse(_alive(child_pid), "Workshop cancel orphaned a child process")
+        finally:
+            if child_pid and _alive(child_pid):
+                try:
+                    os.kill(child_pid, _signal.SIGKILL)
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+        print("  [PASS] Workshop cancel terminates the whole process tree")
+
 if __name__ == "__main__":
     unittest.main()

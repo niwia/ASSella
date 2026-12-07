@@ -17,6 +17,15 @@ from core.morrenus_api import BASE_URL
 
 logger = logging.getLogger(__name__)
 
+try:
+    import psutil
+except ImportError:
+    logger.debug(
+        "Failed to import 'psutil'. Workshop cancels will only terminate the "
+        "top-level downloader process."
+    )
+    psutil = None
+
 class DownloadWorkshopTask(QObject):
     progress = pyqtSignal(str)
     progress_percentage = pyqtSignal(int)
@@ -46,21 +55,69 @@ class DownloadWorkshopTask(QObject):
     def _wireproxy_manager(self, value):
         self._kuroko_manager = value
 
+    @staticmethod
+    def _process_tree(proc: subprocess.Popen) -> list:
+        """Return the downloader and every child it spawned (empty if psutil is absent)."""
+        if not psutil:
+            return []
+        try:
+            parent = psutil.Process(proc.pid)
+            return parent.children(recursive=True) + [parent]
+        except psutil.Error as ps_err:
+            logger.debug(f"[WorkshopDownload] psutil could not read the process tree: {ps_err}")
+            return []
+
+    @classmethod
+    def _kill_process_tree(cls, proc: subprocess.Popen) -> None:
+        """SIGKILL the downloader and every child it spawned."""
+        for p in cls._process_tree(proc):
+            try:
+                p.kill()
+            except psutil.Error as ps_err:
+                logger.debug(f"[WorkshopDownload] psutil kill skipped for {p.pid}: {ps_err}")
+        try:
+            proc.kill()  # no-op if the tree kill already reaped it
+        except Exception as e:
+            logger.error(f"Failed to kill Workshop DepotDownloader: {e}")
+
+    @classmethod
+    def _terminate_process_tree(cls, proc: subprocess.Popen) -> None:
+        """SIGTERM the downloader and every child it spawned.
+
+        DepotDownloader spawns children, so terminating the parent alone leaves them
+        downloading. The tree is resumed first (a paused one never runs its SIGTERM
+        handler), as DownloadDepotsTask.stop() does.
+        """
+        tree = cls._process_tree(proc)
+        for p in tree:
+            try:
+                p.resume()
+            except psutil.Error as ps_err:
+                logger.debug(f"[WorkshopDownload] psutil resume skipped for {p.pid}: {ps_err}")
+        import signal as _sig
+        if hasattr(_sig, "SIGCONT"):
+            try:
+                os.kill(proc.pid, _sig.SIGCONT)
+            except OSError as sig_err:
+                logger.debug(f"[WorkshopDownload] SIGCONT skipped: {sig_err}")
+        # Signal the children too: they must stop with their parent, not be orphaned
+        # mid-download. A child that already exited is simply skipped by psutil.
+        for p in tree:
+            try:
+                p.terminate()
+            except psutil.Error as ps_err:
+                logger.debug(f"[WorkshopDownload] psutil terminate skipped for {p.pid}: {ps_err}")
+        try:
+            proc.terminate()
+        except OSError as e:
+            logger.error(f"Failed to terminate Workshop DepotDownloader: {e}")
+
     def stop(self):
         logger.info("Stopping Workshop Download Task...")
         self._is_running = False
         proc = self.process
         if proc and proc.poll() is None:
-            try:
-                import signal as _sig
-                if hasattr(_sig, "SIGCONT"):
-                    try:
-                        os.kill(proc.pid, _sig.SIGCONT)
-                    except OSError as sig_err:
-                        logger.debug(f"[WorkshopDownload] SIGCONT skipped: {sig_err}")
-                proc.terminate()
-            except Exception as e:
-                logger.error(f"Failed to terminate Workshop DepotDownloader: {e}")
+            self._terminate_process_tree(proc)
         manager, self._kuroko_manager = self._kuroko_manager, None
         if manager is not None:
             try:
@@ -475,7 +532,22 @@ class DownloadWorkshopTask(QObject):
                         else:
                             self.log(f"    {self._ws_flood_last_line}")
                         self._ws_flood = 0
-                    proc.wait()
+                    # A stopped DepotDownloader can ignore SIGTERM (or be wedged); never
+                    # block the worker forever on it. Escalate to SIGKILL after the grace
+                    # period so run() always reaches its terminal state.
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        logger.warning(
+                            "[WorkshopDownload] DepotDownloader ignored SIGTERM for 10s; killing it."
+                        )
+                        self._kill_process_tree(proc)
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            logger.error(
+                                "[WorkshopDownload] Process tree survived SIGKILL; abandoning the wait."
+                            )
                     self.process = None
 
                     if proc.returncode == 0:
