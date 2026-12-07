@@ -103,6 +103,16 @@ def validate_manifest_reason(data: Union[bytes, str, Path]) -> Tuple[bool, str]:
             )
         return False, "validator unavailable and payload lacks Valve manifest magic"
 
+    # Only Valve's manifest magic reaches the parser. DepotManifest accepts
+    # arbitrary bytes that happen to decode as protobuf: a real Hubcap bundle
+    # ZIP parses into 100+ bogus mappings, so parsing alone cannot reject it.
+    if raw[:4] != b"\xd0\x17\xf6\x71":
+        if raw[:4] == b"PK\x03\x04":
+            return False, "payload is a ZIP container, not a DepotManifest"
+        return False, (
+            f"payload lacks the Valve manifest magic 0x71F617D0 (first bytes: {raw[:4].hex()})"
+        )
+
     try:
         dm = DepotManifest(raw)
         if not (hasattr(dm, "payload") and hasattr(dm.payload, "mappings")):

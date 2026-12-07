@@ -639,7 +639,19 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
 
         ok_zip, reason_zip = validate_manifest_reason(container)
         self.assertFalse(ok_zip, "a ZIP container must never validate as a manifest")
-        self.assertIn("parse error", reason_zip)
+        # Rejected on the magic byte, before the lenient protobuf parser can
+        # read zip headers as mappings (a real bundle parses into 100+ of them).
+        self.assertIn("ZIP container", reason_zip)
+
+        # Anything carrying the magic still reaches DepotManifest: the gate must
+        # not reject manifests, only non-manifests.
+        ok_magic, reason_magic = validate_manifest_reason(b"\xd0\x17\xf6\x71" + b"\x00" * 16)
+        self.assertFalse(ok_magic)
+        self.assertIn("parse error", reason_magic)
+
+        ok_html, reason_html = validate_manifest_reason(b"<html>blocked</html>")
+        self.assertFalse(ok_html)
+        self.assertIn("lacks the Valve manifest magic", reason_html)
 
         # The download pipeline unwraps the container before validating, so the
         # member it extracts is unaffected by the check above.
