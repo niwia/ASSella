@@ -1258,6 +1258,16 @@ class TaskManager(
         mismatch_details: Dict[str, Any],
     ):
         if not self.is_processing or self.is_cancelling:
+            # The job was cancelled (or already ended) while the platform probe was in
+            # flight. Nothing else will close it out from here: leaving is_processing
+            # set would keep the download controls disabled until a restart.
+            logger.info(
+                f"[TaskManager] Download of {game_title} abandoned after the platform "
+                f"probe: job already {'cancelled' if self.is_cancelling else 'finished'}."
+            )
+            if self.is_processing:
+                self._job_failed = True
+                self.job_finished()
             return
 
         force_add_only_mismatch = False

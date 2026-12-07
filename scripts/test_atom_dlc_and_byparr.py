@@ -817,5 +817,43 @@ Lobster = {
         checked._continue_native_steam_handoff.assert_called_once()
         print("  [PASS] Duplicate handoff probe ignored, platform_checked bypass preserved")
 
+    def test_14_cancel_during_probe_does_not_strand_the_job(self):
+        """Cancelling while the platform probe runs must still close the job out."""
+        from managers.task_manager import TaskManager
+
+        tm = MagicMock()
+        tm.is_processing = True
+        tm.is_cancelling = True
+        tm.job_finished = MagicMock()
+
+        def _kwargs():
+            return dict(
+                dest_path="/tmp", selected_depots=["10"], appid_str="10",
+                game_title="Game", accent_c="", use_native_steam=False,
+                action_mode="immediate", is_mismatch=False, mismatch_details={},
+            )
+
+        TaskManager._continue_start_download(tm, **_kwargs())
+        self.assertTrue(tm._job_failed)
+        tm.job_finished.assert_called_once()
+
+        # A job that already finished must not be closed twice (job_finished is not
+        # idempotent: it would report a phantom terminal state).
+        done = MagicMock()
+        done.is_processing = False
+        done.is_cancelling = True
+        done.job_finished = MagicMock()
+        TaskManager._continue_start_download(done, **_kwargs())
+        done.job_finished.assert_not_called()
+
+        # Not cancelled and still running: the normal path must be untouched.
+        live = MagicMock()
+        live.is_processing = True
+        live.is_cancelling = False
+        live.job_finished = MagicMock()
+        TaskManager._continue_start_download(live, **_kwargs())
+        live.job_finished.assert_not_called()
+        print("  [PASS] Cancel during probe closes the job; no double/phantom finish")
+
 if __name__ == "__main__":
     unittest.main()
