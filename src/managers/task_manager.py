@@ -1,3 +1,4 @@
+import functools
 import json
 import logging
 import os
@@ -66,6 +67,35 @@ def _remove_entries_created_since(game_dir: str, keep: Set[str]) -> int:
     return removed
 
 
+def _job_continuation(method):
+    """Guarantee that an async continuation still ends the job on failure.
+
+    The _continue_* helpers below are entry points from TaskRunner signal slots
+    rather than from the caller's stack. An exception raised inside one of them
+    is swallowed by the excepthook, so without this wrapper nothing would call
+    job_finished() and the job would sit in "downloading" forever.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, **kwargs):
+        try:
+            return method(self, **kwargs)
+        except Exception:
+            logger.exception(
+                f"[TaskManager] Unhandled error in {method.__name__}; ending the job as failed."
+            )
+            self._job_failed = True
+            try:
+                self.job_finished()
+            except Exception:
+                logger.exception(
+                    "[TaskManager] job_finished() failed while recovering from an error"
+                )
+        return None
+
+    return wrapper
+
+
 class TaskManager(
     PostInstallMixin,
     AchievementsMixin,
@@ -116,6 +146,7 @@ class TaskManager(
         self.is_processing = False
         self.is_download_paused = False
         self.is_cancelling = False
+        self._download_probe_in_flight = False
         # A task may report a failure both through its own ``error`` signal and
         # through the worker's (the task re-raises). Show the dialog once.
         self._error_reported_for_job = False
@@ -1135,6 +1166,16 @@ class TaskManager(
             )
             return
 
+        # A duplicate request while the previous probe is still running would start a
+        # second continuation against the same job. Ignore it; the first one owns the job.
+        if getattr(self, "_download_probe_in_flight", False):
+            logger.warning(
+                f"[TaskManager] Ignoring duplicate download request for {appid_str}: "
+                "the platform compatibility probe for the running job is still in progress."
+            )
+            return
+        self._download_probe_in_flight = True
+
         if (
             self.main_window
             and hasattr(self.main_window, "speed_label")
@@ -1158,6 +1199,7 @@ class TaskManager(
                 return False, {}
 
         def _on_dl_probe_done(res):
+            self._download_probe_in_flight = False
             is_mm, mm_det = res if isinstance(res, tuple) and len(res) == 2 else (False, {})
             self._continue_start_download(
                 dest_path=dest_path,
@@ -1172,6 +1214,7 @@ class TaskManager(
             )
 
         def _on_dl_probe_err(err):
+            self._download_probe_in_flight = False
             logger.debug(f"[TaskManager] Platform mismatch probe error: {err}")
             self._continue_start_download(
                 dest_path=dest_path,
@@ -1186,12 +1229,20 @@ class TaskManager(
             )
 
         self._download_probe_runner = TaskRunner(self)
-        self._download_probe_runner.run(
-            _probe_download_mismatch,
-            on_finished=_on_dl_probe_done,
-            on_error=_on_dl_probe_err,
-        )
+        try:
+            self._download_probe_runner.run(
+                _probe_download_mismatch,
+                on_finished=_on_dl_probe_done,
+                on_error=_on_dl_probe_err,
+            )
+        except Exception:
+            # Never leave the flag (or the job) stuck if the worker cannot start.
+            self._download_probe_in_flight = False
+            logger.exception("[TaskManager] Could not start the platform mismatch probe")
+            self._job_failed = True
+            self.job_finished()
 
+    @_job_continuation
     def _continue_start_download(
         self,
         *,
@@ -1852,6 +1903,7 @@ class TaskManager(
             on_error=_on_handoff_probe_err,
         )
 
+    @_job_continuation
     def _continue_native_steam_handoff(
         self,
         *,
@@ -1865,6 +1917,12 @@ class TaskManager(
         is_mismatch: bool,
         mismatch_details: Dict[str, Any],
     ):
+        if self.is_cancelling:
+            logger.info(
+                f"[TaskManager] Handoff for {app_id_str} abandoned: the job was cancelled."
+            )
+            return
+
         if is_mismatch:
             try:
                 from ui.dialogs.platform_mismatch_dialog import (
@@ -2263,6 +2321,7 @@ class TaskManager(
         self.main_window.ui_state.set_download_controls_visible(False)
         self.download_task = None
         self.is_cancelling = False
+        self._download_probe_in_flight = False
         self._error_reported_for_job = False
         self._job_failed = False
         self._finalize_error = None

@@ -572,11 +572,12 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         self.task._dl_retry_delays = (0, 0)
         self.task._max_total_resume_attempts = 3
         error_emitted = None
-        self.task.error.connect(lambda err: nonlocal_set(err))
 
-        def nonlocal_set(err):
+        def _capture_error(err):
             nonlocal error_emitted
             error_emitted = err
+
+        self.task.error.connect(_capture_error)
 
         try:
             with patch.object(ddt, "get_settings", return_value=mock_settings), \
@@ -613,10 +614,14 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
 
         with patch("builtins.__import__", side_effect=fake_import):
             ok_magic, msg_magic = validate_manifest_reason(b"\xd0\x17\xf6\x71" + b"\x00" * 32)
+            zip_magic, msg_zip = validate_manifest_reason(b"PK\x03\x04" + b"\x00" * 32)
             bad_magic, msg_bad = validate_manifest_reason(b"<html>blocked</html>")
 
         self.assertTrue(ok_magic)
         self.assertIn("magic verified", msg_magic)
+        # A Hubcap bundle ZIP is not a DepotManifest, even in the degraded fallback.
+        self.assertFalse(zip_magic)
+        self.assertIn("ZIP container", msg_zip)
         self.assertFalse(bad_magic)
         self.assertIn("validator unavailable", msg_bad)
 

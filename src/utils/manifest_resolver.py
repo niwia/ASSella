@@ -92,10 +92,15 @@ def validate_manifest_reason(data: Union[bytes, str, Path]) -> Tuple[bool, str]:
     try:
         from steam.core.manifest import DepotManifest
     except ImportError:
-        # Never treat a missing optional validator package as a corrupt manifest:
-        # fall back to verifying Valve uncompressed manifest or ZIP container magic.
-        if raw[:4] in (b"\xd0\x17\xf6\x71", b"PK\x03\x04"):
+        # Never treat a missing optional validator package as a corrupt manifest.
+        # Fall back to the Valve manifest magic only: a ZIP container (the Hubcap
+        # bundle) is not a DepotManifest and must not be accepted as one here.
+        if raw[:4] == b"\xd0\x17\xf6\x71":
             return True, "ok (magic verified; steam.core.manifest unavailable)"
+        if raw[:4] == b"PK\x03\x04":
+            return False, (
+                "validator unavailable and payload is a ZIP container, not a DepotManifest"
+            )
         return False, "validator unavailable and payload lacks Valve manifest magic"
 
     try:

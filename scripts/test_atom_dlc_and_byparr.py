@@ -737,6 +737,52 @@ Lobster = {
         self.assertIs(mock_handoff.call_args.kwargs["auto_install"], False)
         print("  [PASS] PlatformMismatchDialog QSS, compat_tool partial-cache merge, and add-only guard verified")
 
+    def test_12_async_continuations_are_guarded(self):
+        """A failing continuation ends the job; a cancelled handoff installs nothing."""
+        from managers.task_manager import TaskManager, _job_continuation
+
+        class _FakeManager:
+            _job_failed = False
+            finished_calls = 0
+
+            @_job_continuation
+            def _continue_boom(self, **kwargs):
+                raise RuntimeError("simulated continuation failure")
+
+            @_job_continuation
+            def _continue_ok(self, **kwargs):
+                return kwargs.get("value")
+
+            def job_finished(self):
+                _FakeManager.finished_calls += 1
+
+        fake = _FakeManager()
+        self.assertIsNone(fake._continue_boom())
+        self.assertTrue(fake._job_failed)
+        self.assertEqual(_FakeManager.finished_calls, 1)
+        self.assertEqual(fake._continue_ok(value=7), 7)
+        self.assertEqual(_FakeManager.finished_calls, 1)
+
+        # A cancelled job must not hand anything to Steam.
+        cancelled = MagicMock()
+        cancelled.is_cancelling = True
+        with patch("ui.dialogs.platform_mismatch_dialog.PlatformMismatchDialog") as mock_dlg_cls, \
+             patch("core.native_steam.native_steam_handoff.perform_steam_handoff") as mock_handoff:
+            TaskManager._continue_native_steam_handoff(
+                cancelled,
+                app_id_str="5039370",
+                name="SubSurvival",
+                auto_install=True,
+                library_path="/tmp/steamlib",
+                pin_build=False,
+                manifest_overrides=None,
+                build_id="",
+                is_mismatch=True,
+                mismatch_details={},
+            )
+        mock_dlg_cls.assert_not_called()
+        mock_handoff.assert_not_called()
+        print("  [PASS] Async continuation failure/cancel guards verified")
 
 if __name__ == "__main__":
     unittest.main()
