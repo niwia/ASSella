@@ -49,9 +49,16 @@ class DownloadWorkshopTask(QObject):
     def stop(self):
         logger.info("Stopping Workshop Download Task...")
         self._is_running = False
-        if self.process and self.process.poll() is None:
+        proc = self.process
+        if proc and proc.poll() is None:
             try:
-                self.process.terminate()
+                import signal as _sig
+                if hasattr(_sig, "SIGCONT"):
+                    try:
+                        os.kill(proc.pid, _sig.SIGCONT)
+                    except OSError as sig_err:
+                        logger.debug(f"[WorkshopDownload] SIGCONT skipped: {sig_err}")
+                proc.terminate()
             except Exception as e:
                 logger.error(f"Failed to terminate Workshop DepotDownloader: {e}")
         manager, self._kuroko_manager = self._kuroko_manager, None
@@ -423,11 +430,30 @@ class DownloadWorkshopTask(QObject):
                         env=dotnet_env,
                     )
                     self.process = proc
+                    self._ws_flood = 0
+                    self._ws_flood_last = 0.0
+                    self._ws_flood_last_line = ""
                     for line in proc.stdout:
                         if not self._is_running:
                             proc.terminate()
                             break
                         line_str = line.rstrip()
+                        _ll = line_str.lower()
+                        if "chunk" in _ll and ("error" in _ll or "timeout" in _ll or "failed" in _ll):
+                            _now = time.time()
+                            self._ws_flood += 1
+                            self._ws_flood_last_line = line_str
+                            if self._ws_flood_last == 0.0:
+                                self._ws_flood_last = _now
+                            if _now - self._ws_flood_last >= 5.0:
+                                if self._ws_flood > 1:
+                                    self.log(f"    [chunk retry] {self._ws_flood} chunk errors. Last: {line_str}")
+                                else:
+                                    self.log(f"    {line_str}")
+                                self._ws_flood = 0
+                                self._ws_flood_last = _now
+                                self._ws_flood_last_line = ""
+                            continue
                         if line_str.strip().startswith("Downloading depot ") and getattr(self, "_proxy_info_tag", None):
                             line_str = f"{line_str.strip()} {self._proxy_info_tag}"
                         self.log(f"    {line_str}")
@@ -443,6 +469,12 @@ class DownloadWorkshopTask(QObject):
                             except ValueError:
                                 pass
 
+                    if self._ws_flood > 0 and self._ws_flood_last_line:
+                        if self._ws_flood > 1:
+                            self.log(f"    [chunk retry] {self._ws_flood} chunk errors. Last: {self._ws_flood_last_line}")
+                        else:
+                            self.log(f"    {self._ws_flood_last_line}")
+                        self._ws_flood = 0
                     proc.wait()
                     self.process = None
 

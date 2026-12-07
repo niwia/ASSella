@@ -617,6 +617,126 @@ Lobster = {
 
         print("  [PASS] AtomManifestFixDialog and DLC AppToken scoping verified")
 
+    def test_11_platform_mismatch_qss_compat_check_and_add_only_guard(self):
+        """Verify PlatformMismatchDialog QSS/sizing, compat_tool partial-cache merge, and add-only auto_install=False."""
+        import io
+        import zipfile
+        from ui.dialogs.platform_mismatch_dialog import (
+            PlatformMismatchDialog,
+            ACTION_PROCEED,
+        )
+        from core.native_steam import compat_tool as ct
+
+        details = {
+            "appid": "5039370",
+            "game_name": "SubSurvival: SSN-13 'Grendel'",
+            "linux_depots": ["5039372"],
+            "windows_depots": ["5039371"],
+            "preferred_tool": "proton_experimental",
+        }
+        dlg = PlatformMismatchDialog(details=details)
+        self.assertNotIn("{{", dlg.btn_assella.styleSheet())
+        self.assertNotIn("{{", dlg.btn_cancel.styleSheet())
+        self.assertTrue(hasattr(dlg, "themed_frame"))
+        self.assertLessEqual(dlg.width(), 560)
+        dlg.deleteLater()
+
+        # compat_tool must tolerate config=None and resolve game_name from SteamCMD-shaped dict
+        fake_info = {
+            "game_name": "SubSurvival: SSN-13 'Grendel'",
+            "depots": {
+                "5039371": {"config": None, "oslist": "windows"},
+                "5039372": {"config": {"oslist": "linux"}},
+            },
+        }
+        with patch("sys.platform", "linux"), \
+             patch.object(ct, "is_proton_forced", return_value=False), \
+             patch("managers.db_manager.DatabaseManager.get_app_info", return_value=fake_info):
+            mismatch, info = ct.check_native_steam_platform_mismatch("5039370", available_depots=["5039371"])
+        self.assertTrue(mismatch)
+        self.assertEqual(info["game_name"], "SubSurvival: SSN-13 'Grendel'")
+        self.assertEqual(info["linux_depots"], ["5039372"])
+        self.assertEqual(info["windows_depots"], ["5039371"])
+
+        # Partial DepotKeyManager (only Windows key) must still check Hubcap bundle so a
+        # Linux depot in the bundle suppresses a false mismatch dialog.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_p = Path(tmpdir) / "bundle.zip"
+            with zipfile.ZipFile(zip_p, "w") as zf:
+                zf.writestr(
+                    "5039370.lua",
+                    'addappid(5039370)\n'
+                    'addappid(5039371, 0, "' + ("a" * 64) + '")\n'
+                    'addappid(5039372, 0, "' + ("b" * 64) + '")\n',
+                )
+            with patch("sys.platform", "linux"), \
+                 patch.object(ct, "is_proton_forced", return_value=False), \
+                 patch("managers.db_manager.DatabaseManager.get_app_info", return_value=fake_info), \
+                 patch("utils.helpers.get_base_path", return_value=tmpdir), \
+                 patch("managers.depot_key_manager.DepotKeyManager.get_keys_for_app", return_value={"5039371": "a" * 64}), \
+                 patch("core.morrenus_api.get_selected_branch", return_value="public"), \
+                 patch("core.morrenus_api.download_manifest", return_value=(str(zip_p), None)):
+                mismatch_partial, _ = ct.check_native_steam_platform_mismatch("5039370")
+            self.assertFalse(mismatch_partial)
+
+        # Behavioral check: FetchManifestDialog._continue_native_steam_flow must pass auto_install=False
+        # when PlatformMismatchDialog resolves to ACTION_PROCEED (even when start_mode == "immediate").
+        from ui.dialogs.fetchmanifest import FetchManifestDialog
+        fake_fm = MagicMock()
+        fake_fm.accent_color = "#6c5ce7"
+        fake_fm.settings = MagicMock()
+        fake_fm.settings.value.side_effect = lambda key, default=None, **kw: {
+            "at0m_start_download_action": "immediate",
+        }.get(key, default)
+        fake_fm.parent_window = MagicMock()
+        fake_fm.parent_window.task_manager = MagicMock()
+        fake_fm._loading_overlay = MagicMock()
+
+        with patch("ui.dialogs.platform_mismatch_dialog.PlatformMismatchDialog") as mock_dlg_cls, \
+             patch("managers.voices_manager.VoicesManager.get_instance") as mock_vm, \
+             patch("core.steam_helpers.get_steam_libraries", return_value=["/tmp/steamlib"]), \
+             patch("utils.library_choice.remembered_library", return_value="/tmp/steamlib"):
+            mock_dlg_cls.return_value.get_action.return_value = ACTION_PROCEED
+            mock_vm.return_value.get_recommendation.return_value = None
+            FetchManifestDialog._continue_native_steam_flow(fake_fm, "5039370", "SubSurvival", True, details)
+
+        fake_fm.parent_window.task_manager.start_native_steam_handoff.assert_called_once()
+        call_kw = fake_fm.parent_window.task_manager.start_native_steam_handoff.call_args.kwargs
+        self.assertIs(call_kw["auto_install"], False)
+        self.assertIs(call_kw["platform_checked"], True)
+
+        # Behavioral check: TaskManager._continue_start_download must call perform_steam_handoff(auto_install=False)
+        from managers.task_manager import TaskManager
+        fake_tm = MagicMock()
+        fake_tm.is_processing = True
+        fake_tm.is_cancelling = False
+        fake_tm.main_window = MagicMock()
+        fake_tm.game_data = {"appid": "5039370", "game_name": "SubSurvival"}
+        fake_tm.settings = MagicMock()
+        fake_tm.settings.value.return_value = True
+        with patch("ui.dialogs.platform_mismatch_dialog.PlatformMismatchDialog") as mock_dlg_cls, \
+             patch("core.steam_helpers.get_steam_libraries", return_value=["/tmp/steamlib"]), \
+             patch("core.steam_helpers.is_path_in_steam_library", return_value=False), \
+             patch("utils.paths.is_valid_download_directory", return_value=True), \
+             patch("core.native_steam.native_steam_handoff.perform_steam_handoff", return_value=(True, "ok")) as mock_handoff:
+            mock_dlg_cls.return_value.get_action.return_value = ACTION_PROCEED
+            TaskManager._continue_start_download(
+                fake_tm,
+                dest_path="/tmp/steamlib",
+                selected_depots=["5039371"],
+                appid_str="5039370",
+                game_title="SubSurvival",
+                accent_c="#6c5ce7",
+                use_native_steam=True,
+                action_mode="immediate",
+                is_mismatch=True,
+                mismatch_details=details,
+            )
+        mock_handoff.assert_called_once()
+        self.assertIs(mock_handoff.call_args.kwargs["auto_install"], False)
+        print("  [PASS] PlatformMismatchDialog QSS, compat_tool partial-cache merge, and add-only guard verified")
+
 
 if __name__ == "__main__":
     unittest.main()

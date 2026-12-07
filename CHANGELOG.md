@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.1] - 2026-12-07
+
+### Fixed
+- **False "Poisoned Manifest" Errors & Transient Drop Resumes (#49):** `DownloadDepotsTask` no longer deletes valid manifests or blames poisoned manifests when `DepotDownloader` exits non-zero on network/Steam connection drops. It now retries with `30s / 60s / 120s` backoff (capped at 10 total resumes), validates the local manifest before running `wudrm`/Hubcap recovery, and reports the actual exit code, `DepotDownloader` error lines, manifest validation status, and recovery error reason.
+- **Chunk-Error Flood GUI Freeze & Log Rotation (#49):** Replaced per-byte stdout decoding with `re.split(rb"[\r\n]")`, throttled repetitive chunk-error floods into 5-second summaries across both depot and workshop downloads, added a 10-minute/1000-error stall watchdog, and gated `LineRotatingFileHandler` rotation behind a file-size `stat` check.
+- **Cancel While Paused & Dialog QThread Crashes (#49):** `stop()` now resumes paused `DepotDownloader` process trees (`psutil` + `SIGCONT`) before terminating; `DirectDownloadThread` (`fileselection.py`) and `_PluginJob` (`at0m_tab.py`) are detached from dialog parents with `sip.isdeleted` guards.
+- **Manifest Boundary Validation:** Rejected non-manifest payloads in `at0m.py` raw-zip extraction and Hubcap `generate_single_manifest`, and prevented `ImportError` on `steam.core.manifest` from misclassifying valid magic manifests as corrupt.
+- **AT0-M Platform Mismatch Steam Crash & Dialog UI:** Acknowledging `PlatformMismatchDialog` (`Proceed`) now forces add-only handoff (`auto_install=False`) so Steam does not try to install unkeyed native Linux depots before the user selects Proton; offloaded the platform mismatch probe off the GUI thread in `FetchManifestDialog` and `TaskManager`, merged partial `DepotKeyManager` caches with Hubcap bundles in `compat_tool.py`, hardened `sync_manifests_to_depotcache`, and fixed `PlatformMismatchDialog` framing, QSS syntax, and layout sizing.
+- **CI Coverage:** Added `test_download_depots_task_retries` to `.github/workflows/ci.yml`.
+
 ## [3.2.0beta1] - 2026-11-22
 
 ### Added

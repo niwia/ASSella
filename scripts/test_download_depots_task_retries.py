@@ -316,6 +316,310 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         self.assertFalse(error_emitted)
         mock_wudrm.assert_not_called()
 
+    def test_08_resume_retry_preserves_valid_manifest_and_completes(self):
+        """A transient mid-download drop with a valid manifest resumes without deleting it or calling wudrm."""
+        mock_settings = MagicMock()
+        mock_settings.value.return_value = False
+
+        temp_dir = tempfile.gettempdir()
+        depot_id = "102"
+        manifest_id = "202"
+        mf_dir = os.path.join(temp_dir, "mistwalker_manifests")
+        os.makedirs(mf_dir, exist_ok=True)
+        mf_path = os.path.join(mf_dir, f"{depot_id}_{manifest_id}.manifest")
+        with open(mf_path, "wb") as f:
+            f.write(b"valid_manifest_payload")
+
+        dest_dir = tempfile.mkdtemp()
+        self.task.download_dir = dest_dir
+        cmd = [
+            "dotnet", "DepotDownloaderMod.dll",
+            "-app", "10",
+            "-depot", depot_id,
+            "-manifest", manifest_id,
+            "-manifestfile", mf_path,
+        ]
+
+        attempt = 0
+
+        def fake_exec(cmd_arg, flags, d_id):
+            nonlocal attempt
+            attempt += 1
+            if attempt == 1:
+                self.task.last_percentage = 45
+                self.task._current_depot_last_errors = ["Lost connection to Steam. Reconnecting"]
+                return 1
+            self.task.last_percentage = 100
+            self.task._current_depot_downloaded_bytes = 2500
+            return 0
+
+        self.task._execute_depot_cmd = MagicMock(side_effect=fake_exec)
+        self.task._dl_retry_delays = (0,)
+        completed_emitted = False
+        error_emitted = None
+        self.task.completed.connect(lambda: nonlocal_set("c", None))
+        self.task.error.connect(lambda err: nonlocal_set("e", err))
+
+        def nonlocal_set(which, val):
+            nonlocal completed_emitted, error_emitted
+            if which == "c":
+                completed_emitted = True
+            elif which == "e":
+                error_emitted = val
+
+        try:
+            with patch.object(ddt, "get_settings", return_value=mock_settings), \
+                 patch("utils.manifest_resolver.is_valid_manifest", return_value=True), \
+                 patch("core.morrenus_api.generate_single_manifest") as mock_wudrm, \
+                 patch("utils.helpers.ensure_dotnet_availability", return_value=True), \
+                 patch.object(self.task, "_prepare_downloads", return_value=([cmd], [], [2500])):
+                self.task.run(
+                    game_data={"appid": "10", "branch": "public", "depots": {depot_id: {"size": 2500}}},
+                    selected_depots=[depot_id],
+                    dest_path=dest_dir,
+                )
+
+            self.assertTrue(completed_emitted)
+            self.assertIsNone(error_emitted)
+            self.assertEqual(self.task._execute_depot_cmd.call_count, 2)
+            mock_wudrm.assert_not_called()
+            self.assertTrue(os.path.exists(os.path.join(dest_dir, ".DepotDownloader", f"{depot_id}_{manifest_id}.manifest")))
+        finally:
+            import shutil
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            if os.path.exists(mf_path):
+                os.remove(mf_path)
+
+    def test_09_valid_manifest_failure_reports_process_reason_not_poisoned(self):
+        """When retries fail on a valid manifest, error includes exit code and last output rather than false poisoned label."""
+        mock_settings = MagicMock()
+        mock_settings.value.return_value = False
+
+        temp_dir = tempfile.gettempdir()
+        depot_id = "103"
+        manifest_id = "203"
+        mf_dir = os.path.join(temp_dir, "mistwalker_manifests")
+        os.makedirs(mf_dir, exist_ok=True)
+        mf_path = os.path.join(mf_dir, f"{depot_id}_{manifest_id}.manifest")
+        with open(mf_path, "wb") as f:
+            f.write(b"valid_manifest_payload")
+
+        cmd = [
+            "dotnet", "DepotDownloaderMod.dll",
+            "-app", "10",
+            "-depot", depot_id,
+            "-manifest", manifest_id,
+            "-manifestfile", mf_path,
+        ]
+
+        def fake_exec(cmd_arg, flags, d_id):
+            self.task.last_percentage = 10
+            self.task._current_depot_last_errors = ["Lost connection to Steam."]
+            return 1
+
+        self.task._execute_depot_cmd = MagicMock(side_effect=fake_exec)
+        self.task._dl_retry_delays = (0,)
+        error_emitted = None
+        self.task.error.connect(lambda err: nonlocal_set(err))
+
+        def nonlocal_set(err):
+            nonlocal error_emitted
+            error_emitted = err
+
+        try:
+            with patch.object(ddt, "get_settings", return_value=mock_settings), \
+                 patch("utils.manifest_resolver.is_valid_manifest", return_value=True), \
+                 patch("core.morrenus_api.generate_single_manifest") as mock_wudrm, \
+                 patch("utils.helpers.ensure_dotnet_availability", return_value=True), \
+                 patch.object(self.task, "_prepare_downloads", return_value=([cmd], [], [2500])):
+                self.task.run(
+                    game_data={"appid": "10", "branch": "public", "depots": {depot_id: {"size": 2500}}},
+                    selected_depots=[depot_id],
+                    dest_path="/tmp",
+                )
+
+            mock_wudrm.assert_not_called()
+            self.assertIsNotNone(error_emitted)
+            msg = str(error_emitted[1])
+            self.assertIn("Download failed for depot 103", msg)
+            self.assertIn("DepotDownloader exit code: 1", msg)
+            self.assertIn("Lost connection to Steam.", msg)
+            self.assertIn("passed validation", msg)
+        finally:
+            if os.path.exists(mf_path):
+                os.remove(mf_path)
+
+    def test_10_corrupt_manifest_triggers_recovery_and_detailed_error(self):
+        """When a manifest actually fails validation, recovery runs and error reports both validation & recovery reason."""
+        mock_settings = MagicMock()
+        mock_settings.value.return_value = False
+
+        temp_dir = tempfile.gettempdir()
+        depot_id = "104"
+        manifest_id = "204"
+        mf_dir = os.path.join(temp_dir, "mistwalker_manifests")
+        os.makedirs(mf_dir, exist_ok=True)
+        mf_path = os.path.join(mf_dir, f"{depot_id}_{manifest_id}.manifest")
+        with open(mf_path, "wb") as f:
+            f.write(b"corrupt")
+
+        cmd = [
+            "dotnet", "DepotDownloaderMod.dll",
+            "-app", "10",
+            "-depot", depot_id,
+            "-manifest", manifest_id,
+            "-manifestfile", mf_path,
+        ]
+
+        def fake_exec(cmd_arg, flags, d_id):
+            self.task._current_depot_manifest_error = True
+            self.task._current_depot_last_errors = ["Expecting protobuf payload"]
+            return 2
+
+        self.task._execute_depot_cmd = MagicMock(side_effect=fake_exec)
+        error_emitted = None
+        self.task.error.connect(lambda err: nonlocal_set(err))
+
+        def nonlocal_set(err):
+            nonlocal error_emitted
+            error_emitted = err
+
+        try:
+            with patch.object(ddt, "get_settings", return_value=mock_settings), \
+                 patch("utils.manifest_resolver.is_valid_manifest", return_value=False), \
+                 patch("utils.manifest_resolver.validate_manifest_reason", return_value=(False, "manifest payload too small (7 bytes)")), \
+                 patch("core.morrenus_api.generate_single_manifest", return_value=(None, "HTTP 503 Service Unavailable")) as mock_wudrm, \
+                 patch("utils.helpers.ensure_dotnet_availability", return_value=True), \
+                 patch.object(self.task, "_prepare_downloads", return_value=([cmd], [], [2500])):
+                self.task.run(
+                    game_data={"appid": "10", "branch": "public", "depots": {depot_id: {"size": 2500}}},
+                    selected_depots=[depot_id],
+                    dest_path="/tmp",
+                )
+
+            mock_wudrm.assert_called_once()
+            self.assertIsNotNone(error_emitted)
+            msg = str(error_emitted[1])
+            self.assertIn("Poisoned/corrupted manifest for depot 104", msg)
+            self.assertIn("DepotDownloader exit code: 2", msg)
+            self.assertIn("Expecting protobuf payload", msg)
+            self.assertIn("HTTP 503 Service Unavailable", msg)
+        finally:
+            if os.path.exists(mf_path):
+                os.remove(mf_path)
+
+    def test_11_chunk_flood_throttled_and_stop_resumes_paused_process(self):
+        """Chunk-error floods must be summarized instead of emitting 1 Qt signal per line, and stop() resumes before terminate()."""
+        signals = []
+        self.task.progress.connect(signals.append)
+        for idx in range(200):
+            self.task._handle_downloader_output(
+                f"Connection timeout downloading chunk {idx:040x}"
+            )
+        self.task._flush_chunk_summary()
+        self.task._flush_log_buffer()
+        self.assertEqual(len(signals), 1)
+        self.assertIn("[chunk retry] 200 chunk errors", signals[0])
+
+        mock_proc = MagicMock()
+        mock_proc.pid = 999999
+        mock_proc.poll.return_value = None
+        self.task.process = mock_proc
+        mock_ps_proc = MagicMock()
+        mock_ps_proc.children.return_value = []
+        with patch.object(ddt, "psutil") as mock_psutil, \
+             patch("os.kill") as mock_kill:
+            mock_psutil.Process.return_value = mock_ps_proc
+            mock_psutil.Error = Exception
+            self.task.stop()
+        mock_ps_proc.resume.assert_called_once()
+        mock_kill.assert_called_once()
+        mock_proc.terminate.assert_called_once()
+
+    def test_12_resume_retry_respects_max_total_attempts_ceiling(self):
+        """Even if every attempt makes small progress, the resume loop stops at _max_total_resume_attempts."""
+        mock_settings = MagicMock()
+        mock_settings.value.return_value = False
+
+        temp_dir = tempfile.gettempdir()
+        depot_id = "105"
+        manifest_id = "205"
+        mf_dir = os.path.join(temp_dir, "mistwalker_manifests")
+        os.makedirs(mf_dir, exist_ok=True)
+        mf_path = os.path.join(mf_dir, f"{depot_id}_{manifest_id}.manifest")
+        with open(mf_path, "wb") as f:
+            f.write(b"valid_manifest_payload")
+
+        cmd = [
+            "dotnet", "DepotDownloaderMod.dll",
+            "-app", "10",
+            "-depot", depot_id,
+            "-manifest", manifest_id,
+            "-manifestfile", mf_path,
+        ]
+
+        step = 0
+
+        def fake_exec(cmd_arg, flags, d_id):
+            nonlocal step
+            step += 1
+            self.task.last_percentage = step * 5
+            self.task._dl_last_pct = float(step * 5)
+            self.task._current_depot_last_errors = ["Connection timeout downloading chunk"]
+            return 1
+
+        self.task._execute_depot_cmd = MagicMock(side_effect=fake_exec)
+        self.task._dl_retry_delays = (0, 0)
+        self.task._max_total_resume_attempts = 3
+        error_emitted = None
+        self.task.error.connect(lambda err: nonlocal_set(err))
+
+        def nonlocal_set(err):
+            nonlocal error_emitted
+            error_emitted = err
+
+        try:
+            with patch.object(ddt, "get_settings", return_value=mock_settings), \
+                 patch("utils.manifest_resolver.is_valid_manifest", return_value=True), \
+                 patch("core.morrenus_api.generate_single_manifest") as mock_wudrm, \
+                 patch("utils.helpers.ensure_dotnet_availability", return_value=True), \
+                 patch.object(self.task, "_prepare_downloads", return_value=([cmd], [], [2500])):
+                self.task.run(
+                    game_data={"appid": "10", "branch": "public", "depots": {depot_id: {"size": 2500}}},
+                    selected_depots=[depot_id],
+                    dest_path="/tmp",
+                )
+
+            # 1 initial + 3 resume attempts = 4 total executions
+            self.assertEqual(self.task._execute_depot_cmd.call_count, 4)
+            mock_wudrm.assert_not_called()
+            self.assertIsNotNone(error_emitted)
+            self.assertIn("Stalled after 3 resume attempts", str(error_emitted[1]))
+        finally:
+            if os.path.exists(mf_path):
+                os.remove(mf_path)
+
+    def test_13_validate_manifest_reason_handles_import_error(self):
+        """Missing steam.core.manifest must fall back to Valve magic check instead of declaring valid manifests corrupt."""
+        import builtins
+        from utils.manifest_resolver import validate_manifest_reason
+
+        real_import = builtins.__import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == "steam.core.manifest":
+                raise ImportError("simulated missing steam module")
+            return real_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", side_effect=fake_import):
+            ok_magic, msg_magic = validate_manifest_reason(b"\xd0\x17\xf6\x71" + b"\x00" * 32)
+            bad_magic, msg_bad = validate_manifest_reason(b"<html>blocked</html>")
+
+        self.assertTrue(ok_magic)
+        self.assertIn("magic verified", msg_magic)
+        self.assertFalse(bad_magic)
+        self.assertIn("validator unavailable", msg_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -201,9 +201,15 @@ class LineRotatingFileHandler(logging.FileHandler):
         if self._emit_count >= 50:
             self._emit_count = 0
             try:
+                if os.path.getsize(self.baseFilename) < self.max_lines * 450:
+                    return
+            except OSError as stat_err:
+                logger.debug(f"Log size stat skipped: {stat_err}")
+                return
+            try:
                 self.rotate_by_lines()
-            except Exception:
-                pass
+            except Exception as rot_err:
+                logger.debug(f"Log rotation skipped: {rot_err}")
 
     def rotate_by_lines(self) -> None:
         """Trim to the newest ``max_lines``, atomically, and re-point the stream."""

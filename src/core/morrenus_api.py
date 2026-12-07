@@ -557,11 +557,17 @@ def generate_single_manifest(
 
     url = f"{BASE_URL}/generate/manifest?depot_id={depot_id}&manifest_id={manifest_id}"
     try:
-        from utils.isp_bypass import execute_hubcap_request
+        from utils.isp_bypass import execute_hubcap_request, is_html_or_blocked_payload
+        from utils.manifest_resolver import validate_manifest_reason
         response = execute_hubcap_request(
             get_session(), "GET", url, headers=headers, stream=True, timeout=60
         )
         response.raise_for_status()
+        if is_html_or_blocked_payload(response):
+            return None, "Hubcap returned an HTML/blocked payload instead of a manifest (check ISP bypass in Settings)."
+        ok, reason = validate_manifest_reason(response.content)
+        if not ok:
+            return None, f"Hubcap returned an invalid manifest payload ({reason})."
         mark_hubcap_manifest_used()
         return response.content, None
     except Exception as e:

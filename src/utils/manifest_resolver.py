@@ -65,25 +65,54 @@ def sanitize_manifest_file(file_path: Union[str, Path]) -> bool:
     return False
 
 
+def validate_manifest_reason(data: Union[bytes, str, Path]) -> Tuple[bool, str]:
+    """Validate whether data or a file on disk is a parseable Steam DepotManifest.
+
+    Returns ``(True, "ok")`` when valid, or ``(False, reason)`` describing why
+    validation failed so callers can report concrete diagnostics.
+    """
+    try:
+        if isinstance(data, (str, Path)):
+            p = Path(data)
+            if not p.is_file():
+                return False, "manifest file missing on disk"
+            sz = p.stat().st_size
+            if sz == 0:
+                return False, "manifest file is empty (0 bytes)"
+            raw = p.read_bytes()
+        else:
+            raw = data
+        if not raw:
+            return False, "manifest payload is empty"
+        if len(raw) < 16:
+            return False, f"manifest payload too small ({len(raw)} bytes)"
+    except Exception as e:
+        return False, f"manifest read error: {e}"
+
+    try:
+        from steam.core.manifest import DepotManifest
+    except ImportError:
+        # Never treat a missing optional validator package as a corrupt manifest:
+        # fall back to verifying Valve uncompressed manifest or ZIP container magic.
+        if raw[:4] in (b"\xd0\x17\xf6\x71", b"PK\x03\x04"):
+            return True, "ok (magic verified; steam.core.manifest unavailable)"
+        return False, "validator unavailable and payload lacks Valve manifest magic"
+
+    try:
+        dm = DepotManifest(raw)
+        if not (hasattr(dm, "payload") and hasattr(dm.payload, "mappings")):
+            return False, "parsed manifest has no payload mappings"
+        return True, "ok"
+    except Exception as e:
+        return False, f"manifest parse error: {e}"
+
+
 def is_valid_manifest(data: Union[bytes, str, Path]) -> bool:
     """
     Validates whether data or a file on disk represents a valid, parseable Steam DepotManifest.
     """
-    try:
-        from steam.core.manifest import DepotManifest
-        if isinstance(data, (str, Path)):
-            p = Path(data)
-            if not p.is_file() or p.stat().st_size == 0:
-                return False
-            raw = p.read_bytes()
-        else:
-            raw = data
-        if not raw or len(raw) < 16:
-            return False
-        dm = DepotManifest(raw)
-        return hasattr(dm, "payload") and hasattr(dm.payload, "mappings")
-    except Exception:
-        return False
+    ok, _ = validate_manifest_reason(data)
+    return ok
 
 
 def restore_depot_symlinks(manifest_source: Union[str, Path, bytes], install_dir: Union[str, Path]) -> List[Tuple[str, str]]:

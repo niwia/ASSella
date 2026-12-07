@@ -188,6 +188,7 @@ jobs:
                        test_config_manager test_depot_selection \
                        test_depot_selection_resolve test_depot_dialog_build \
                        test_manifest_dump test_dump_runner \
+                       test_download_depots_task_retries \
                        test_storage_targets test_depot_metadata \
                        test_executable_probe test_selection_policy \
                        test_library_actions test_dlc_discovery \
