@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression checks for the AppImage updater's worker-to-Qt progress bridge."""
 
+import gc
 import hashlib
 import io
 import json
@@ -113,6 +114,24 @@ class AppUpdateProgressBridgeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self._threads_before = set(threading.enumerate())
+
+    def tearDown(self):
+        for thread in list(threading.enumerate()):
+            if thread not in self._threads_before and thread.is_alive():
+                thread.join(timeout=2.0)
+        for widget in list(self.app.topLevelWidgets()):
+            try:
+                widget.close()
+                widget.deleteLater()
+            except RuntimeError:
+                pass
+        self.app.processEvents()
+        self.app.processEvents()
+        gc.collect()
+        self.app.processEvents()
 
     def test_progress_methods_are_queued_invokable_slots(self):
         progress = ThemedProgressDialog("starting", None, 0, 100)
@@ -1606,4 +1625,10 @@ class AppUpdateProgressBridgeTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    runner = unittest.main(exit=False)
+    app = QApplication.instance()
+    if app is not None:
+        app.processEvents()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0 if runner.result.wasSuccessful() else 1)
