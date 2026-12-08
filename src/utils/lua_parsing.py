@@ -303,6 +303,32 @@ def coerce_depot_id(value: object) -> Optional[str]:
     return text if _DEPOT_ID_RE.match(text) else None
 
 
+def select_lua_app(content: str, expected_appid: object = None):
+    """Select the root addappid entry by identity, not provider statement order.
+
+    Unknown-identity legacy imports retain their first-entry behavior. When a
+    caller knows the app, never silently reinterpret a depot as that app.
+    Returns the root match and the remaining live addappid matches.
+    """
+    matches = list(iter_live_matches(content, r"addappid\((.*?)\)(.*)", re.IGNORECASE))
+    if not matches:
+        raise ValueError("LUA file is invalid; no 'addappid' entries found.")
+    index = 0
+    if expected_appid is not None:
+        aid = coerce_depot_id(expected_appid)
+        if aid is None:
+            raise ValueError(f"Invalid expected AppID: {expected_appid!r}")
+        index = next(
+            (i for i, match in enumerate(matches)
+             if coerce_depot_id(match.group(1).split(",")[0].strip().strip("\"'")) == aid),
+            None,
+        )
+        if index is None:
+            raise ValueError(f"LUA bundle AppID mismatch: no live addappid({aid}) entry found.")
+    root = matches.pop(index)
+    return root, matches
+
+
 def coerce_manifest_gid(value: object) -> Optional[str]:
     """Return a clean numeric manifest GID string, or ``None`` if not valid."""
     if value is None:

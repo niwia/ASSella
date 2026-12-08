@@ -21,7 +21,8 @@ class TestFetchDepotMetadata(unittest.TestCase):
             cache_dir.mkdir()
             (cache_dir / "42.lua").write_text("return {}", encoding="utf-8")
 
-            def parse_lua(_text, parsed):
+            def parse_lua(_text, parsed, *, expected_appid=None):
+                self.assertEqual(expected_appid, "42")
                 parsed["game_name"] = "Cached Game"
                 parsed["app_key"] = "a" * 64
                 parsed["depots"] = {

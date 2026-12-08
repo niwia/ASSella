@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from utils.helpers import get_base_path
-from utils.lua_parsing import is_placeholder_key, iter_live_matches
+from utils.lua_parsing import coerce_depot_id, is_placeholder_key, select_lua_app
 from utils.settings import get_settings
 
 try:
@@ -127,13 +127,13 @@ class ImportManager:
             "manifest_gids": {},
         }
 
-        all_app_matches = list(
-            iter_live_matches(text, r"addappid\((.*?)\)(.*)", re.IGNORECASE)
-        )
-        if not all_app_matches:
+        try:
+            first_app_match, all_app_matches = select_lua_app(
+                text, coerce_depot_id(Path(lua_path).stem)
+            )
+        except ValueError as e:
+            logger.warning(f"[ImportManager] Cannot identify Lua app: {e}")
             return None
-
-        first_app_match = all_app_matches.pop(0)
         first_app_args = first_app_match.group(1).strip()
         args_list = [arg.strip().strip('"').strip("'") for arg in first_app_args.split(",")]
         if not args_list or not args_list[0]:

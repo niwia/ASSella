@@ -123,7 +123,7 @@ def fetch_depot_metadata(
     if lua_txt:
         parsed_gd: Dict[str, Any] = {}
         try:
-            ProcessZipTask._parse_lua(lua_txt, parsed_gd)
+            ProcessZipTask._parse_lua(lua_txt, parsed_gd, expected_appid=appid_str)
             if not game_data.get("game_name") and parsed_gd.get("game_name"):
                 game_data["game_name"] = parsed_gd["game_name"]
             if parsed_gd.get("app_key"):

@@ -15,6 +15,7 @@ from utils.lua_parsing import (
     extract_token,
     is_placeholder_key,
     iter_live_matches,
+    select_lua_app,
 )
 from utils.yaml_config_manager import (
     get_user_config_path,
@@ -55,7 +56,7 @@ def build_available_depots(filtered_depots, manifests) -> Dict[str, str]:
 
 class ProcessZipTask:
     @staticmethod
-    def _parse_lua(content, game_data):
+    def _parse_lua(content, game_data, expected_appid=None):
         logger.debug("Starting LUA content parsing...")
         game_data.setdefault("manifest_sizes", {})
 
@@ -64,13 +65,7 @@ class ProcessZipTask:
             # depots it cannot serve (MISSING_KEY / empty depots). They must never be
             # parsed, otherwise disabled depots leak into game_data["depots"] with a
             # fake key or into game_data["dlcs"] as bogus DLC AppIDs.
-            all_app_matches = list(
-                iter_live_matches(content, r"addappid\((.*?)\)(.*)", re.IGNORECASE)
-            )
-            if not all_app_matches:
-                raise ValueError("LUA file is invalid; no 'addappid' entries found.")
-
-            first_app_match = all_app_matches.pop(0)
+            first_app_match, all_app_matches = select_lua_app(content, expected_appid)
             first_app_args = first_app_match.group(1).strip()
 
             # Explicitly break down operation to help static analysis
@@ -251,6 +246,13 @@ class ProcessZipTask:
 
         game_data = {}
         fn = os.path.basename(zip_path)
+        expected_appid = metadata.get("appid")
+        if expected_appid is not None and coerce_depot_id(expected_appid) is None:
+            raise ValueError(f"Invalid expected AppID: {expected_appid!r}")
+        if expected_appid is None:
+            zip_app = re.fullmatch(r"(?:accela_fetch_)?([0-9]{1,12})(?:_branch_[a-zA-Z0-9_-]+|_build_[0-9]+)?\.zip", fn)
+            if zip_app:
+                expected_appid = zip_app.group(1)
         b_match = re.search(r"_branch_([a-zA-Z0-9_-]+)\.zip$", fn)
         if b_match:
             game_data["branch"] = b_match.group(1)
@@ -265,6 +267,15 @@ class ProcessZipTask:
                 # is no Lua at all.
                 demo_mode = get_settings().value("demo_mode", False, type=bool)
                 if lua_files:
+                    # Prefer the requested app's script in multi-Lua bundles.
+                    if expected_appid is not None:
+                        expected_appid = str(expected_appid).strip()
+                        lua_files.sort(key=lambda name: os.path.basename(name.replace("\\", "/")) != f"{expected_appid}.lua")
+                    else:
+                        lua_name = os.path.basename(lua_files[0].replace("\\", "/"))
+                        lua_app = re.fullmatch(r"(?:accela_)?([0-9]{1,12})\.lua", lua_name)
+                        if lua_app:
+                            expected_appid = lua_app.group(1)
                     try:
                         lua_info = zip_ref.getinfo(lua_files[0])
                         dt = lua_info.date_time
@@ -275,7 +286,7 @@ class ProcessZipTask:
                     from utils.steam_manifest import tolerant_read_zip_member
                     lua_content = tolerant_read_zip_member(zip_ref, lua_files[0], zip_path=zip_path).decode("utf-8", errors="ignore")
                     if lua_content:
-                        ProcessZipTask._parse_lua(lua_content, game_data)
+                        ProcessZipTask._parse_lua(lua_content, game_data, expected_appid=expected_appid)
                         token = ProcessZipTask._extract_app_token(lua_content, game_data.get("appid"))
                         if token:
                             game_data["app_token"] = token
@@ -306,7 +317,7 @@ class ProcessZipTask:
                                         if merged_lua and merged_lua != lua_content:
                                             lua_content = merged_lua
                                             # Re-parse game_data with merged Lua content so newly restored keys take effect
-                                            ProcessZipTask._parse_lua(lua_content, game_data)
+                                            ProcessZipTask._parse_lua(lua_content, game_data, expected_appid=expected_appid)
                                             token = ProcessZipTask._extract_app_token(lua_content, game_data.get("appid"))
                                             if token:
                                                 game_data["app_token"] = token

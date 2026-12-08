@@ -291,7 +291,7 @@ def check_native_steam_platform_mismatch(
                 lua_cache_fresh = age <= 24 * 60 * 60
                 txt = cached_lua.read_text(encoding="utf-8", errors="ignore")
                 parsed: Dict[str, Any] = {}
-                ProcessZipTask._parse_lua(txt, parsed)
+                ProcessZipTask._parse_lua(txt, parsed, expected_appid=aid_str)
                 if parsed.get("depots"):
                     avail_set.update(str(d) for d in parsed["depots"].keys() if str(d) != aid_str)
             except Exception as e:

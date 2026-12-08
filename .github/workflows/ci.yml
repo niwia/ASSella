@@ -185,7 +185,7 @@ jobs:
       - name: Behavioural Test Suites
         run: |
           set -e
-          for suite in test_depot_mapping test_atom_config_sync test_components_ui \
+          for suite in test_depot_mapping test_lua_app_identity test_atom_config_sync test_components_ui \
                        test_logging test_pager_display test_boxart_revalidate \
                        test_config_manager test_depot_selection \
                        test_depot_selection_resolve test_depot_dialog_build \
