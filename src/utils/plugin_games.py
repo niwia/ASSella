@@ -252,10 +252,17 @@ def register_plugin_game(
     is_dlc_only: Optional[bool] = None,
     app_token: Optional[Union[str, int]] = None,
     app_tokens: Optional[Dict[Union[str, int], str]] = None,
+    pinned_manifests: Optional[Dict[Union[str, int], Any]] = None,
+    unpin_manifests: bool = False,
 ) -> bool:
     """
     Register a newly installed or downloaded game as plugin-managed.
     AppIDs are NEVER added to AdditionalDepots or DecryptionKeys.
+
+    pinned_manifests / unpin_manifests carry this job's ManifestIds intent into
+    the same atomic config write as the depots and keys, so SLSsteam never sees
+    a registration that mounts the depots but pins another build (and choosing
+    the latest build removes this game's stale pins instead of leaving them).
     """
     appid_str = str(appid).strip()
     if not appid_str or appid_str in ("0", "N/A", "unknown"):
@@ -499,6 +506,32 @@ def register_plugin_game(
                 continue
             tok_comment = f"[DLC] {name} ({tok_aid})" if tok_aid != appid_str else name
             editor.add_token(tok_aid, tok_val, comment=tok_comment)
+
+        # ManifestIds belong to this same atomic write: a pin (or the removal of
+        # one) must never be a second commit that makes SLSsteam reload in
+        # between. Only depots in this registration's scope are touched.
+        if pinned_manifests or unpin_manifests:
+            from core.native_steam.steam_manifest_pinning import normalize_manifest_overrides
+
+            pins = normalize_manifest_overrides(pinned_manifests)
+            if unpin_manifests and pins:
+                logger.warning(
+                    f"[PluginGames] Latest build requested for '{name}' ({appid_str}); "
+                    f"ignoring {len(pins)} pinned manifest(s) during registration."
+                )
+                pins = {}
+            pin_scope = (
+                set(mounted_depots)
+                | set(clean_depots)
+                | set(clean_dlc_appids)
+                | set(previous_depots)
+                | set(previous_dlc)
+            ) - set(SHARED_REDISTS) - {appid_str}
+            for did in sorted(pin_scope):
+                if did not in pins:
+                    editor.remove_secondary_entry("ManifestIds", did)
+            for did, gid in sorted(pins.items(), key=lambda kv: int(kv[0])):
+                editor.add_manifest_id(did, gid, comment=f"{name} Pinned Build")
 
     if not editor.committed_successfully:
         logger.error(
@@ -1591,6 +1624,25 @@ def migrate_game_to_atom(
     if auto_revert_eos and install_path:
         revert_eos_proxy_if_applied(install_path)
 
+    # 4b. Resolve pins before the write, so they ride along in the registration's
+    #     single config commit instead of a second write + reload.
+    is_pinned = bool(
+        game_data.get("pin_build")
+        or game_data.get("_pin_build")
+        or game_data.get("is_rollback")
+        or (settings_obj and settings_obj.value(f"pin_build/{appid_str}", False, type=bool))
+    )
+    from core.native_steam.steam_manifest_pinning import is_unpinned_job
+
+    pinned_manifests = {}
+    if is_pinned:
+        from core.native_steam.steam_manifest_pinning import resolve_pinned_manifests
+
+        try:
+            pinned_manifests = resolve_pinned_manifests(game_data, appid_str)
+        except Exception as e:
+            logger.warning(f"[PluginGames] Failed to resolve pinned manifest IDs for {appid_str}: {e}")
+
     registered = register_plugin_game(
         appid=appid_str,
         name=game_name,
@@ -1601,29 +1653,14 @@ def migrate_game_to_atom(
         dlc_appids=dlc_appids if is_dlc else None,
         is_dlc_only=is_dlc,
         app_token=game_data.get("app_token") or game_data.get("token"),
+        pinned_manifests=pinned_manifests or None,
+        unpin_manifests=is_unpinned_job(game_data),
     )
     if not registered:
         return {
             "success": False,
             "error": "Failed to write SLSsteam config.yaml - migration aborted, nothing was changed",
         }
-
-    # 4b. Write pinned build manifest overrides if applicable
-    is_pinned = bool(
-        game_data.get("pin_build")
-        or game_data.get("_pin_build")
-        or game_data.get("is_rollback")
-        or (settings_obj and settings_obj.value(f"pin_build/{appid_str}", False, type=bool))
-    )
-    if is_pinned:
-        from core.native_steam.steam_manifest_pinning import resolve_pinned_manifests, set_manifest_ids
-
-        pinned_manifests = resolve_pinned_manifests(game_data, appid_str)
-        if pinned_manifests:
-            try:
-                set_manifest_ids(cfg_path, pinned_manifests, comment=f"{game_name} Pinned Build")
-            except Exception as e:
-                logger.warning(f"[PluginGames] Failed to write pinned manifest IDs for {appid_str}: {e}")
 
     # 5. Update QSettings
     settings_obj.setValue(f"exclude_from_update_all/{appid_str}", True)

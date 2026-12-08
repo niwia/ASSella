@@ -485,34 +485,44 @@ def _patch_sls_config_locked(
     # 4c. Format ManifestIds (for pinned/Voices builds) in the same single atomic
     # pass. Clear any stale pins belonging to this game's non-shared depots first
     # so switching pinned builds (A -> B with different depots) never leaves
-    # older GIDs behind.
-    if pinned_manifests:
-        from core.native_steam.steam_manifest_pinning import (
-            get_atom_game_depot_ids,
-            normalize_manifest_overrides,
-        )
+    # older GIDs behind -- and so choosing "latest" really unpins the game
+    # instead of leaving the previous build's ManifestIds in place.
+    from core.native_steam.steam_manifest_pinning import (
+        get_atom_game_depot_ids,
+        is_unpinned_job,
+        normalize_manifest_overrides,
+    )
 
-        pins = normalize_manifest_overrides(pinned_manifests)
-        if pins:
-            try:
-                stale_depots = (
-                    get_atom_game_depot_ids(appid_str, game_data=game_data)
-                    | {str(d).strip() for d in (new_depot_ids or []) if str(d).strip().isdigit()}
-                ) - set(shared_redists)
-                stale_depots.discard(appid_str)
-                for old_did in stale_depots:
-                    pattern_mid = re.compile(
-                        rf"^[ \t]*['\"]?{re.escape(old_did)}['\"]?[ \t]*:[ \t]*[^\r\n#]+(?:#[^\r\n]*)?$",
-                        re.MULTILINE,
-                    )
-                    content, _ = _remove_entry_in_memory(content, "ManifestIds", pattern_mid)
-            except Exception as e:
-                logger.debug(
-                    f"[SLSRegistration] Could not clear stale ManifestIds for {appid_str}: {e}"
+    unpin_requested = is_unpinned_job(game_data)
+    if pinned_manifests or unpin_requested:
+        pins = normalize_manifest_overrides(pinned_manifests) if pinned_manifests else {}
+        if unpin_requested and pins:
+            logger.warning(
+                f"[SLSRegistration] Latest build requested for {appid_str}; ignoring "
+                f"{len(pins)} pinned manifest(s) supplied by the caller."
+            )
+            pins = {}
+
+        try:
+            stale_depots = (
+                get_atom_game_depot_ids(appid_str, game_data=game_data)
+                | {str(d).strip() for d in (new_depot_ids or []) if str(d).strip().isdigit()}
+            ) - set(shared_redists)
+            stale_depots.discard(appid_str)
+            for old_did in stale_depots:
+                pattern_mid = re.compile(
+                    rf"^[ \t]*['\"]?{re.escape(old_did)}['\"]?[ \t]*:[ \t]*[^\r\n#]+(?:#[^\r\n]*)?$",
+                    re.MULTILINE,
                 )
+                content, _ = _remove_entry_in_memory(content, "ManifestIds", pattern_mid)
+        except Exception as e:
+            logger.debug(
+                f"[SLSRegistration] Could not clear stale ManifestIds for {appid_str}: {e}"
+            )
 
-            # A pinned install with uncovered depots still fetches the live
-            # manifest for them; surface that instead of silently mixing builds.
+        # A pinned install with uncovered depots still fetches the live
+        # manifest for them; surface that instead of silently mixing builds.
+        if pins:
             try:
                 uncovered = {
                     str(d).strip()

@@ -252,6 +252,45 @@ class TestSlsLuaConfigAndDialogs(unittest.TestCase):
             self.assertIn("1001", cfg_text)
             self.assertNotIn("1002", cfg_text)
 
+    def test_atom_migration_writes_pins_with_the_registration(self):
+        """Pins must land in the registration write, not a second config commit."""
+        from unittest.mock import patch, MagicMock
+        from utils.plugin_games import migrate_game_to_atom
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_p = Path(tmpdir)
+            cfg = tmp_p / "config.yaml"
+            cfg.write_text("Plugins: yes\nAdditionalDepots:\nDecryptionKeys:\n", encoding="utf-8")
+            acf = tmp_p / "appmanifest_12345.acf"
+            acf.write_text('"AppState" {}\n', encoding="utf-8")
+
+            game_data = {
+                "appid": "12345",
+                "game_name": "Pinned Game",
+                "install_path": str(tmp_p),
+                "appmanifest_path": str(acf),
+                "pin_build": True,
+                "manifest_overrides": {"1001": "555666"},
+            }
+            settings = MagicMock()
+            settings.value.return_value = False
+
+            with patch("utils.plugin_games.get_user_config_path", return_value=cfg), \
+                 patch("utils.plugin_games.can_use_atom_mode", return_value=(True, "")), \
+                 patch("utils.plugin_games.collect_game_depots_and_keys", return_value=(["1001"], {"1001": "a" * 64}, {})), \
+                 patch("utils.plugin_games.load_plugin_library", return_value={}), \
+                 patch("utils.plugin_games.save_plugin_library", return_value=True), \
+                 patch("utils.plugin_games.SLSBridge"), \
+                 patch("utils.plugin_games._remove_accela_markers"), \
+                 patch("core.native_steam.steam_manifest_pinning.set_manifest_ids") as second_write:
+                res = migrate_game_to_atom(game_data, settings=settings)
+
+            self.assertTrue(res["success"])
+            second_write.assert_not_called()
+            text = cfg.read_text(encoding="utf-8")
+            self.assertIn("1001: 555666", text)
+            self.assertIn("Pinned Game Pinned Build", text)
+
     def test_collect_game_depots_filters_phantom_and_prefers_hubcap(self):
         """collect_game_depots_and_keys must prefer Hubcap and filter phantom/0-byte/manifestless depots on DB fallback."""
         from unittest.mock import patch, MagicMock

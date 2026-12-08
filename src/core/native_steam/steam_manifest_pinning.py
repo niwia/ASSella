@@ -21,6 +21,31 @@ from utils.yaml_config_manager import _atomic_write, _get_section_bounds, _norma
 
 logger = logging.getLogger(__name__)
 
+# Job-scoped pin intent. This describes the choice made in the install dialog
+# for THIS job only and is never persisted, so a later pin is not dictated by
+# the previous download's decision.
+PIN_MODE_KEY = "_pin_mode"
+PIN_MODE_LATEST = "latest"
+PIN_MODE_PINNED = "pinned"
+
+
+def pin_mode_for(pinned: Optional[bool]) -> Optional[str]:
+    """Translate a caller's tri-state pin choice into a job-scoped mode.
+
+    True means "pin the selected build", False means "install the latest build
+    and leave no pins behind", None means "no explicit choice in this job".
+    """
+    if pinned is None:
+        return None
+    return PIN_MODE_PINNED if pinned else PIN_MODE_LATEST
+
+
+def is_unpinned_job(game_data: Optional[Dict[str, Any]]) -> bool:
+    """True only when this job explicitly asked for the latest, unpinned build."""
+    if not isinstance(game_data, dict):
+        return False
+    return str(game_data.get(PIN_MODE_KEY) or "").strip().lower() == PIN_MODE_LATEST
+
 
 def get_manifest_ids_with_comments(config_path: Path) -> Dict[str, Tuple[str, str]]:
     """Parse and return all current ManifestIds mappings with comments from config.yaml: {depot_id: (gid, comment)}."""
@@ -210,6 +235,14 @@ def resolve_pinned_manifests(game_data: Dict[str, Any], appid: str) -> Dict[str,
     """
     settings = get_settings()
     appid_str = str(appid)
+
+    # 0. A job that asked for the latest build never pins, even when the game
+    #    still carries stored pins or overrides from an earlier install.
+    if is_unpinned_job(game_data):
+        logger.info(
+            f"[ManifestPinning] Latest build requested for {appid_str}: ignoring stored pins."
+        )
+        return {}
 
     # 1. Determine if this job is pinned. config.yaml is authoritative for
     # AT0-M pins, so a ManifestIds entry counts even when QSettings drifted.

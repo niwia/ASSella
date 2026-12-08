@@ -1359,6 +1359,33 @@ class BatchConfigEditor:
 
     add_app_token = add_token
 
+    def add_manifest_id(
+        self,
+        depot_id: Union[str, int],
+        manifest_id: Union[str, int],
+        comment: str = "",
+    ) -> bool:
+        """Add or update a ManifestIds entry (depot id -> manifest GID).
+
+        Only positive numeric ids are written: a 0 GID (the "unknown" value an
+        adopted ACF carries) would pin Steam to a manifest that does not exist.
+        """
+        depot_str = _sanitize_id(depot_id)
+        manifest_str = str(manifest_id).strip()
+        if not depot_str or not depot_str.isdigit() or not manifest_str.isdigit():
+            return False
+        if int(depot_str) <= 0 or int(manifest_str) <= 0:
+            return False
+        comment_clean = _sanitize_comment(comment)
+        new_content, changed = _add_map_item_in_memory(
+            self.content, "ManifestIds", depot_str, manifest_str, comment_clean
+        )
+        if changed:
+            self.content = new_content
+            self.has_changes = True
+            return True
+        return False
+
     def remove_app_token(self, app_id: Union[str, int]) -> bool:
         app_id_str = _sanitize_id(app_id)
         if not app_id_str:

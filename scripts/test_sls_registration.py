@@ -139,6 +139,117 @@ class TestPinnedManifestsSinglePass(unittest.TestCase):
             self.assertIn("no pinned manifest", joined)
             self.assertIn("200", joined)
 
+    def test_latest_choice_clears_this_games_pins_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            patch_sls_config(
+                config,
+                "42",
+                "Test Game",
+                {"42": "b" * 64, "100": "a" * 64},
+                selected_depots=["100"],
+                game_data={"appid": "42", "game_name": "Test Game", "depots": {"100": {}}},
+                pinned_manifests={"100": "111111"},
+            )
+            config.write_text(
+                config.read_text(encoding="utf-8").replace(
+                    "ManifestIds:", "ManifestIds:\n  900: 333333  # Other Game Pinned Build"
+                ),
+                encoding="utf-8",
+            )
+
+            result = patch_sls_config(
+                config,
+                "42",
+                "Test Game",
+                {"42": "b" * 64, "100": "a" * 64},
+                selected_depots=["100"],
+                game_data={
+                    "appid": "42",
+                    "game_name": "Test Game",
+                    "depots": {"100": {}},
+                    "_pin_mode": "latest",
+                },
+            )
+
+            text = config.read_text(encoding="utf-8")
+            self.assertTrue(result.ok)
+            self.assertNotIn("100: 111111", text)
+            self.assertIn("900: 333333", text)
+
+    def test_latest_choice_beats_pins_passed_by_the_caller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            with self.assertLogs("core.native_steam.sls_registration", level="WARNING") as logs:
+                patch_sls_config(
+                    config,
+                    "42",
+                    "Test Game",
+                    {"42": "b" * 64, "100": "a" * 64},
+                    selected_depots=["100"],
+                    game_data={
+                        "appid": "42",
+                        "game_name": "Test Game",
+                        "depots": {"100": {}},
+                        "_pin_mode": "latest",
+                    },
+                    pinned_manifests={"100": "111111"},
+                )
+
+            text = config.read_text(encoding="utf-8")
+            self.assertNotIn("100: 111111", text)
+            self.assertIn("Latest build requested", "\n".join(logs.output))
+
+
+class TestRegisterPluginGamePins(unittest.TestCase):
+    """A migration carries its pins into the registration's single config write."""
+
+    def _config(self, tmp):
+        config = Path(tmp) / "config.yaml"
+        config.write_text(
+            "Plugins: yes\nAdditionalApps:\nAdditionalDepots:\nDecryptionKeys:\n",
+            encoding="utf-8",
+        )
+        return config
+
+    def _register(self, config, **kwargs):
+        from unittest.mock import patch
+        from utils.plugin_games import register_plugin_game
+
+        with patch("utils.plugin_games.get_user_config_path", return_value=config), \
+                patch("utils.plugin_games.load_plugin_library", return_value={}), \
+                patch("utils.plugin_games.save_plugin_library", return_value=True), \
+                patch("utils.plugin_games.SLSBridge"):
+            return register_plugin_game(
+                "42", "Test Game", ["100"], {"100": "a" * 64}, **kwargs
+            )
+
+    def test_pins_are_written_with_the_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            self.assertTrue(self._register(config, pinned_manifests={"100": "987654"}))
+
+            text = config.read_text(encoding="utf-8")
+            self.assertIn("100", text)
+            self.assertIn("100: 987654", text)
+            self.assertIn("Test Game Pinned Build", text)
+
+    def test_unpin_removes_this_games_stale_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            # Seed the old pin through the editor so the section exists.
+            from utils.yaml.core import batch_config_edit
+
+            with batch_config_edit(config) as editor:
+                editor.add_manifest_id("100", "111111", "Test Game Pinned Build")
+                editor.add_manifest_id("900", "333333", "Other Game Pinned Build")
+
+            self.assertTrue(self._register(config, unpin_manifests=True))
+
+            text = config.read_text(encoding="utf-8")
+            self.assertNotIn("100: 111111", text)
+            self.assertIn("900: 333333", text)
+
 
 class TestPatchSlsConfigLocking(unittest.TestCase):
     """The patch must not interleave with a BatchConfigEditor read-modify-write.

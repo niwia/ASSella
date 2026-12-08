@@ -1777,7 +1777,7 @@ class TaskManager(
         game_name: str = "",
         auto_install: bool = True,
         library_path: str = "",
-        pin_build: bool = False,
+        pin_build: Optional[bool] = None,
         manifest_overrides: Optional[Dict[str, str]] = None,
         build_id: str = "",
         platform_checked: bool = False,
@@ -1788,6 +1788,9 @@ class TaskManager(
 
         platform_checked: set by callers that already ran (and let the user answer)
         the platform mismatch check for this same handoff, so it is not asked twice.
+        pin_build: tri-state choice from the install dialog. True pins the chosen
+        build, False means "latest build" (no pins), None keeps the stored
+        settings/config behaviour.
         """
         app_id_str = str(app_id).strip()
         name = game_name or f"App {app_id_str}"
@@ -1889,7 +1892,7 @@ class TaskManager(
         name: str,
         auto_install: bool,
         library_path: str,
-        pin_build: bool,
+        pin_build: Optional[bool],
         manifest_overrides: Optional[Dict[str, str]],
         build_id: str,
         is_mismatch: bool,
@@ -1994,7 +1997,13 @@ class TaskManager(
         if library_path and steam_helpers.is_path_in_steam_library(library_path):
             steam_helpers.ensure_steam_library(library_path)
 
-        if not pin_build:
+        # Pin intent is tri-state: True = pin the selected build, False = install
+        # the latest build and remove this game's existing pins, None = no
+        # explicit choice, so the stored settings decide.
+        from core.native_steam.steam_manifest_pinning import PIN_MODE_KEY, pin_mode_for
+
+        pin_mode = pin_mode_for(pin_build)
+        if pin_build is None:
             pin_build = self.settings.value(
                 f"pin_build/{app_id_str}", False, type=bool
             )
@@ -2002,6 +2011,11 @@ class TaskManager(
                 build_id = self.settings.value(
                     f"pinned_build_id/{app_id_str}", "", type=str
                 )
+        elif not pin_build:
+            # Latest build: never carry a stale overrides map or build id into
+            # the unpinned install.
+            manifest_overrides = {}
+            build_id = ""
 
         self.is_processing = True
         self._is_handoff_job = True
@@ -2009,10 +2023,12 @@ class TaskManager(
             "appid": app_id_str,
             "game_name": name,
             "library_path": library_path,
-            "pin_build": pin_build,
+            "pin_build": bool(pin_build),
             "manifest_overrides": manifest_overrides or {},
             "buildid": build_id,
         }
+        if pin_mode:
+            self.game_data[PIN_MODE_KEY] = pin_mode
         self.current_job = f"steam_handoff_{app_id_str}"
         self.current_job_metadata = {
             "appid": app_id_str,

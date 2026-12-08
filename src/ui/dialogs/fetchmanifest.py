@@ -1665,8 +1665,10 @@ class FetchManifestDialog(QDialog):
             except Exception as e:
                 logger.debug(f"[FetchManifest] Error showing platform mismatch dialog: {e}")
 
-        # Check voices.json for recommended / curated build in AT0-M mode
-        pin_build = False
+        # Check voices.json for recommended / curated build in AT0-M mode.
+        # Tri-state: True pins the chosen build, False is an explicit "latest"
+        # choice (the job unpins the game), None means the prompt never asked.
+        pin_build: Optional[bool] = None
         pinned_bid = ""
         manifest_overrides = {}
         try:
@@ -1796,7 +1798,17 @@ class FetchManifestDialog(QDialog):
                             self.status_label.setText("Download cancelled.")
                             return
                     elif action == ACTION_LATEST:
-                        logger.info(f"[FetchManifest] AT0-M user chose latest build for {aid_str}")
+                        # Explicit latest: install whatever Steam serves and make
+                        # sure no stored pin survives to override that.
+                        pin_build = False
+                        pinned_bid = ""
+                        manifest_overrides = {}
+                        self.settings.setValue(f"pin_build/{aid_str}", False)
+                        self.settings.setValue(f"pinned_build_id/{aid_str}", "")
+                        logger.info(
+                            f"[FetchManifest] AT0-M user chose latest build for {aid_str}; "
+                            "existing pins will be cleared."
+                        )
                         self._show_loading_overlay(f"Preparing Steam handoff for {name}...")
                     elif action != ACTION_RECOMMENDED:
                         self._dismiss_loading_overlay()

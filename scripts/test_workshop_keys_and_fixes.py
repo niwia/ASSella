@@ -640,5 +640,27 @@ class TestAt0mManifestPinningConfigFirst(unittest.TestCase):
         gs.return_value.setValue.assert_not_called()
 
 
+    def test_latest_choice_ignores_stored_config_pins_and_overrides(self):
+        import tempfile
+        from core.native_steam import steam_manifest_pinning as mp
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.yaml"
+            cfg.write_text("Plugins: yes\n", encoding="utf-8")
+            self.assertTrue(mp.set_manifest_ids(cfg, {"111": "222"}, comment="Pinned"))
+            with patch.object(mp, "get_settings") as gs:
+                with patch("utils.yaml_config_manager.get_user_config_path", return_value=cfg):
+                    with patch("utils.plugin_games.get_plugin_game", return_value={"depots": ["111"]}):
+                        with patch("utils.steam_acf.find_appmanifest_path", return_value=None):
+                            # QSettings still claims the game is pinned; an explicit
+                            # "latest" choice must win over every stored source.
+                            gs.return_value.value.return_value = True
+                            res = mp.resolve_pinned_manifests(
+                                {"_pin_mode": "latest", "manifest_overrides": {"111": "999"}},
+                                "42",
+                            )
+        self.assertEqual(res, {})
+
+
 if __name__ == "__main__":
     unittest.main()
