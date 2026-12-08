@@ -27,6 +27,9 @@ from ui.dialogs.themed_dialog import install_themed_frame
 
 logger = logging.getLogger(__name__)
 
+# Keep detached DirectDownloadThread instances alive until QThread.finished.
+_LIVE_THREADS: set = set()
+
 
 class DirectDownloadThread(QThread):
     progress_signal = pyqtSignal(str, float)
@@ -695,7 +698,20 @@ class FileSelectionDialog(QDialog):
         progress_dialog.setValue(0)
         progress_dialog.show()
 
-        thread = DirectDownloadThread(cmd, self)
+        # Detach parent so closing this dialog cannot destroy a running QThread (SIGABRT);
+        # closing the dialog cancels the download and UI callbacks check sip.isdeleted.
+        thread = DirectDownloadThread(cmd, None)
+        _LIVE_THREADS.add(thread)
+
+        def _dl_release(t=thread):
+            _LIVE_THREADS.discard(t)
+            try:
+                t.deleteLater()
+            except RuntimeError as rel_err:
+                logger.debug(f"DirectDownloadThread release skipped: {rel_err}")
+
+        thread.finished.connect(_dl_release)
+        self.destroyed.connect(thread.cancel)
 
         def on_progress(msg, pct):
             if pct >= 0:
@@ -726,8 +742,13 @@ class FileSelectionDialog(QDialog):
                 else:
                     ThemedMessageBox.critical(self, "Download Error", f"Download failed:\n{err}")
 
-        thread.progress_signal.connect(on_progress)
-        thread.finished_signal.connect(on_finished)
+        from PyQt6 import sip as _dl_sip
+        thread.progress_signal.connect(
+            lambda msg, pct: None if _dl_sip.isdeleted(self) else on_progress(msg, pct)
+        )
+        thread.finished_signal.connect(
+            lambda ok, err: None if _dl_sip.isdeleted(self) else on_finished(ok, err)
+        )
         progress_dialog.canceled.connect(thread.cancel)
         thread.start()
 

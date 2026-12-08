@@ -41,6 +41,9 @@ from utils.paths import Paths
 
 logger = logging.getLogger(__name__)
 
+# Keep detached _PluginJob instances alive until QThread.finished.
+_LIVE_THREADS: set = set()
+
 
 NORMAL_BTN_STYLE = """
     QPushButton {
@@ -1042,16 +1045,28 @@ def create_at0m_tab(dialog) -> QWidget:
         btn.setText(f"Turning off {display_name}..." if remove else f"Updating {display_name}...")
         btn.setStyleSheet(STYLE_DISABLED)
 
-        job = _PluginJob(filename, dialog, remove=remove)
+        # Detach parent so closing Settings cannot destroy a running QThread (SIGABRT)
+        job = _PluginJob(filename, None, remove=remove)
+        _LIVE_THREADS.add(job)
+
+        def _dl_release(t=job):
+            _LIVE_THREADS.discard(t)
+            try:
+                t.deleteLater()
+            except RuntimeError as rel_err:
+                logger.debug(f"_PluginJob release skipped: {rel_err}")
+
+        job.finished.connect(_dl_release)
 
         def _finished(ok: bool, msg: str):
             _refresh_all_buttons()
             if not ok:
                 logger.warning(f"[at0mTab] {display_name}: {msg}")
                 btn.setToolTip(msg)
-            job.deleteLater()
 
-        job.done.connect(_finished)
+        job.done.connect(
+            lambda ok, msg: None if (sip.isdeleted(dialog) or sip.isdeleted(btn)) else _finished(ok, msg)
+        )
         job.start()
 
     def _refresh_all_buttons():

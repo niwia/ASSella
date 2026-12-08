@@ -1,3 +1,4 @@
+import functools
 import logging
 import os
 import re
@@ -70,6 +71,35 @@ def _remove_entries_created_since(game_dir: str, keep: Set[str]) -> int:
     return removed
 
 
+def _job_continuation(method):
+    """Guarantee that an async continuation still ends the job on failure.
+
+    The _continue_* helpers below are entry points from TaskRunner signal slots
+    rather than from the caller's stack. An exception raised inside one of them
+    is swallowed by the excepthook, so without this wrapper nothing would call
+    job_finished() and the job would sit in "downloading" forever.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, **kwargs):
+        try:
+            return method(self, **kwargs)
+        except Exception:
+            logger.exception(
+                f"[TaskManager] Unhandled error in {method.__name__}; ending the job as failed."
+            )
+            self._job_failed = True
+            try:
+                self.job_finished()
+            except Exception:
+                logger.exception(
+                    "[TaskManager] job_finished() failed while recovering from an error"
+                )
+        return None
+
+    return wrapper
+
+
 class TaskManager(
     PostInstallMixin,
     AchievementsMixin,
@@ -120,6 +150,8 @@ class TaskManager(
         self.is_processing = False
         self.is_download_paused = False
         self.is_cancelling = False
+        self._download_probe_in_flight = False
+        self._handoff_probe_in_flight = False
         # A task may report a failure both through its own ``error`` signal and
         # through the worker's (the task re-raises). Show the dialog once.
         self._error_reported_for_job = False
@@ -1070,11 +1102,126 @@ class TaskManager(
                 type=str,
             )
 
-        if use_native_steam:
+        if not use_native_steam:
+            self._continue_start_download(
+                dest_path=dest_path,
+                selected_depots=selected_depots,
+                appid_str=appid_str,
+                game_title=game_title,
+                accent_c=accent_c,
+                use_native_steam=False,
+                action_mode=action_mode,
+                is_mismatch=False,
+                mismatch_details={},
+            )
+            return
+
+        # A duplicate request while the previous probe is still running would start a
+        # second continuation against the same job. Ignore it; the first one owns the job.
+        if getattr(self, "_download_probe_in_flight", False):
+            logger.warning(
+                f"[TaskManager] Ignoring duplicate download request for {appid_str}: "
+                "the platform compatibility probe for the running job is still in progress."
+            )
+            return
+        self._download_probe_in_flight = True
+
+        if (
+            self.main_window
+            and hasattr(self.main_window, "speed_label")
+            and self.main_window.speed_label
+        ):
+            self.main_window.speed_label.setVisible(True)
+            self.main_window.speed_label.setText("Checking platform compatibility...")
+
+        def _probe_download_mismatch():
             try:
                 from core.native_steam.compat_tool import (
                     check_native_steam_platform_mismatch,
                 )
+                return check_native_steam_platform_mismatch(
+                    appid=appid_str,
+                    available_depots=selected_depots,
+                    game_name=game_title,
+                )
+            except Exception as e:
+                logger.debug(f"[TaskManager] Error during platform mismatch check: {e}")
+                return False, {}
+
+        def _on_dl_probe_done(res):
+            self._download_probe_in_flight = False
+            is_mm, mm_det = res if isinstance(res, tuple) and len(res) == 2 else (False, {})
+            self._continue_start_download(
+                dest_path=dest_path,
+                selected_depots=selected_depots,
+                appid_str=appid_str,
+                game_title=game_title,
+                accent_c=accent_c,
+                use_native_steam=True,
+                action_mode=action_mode,
+                is_mismatch=is_mm,
+                mismatch_details=mm_det,
+            )
+
+        def _on_dl_probe_err(err):
+            self._download_probe_in_flight = False
+            logger.debug(f"[TaskManager] Platform mismatch probe error: {err}")
+            self._continue_start_download(
+                dest_path=dest_path,
+                selected_depots=selected_depots,
+                appid_str=appid_str,
+                game_title=game_title,
+                accent_c=accent_c,
+                use_native_steam=True,
+                action_mode=action_mode,
+                is_mismatch=False,
+                mismatch_details={},
+            )
+
+        self._download_probe_runner = TaskRunner(self)
+        try:
+            self._download_probe_runner.run(
+                _probe_download_mismatch,
+                on_finished=_on_dl_probe_done,
+                on_error=_on_dl_probe_err,
+            )
+        except Exception:
+            # Never leave the flag (or the job) stuck if the worker cannot start.
+            self._download_probe_in_flight = False
+            logger.exception("[TaskManager] Could not start the platform mismatch probe")
+            self._job_failed = True
+            self.job_finished()
+
+    @_job_continuation
+    def _continue_start_download(
+        self,
+        *,
+        dest_path: str,
+        selected_depots: list,
+        appid_str: str,
+        game_title: str,
+        accent_c: str,
+        use_native_steam: bool,
+        action_mode: str,
+        is_mismatch: bool,
+        mismatch_details: Dict[str, Any],
+    ):
+        if not self.is_processing or self.is_cancelling:
+            # The job was cancelled (or already ended) while the platform probe was in
+            # flight. Nothing else will close it out from here: leaving is_processing
+            # set would keep the download controls disabled until a restart.
+            logger.info(
+                f"[TaskManager] Download of {game_title} abandoned after the platform "
+                f"probe: job already {'cancelled' if self.is_cancelling else 'finished'}."
+            )
+            if self.is_processing:
+                self._job_failed = True
+                self.job_finished()
+            return
+
+        force_add_only_mismatch = False
+        if use_native_steam and is_mismatch:
+            try:
                 from ui.dialogs.platform_mismatch_dialog import (
                     ACTION_ASSELLA_DOWNLOAD,
                     ACTION_CANCEL,
@@ -1082,34 +1229,30 @@ class TaskManager(
                     PlatformMismatchDialog,
                 )
 
-                is_mismatch, mismatch_details = (
-                    check_native_steam_platform_mismatch(
-                        appid=appid_str,
-                        available_depots=selected_depots,
-                        game_name=game_title,
-                    )
+                m_dlg = PlatformMismatchDialog(
+                    parent=self.main_window,
+                    details=mismatch_details,
+                    accent_color=accent_c,
                 )
-                if is_mismatch:
-                    m_dlg = PlatformMismatchDialog(
-                        parent=self.main_window,
-                        details=mismatch_details,
-                        accent_color=accent_c,
+                m_dlg.exec()
+                m_act = m_dlg.get_action()
+                if m_act == ACTION_PROCEED:
+                    force_add_only_mismatch = True
+                    logger.info(
+                        f"[TaskManager] Platform mismatch acknowledged for {appid_str}; "
+                        "forcing add-only handoff (no auto-install) so Proton can be set before installing."
                     )
-                    m_dlg.exec()
-                    m_act = m_dlg.get_action()
-                    if m_act == ACTION_PROCEED:
-                        pass
-                    elif m_act == ACTION_ASSELLA_DOWNLOAD:
-                        use_native_steam = False
-                    else:  # ACTION_CANCEL
-                        logger.info(
-                            "[TaskManager] User cancelled download on platform mismatch"
-                        )
-                        self.job_finished()
-                        return
+                elif m_act == ACTION_ASSELLA_DOWNLOAD:
+                    use_native_steam = False
+                else:  # ACTION_CANCEL
+                    logger.info(
+                        "[TaskManager] User cancelled download on platform mismatch"
+                    )
+                    self.job_finished()
+                    return
             except Exception as e:
                 logger.debug(
-                    f"[TaskManager] Error during platform mismatch check: {e}"
+                    f"[TaskManager] Error showing platform mismatch dialog: {e}"
                 )
 
         if use_native_steam:
@@ -1174,7 +1317,9 @@ class TaskManager(
                         f"[TaskManager] Failed to ensure Steam library {dest_path}: {e}"
                     )
 
-            if action_mode == "ask":
+            if force_add_only_mismatch:
+                chosen_action = "handoff"
+            elif action_mode == "ask":
                 from ui.dialogs.native_steam_action_dialog import (
                     ACTION_CANCEL,
                     ACTION_TRACK,
@@ -1231,13 +1376,16 @@ class TaskManager(
                     self.handoff_status_updated.emit(msg)
 
                 _update_handoff_progress(f"Handing off {game_name} to Steam...")
-                auto_inst = self.settings.value(
-                    "at0m_start_download_immediately",
-                    self.settings.value(
-                        "vapor_start_download_immediately", True, type=bool
-                    ),
-                    type=bool,
-                )
+                if force_add_only_mismatch:
+                    auto_inst = False
+                else:
+                    auto_inst = self.settings.value(
+                        "at0m_start_download_immediately",
+                        self.settings.value(
+                            "vapor_start_download_immediately", True, type=bool
+                        ),
+                        type=bool,
+                    )
                 handoff_warnings: list[str] = []
                 ok, msg = perform_steam_handoff(
                     self.game_data,
@@ -1647,56 +1795,152 @@ class TaskManager(
             f"[TaskManager] start_native_steam_handoff: {name} ({app_id_str}), auto_install={auto_install}"
         )
 
-        # Direct-call safeguard: platform compatibility check
-        try:
-            from core.native_steam.compat_tool import (
-                check_native_steam_platform_mismatch,
+        # Direct-call safeguard: platform compatibility check (offloaded off GUI thread)
+        if platform_checked:
+            logger.debug(
+                f"[TaskManager] Platform mismatch already handled for {app_id_str}; skipping duplicate prompt"
             )
-            from ui.dialogs.platform_mismatch_dialog import (
-                ACTION_ASSELLA_DOWNLOAD,
-                ACTION_CANCEL,
-                ACTION_PROCEED,
-                PlatformMismatchDialog,
+            self._continue_native_steam_handoff(
+                app_id_str=app_id_str,
+                name=name,
+                auto_install=auto_install,
+                library_path=library_path,
+                pin_build=pin_build,
+                manifest_overrides=manifest_overrides,
+                build_id=build_id,
+                is_mismatch=False,
+                mismatch_details={},
+            )
+            return
+
+        # A second handoff click while the probe is still running would queue a
+        # second continuation and re-prompt the platform mismatch dialog.
+        if getattr(self, "_handoff_probe_in_flight", False):
+            logger.warning(
+                f"[TaskManager] Ignoring duplicate handoff for {app_id_str}: "
+                "the platform compatibility probe for the running handoff is still in progress."
+            )
+            return
+        self._handoff_probe_in_flight = True
+
+        def _probe_handoff_mismatch():
+            try:
+                from core.native_steam.compat_tool import (
+                    check_native_steam_platform_mismatch,
+                )
+                return check_native_steam_platform_mismatch(
+                    appid=app_id_str,
+                    game_name=name,
+                )
+            except Exception as e:
+                logger.debug(
+                    f"[TaskManager] Error checking mismatch in start_native_steam_handoff: {e}"
+                )
+                return False, {}
+
+        def _on_handoff_probe_done(res):
+            self._handoff_probe_in_flight = False
+            is_mm, mm_det = res if isinstance(res, tuple) and len(res) == 2 else (False, {})
+            self._continue_native_steam_handoff(
+                app_id_str=app_id_str,
+                name=name,
+                auto_install=auto_install,
+                library_path=library_path,
+                pin_build=pin_build,
+                manifest_overrides=manifest_overrides,
+                build_id=build_id,
+                is_mismatch=is_mm,
+                mismatch_details=mm_det,
             )
 
-            if platform_checked:
-                logger.debug(
-                    f"[TaskManager] Platform mismatch already handled for {app_id_str}; skipping duplicate prompt"
-                )
-            else:
-                is_mismatch, mismatch_details = (
-                    check_native_steam_platform_mismatch(
-                        appid=app_id_str,
-                        game_name=name,
-                    )
-                )
-                if is_mismatch:
-                    m_dlg = PlatformMismatchDialog(
-                        parent=self.main_window,
-                        details=mismatch_details,
-                    )
-                    m_dlg.exec()
-                    m_act = m_dlg.get_action()
-                    if m_act == ACTION_PROCEED:
-                        pass
-                    elif m_act == ACTION_ASSELLA_DOWNLOAD:
-                        logger.info(
-                            f"[TaskManager] User chose ASSella downloader for {app_id_str}"
-                        )
-                        if self.main_window and hasattr(
-                            self.main_window, "open_download_dialog"
-                        ):
-                            self.main_window.open_download_dialog(app_id_str)
-                        return
-                    else:  # ACTION_CANCEL
-                        logger.info(
-                            f"[TaskManager] Handoff cancelled due to platform mismatch: {app_id_str}"
-                        )
-                        return
-        except Exception as e:
-            logger.debug(
-                f"[TaskManager] Error checking mismatch in start_native_steam_handoff: {e}"
+        def _on_handoff_probe_err(err):
+            self._handoff_probe_in_flight = False
+            logger.debug(f"[TaskManager] Handoff mismatch probe error: {err}")
+            self._continue_native_steam_handoff(
+                app_id_str=app_id_str,
+                name=name,
+                auto_install=auto_install,
+                library_path=library_path,
+                pin_build=pin_build,
+                manifest_overrides=manifest_overrides,
+                build_id=build_id,
+                is_mismatch=False,
+                mismatch_details={},
             )
+
+        self._handoff_probe_runner = TaskRunner(self)
+        try:
+            self._handoff_probe_runner.run(
+                _probe_handoff_mismatch,
+                on_finished=_on_handoff_probe_done,
+                on_error=_on_handoff_probe_err,
+            )
+        except Exception:
+            self._handoff_probe_in_flight = False
+            logger.exception("[TaskManager] Could not start the handoff mismatch probe")
+            self._job_failed = True
+            self.job_finished()
+
+    @_job_continuation
+    def _continue_native_steam_handoff(
+        self,
+        *,
+        app_id_str: str,
+        name: str,
+        auto_install: bool,
+        library_path: str,
+        pin_build: bool,
+        manifest_overrides: Optional[Dict[str, str]],
+        build_id: str,
+        is_mismatch: bool,
+        mismatch_details: Dict[str, Any],
+    ):
+        if self.is_cancelling:
+            logger.info(
+                f"[TaskManager] Handoff for {app_id_str} abandoned: the job was cancelled."
+            )
+            return
+
+        if is_mismatch:
+            try:
+                from ui.dialogs.platform_mismatch_dialog import (
+                    ACTION_ASSELLA_DOWNLOAD,
+                    ACTION_CANCEL,
+                    ACTION_PROCEED,
+                    PlatformMismatchDialog,
+                )
+                accent_c = self.settings.value("accent_color", "#6c5ce7", type=str)
+                m_dlg = PlatformMismatchDialog(
+                    parent=self.main_window,
+                    details=mismatch_details,
+                    accent_color=accent_c,
+                )
+                m_dlg.exec()
+                m_act = m_dlg.get_action()
+                if m_act == ACTION_PROCEED:
+                    auto_install = False
+                    logger.info(
+                        f"[TaskManager] Platform mismatch acknowledged for {app_id_str}; "
+                        "adding to Steam with auto_install=False so user can enable Proton before installing."
+                    )
+                elif m_act == ACTION_ASSELLA_DOWNLOAD:
+                    logger.info(
+                        f"[TaskManager] User chose ASSella downloader for {app_id_str}"
+                    )
+                    if self.main_window and hasattr(
+                        self.main_window, "open_download_dialog"
+                    ):
+                        self.main_window.open_download_dialog(app_id_str)
+                    return
+                else:  # ACTION_CANCEL
+                    logger.info(
+                        f"[TaskManager] Handoff cancelled due to platform mismatch: {app_id_str}"
+                    )
+                    return
+            except Exception as e:
+                logger.debug(
+                    f"[TaskManager] Error showing mismatch dialog in _continue_native_steam_handoff: {e}"
+                )
 
         steam_libs = steam_helpers.get_steam_libraries()
         if not steam_libs:
@@ -2055,6 +2299,8 @@ class TaskManager(
         self.main_window.ui_state.set_download_controls_visible(False)
         self.download_task = None
         self.is_cancelling = False
+        self._download_probe_in_flight = False
+        self._handoff_probe_in_flight = False
         self._error_reported_for_job = False
         self._job_failed = False
         self._finalize_error = None

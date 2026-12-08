@@ -251,11 +251,19 @@ def check_native_steam_platform_mismatch(
     linux_depots: List[str] = []
     windows_depots: List[str] = []
 
+    try:
+        from utils.plugin_games import SHARED_REDISTS
+    except Exception as imp_err:
+        logger.debug(f"[CompatTool] SHARED_REDISTS import fallback: {imp_err}")
+        SHARED_REDISTS = set()
+
     for d_id_raw, d_meta in depots_dict.items():
         d_id = str(d_id_raw)
-        if not isinstance(d_meta, dict) or d_id == aid_str or d_id == "branches":
+        if not isinstance(d_meta, dict) or d_id == aid_str or d_id == "branches" or d_id in SHARED_REDISTS:
             continue
-        oslist = str(d_meta.get("oslist") or d_meta.get("config", {}).get("oslist") or "").lower()
+        cfg = d_meta.get("config")
+        cfg_os = cfg.get("oslist") if isinstance(cfg, dict) else ""
+        oslist = str(d_meta.get("oslist") or cfg_os or "").lower()
         if "linux" in oslist:
             linux_depots.append(d_id)
         elif "windows" in oslist or not oslist:
@@ -265,7 +273,9 @@ def check_native_steam_platform_mismatch(
     if not linux_depots:
         return False, {}
 
-    # 4. Resolve available depots if not provided
+    # 4. Resolve available depots if not provided (without instantiating QObject tasks).
+    # Merge cached Lua + DepotKeyManager; if no Linux depot is found yet, still check the
+    # live depot metadata so partial local key caches do not trigger a false mismatch.
     avail_set: Set[str] = set()
     if available_depots is not None:
         avail_set = {str(d) for d in available_depots if str(d) != aid_str}
@@ -273,22 +283,35 @@ def check_native_steam_platform_mismatch(
         # Check cached Lua or fetch depot metadata from the active provider
         from utils.helpers import get_base_path
         cached_lua = Path(get_base_path()) / "cached_luas" / f"{aid_str}.lua"
+        lua_cache_fresh = False
         if cached_lua.is_file():
             try:
                 from core.tasks.process_zip_task import ProcessZipTask
+                age = time.time() - cached_lua.stat().st_mtime
+                lua_cache_fresh = age <= 24 * 60 * 60
                 txt = cached_lua.read_text(encoding="utf-8", errors="ignore")
                 parsed: Dict[str, Any] = {}
                 ProcessZipTask._parse_lua(txt, parsed)
                 if parsed.get("depots"):
-                    avail_set = {str(d) for d in parsed["depots"].keys() if str(d) != aid_str}
+                    avail_set.update(str(d) for d in parsed["depots"].keys() if str(d) != aid_str)
             except Exception as e:
                 logger.debug(f"[CompatTool] Error reading cached Lua: {e}")
 
-        if not avail_set:
+        try:
+            from managers.depot_key_manager import DepotKeyManager
+            dkm_keys = DepotKeyManager.get_instance().get_keys_for_app(aid_str) or {}
+            avail_set.update(str(d) for d in dkm_keys.keys() if str(d) != aid_str)
+        except Exception as e:
+            logger.debug(f"[CompatTool] Error reading DepotKeyManager keys: {e}")
+
+        needs_depot_check = not avail_set or (
+            not lua_cache_fresh and not any(d in avail_set for d in linux_depots)
+        )
+        if needs_depot_check:
             try:
                 from core.native_steam.depot_metadata import fetch_depot_metadata
                 keys, _ = fetch_depot_metadata({}, aid_str)
-                avail_set = {str(d) for d in keys.keys() if str(d) != aid_str}
+                avail_set.update(str(d) for d in keys.keys() if str(d) != aid_str)
             except Exception as e:
                 logger.debug(f"[CompatTool] Error fetching depot metadata: {e}")
 
@@ -303,9 +326,11 @@ def check_native_steam_platform_mismatch(
     # Mismatch occurs when Steam on Linux has native Linux depots, but the available package only has Windows depots
     if not has_available_linux and has_available_windows:
         preferred = get_preferred_compat_tool()
+        common_block = app_info.get("common") if isinstance(app_info.get("common"), dict) else {}
         resolved_name = (
             game_name
-            or app_info.get("common", {}).get("name")
+            or app_info.get("game_name")
+            or common_block.get("name")
             or f"App {aid_str}"
         )
         details = {

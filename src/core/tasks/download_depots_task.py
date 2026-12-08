@@ -47,6 +47,12 @@ class DownloadDepotsTask(QObject):
     completed = pyqtSignal()
     error = pyqtSignal(tuple)
 
+    _dl_retry_delays = (30, 60, 120)
+    _max_total_resume_attempts = 10
+    _dl_stall_secs = 600
+    _dl_stall_errors = 1000
+    _dl_silence_reset = 60
+
     def __init__(self):
         super().__init__()
         self._is_running = True
@@ -79,6 +85,17 @@ class DownloadDepotsTask(QObject):
         self._current_depot_zero_downloaded = False
         self._current_depot_errors = 0
         self._current_depot_network_error = ""
+        self._current_depot_last_errors: List[str] = []
+        self._current_depot_manifest_error = False
+        self._current_depot_last_recovery_err = ""
+        self._flood_count = 0
+        self._flood_chunks: set = set()
+        self._flood_last = 0.0
+        self._flood_last_line = ""
+        self._dl_last_pct: Optional[float] = None
+        self._dl_pct_time: Optional[float] = None
+        self._dl_err_since_pct = 0
+        self._dl_last_output = 0.0
         self._auto_enabled = False
         self._auto_cap = 8
         self._auto_best_key = "auto_tune_best"
@@ -345,22 +362,112 @@ class DownloadDepotsTask(QObject):
                                 self._emit_error((InterruptedError, "Download cancelled due to stealth connection failure.", None))
                                 return
 
-                # 3. Attempt smart recovery via wudrm / Steam CDN with fallbacks
-                if return_code != 0 and not self._current_depot_key_denied and self._is_running:
-                    try:
-                        manifest_idx = current_cmd.index("-manifest")
-                        cur_manifest_id = current_cmd[manifest_idx + 1]
-                        mf_idx = current_cmd.index("-manifestfile")
-                        cur_manifest_file_path = current_cmd[mf_idx + 1]
-                    except (ValueError, IndexError):
-                        cur_manifest_id = None
-                        cur_manifest_file_path = None
+                # 2.5. Resume-retry for transient drops: do not treat a dropped network run
+                # or chunk-retry stall as a poisoned manifest when the local manifest is valid.
+                try:
+                    manifest_idx = current_cmd.index("-manifest")
+                    cur_manifest_id = current_cmd[manifest_idx + 1]
+                    mf_idx = current_cmd.index("-manifestfile")
+                    cur_manifest_file_path = current_cmd[mf_idx + 1]
+                except (ValueError, IndexError):
+                    cur_manifest_id = None
+                    cur_manifest_file_path = None
 
+                manifest_ok_locally = False
+                manifest_check_reason = ""
+                if cur_manifest_file_path and os.path.exists(cur_manifest_file_path):
+                    try:
+                        from utils.manifest_resolver import is_valid_manifest, validate_manifest_reason
+                        if is_valid_manifest(cur_manifest_file_path):
+                            manifest_ok_locally = True
+                        else:
+                            _, manifest_check_reason = validate_manifest_reason(cur_manifest_file_path)
+                    except Exception as _mv_err:
+                        manifest_check_reason = f"validation check error: {_mv_err}"
+
+                should_resume_retry = (
+                    return_code != 0
+                    and self._is_running
+                    and not self._current_depot_key_denied
+                    and not self._current_depot_manifest_error
+                    and (
+                        self.last_percentage != -1
+                        or self._current_depot_downloaded_bytes > 0
+                        or bool(self._current_depot_network_error)
+                        or self._current_depot_errors > 0
+                        or manifest_ok_locally
+                    )
+                )
+                resume_exhausted_msg = ""
+                if should_resume_retry:
+                    _dl_tries = 0
+                    _total_resumes = 0
+                    _prev_pct = self._dl_last_pct if self._dl_last_pct is not None else (
+                        float(self.last_percentage) if self.last_percentage >= 0 else None
+                    )
+                    while (
+                        return_code != 0
+                        and self._is_running
+                        and not self._current_depot_key_denied
+                        and not self._current_depot_manifest_error
+                        and _dl_tries < len(self._dl_retry_delays)
+                        and _total_resumes < self._max_total_resume_attempts
+                    ):
+                        _delay = self._dl_retry_delays[_dl_tries]
+                        _dl_tries += 1
+                        _total_resumes += 1
+                        _msg = (
+                            f"DepotDownloader stopped for depot {depot_id} (exit code {return_code}). "
+                            f"Manifest is intact; resuming in {_delay}s "
+                            f"(attempt {_dl_tries}/{len(self._dl_retry_delays)}, total {_total_resumes}/{self._max_total_resume_attempts})..."
+                        )
+                        self.progress.emit(_msg)
+                        logger.warning(_msg)
+                        _t_end = time.time() + _delay
+                        while self._is_running and time.time() < _t_end:
+                            time.sleep(0.25)
+                        if not self._is_running:
+                            logger.info("Download task stopping because stop() was called.")
+                            self._emit_completed()
+                            return
+                        retry_cmd = [arg for arg in current_cmd if arg != "-use-lancache"]
+                        current_cmd = retry_cmd
+                        commands[i] = current_cmd
+                        return_code = self._execute_depot_cmd(current_cmd, creation_flags, depot_id)
+                        if not self._is_running:
+                            logger.info("Download task stopping because stop() was called.")
+                            self._emit_completed()
+                            return
+                        _cur_pct = self._dl_last_pct if self._dl_last_pct is not None else (
+                            float(self.last_percentage) if self.last_percentage >= 0 else None
+                        )
+                        if return_code != 0 and (
+                            (_cur_pct is not None and _cur_pct != _prev_pct)
+                            or self._current_depot_downloaded_bytes > 0
+                        ):
+                            _dl_tries = 0
+                            _prev_pct = _cur_pct
+                    if return_code != 0 and _total_resumes >= self._max_total_resume_attempts:
+                        resume_exhausted_msg = (
+                            f"Stalled after {_total_resumes} resume attempts without completing."
+                        )
+
+                # 3. Attempt smart manifest recovery via wudrm / Steam CDN ONLY when the
+                # manifest is actually missing, corrupt/unparseable, or DepotDownloader
+                # reported a manifest parsing/verification failure.
+                self._current_depot_last_recovery_err = ""
+                if (
+                    return_code != 0
+                    and not self._current_depot_key_denied
+                    and self._is_running
+                    and (not manifest_ok_locally or self._current_depot_manifest_error)
+                ):
                     recovered_manifest = False
                     if cur_manifest_id and cur_manifest_file_path:
                         rec_msg = (
                             f"DepotDownloader failed for depot {depot_id} (exit code {return_code}). "
-                            f"Suspecting corrupted/poisoned manifest. Attempting fresh recovery via wudrm (Steam CDN)..."
+                            f"Suspecting corrupted/invalid manifest ({manifest_check_reason or 'manifest error'}). "
+                            f"Attempting fresh recovery via wudrm (Steam CDN)..."
                         )
                         self.progress.emit(rec_msg)
                         logger.warning(rec_msg)
@@ -375,8 +482,8 @@ class DownloadDepotsTask(QObject):
                             try:
                                 if os.path.exists(bad_p):
                                     os.remove(bad_p)
-                            except OSError:
-                                pass
+                            except OSError as rm_err:
+                                logger.debug(f"[DownloadDepotsTask] Could not remove {bad_p}: {rm_err}")
 
                         try:
                             from core import morrenus_api
@@ -391,20 +498,24 @@ class DownloadDepotsTask(QObject):
                                 depot_id, cur_manifest_id, depot_key=d_key
                             )
                             if raw_bytes:
-                                from utils.manifest_resolver import sanitize_manifest_bytes, is_valid_manifest
+                                from utils.manifest_resolver import sanitize_manifest_bytes, is_valid_manifest, validate_manifest_reason
                                 clean_bytes = sanitize_manifest_bytes(raw_bytes)
                                 if is_valid_manifest(clean_bytes):
                                     os.makedirs(os.path.dirname(cur_manifest_file_path), exist_ok=True)
                                     with open(cur_manifest_file_path, "wb") as mf:
                                         mf.write(clean_bytes)
                                     recovered_manifest = True
-                                    self.progress.emit(f"✅ Successfully re-fetched clean manifest for depot {depot_id} via wudrm/Steam CDN. Retrying download...")
+                                    self.progress.emit(f"Successfully re-fetched clean manifest for depot {depot_id} via wudrm/Steam CDN. Retrying download...")
                                     logger.info(f"[DownloadDepotsTask] Re-fetched clean manifest for depot {depot_id} ({len(clean_bytes)} bytes)")
                                 else:
-                                    logger.error(f"[DownloadDepotsTask] Re-fetched manifest for depot {depot_id} is invalid.")
+                                    _, v_err = validate_manifest_reason(clean_bytes)
+                                    self._current_depot_last_recovery_err = f"Re-fetched manifest failed validation ({v_err})"
+                                    logger.error(f"[DownloadDepotsTask] Re-fetched manifest for depot {depot_id} is invalid: {v_err}")
                             else:
+                                self._current_depot_last_recovery_err = gen_err or "Unknown recovery error"
                                 logger.error(f"[DownloadDepotsTask] wudrm manifest recovery failed for depot {depot_id}: {gen_err}")
                         except Exception as _rec_e:
+                            self._current_depot_last_recovery_err = str(_rec_e)
                             logger.error(f"[DownloadDepotsTask] Error during wudrm manifest recovery: {_rec_e}")
 
                     if recovered_manifest and self._is_running:
@@ -420,7 +531,7 @@ class DownloadDepotsTask(QObject):
                     self._emit_completed()
                     return
 
-                # 4. Final failure check: if all recovery attempts failed, abort
+                # 4. Final failure check: report accurate, detailed process diagnostics
                 if return_code != 0:
                     if self._current_depot_key_denied:
                         error_msg = (
@@ -428,20 +539,39 @@ class DownloadDepotsTask(QObject):
                             f"{self._current_depot_error_reason or 'AccessDenied from Steam'}"
                         )
                     elif self._current_depot_zero_downloaded and self.current_depot_size > 0:
+                        detail = "; ".join(self._current_depot_last_errors[-3:]) if self._current_depot_last_errors else ""
                         error_msg = (
                             f"Download aborted: 0 bytes downloaded for depot {depot_id} "
-                            f"(expected {self.current_depot_size} bytes)."
+                            f"(expected {self.current_depot_size} bytes, exit code {return_code})."
+                            + (f"\nLast downloader output: {detail}" if detail else "")
                         )
                     else:
-                        try:
-                            manifest_idx = current_cmd.index("-manifest")
-                            cur_manifest_id = current_cmd[manifest_idx + 1]
-                        except (ValueError, IndexError):
-                            cur_manifest_id = "unknown"
-                        error_msg = (
-                            f"Poisoned manifest files: Depot {depot_id} (Manifest {cur_manifest_id}) failed verification "
-                            f"and could not be recovered via wudrm or Steam CDN. Aborting."
-                        )
+                        mf_id_disp = cur_manifest_id or "unknown"
+                        details: List[str] = [f"DepotDownloader exit code: {return_code}"]
+                        if self._current_depot_error_reason:
+                            details.append(f"Reason: {self._current_depot_error_reason}")
+                        if self._current_depot_network_error:
+                            details.append(f"Network error: {self._current_depot_network_error}")
+                        if resume_exhausted_msg:
+                            details.append(resume_exhausted_msg)
+                        if self._current_depot_last_errors:
+                            details.append("Last output:\n  - " + "\n  - ".join(self._current_depot_last_errors[-4:]))
+                        if not manifest_ok_locally or self._current_depot_manifest_error:
+                            if manifest_check_reason:
+                                details.append(f"Manifest check: {manifest_check_reason}")
+                            if self._current_depot_last_recovery_err:
+                                details.append(f"Manifest recovery failed: {self._current_depot_last_recovery_err}")
+                            header = (
+                                f"Poisoned/corrupted manifest for depot {depot_id} (Manifest {mf_id_disp}): "
+                                "failed validation or manifest recovery."
+                            )
+                        else:
+                            details.append("Local manifest file passed validation (not corrupted).")
+                            header = (
+                                f"Download failed for depot {depot_id} (Manifest {mf_id_disp}) "
+                                "after retries."
+                            )
+                        error_msg = header + "\n\n" + "\n".join(details)
                     self.progress.emit(f"ERROR: {error_msg}")
                     logger.error(f"[DownloadDepotsTask] {error_msg}")
                     self._cleanup_temp_files()
@@ -634,6 +764,16 @@ class DownloadDepotsTask(QObject):
         self._current_depot_downloaded_bytes = 0
         self._current_depot_uncompressed_bytes = 0
         self._current_depot_errors = 0
+        self._current_depot_last_errors = []
+        self._current_depot_manifest_error = False
+        self._flood_count = 0
+        self._flood_chunks = set()
+        self._flood_last = 0.0
+        self._flood_last_line = ""
+        self._dl_last_pct = None
+        self._dl_pct_time = None
+        self._dl_err_since_pct = 0
+        self._dl_last_output = time.time()
         self._dl_phase_start = 0.0
         self._dl_phase_end = 0.0
 
@@ -658,6 +798,7 @@ class DownloadDepotsTask(QObject):
             except OSError as pipe_err:
                 logger.debug(f"[DownloadDepotsTask] Pipe close error: {pipe_err}")
 
+        self._flush_chunk_summary()
         self._flush_log_buffer()
 
         if not self._is_running:
@@ -737,18 +878,23 @@ class DownloadDepotsTask(QObject):
                 time.sleep(0.01)
                 continue
 
-            for byte in chunk:
-                b = bytes([byte])
-                if b == b"\r" or b == b"\n":
-                    if buffer:
-                        try:
-                            line = buffer.decode("utf-8", errors="replace")
-                            self._handle_downloader_output(line)
-                        except UnicodeDecodeError:
-                            pass
-                        buffer.clear()
-                else:
-                    buffer.extend(b)
+            now = time.time()
+            if self._dl_last_output and (now - self._dl_last_output > self._dl_silence_reset):
+                # Downloader was paused or silent: reset stall clock so paused runs are never killed
+                self._dl_pct_time = now
+                self._dl_err_since_pct = 0
+            self._dl_last_output = now
+
+            buffer.extend(chunk)
+            parts = re.split(rb"[\r\n]", bytes(buffer))
+            buffer = bytearray(parts.pop())
+            for part in parts:
+                if part:
+                    try:
+                        line = part.decode("utf-8", errors="replace")
+                        self._handle_downloader_output(line)
+                    except UnicodeDecodeError as dec_err:
+                        logger.debug(f"[DownloadDepotsTask] Output decode skipped: {dec_err}")
 
         # Process remaining buffer
         if buffer:
@@ -854,6 +1000,26 @@ class DownloadDepotsTask(QObject):
                     self.progress.emit(f"Error removing selective filelist temp file: {e}")
             self.temp_file_list = None
 
+    def _flush_chunk_summary(self):
+        """Append any pending throttled chunk-retry summary to the log buffer."""
+        if getattr(self, "_flood_count", 0) > 0:
+            now = time.time()
+            span = (now - self._flood_last) if self._flood_last else 0.0
+            if self._flood_count > 1:
+                summary = (
+                    f"[chunk retry] {self._flood_count} chunk errors"
+                    + (f" in the last {span:.0f}s" if span >= 1.0 else "")
+                    + f" ({len(self._flood_chunks)} distinct chunks). Last: {self._flood_last_line}"
+                )
+            else:
+                summary = self._flood_last_line
+            if summary:
+                self._log_buffer.append(summary)
+            self._flood_count = 0
+            self._flood_chunks = set()
+            self._flood_last = now
+            self._flood_last_line = ""
+
     def _flush_log_buffer(self):
         """Emits any buffered log lines."""
         if self._log_buffer:
@@ -893,16 +1059,80 @@ class DownloadDepotsTask(QObject):
             from utils.kuroko import is_network_or_proxy_error
             if is_network_or_proxy_error(line):
                 self._current_depot_network_error = line
-        # Count chunk-level trouble for the auto-tune controller (back off fast).
-        if (
+        # Count chunk-level trouble for the auto-tune controller and throttle GUI flood.
+        is_chunk_retry = (
             "failed to download chunk" in lower_line
             or "encountered error downloading chunk" in lower_line
             or "encountered unexpected error downloading chunk" in lower_line
             or "connection timeout downloading chunk" in lower_line
             or "failed to retrieve any download servers" in lower_line
             or "failed to find any server with chunk" in lower_line
-        ):
+        )
+        if is_chunk_retry:
             self._current_depot_errors += 1
+            if "chunk" in lower_line:
+                if self._log_buffer and self._log_buffer[-1] == line:
+                    self._log_buffer.pop()
+                now = time.time()
+                self._flood_count += 1
+                self._flood_last_line = line
+                if len(self._flood_chunks) < 1000:
+                    m_chunk = re.search(r"chunk ([0-9a-f]{8,})", lower_line)
+                    if m_chunk:
+                        self._flood_chunks.add(m_chunk.group(1))
+                if self._flood_last == 0.0:
+                    self._flood_last = now
+                if now - self._flood_last >= 5.0:
+                    self._flush_chunk_summary()
+                    self._flush_log_buffer()
+
+                # Stall watchdog: endless chunk retries with no % progress -> restart to refresh connections
+                self._dl_err_since_pct += 1
+                if self._dl_pct_time is None:
+                    self._dl_pct_time = now
+                elif (
+                    now - self._dl_pct_time > self._dl_stall_secs
+                    and self._dl_err_since_pct >= self._dl_stall_errors
+                    and self.process is not None
+                    and self.process.poll() is None
+                ):
+                    self._flush_chunk_summary()
+                    self._log_buffer.append(
+                        f"No download progress for {(now - self._dl_pct_time) / 60:.0f} min while chunks keep failing "
+                        f"({self._dl_err_since_pct} errors). Restarting DepotDownloader to resume with fresh connections..."
+                    )
+                    self._flush_log_buffer()
+                    self._dl_pct_time = now
+                    self._dl_err_since_pct = 0
+                    try:
+                        self.process.terminate()
+                    except Exception as term_err:
+                        logger.debug(f"[DownloadDepotsTask] Stall watchdog terminate failed: {term_err}")
+                return
+
+        if (
+            "error" in lower_line
+            or "exception" in lower_line
+            or "failed" in lower_line
+            or "lost connection" in lower_line
+            or "accessdenied" in lower_line
+            or "timed out" in lower_line
+            or "unable to" in lower_line
+        ):
+            if not self._current_depot_last_errors or self._current_depot_last_errors[-1] != line:
+                self._current_depot_last_errors.append(line)
+                if len(self._current_depot_last_errors) > 5:
+                    self._current_depot_last_errors.pop(0)
+
+        if (
+            ("manifest" in lower_line and any(tok in lower_line for tok in (
+                "corrupt", "invalid", "magic", "protobuf", "decompress",
+                "failed to load", "could not find", "parse", "unexpected", "checksum"
+            )))
+            or "endofstreamexception" in lower_line
+            or "invaliddataexception" in lower_line
+        ):
+            self._current_depot_manifest_error = True
         if line.strip().startswith("Downloading depot ") and not getattr(self, "_dl_phase_start", 0.0):
             self._dl_phase_start = time.time()  # planning/validation is over
         if "total downloaded:" in lower_line:
@@ -933,6 +1163,10 @@ class DownloadDepotsTask(QObject):
             try:
                 percentage = float(match.group(1))
                 current_time = time.time()
+                if percentage != self._dl_last_pct:
+                    self._dl_last_pct = percentage
+                    self._dl_pct_time = current_time
+                    self._dl_err_since_pct = 0
 
                 if self.total_download_size_for_this_job > 0:
                     progress_of_current_depot = (
@@ -1271,6 +1505,7 @@ class DownloadDepotsTask(QObject):
                         self.progress.emit(f"Warning: Failed to copy local depotcache manifest: {e}")
 
             # Fallback 2: if manifest is missing or empty, generate single manifest directly via at0-m/Hubcap
+            prep_gen_err = ""
             if not os.path.exists(manifest_file_path) or os.path.getsize(manifest_file_path) == 0:
                 self.progress.emit(f"Manifest file {os.path.basename(manifest_file_path)} is missing/invalid. Requesting manifest via at0-m (Steam CDN) / Hubcap...")
                 try:
@@ -1279,6 +1514,8 @@ class DownloadDepotsTask(QObject):
                     d_info = depots_map.get(str(depot_id)) or depots_map.get(int(depot_id)) or {}
                     depot_key = d_info.get("key") if isinstance(d_info, dict) else None
                     manifest_bytes, gen_err = morrenus_api.generate_single_manifest(depot_id, manifest_id, depot_key=depot_key)
+                    if gen_err:
+                        prep_gen_err = str(gen_err)
                     if manifest_bytes:
                         os.makedirs(os.path.dirname(manifest_file_path), exist_ok=True)
                         with open(manifest_file_path, "wb") as mf:
@@ -1290,6 +1527,8 @@ class DownloadDepotsTask(QObject):
                         app_id = appid_str
                         target_branch = game_data.get("branch") or morrenus_api.get_selected_branch(app_id)
                         fpath, err = morrenus_api.download_manifest(app_id, target_branch)
+                        if err:
+                            prep_gen_err = f"{prep_gen_err}; bundle: {err}" if prep_gen_err else str(err)
                         if fpath and os.path.exists(fpath):
                             with zipfile.ZipFile(fpath, "r") as zip_ref:
                                 for item_name in zip_ref.namelist():
@@ -1299,18 +1538,21 @@ class DownloadDepotsTask(QObject):
                                             mf.write(zip_ref.read(item_name))
                                         self.progress.emit(f"Successfully extracted fallback manifest: {os.path.basename(dest_item_path)}")
                 except Exception as e:
+                    prep_gen_err = str(e)
                     self.progress.emit(f"Warning: Failed to fetch fallback manifest from Hubcap: {e}")
 
             # Pre-download Sanity Check: Ensure valid non-empty manifest file exists on disk
-            from utils.manifest_resolver import sanitize_manifest_file, is_valid_manifest
+            from utils.manifest_resolver import sanitize_manifest_file, is_valid_manifest, validate_manifest_reason
             try:
                 sanitize_manifest_file(manifest_file_path)
             except Exception as _m_san_err:
                 logger.debug(f"[DownloadDepotsTask] Failed to sanitize manifest {manifest_file_path}: {_m_san_err}")
 
             if not os.path.exists(manifest_file_path) or not is_valid_manifest(manifest_file_path):
+                _, pre_reason = validate_manifest_reason(manifest_file_path)
                 # Try emergency wudrm recovery before giving up
                 emergency_ok = False
+                em_err = ""
                 try:
                     from core import morrenus_api
                     depots_map = game_data.get("depots", {})
@@ -1319,7 +1561,9 @@ class DownloadDepotsTask(QObject):
                     if not d_key and appid_str:
                         from managers.depot_key_manager import DepotKeyManager
                         d_key = DepotKeyManager().get_depot_keys(appid_str).get(str(depot_id))
-                    em_bytes, _ = morrenus_api.generate_single_manifest(depot_id, manifest_id, depot_key=d_key)
+                    em_bytes, em_gen_err = morrenus_api.generate_single_manifest(depot_id, manifest_id, depot_key=d_key)
+                    if em_gen_err:
+                        em_err = str(em_gen_err)
                     if em_bytes:
                         from utils.manifest_resolver import sanitize_manifest_bytes
                         em_clean = sanitize_manifest_bytes(em_bytes)
@@ -1329,13 +1573,22 @@ class DownloadDepotsTask(QObject):
                                 mf.write(em_clean)
                             emergency_ok = True
                             self.progress.emit(f"Emergency recovered valid manifest for depot {depot_id} via wudrm/Steam CDN")
+                        else:
+                            _, v_reason = validate_manifest_reason(em_clean)
+                            em_err = f"recovered payload invalid ({v_reason})"
                 except Exception as _em_err:
+                    em_err = str(_em_err)
                     logger.debug(f"[DownloadDepotsTask] Emergency wudrm pre-check failed: {_em_err}")
 
                 if not emergency_ok:
+                    reason_parts = [f"Validation: {pre_reason}"]
+                    if prep_gen_err:
+                        reason_parts.append(f"Fetch error: {prep_gen_err}")
+                    if em_err:
+                        reason_parts.append(f"Recovery error: {em_err}")
                     err_msg = (
-                        f"Poisoned manifest files: Depot {depot_id} (Manifest ID: {manifest_id}) "
-                        f"is corrupted or invalid and could not be recovered via wudrm or Steam CDN."
+                        f"Manifest unavailable/corrupt for depot {depot_id} (Manifest ID: {manifest_id}). "
+                        + " | ".join(reason_parts)
                     )
                     logger.error(f"[DownloadDepotsTask] {err_msg}")
                     self.progress.emit(f"ERROR: {err_msg}")
@@ -1487,10 +1740,27 @@ class DownloadDepotsTask(QObject):
         """Signals the task to stop."""
         logger.debug("Stop signal received by download task.")
         self._is_running = False
-        # Terminate dotnet first so it exits cleanly before its SOCKS5 socket disappears
-        if self.process and self.process.poll() is None:
+        # Resume any paused (SIGSTOP) process tree before terminating so SIGTERM is handled immediately
+        proc = self.process
+        if proc is not None and proc.poll() is None:
+            if psutil:
+                try:
+                    parent = psutil.Process(proc.pid)
+                    for p in [parent] + parent.children(recursive=True):
+                        try:
+                            p.resume()
+                        except psutil.Error as ps_err:
+                            logger.debug(f"[DownloadDepotsTask] psutil resume skipped for {p.pid}: {ps_err}")
+                except psutil.Error as ps_err:
+                    logger.debug(f"[DownloadDepotsTask] psutil process lookup failed in stop(): {ps_err}")
+            import signal as _sig
+            if hasattr(_sig, "SIGCONT"):
+                try:
+                    os.kill(proc.pid, _sig.SIGCONT)
+                except OSError as sig_err:
+                    logger.debug(f"[DownloadDepotsTask] SIGCONT skipped in stop(): {sig_err}")
             try:
-                self.process.terminate()
+                proc.terminate()
             except Exception as e:
                 logger.debug(f"[DownloadDepotsTask] Error terminating process in stop(): {e}")
         self._cleanup_stealth_proxy()

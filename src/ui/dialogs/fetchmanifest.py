@@ -1597,22 +1597,52 @@ class FetchManifestDialog(QDialog):
         name = game_name or f"App {aid_str}"
         self._show_loading_overlay(f"Preparing Steam handoff for {name}...")
 
-        # Pre-handoff platform compatibility check (Linux host vs Windows-only depots in package)
-        try:
-            from core.native_steam.compat_tool import (
-                check_native_steam_platform_mismatch,
-            )
-            from ui.dialogs.platform_mismatch_dialog import (
-                PlatformMismatchDialog,
-                ACTION_PROCEED,
-                ACTION_ASSELLA_DOWNLOAD,
-                ACTION_CANCEL,
-            )
-            is_mismatch, mismatch_details = check_native_steam_platform_mismatch(
-                appid=aid_str,
-                game_name=name,
-            )
-            if is_mismatch:
+        # Run SteamCMD + Hubcap platform mismatch probe off the GUI thread
+        def _probe_mismatch():
+            try:
+                from core.native_steam.compat_tool import check_native_steam_platform_mismatch
+                return check_native_steam_platform_mismatch(appid=aid_str, game_name=name)
+            except Exception as e:
+                logger.debug(f"[FetchManifest] Error during platform mismatch check: {e}")
+                return False, {}
+
+        def _on_probe_done(res):
+            from PyQt6 import sip
+            if sip.isdeleted(self):
+                return
+            is_mismatch, mismatch_details = res if isinstance(res, tuple) and len(res) == 2 else (False, {})
+            self._continue_native_steam_flow(aid_str, name, is_mismatch, mismatch_details)
+
+        def _on_probe_err(err):
+            from PyQt6 import sip
+            if sip.isdeleted(self):
+                return
+            logger.debug(f"[FetchManifest] Platform mismatch worker failed: {err}")
+            self._continue_native_steam_flow(aid_str, name, False, {})
+
+        self._native_probe_runner = TaskRunner(self)
+        self._native_probe_runner.run(
+            _probe_mismatch,
+            on_finished=_on_probe_done,
+            on_error=_on_probe_err,
+        )
+
+    def _continue_native_steam_flow(
+        self,
+        aid_str: str,
+        name: str,
+        is_mismatch: bool,
+        mismatch_details: dict,
+    ):
+        """Continue Native Steam (AT0-M) flow on GUI thread after mismatch probe."""
+        platform_mismatch_acknowledged = False
+        if is_mismatch:
+            try:
+                from ui.dialogs.platform_mismatch_dialog import (
+                    PlatformMismatchDialog,
+                    ACTION_PROCEED,
+                    ACTION_ASSELLA_DOWNLOAD,
+                )
                 if getattr(self, "_loading_overlay", None):
                     self._loading_overlay.hide()
                 m_dlg = PlatformMismatchDialog(
@@ -1623,6 +1653,7 @@ class FetchManifestDialog(QDialog):
                 m_dlg.exec()
                 m_act = m_dlg.get_action()
                 if m_act == ACTION_PROCEED:
+                    platform_mismatch_acknowledged = True
                     self._show_loading_overlay(f"Preparing Steam handoff for {name}...")
                 elif m_act == ACTION_ASSELLA_DOWNLOAD:
                     self._start_assella_flow(aid_str)
@@ -1631,8 +1662,8 @@ class FetchManifestDialog(QDialog):
                     self._dismiss_loading_overlay()
                     self.status_label.setText("Download cancelled.")
                     return
-        except Exception as e:
-            logger.debug(f"[FetchManifest] Error during platform mismatch check: {e}")
+            except Exception as e:
+                logger.debug(f"[FetchManifest] Error showing platform mismatch dialog: {e}")
 
         # Check voices.json for recommended / curated build in AT0-M mode
         pin_build = False
@@ -1733,7 +1764,15 @@ class FetchManifestDialog(QDialog):
             start_mode = "immediate" if old_imm else "add_only"
 
         auto_install = True
-        if start_mode == "immediate":
+        if platform_mismatch_acknowledged:
+            # Never send install|appid|idx before the user enables Proton in Steam,
+            # otherwise Steam on Linux tries to install the unkeyed native Linux depot.
+            auto_install = False
+            logger.info(
+                f"[FetchManifest] Platform mismatch acknowledged for {aid_str}; "
+                "adding to Steam without auto-install so user can set Proton first."
+            )
+        elif start_mode == "immediate":
             auto_install = True
         elif start_mode == "add_only":
             auto_install = False

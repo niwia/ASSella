@@ -157,12 +157,19 @@ def sync_manifests_to_depotcache(appid: str, dest_path: str = "") -> int:
         return 0
 
     copied = 0
+    from utils.steam_manifest import tolerant_read_zip_member
+    from utils.manifest_resolver import sanitize_manifest_bytes, is_valid_manifest
+
     for zip_path in manifests_dir.glob(f"accela_fetch_{appid}*.zip"):
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
                 for name in zf.namelist():
                     if name.endswith(".manifest"):
-                        data = zf.read(name)
+                        data = tolerant_read_zip_member(zf, name, zip_path=str(zip_path))
+                        data = sanitize_manifest_bytes(data)
+                        if not is_valid_manifest(data):
+                            logger.warning(f"[SteamHandoff] Skipping invalid manifest {name} in {zip_path.name}")
+                            continue
                         base_name = os.path.basename(name)
                         for ddir in depotcache_dirs:
                             try:
