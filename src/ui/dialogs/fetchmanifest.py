@@ -436,12 +436,13 @@ class FetchManifestDialog(QDialog):
         search_inner_layout.addWidget(self.view_mode_btn)
         games_layout.addWidget(self.search_input)
 
-        # 3. Clean Sub-Status Row (online on left, status_label in center, user and quota on right)
+        # 3. Clean Sub-Status Row (online on left, status_label in center or right if no stats, user and quota on right)
         status_sub_widget = QWidget()
         status_sub_widget.setStyleSheet("background: transparent; border: none;")
         status_sub_layout = QHBoxLayout(status_sub_widget)
         status_sub_layout.setContentsMargins(14, 2, 14, 6)
         status_sub_layout.setSpacing(6)
+        self._status_sub_layout = status_sub_layout
 
         self.api_status_dot = QLabel()
         self.api_status_dot.setVisible(False)
@@ -457,7 +458,7 @@ class FetchManifestDialog(QDialog):
 
         status_sub_layout.addStretch(1)
 
-        # Center: Live status indicator (e.g. "Search for a game to begin", "Found X games...")
+        # Center (or right when active provider has no account stats): Live status indicator
         self.footer_spinner = MaterialSpinner(parent=status_sub_widget, size=12, color=self.accent_color, thickness=2)
         self.footer_spinner.setVisible(False)
         status_sub_layout.addWidget(self.footer_spinner)
@@ -467,18 +468,28 @@ class FetchManifestDialog(QDialog):
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         status_sub_layout.addWidget(self.status_label)
 
+        self._status_right_stretch_idx = status_sub_layout.count()
         status_sub_layout.addStretch(1)
+
+        self._stats_container = QWidget(status_sub_widget)
+        stats_layout = QHBoxLayout(self._stats_container)
+        stats_layout.setContentsMargins(0, 0, 0, 0)
+        stats_layout.setSpacing(4)
 
         self.username_label = QLabel("--:")
         self.username_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.username_label.setStyleSheet("color: #8ab4f8; font-size: 11px;")
-        status_sub_layout.addWidget(self.username_label)
-
-        status_sub_layout.addSpacing(4)
+        stats_layout.addWidget(self.username_label)
 
         self.usage_label = QLabel("--/--")
         self.usage_label.setStyleSheet("color: #8ab4f8; font-size: 11px;")
-        status_sub_layout.addWidget(self.usage_label)
+        stats_layout.addWidget(self.usage_label)
+
+        status_sub_layout.addWidget(self._stats_container)
+
+        from core.manifest_provider import Capability, active_provider_supports
+
+        self._sync_status_bar_layout(active_provider_supports(Capability.ACCOUNT_STATS))
 
         games_layout.addWidget(status_sub_widget)
 
@@ -734,6 +745,16 @@ class FetchManifestDialog(QDialog):
 
         return {"health": health, "stats": stats}
 
+    def _sync_status_bar_layout(self, has_stats: bool) -> None:
+        """Show account stats on the right when supported; otherwise align status_label right."""
+        self._stats_container.setVisible(has_stats)
+        self.username_label.setVisible(has_stats)
+        self.usage_label.setVisible(has_stats)
+        self._status_sub_layout.setStretch(self._status_right_stretch_idx, 1 if has_stats else 0)
+        self.status_label.setAlignment(
+            Qt.AlignmentFlag.AlignCenter if has_stats else (Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        )
+
     def _apply_api_status(self, result):
         """UI: Update status bar."""
         self.top_spinner.setVisible(False)
@@ -745,10 +766,9 @@ class FetchManifestDialog(QDialog):
 
         prov_short = get_active_provider_label(full=False)
         has_stats = active_provider_supports(Capability.ACCOUNT_STATS)
+        self._sync_status_bar_layout(has_stats)
 
         if not has_stats:
-            self.username_label.setVisible(False)
-            self.usage_label.setVisible(False)
             if is_healthy:
                 self.api_status_text.setText(f"{prov_short}: online")
                 self.api_status_text.setStyleSheet("font-weight: 600; color: #81C784; font-size: 11px;")
@@ -756,9 +776,6 @@ class FetchManifestDialog(QDialog):
                 self.api_status_text.setText(f"{prov_short}: offline")
                 self.api_status_text.setStyleSheet("font-weight: 600; color: #FF8A80; font-size: 11px;")
             return
-
-        self.username_label.setVisible(True)
-        self.usage_label.setVisible(True)
 
         # Update Connection Status (text-only, green for online, red for offline)
         if is_healthy:
@@ -787,9 +804,9 @@ class FetchManifestDialog(QDialog):
 
         from core.manifest_provider import get_active_provider_label, active_provider_supports, Capability
         prov_short = get_active_provider_label(full=False)
-        if not active_provider_supports(Capability.ACCOUNT_STATS):
-            self.username_label.setVisible(False)
-            self.usage_label.setVisible(False)
+        has_stats = active_provider_supports(Capability.ACCOUNT_STATS)
+        self._sync_status_bar_layout(has_stats)
+        if not has_stats:
             self.api_status_text.setText(f"{prov_short}: offline")
         else:
             self.api_status_text.setText("offline")
