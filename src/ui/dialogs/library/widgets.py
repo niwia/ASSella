@@ -81,14 +81,14 @@ def split_dlc_mode(display_name: str) -> tuple:
 
 
 def format_size(size_bytes: int) -> str:
-    """Format byte size into human readable string."""
-    if size_bytes == 0:
-        return "0 B"
-    size_names = ["B", "KB", "MB", "GB", "TB"]
-    i = int(math.floor(math.log(size_bytes, 1024)))
-    p = math.pow(1024, i)
-    s = round(size_bytes / p, 2)
-    return f"{s} {size_names[i]}"
+    """Format byte size into human readable string.
+
+    Single canonical implementation lives in
+    ``ui.dialogs.depot_selection.rules`` (KiB units, pinned by tests).
+    """
+    from ui.dialogs.depot_selection.rules import format_size as _canonical
+
+    return _canonical(size_bytes)
 
 
 class ElidedLabel(QLabel):

@@ -64,7 +64,7 @@ class GameLibraryDialog(
     # Backward compatible static methods
     _format_size = staticmethod(format_size)
     _is_goldberg_applied = staticmethod(LibraryActionsMixin._is_goldberg_applied)
-    _wipe_sls_only = staticmethod(LibraryActionsMixin._wipe_sls_only)
+    _wipe_sls_only = LibraryActionsMixin._wipe_sls_only
     _open_folder = staticmethod(LibraryActionsMixin._open_folder)
     _resolve_appid_by_name = staticmethod(LibraryFilterSortMixin._resolve_appid_by_name)
     _get_sort_key = staticmethod(LibraryFilterSortMixin._get_sort_key)

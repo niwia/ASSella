@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from PyQt6.QtGui import QColor
 
-from ui.assets import DEPOT_BLACKLIST
+from core.depot_blacklist import DEPOT_BLACKLIST, all_shared_redists
 from ui.dialogs.game_details.depots_tab_mixins.widgets import (
     _format_enriched_depot_desc,
 )
@@ -35,7 +35,7 @@ from utils.yaml_config_manager import (
 logger = logging.getLogger(__name__)
 
 # Unified set of shared redistributable depots across Steam
-ALL_SHARED_REDISTS = SHARED_REDISTS | {str(d) for d in DEPOT_BLACKLIST}
+ALL_SHARED_REDISTS = all_shared_redists(SHARED_REDISTS)
 
 
 class DepotsStateMixin:

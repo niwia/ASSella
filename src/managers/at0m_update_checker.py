@@ -56,7 +56,7 @@ from utils.yaml_config_manager import (
 )
 
 try:
-    from core.depot_blacklist import DEPOT_BLACKLIST
+    from core.depot_blacklist import DEPOT_BLACKLIST, all_shared_redists
 except ImportError:
     DEPOT_BLACKLIST = set()
 
@@ -85,7 +85,7 @@ def index_appids_in_key_comments(config_text: str) -> Dict[str, Set[str]]:
 
 logger = logging.getLogger(__name__)
 
-ALL_SHARED_REDISTS: Set[str] = SHARED_REDISTS | {str(d) for d in DEPOT_BLACKLIST}
+ALL_SHARED_REDISTS: Set[str] = all_shared_redists(SHARED_REDISTS)
 
 # Cache TTL for "up_to_date" entries (24 hours)
 UP_TO_DATE_TTL_SECONDS = 24 * 3600

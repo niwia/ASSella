@@ -40,3 +40,8 @@ DEPOT_BLACKLIST = [
 ]
 
 DEPOT_BLACKLIST_STR = {str(d) for d in DEPOT_BLACKLIST}
+
+
+def all_shared_redists(shared_redists):
+    """Union of known shared redist depots with the blacklist (as strings)."""
+    return set(shared_redists) | set(DEPOT_BLACKLIST_STR)

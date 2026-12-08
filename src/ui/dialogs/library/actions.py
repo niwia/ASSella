@@ -35,11 +35,7 @@ try:
 except ImportError:
     morrenus_api = None
 
-try:
-    from utils.helpers import get_base_path
-except ImportError:
-    def get_base_path():
-        return Path(".")
+from utils.helpers import get_base_path
 
 logger = logging.getLogger(__name__)
 
@@ -1962,8 +1958,9 @@ class LibraryActionsMixin:
         try:
             self._last_uninstall_summary = None
             if c_wipe_sls_only:
-                success, err = self._wipe_sls_only(game_data)
-                self._last_uninstall_summary = getattr(LibraryActionsMixin, "last_wipe_summary", None)
+                success, err, summary = self._wipe_sls_only(game_data)
+                self._last_uninstall_summary = summary
+                self.last_wipe_summary = summary
                 if success and self.game_manager:
                     appid = str(game_data.get("appid", ""))
                     if appid:
@@ -2007,20 +2004,19 @@ class LibraryActionsMixin:
         else:
             ThemedMessageBox.critical(parent, "Error", f"Failed: {error}")
 
-    last_wipe_summary = None
-
-    @staticmethod
-    def _wipe_sls_only(game_data: dict) -> tuple:
+    def _wipe_sls_only(self, game_data: dict):
         """Delegate to the core de-integration seam.
 
         The implementation lives in ``core.deintegration`` so ``utils`` and
         ``managers`` can call it without importing this Qt mixin.
+        The summary is stored on the instance (never the class) so two
+        dialogs in one session can't leak each other's result.
         """
         from core import deintegration
 
         outcome = deintegration.wipe_sls_only(game_data)
-        LibraryActionsMixin.last_wipe_summary = outcome.summary
-        return outcome.ok, outcome.error
+        self.last_wipe_summary = outcome.summary
+        return outcome.ok, outcome.error, outcome.summary
 
     def _fix_game_install(self, game_data: dict) -> None:
         path = game_data.get("library_path")

@@ -48,15 +48,15 @@ IGNORED_EXE_PREFIXES = (
 
 
 def format_size(size_bytes: int) -> str:
-    """Format file size in bytes to a human-readable string."""
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    elif size_bytes < 1024 * 1024:
-        return f"{size_bytes / 1024:.1f} KB"
-    elif size_bytes < 1024 * 1024 * 1024:
-        return f"{size_bytes / (1024 * 1024):.1f} MB"
-    else:
-        return f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
+    """Format file size in bytes to a human-readable string.
+
+    Single canonical implementation lives in
+    ``ui.dialogs.depot_selection.rules`` (KiB units, pinned by tests);
+    this delegates so display strings can't diverge.
+    """
+    from ui.dialogs.depot_selection.rules import format_size as _canonical
+
+    return _canonical(size_bytes)
 
 
 def is_ignored_exe(filename: str) -> bool:

@@ -16,11 +16,7 @@ from ui.dialogs.themed_progress_dialog import ThemedProgressDialog
 
 from ui.dialogs.library.widgets import GameItemWidget
 
-try:
-    from utils.helpers import get_base_path
-except ImportError:
-    def get_base_path():
-        return Path(".")
+from utils.helpers import get_base_path
 
 logger = logging.getLogger(__name__)
 
