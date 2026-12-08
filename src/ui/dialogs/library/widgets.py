@@ -14,6 +14,12 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from utils.steam_acf import (
+    ACF_INSTALL_DIR_KEY,
+    TRACKED_INSTALL_KEY,
+    untracked_install_badge_tooltip,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -383,6 +389,35 @@ class GameItemWidget(QWidget):
         self.workshop_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.workshop_badge.hide()
 
+        # A second folder on disk claiming an AppID Steam already tracks is
+        # shown, not hidden: deleting it would throw away a real install, and
+        # ignoring it leaves the user with a folder that never updates. The
+        # badge is the quiet half of that explanation; the details dialog
+        # carries both paths.
+        self.duplicate_badge = QLabel()
+        self.duplicate_badge.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
+        self.duplicate_badge.setText("Duplicate install")
+        self.duplicate_badge.setStyleSheet(
+            "color: #FFB74D; "
+            "background-color: rgba(255, 183, 77, 0.15); "
+            "border-radius: 10px; "
+            "padding: 3px 10px; "
+            "font-size: 11px; "
+            "font-weight: bold;"
+        )
+        if self.game_data.get(TRACKED_INSTALL_KEY) is False:
+            self.duplicate_badge.setToolTip(
+                untracked_install_badge_tooltip(
+                    str(self.game_data.get("install_path") or ""),
+                    self.game_data.get(ACF_INSTALL_DIR_KEY),
+                )
+            )
+            self.duplicate_badge.show()
+        else:
+            self.duplicate_badge.hide()
+
         if not is_steam_tab:
             # Update status badge
             from utils.game_modes import is_standalone_game
@@ -492,6 +527,7 @@ class GameItemWidget(QWidget):
                 )
             right_col.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignRight)
             right_col.addWidget(self.workshop_badge, 0, Qt.AlignmentFlag.AlignRight)
+            right_col.addWidget(self.duplicate_badge, 0, Qt.AlignmentFlag.AlignRight)
 
             # Pinned build label directly below the update status badge
             right_col.addWidget(self.pinned_build_label, 0, Qt.AlignmentFlag.AlignRight)

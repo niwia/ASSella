@@ -6,6 +6,7 @@ rollbacks, uninstallation, SLS Online, Netsock, and EOS Proxy.
 
 import os
 import re
+import html
 import logging
 import shutil
 import threading
@@ -33,6 +34,11 @@ from utils.build_identity import read_acf_build, read_installed_build, stamp_ins
 from ui.dialogs.game_details.hero_header import get_last_checked
 from ui.progress_button import ProgressButton
 from utils.helpers import get_base_path
+from utils.steam_acf import (
+    ACF_INSTALL_DIR_KEY,
+    TRACKED_INSTALL_KEY,
+    describe_untracked_install,
+)
 from utils.yaml_config_manager import (
     get_user_config_path, add_fake_app_id, remove_fake_app_id,
     get_fake_appid, is_slssteam_config_management_enabled,
@@ -144,6 +150,77 @@ def _require_managed_tier(dialog, action_label: str) -> bool:
     return False
 
 
+def _append_duplicate_install_banner(dialog, lay) -> None:
+    """Warn that this dialog is showing a folder Steam does not track.
+
+    Two folders can claim one AppID (a renamed install next to its copy).
+    Both appear in the library, but only one is launched, updated and
+    uninstalled by Steam, and every action taken from this dialog follows the
+    tracked one. Saying so here, with both paths, is the difference between a
+    user deleting a stale copy and deleting the install they are playing.
+    """
+    if dialog.game_data.get(TRACKED_INSTALL_KEY) is not False:
+        return
+
+    install_path = str(dialog.game_data.get("install_path") or "")
+    tracked_installdir = dialog.game_data.get(ACF_INSTALL_DIR_KEY)
+    library_path = str(dialog.game_data.get("library_path") or "")
+    tracked_path = ""
+    if tracked_installdir and library_path:
+        tracked_path = os.path.join(
+            library_path, "steamapps", "common", str(tracked_installdir)
+        )
+
+    banner = QFrame()
+    banner.setObjectName("duplicateInstallBanner")
+    banner.setStyleSheet(
+        "#duplicateInstallBanner {"
+        " background-color: rgba(255, 183, 77, 0.10);"
+        " border: 1px solid rgba(255, 183, 77, 0.35);"
+        " border-radius: 8px;"
+        " }"
+        "#duplicateInstallBanner QLabel {"
+        " background: transparent;"
+        " border: none;"
+        " }"
+    )
+    banner_layout = QVBoxLayout(banner)
+    banner_layout.setContentsMargins(12, 10, 12, 10)
+    banner_layout.setSpacing(4)
+
+    title = QLabel("Duplicate install of this game")
+    title.setStyleSheet("color: #FFB74D; font-size: 11pt; font-weight: bold;")
+    banner_layout.addWidget(title)
+
+    body = QLabel(describe_untracked_install(install_path, tracked_installdir))
+    body.setWordWrap(True)
+    body.setStyleSheet("color: rgba(255,255,255,0.75); font-size: 9pt;")
+    banner_layout.addWidget(body)
+
+    if install_path:
+        this_path = QLabel(
+            "<span style='color:rgba(255,255,255,0.45)'>This folder:</span> "
+            f"{html.escape(install_path)}"
+        )
+        this_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        this_path.setWordWrap(True)
+        this_path.setStyleSheet("color: rgba(255,255,255,0.85); font-size: 9pt;")
+        banner_layout.addWidget(this_path)
+
+    if tracked_path:
+        tracked_lbl = QLabel(
+            "<span style='color:rgba(255,255,255,0.45)'>Steam's folder:</span> "
+            f"{html.escape(tracked_path)}"
+        )
+        tracked_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        tracked_lbl.setWordWrap(True)
+        tracked_lbl.setStyleSheet("color: rgba(255,255,255,0.85); font-size: 9pt;")
+        banner_layout.addWidget(tracked_lbl)
+
+    lay.addWidget(banner)
+    lay.addSpacing(14)
+
+
 def _build_uninstall_tile(dialog, is_vapor_mode: bool) -> MaterialTile:
     """Uninstall tile: opens the unified uninstallation modal."""
     tile = MaterialTile("Uninstall", "Standard", dialog, is_toggle=False)
@@ -174,6 +251,8 @@ def init_info_tab(dialog) -> None:
     lay = QVBoxLayout(inner)
     lay.setContentsMargins(14, 12, 14, 12)
     lay.setSpacing(0)
+
+    _append_duplicate_install_banner(dialog, lay)
 
     scroll = QScrollArea()
     scroll.setWidget(inner)
