@@ -25,7 +25,6 @@ from core.native_steam.sls_registration import (
 )
 from core.native_steam.steam_manifest_pinning import (
     resolve_pinned_manifests,
-    set_manifest_ids,
 )
 
 logger = logging.getLogger(__name__)
@@ -364,16 +363,15 @@ def perform_steam_handoff(
         from utils.dlc_helpers import resolve_dlc_mapping_for_selection
         selected_dlc_apps, _ = resolve_dlc_mapping_for_selection(appid, selected_depots, game_data)
         dlc_appids = list(selected_dlc_apps)
+    # Pins ride along in the same atomic write as the keys: SLS never reloads a
+    # config that has the depots but not the ManifestIds.
     patch_result = patch_sls_config(
         config_path, appid, game_name, active_keys, selected_depots=selected_depots,
         game_data=game_data, dlc_appids=dlc_appids,
+        pinned_manifests=pinned_manifests,
     )
     if not patch_result.ok:
         return False, "Failed to patch SLSsteam config.yaml."
-
-    # If pinned, write ManifestIds section
-    if pinned_manifests:
-        set_manifest_ids(config_path, pinned_manifests, comment=f"{game_name} Pinned Build")
 
     # 7. Wait for license event
     _emit("Waiting for Steam license propagation...")

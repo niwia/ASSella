@@ -215,9 +215,23 @@ class NativeSteamDownloadTask(QObject):
         is_dlc = is_dlc_only_mode(appid) or bool(game_data.get("is_dlc_only"))
         discovered_dlcs = get_all_dlcs_for_app(appid, game_data, allow_network=not is_dlc)
         dlc_appids = [str(item["dlc_appid"]) for item in discovered_dlcs if item.get("dlc_appid")]
+        # Resolve pins BEFORE patching so the pinned ManifestIds land in the same
+        # atomic config write as the depot keys (one reload notification, and SLS
+        # never sees the keys without the pins).
+        try:
+            from core.native_steam.steam_manifest_pinning import resolve_pinned_manifests
+            pinned_manifests = resolve_pinned_manifests(game_data, appid)
+        except Exception as e:
+            logger.warning(f"[NativeSteamDL] Error resolving pinned manifests: {e}")
+            pinned_manifests = {}
+        if pinned_manifests:
+            self.progress.emit(
+                f"[Native Steam] Pinning {len(pinned_manifests)} depot manifest(s) for build stability..."
+            )
         patch_result = patch_sls_config(
             config_path, appid, game_name, depot_keys, selected_depots=selected_depots,
             game_data=game_data, dlc_appids=dlc_appids,
+            pinned_manifests=pinned_manifests,
         )
         self._config_backup_path = patch_result.backup_path
         self.unkeyed_depots = list(patch_result.unkeyed_depots)
@@ -233,21 +247,6 @@ class NativeSteamDownloadTask(QObject):
                 + ", ".join(self.unkeyed_depots)
             )
         self.progress.emit("[Native Steam] config.yaml patched with depot keys")
-
-        # 3b. Check and apply pinned manifest GIDs (for recommended/pinned builds)
-        try:
-            from core.native_steam.steam_manifest_pinning import (
-                resolve_pinned_manifests,
-                set_manifest_ids,
-            )
-            pinned_manifests = resolve_pinned_manifests(game_data, appid)
-            if pinned_manifests:
-                self.progress.emit(
-                    f"[Native Steam] Pinning {len(pinned_manifests)} depot manifest(s) for build stability..."
-                )
-                set_manifest_ids(config_path, pinned_manifests, comment=f"{game_name} Pinned Build")
-        except Exception as e:
-            logger.warning(f"[NativeSteamDL] Error applying pinned manifests: {e}")
 
         if not self._is_running:
             self._cleanup_failure()

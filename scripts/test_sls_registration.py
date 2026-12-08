@@ -56,6 +56,90 @@ class TestPatchSlsConfig(unittest.TestCase):
             self.assertIsNone(second.backup_path)
 
 
+class TestPinnedManifestsSinglePass(unittest.TestCase):
+    """Pins must land in the same atomic write as the depot keys, and stale
+    pins for depots the game no longer uses must not survive the switch."""
+
+    def _config(self, tmp):
+        config = Path(tmp) / "config.yaml"
+        config.write_text(
+            "Plugins: yes\nAdditionalApps:\nAdditionalDepots:\nDecryptionKeys:\n",
+            encoding="utf-8",
+        )
+        return config
+
+    def test_pins_are_written_in_the_patch_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            result = patch_sls_config(
+                config,
+                "42",
+                "Test Game",
+                {"42": "b" * 64, "100": "a" * 64, "300": "c" * 64},
+                selected_depots=["100"],
+                game_data={"appid": "42", "game_name": "Test Game", "depots": {"100": {}, "300": {}}},
+                pinned_manifests={"100": "987654", "300": {"manifest_id": " 555 "}, "0": "1"},
+            )
+
+            text = config.read_text(encoding="utf-8")
+            self.assertTrue(result.ok)
+            self.assertIn("ManifestIds", text)
+            self.assertIn("100: 987654", text)
+            self.assertIn("300: 555", text)
+            self.assertNotIn("0: 1", text)
+            self.assertIn("Test Game Pinned Build", text)
+
+    def test_stale_pins_are_cleared_before_new_ones_are_added(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            patch_sls_config(
+                config,
+                "42",
+                "Test Game",
+                {"42": "b" * 64, "100": "a" * 64},
+                selected_depots=["100"],
+                game_data={"appid": "42", "game_name": "Test Game", "depots": {"100": {}}},
+                pinned_manifests={"100": "111111"},
+            )
+            config.write_text(
+                config.read_text(encoding="utf-8").replace(
+                    "ManifestIds:", "ManifestIds:\n  300: 222222  # Test Game Pinned Build"
+                ),
+                encoding="utf-8",
+            )
+
+            patch_sls_config(
+                config,
+                "42",
+                "Test Game",
+                {"42": "b" * 64, "100": "a" * 64},
+                selected_depots=["100"],
+                game_data={"appid": "42", "game_name": "Test Game", "depots": {"100": {}, "300": {}}},
+                pinned_manifests={"100": "999999"},
+            )
+
+            text = config.read_text(encoding="utf-8")
+            self.assertIn("100: 999999", text)
+            self.assertNotIn("300: 222222", text)
+
+    def test_depot_without_a_pin_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            with self.assertLogs("core.native_steam.sls_registration", level="WARNING") as logs:
+                patch_sls_config(
+                    config,
+                    "42",
+                    "Test Game",
+                    {"42": "b" * 64, "100": "a" * 64, "200": "c" * 64},
+                    selected_depots=["100", "200"],
+                    game_data={"appid": "42", "game_name": "Test Game", "depots": {"100": {}, "200": {}}},
+                    pinned_manifests={"100": "123123"},
+                )
+            joined = "\n".join(logs.output)
+            self.assertIn("no pinned manifest", joined)
+            self.assertIn("200", joined)
+
+
 class TestPatchSlsConfigLocking(unittest.TestCase):
     """The patch must not interleave with a BatchConfigEditor read-modify-write.
 

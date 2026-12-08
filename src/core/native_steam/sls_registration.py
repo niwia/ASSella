@@ -72,6 +72,7 @@ def patch_sls_config(
     selected_depots: Optional[List[str]] = None,
     game_data: Optional[Dict[str, Any]] = None,
     dlc_appids: Optional[List[str]] = None,
+    pinned_manifests: Optional[Dict[str, str]] = None,
 ) -> PatchResult:
     """
     Patch SLSsteam config.yaml in a single atomic write with:
@@ -95,6 +96,7 @@ def patch_sls_config(
             selected_depots=selected_depots,
             game_data=game_data,
             dlc_appids=dlc_appids,
+            pinned_manifests=pinned_manifests,
         )
 
 
@@ -106,6 +108,7 @@ def _patch_sls_config_locked(
     selected_depots: Optional[List[str]] = None,
     game_data: Optional[Dict[str, Any]] = None,
     dlc_appids: Optional[List[str]] = None,
+    pinned_manifests: Optional[Dict[str, str]] = None,
 ) -> PatchResult:
     """Body of :func:`patch_sls_config`; callers must already hold the config lock."""
     backup_path: Optional[Path] = None
@@ -478,6 +481,61 @@ def _patch_sls_config_locked(
                         )
         except Exception as e:
             logger.debug(f"[SLSRegistration] Could not query DepotKeyManager for DLC tokens: {e}")
+
+    # 4c. Format ManifestIds (for pinned/Voices builds) in the same single atomic
+    # pass. Clear any stale pins belonging to this game's non-shared depots first
+    # so switching pinned builds (A -> B with different depots) never leaves
+    # older GIDs behind.
+    if pinned_manifests:
+        from core.native_steam.steam_manifest_pinning import (
+            get_atom_game_depot_ids,
+            normalize_manifest_overrides,
+        )
+
+        pins = normalize_manifest_overrides(pinned_manifests)
+        if pins:
+            try:
+                stale_depots = (
+                    get_atom_game_depot_ids(appid_str, game_data=game_data)
+                    | {str(d).strip() for d in (new_depot_ids or []) if str(d).strip().isdigit()}
+                ) - set(shared_redists)
+                stale_depots.discard(appid_str)
+                for old_did in stale_depots:
+                    pattern_mid = re.compile(
+                        rf"^[ \t]*['\"]?{re.escape(old_did)}['\"]?[ \t]*:[ \t]*[^\r\n#]+(?:#[^\r\n]*)?$",
+                        re.MULTILINE,
+                    )
+                    content, _ = _remove_entry_in_memory(content, "ManifestIds", pattern_mid)
+            except Exception as e:
+                logger.debug(
+                    f"[SLSRegistration] Could not clear stale ManifestIds for {appid_str}: {e}"
+                )
+
+            # A pinned install with uncovered depots still fetches the live
+            # manifest for them; surface that instead of silently mixing builds.
+            try:
+                uncovered = {
+                    str(d).strip()
+                    for d in (new_depot_ids or [])
+                    if str(d).strip().isdigit()
+                }
+                uncovered.discard(appid_str)
+                uncovered -= set(pins) | set(shared_redists)
+                if uncovered:
+                    logger.warning(
+                        f"[SLSRegistration] {len(uncovered)} selected depot(s) have no pinned manifest "
+                        f"for {appid_str}; Steam will fetch the latest build for: {sorted(uncovered)}"
+                    )
+            except Exception as e:
+                logger.debug(
+                    f"[SLSRegistration] Pin coverage check failed for {appid_str}: {e}"
+                )
+
+            pin_comment = f"{game_name} Pinned Build".strip()
+            for did in sorted(pins, key=int):
+                content, _ = _add_map_item_in_memory(
+                    content, "ManifestIds", did, pins[did], pin_comment
+                )
 
     # 5. Write atomically in a single pass to avoid multiple reload notifications
     if not _atomic_write(config_path, content):

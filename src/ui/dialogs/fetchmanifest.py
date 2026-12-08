@@ -1670,6 +1670,11 @@ class FetchManifestDialog(QDialog):
         pinned_bid = ""
         manifest_overrides = {}
         try:
+            from core.native_steam.steam_manifest_pinning import normalize_manifest_overrides
+        except Exception as _nmo_err:
+            logger.debug(f"[FetchManifest] Override normalization unavailable: {_nmo_err}")
+            normalize_manifest_overrides = None
+        try:
             from managers.voices_manager import VoicesManager
             rec = VoicesManager.get_instance().get_recommendation(aid_str, name)
             if rec and rec.get("recommended_build_id"):
@@ -1703,38 +1708,89 @@ class FetchManifestDialog(QDialog):
                                 cache = SteamDBBuildsCache()
                                 c_depots = cache.get_build_depots(rec_bid, appid=aid_str)
                                 if c_depots:
-                                    rec_overrides = {str(d): str(info.get("manifest_id") or info.get("gid", "")) for d, info in c_depots.items()}
+                                    rec_overrides = {
+                                        str(d): str(info.get("manifest_id") or info.get("gid", "")) if isinstance(info, dict) else str(info)
+                                        for d, info in c_depots.items()
+                                    }
                                 else:
                                     s_depots = SteamDBScraper().get_patch_depots(rec_bid) or {}
-                                    rec_overrides = {str(d): str(info.get("manifest_id") or info.get("gid", "")) for d, info in s_depots.items()}
+                                    rec_overrides = {
+                                        str(d): str(info.get("manifest_id") or info.get("gid", "")) if isinstance(info, dict) else str(info)
+                                        for d, info in s_depots.items()
+                                    }
                             except Exception as _e:
                                 logger.warning(f"Failed to resolve SteamDB depots for {rec_bid}: {_e}")
-                        pin_build = True
-                        pinned_bid = rec_bid
-                        manifest_overrides = {str(d): str(m) for d, m in rec_overrides.items() if m}
-                        self.settings.setValue(f"pin_build/{aid_str}", True)
-                        self.settings.setValue(f"pinned_build_id/{aid_str}", rec_bid)
-                        logger.info(f"[FetchManifest] AT0-M pinned recommended build {rec_bid} with {len(manifest_overrides)} overrides")
-                        self._show_loading_overlay(f"Preparing Steam handoff for {name}...")
-                    elif action == ACTION_BROWSE:
+                        manifest_overrides = (
+                            normalize_manifest_overrides(rec_overrides)
+                            if normalize_manifest_overrides
+                            else {str(d): str(m) for d, m in rec_overrides.items() if m}
+                        )
+                        if not manifest_overrides:
+                            # A "pinned" AT0-M install with no ManifestIds silently
+                            # downloads the latest build, so refuse instead.
+                            reply = ThemedMessageBox.question(
+                                self,
+                                "Manifest IDs Unavailable",
+                                f"Could not resolve depot manifest IDs for recommended build {rec_bid}.\n\n"
+                                "In AT0-M mode, Steam requires ManifestIds in SLSsteam config to install a specific build - "
+                                "otherwise it will download the latest build.\n\n"
+                                "Would you like to open the Build Selector to choose a build manually?",
+                                ThemedMessageBox.StandardButton.Yes | ThemedMessageBox.StandardButton.No,
+                                ThemedMessageBox.StandardButton.Yes,
+                            )
+                            if reply == ThemedMessageBox.StandardButton.Yes:
+                                action = ACTION_BROWSE
+                            else:
+                                self._dismiss_loading_overlay()
+                                self.status_label.setText("Download cancelled.")
+                                return
+                        else:
+                            pin_build = True
+                            pinned_bid = rec_bid
+                            self.settings.setValue(f"pin_build/{aid_str}", True)
+                            self.settings.setValue(f"pinned_build_id/{aid_str}", rec_bid)
+                            logger.info(f"[FetchManifest] AT0-M pinned recommended build {rec_bid} with {len(manifest_overrides)} overrides")
+                            self._show_loading_overlay(f"Preparing Steam handoff for {name}...")
+
+                    if action == ACTION_BROWSE:
                         from ui.dialogs.build_selection_dialog import BuildSelectionDialog
                         b_dlg = BuildSelectionDialog(
                             parent=self,
                             app_id=aid_str,
+                            game_name=name,
                             current_build_id="",
                             accent_color=self.accent_color,
                         )
                         if b_dlg.exec():
                             chosen_bid = b_dlg.get_selected_build_id()
                             chosen_overrides = b_dlg.get_patch_depots() or {}
-                            if chosen_bid:
+                            resolved_browse = (
+                                normalize_manifest_overrides(chosen_overrides)
+                                if normalize_manifest_overrides
+                                else {
+                                    str(d): str(info.get("manifest_id") or info.get("gid", ""))
+                                    for d, info in chosen_overrides.items()
+                                    if info
+                                }
+                            )
+                            if chosen_bid and resolved_browse:
                                 pin_build = True
                                 pinned_bid = str(chosen_bid).strip()
-                                manifest_overrides = {str(d): str(info.get("manifest_id") or info.get("gid", "")) for d, info in chosen_overrides.items() if info}
+                                manifest_overrides = resolved_browse
                                 self.settings.setValue(f"pin_build/{aid_str}", True)
                                 self.settings.setValue(f"pinned_build_id/{aid_str}", pinned_bid)
-                                logger.info(f"[FetchManifest] AT0-M user pinned browse build {pinned_bid}")
+                                logger.info(f"[FetchManifest] AT0-M user pinned browse build {pinned_bid} with {len(manifest_overrides)} overrides")
                                 self._show_loading_overlay(f"Preparing Steam handoff for {name}...")
+                            else:
+                                self._dismiss_loading_overlay()
+                                ThemedMessageBox.warning(
+                                    self,
+                                    "Manifest IDs Unavailable",
+                                    f"No depot manifest IDs could be resolved for build {chosen_bid or 'selected'}.\n\n"
+                                    "Cannot pin this build in AT0-M mode without ManifestIds.",
+                                )
+                                self.status_label.setText("Download cancelled.")
+                                return
                         else:
                             self._dismiss_loading_overlay()
                             self.status_label.setText("Download cancelled.")
@@ -1742,7 +1798,7 @@ class FetchManifestDialog(QDialog):
                     elif action == ACTION_LATEST:
                         logger.info(f"[FetchManifest] AT0-M user chose latest build for {aid_str}")
                         self._show_loading_overlay(f"Preparing Steam handoff for {name}...")
-                    else:
+                    elif action != ACTION_RECOMMENDED:
                         self._dismiss_loading_overlay()
                         logger.info(f"[FetchManifest] AT0-M cancelled at recommended build prompt for {aid_str}")
                         self.status_label.setText("Download cancelled.")

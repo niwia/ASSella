@@ -69,6 +69,34 @@ def get_manifest_ids(config_path: Path) -> Dict[str, str]:
     return {d: gid for d, (gid, _) in full_map.items()}
 
 
+def normalize_manifest_overrides(overrides: Any) -> Dict[str, str]:
+    """
+    Normalize a depot-override mapping into ``{depot_id: manifest_gid}``.
+
+    Accepts both ``{"111": "222"}`` and ``{"111": {"manifest_id": "222"}}``
+    shapes. Only pairs where both ids are positive integers are kept: GID 0
+    means "unknown" in an adopted ACF and must never be pinned.
+    """
+    normalized: Dict[str, str] = {}
+    if not isinstance(overrides, dict):
+        return normalized
+    for d, info in overrides.items():
+        depot_id = str(d).strip()
+        if isinstance(info, dict):
+            gid = info.get("manifest_id") or info.get("gid", "")
+        else:
+            gid = info
+        gid_str = str(gid).strip() if gid is not None else ""
+        if (
+            depot_id.isdigit()
+            and int(depot_id) > 0
+            and gid_str.isdigit()
+            and int(gid_str) > 0
+        ):
+            normalized[depot_id] = gid_str
+    return normalized
+
+
 def set_manifest_ids(
     config_path: Path,
     manifest_map: Dict[str, str],
@@ -78,13 +106,7 @@ def set_manifest_ids(
     Atomically add or update depot manifest GIDs under the ManifestIds section.
     Preserves other existing ManifestIds entries, comments, and other sections.
     """
-    manifest_map = {
-        str(d).strip(): str(gid).strip()
-        for d, gid in (manifest_map or {}).items()
-        if str(d).strip().isdigit()
-        and str(gid).strip().isdigit()
-        and int(str(gid).strip()) > 0
-    }
+    manifest_map = normalize_manifest_overrides(manifest_map)
     if not manifest_map:
         return True
 
@@ -189,25 +211,54 @@ def resolve_pinned_manifests(game_data: Dict[str, Any], appid: str) -> Dict[str,
     settings = get_settings()
     appid_str = str(appid)
 
-    # 1. Determine if this job is pinned
+    # 1. Determine if this job is pinned. config.yaml is authoritative for
+    # AT0-M pins, so a ManifestIds entry counts even when QSettings drifted.
+    try:
+        from utils.yaml_config_manager import get_user_config_path
+        _cfg_path = get_user_config_path()
+        config_pins = get_manifest_ids(Path(_cfg_path)) if _cfg_path else {}
+    except Exception as e:
+        logger.debug(f"[ManifestPinning] Could not read ManifestIds from config.yaml: {e}")
+        config_pins = {}
+
     is_pinned = (
         game_data.get("pin_build") is True
         or game_data.get("_pin_build") is True
         or game_data.get("is_rollback") is True
         or settings.value(f"pin_build/{appid_str}", False, type=bool)
     )
+    if not is_pinned:
+        try:
+            is_pinned = is_atom_game_pinned_in_config(
+                appid_str, game_data=game_data, manifest_ids=config_pins
+            )
+        except Exception as e:
+            logger.debug(f"[ManifestPinning] Config pin detection failed for {appid_str}: {e}")
 
     if not is_pinned:
         return {}
 
     manifest_map: Dict[str, str] = {}
 
-    # 2. Check explicit manifest_overrides in game_data. GID 0 means
-    # "unknown" in an adopted ACF and must never be pinned.
-    overrides = game_data.get("manifest_overrides") or {}
-    for d, gid in overrides.items():
-        if d and str(gid).isdigit() and int(str(gid)) > 0:
-            manifest_map[str(d)] = str(gid)
+    # 2. Explicit manifest_overrides (Voices / Build Selector) are authoritative:
+    # never supplement them with stale or latest GIDs from another source.
+    overrides = normalize_manifest_overrides(game_data.get("manifest_overrides"))
+    if overrides:
+        logger.info(
+            f"[ManifestPinning] Resolved {len(overrides)} explicit pinned manifest(s) for {appid_str}: {overrides}"
+        )
+        return overrides
+
+    # 2b. Seed from the pins already stored in config.yaml for this game's depots
+    # so re-patching an install keeps them when supplement lookups come up empty.
+    if config_pins:
+        try:
+            for d in get_atom_game_depot_ids(appid_str, game_data=game_data):
+                gid = config_pins.get(d)
+                if gid and str(gid).isdigit() and int(str(gid)) > 0:
+                    manifest_map[d] = str(gid)
+        except Exception as e:
+            logger.debug(f"[ManifestPinning] Config pin seeding failed for {appid_str}: {e}")
 
     # 3. Check depots structure in game_data
     gd_depots = game_data.get("depots")
@@ -307,3 +358,85 @@ def resolve_pinned_manifests(game_data: Dict[str, Any], appid: str) -> Dict[str,
 
     return manifest_map
 
+
+
+def get_atom_game_depot_ids(appid: str, game_data: Optional[Dict[str, Any]] = None) -> set:
+    """Collect non-shared depot IDs belonging to an AT0-M game (from plugin_library, game_data, and ACF)."""
+    appid_str = str(appid).strip()
+    depots = set()
+
+    try:
+        from utils.plugin_games import get_plugin_game, SHARED_REDISTS
+    except Exception:
+        SHARED_REDISTS = set()
+        get_plugin_game = None
+
+    if get_plugin_game is not None:
+        try:
+            rec = get_plugin_game(appid_str)
+            if isinstance(rec, dict):
+                for d in rec.get("depots") or []:
+                    ds = str(d).strip()
+                    if ds.isdigit() and ds != appid_str and ds not in SHARED_REDISTS:
+                        depots.add(ds)
+        except Exception as e:
+            logger.debug(f"[ManifestPinning] plugin_library depot lookup failed for {appid_str}: {e}")
+
+    if isinstance(game_data, dict):
+        raw_deps = game_data.get("depots")
+        if isinstance(raw_deps, dict):
+            for d in raw_deps.keys():
+                ds = str(d).strip()
+                if ds.isdigit() and ds != appid_str and ds not in SHARED_REDISTS:
+                    depots.add(ds)
+        elif isinstance(raw_deps, (list, tuple, set)):
+            for d in raw_deps:
+                ds = str(d).strip()
+                if ds.isdigit() and ds != appid_str and ds not in SHARED_REDISTS:
+                    depots.add(ds)
+
+    try:
+        from utils.steam_acf import find_appmanifest_path, parse_acf_file
+        acf_path = find_appmanifest_path(game_data or {}, appid_str)
+        if acf_path and os.path.exists(acf_path):
+            acf_data = parse_acf_file(acf_path)
+            for d in (acf_data.get("AppState", {}).get("InstalledDepots") or {}).keys():
+                ds = str(d).strip()
+                if ds.isdigit() and ds != appid_str and ds not in SHARED_REDISTS:
+                    depots.add(ds)
+    except Exception as e:
+        logger.debug(f"[ManifestPinning] ACF depot lookup failed for {appid_str}: {e}")
+
+    return depots
+
+
+def is_atom_game_pinned_in_config(
+    appid: str,
+    game_data: Optional[Dict[str, Any]] = None,
+    config_path: Optional[Path] = None,
+    manifest_ids: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Pure read-only predicate: True if any non-shared depot of an AT0-M game is pinned in ManifestIds."""
+    appid_str = str(appid).strip()
+    if not appid_str:
+        return False
+
+    if manifest_ids is None:
+        if config_path is None:
+            try:
+                from utils.yaml_config_manager import get_user_config_path
+                config_path = get_user_config_path()
+            except Exception as e:
+                logger.debug(f"[ManifestPinning] Could not resolve config path: {e}")
+                return False
+        manifest_ids = get_manifest_ids(Path(config_path))
+
+    if not manifest_ids:
+        return False
+
+    game_depots = get_atom_game_depot_ids(appid_str, game_data=game_data)
+    for d in game_depots:
+        gid = manifest_ids.get(d)
+        if gid and str(gid).isdigit() and int(str(gid)) > 0:
+            return True
+    return False

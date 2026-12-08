@@ -30,6 +30,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from core.native_steam.steam_manifest_pinning import (
+    get_manifest_ids,
+    is_atom_game_pinned_in_config,
+)
 from managers.db_manager import DatabaseManager
 from managers.depot_key_manager import DepotKeyManager
 from utils.helpers import get_base_path
@@ -840,13 +844,34 @@ class At0mUpdateChecker(QObject):
                 logger.info(f"[At0mChecker] Starting check for {total} AT0-M / DLC game(s)...")
 
                 settings = get_settings()
+                # Read ManifestIds once: it is the pin source of record (a build
+                # pinned from Voice overrides or the Build selector lives in the
+                # config, not in QSettings), and re-reading it per game would
+                # mean one file read per installed game.
+                try:
+                    from utils.yaml_config_manager import get_user_config_path
+
+                    cfg_manifest_ids = get_manifest_ids(get_user_config_path())
+                except Exception as e:
+                    logger.debug(f"[At0mChecker] ManifestIds pin detection unavailable: {e}")
+                    cfg_manifest_ids = {}
                 for idx, (aid, ginfo) in enumerate(all_games.items()):
                     if self._cancel_requested:
                         logger.info("[At0mChecker] Scan cancelled.")
                         break
 
-                    if settings.value(f"pin_build/{aid}", False, type=bool):
-                        logger.debug(f"[At0mChecker] Skipping pinned build game {aid}")
+                    try:
+                        cfg_pinned = is_atom_game_pinned_in_config(
+                            aid, game_data=ginfo, manifest_ids=cfg_manifest_ids
+                        )
+                    except Exception as e:
+                        logger.debug(f"[At0mChecker] Pin detection failed for {aid}: {e}")
+                        cfg_pinned = False
+                    if cfg_pinned or settings.value(f"pin_build/{aid}", False, type=bool):
+                        logger.debug(
+                            f"[At0mChecker] Skipping pinned build game {aid}"
+                            + (" (ManifestIds in config.yaml)" if cfg_pinned else "")
+                        )
                         continue
                     if not force_refresh and settings.value(f"exclude_from_update_all/{aid}", False, type=bool):
                         logger.debug(f"[At0mChecker] Skipping excluded game {aid}")

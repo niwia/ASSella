@@ -400,7 +400,13 @@ def init_info_tab(dialog) -> None:
     hidden_layout.addWidget(dialog.dlc_tile)
 
     dialog.pin_tile = MaterialTile("Pin Build", "Inactive", dialog, is_toggle=True)
-    is_pinned = dialog.settings.value(f"pin_build/{dialog.appid}", False, type=bool) if dialog.settings else False
+    if is_vapor_mode:
+        # A pinned build is a ManifestIds entry in config.yaml; QSettings only
+        # remembers builds pinned from the details dialog itself.
+        from core.native_steam.steam_manifest_pinning import is_atom_game_pinned_in_config
+        is_pinned = is_atom_game_pinned_in_config(dialog.appid, game_data=dialog.game_data)
+    else:
+        is_pinned = dialog.settings.value(f"pin_build/{dialog.appid}", False, type=bool) if dialog.settings else False
     dialog.pin_tile.update_state(is_pinned, dialog.accent_color)
     dialog.pin_tile.clicked.connect(lambda: on_pin_build_toggled(dialog, dialog.pin_tile.isChecked()))
     top_tiles_layout.addWidget(dialog.pin_tile, 1)
