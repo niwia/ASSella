@@ -1848,6 +1848,7 @@ class ZipImportConfirmationDialog(QDialog):
             }
 
             # 4. Inject missing items cleanly in-place via BatchConfigEditor
+            config_changed = False
             if missing_keys or missing_depots:
                 logger.info(
                     f"[ZipConfirmDialog] Injecting missing AT0-M info for {game_name} ({appid_str}): "
@@ -1888,13 +1889,20 @@ class ZipImportConfirmationDialog(QDialog):
                 except Exception as _pl_err:
                     logger.debug(f"[ZipConfirmDialog] Failed to update plugin_library.json: {_pl_err}")
 
-                SLSBridge.notify_reload()
+                config_changed = True
 
             # 5. Check pinned manifests if rollback / pin is selected
             if self.pin_checkbox.isChecked() or self.result_data.get("intent") in ("Rollback", "Downgrade"):
                 pinned_manifests = resolve_pinned_manifests(game_data, appid_str)
                 if pinned_manifests:
-                    set_manifest_ids(cfg_path, pinned_manifests, comment=f"{game_name} Pinned Build")
+                    if set_manifest_ids(cfg_path, pinned_manifests, comment=f"{game_name} Pinned Build"):
+                        config_changed = True
+
+            # 6. One reload, only after every write above has landed. Reloading before
+            # the pins are written taught SLSsteam a config without them, and a
+            # rollback that injected nothing never reloaded at all.
+            if config_changed:
+                SLSBridge.notify_reload()
 
         except Exception as e:
             logger.error(f"[ZipConfirmDialog] Error performing smart AT0-M injection: {e}", exc_info=True)

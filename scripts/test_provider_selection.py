@@ -359,7 +359,11 @@ class SelectionTests(unittest.TestCase):
     def test_network_status_does_not_keep_its_own_health_cache(self):
         from utils import network_status
 
-        with patch("utils.network_status.urllib.request.urlopen", side_effect=OSError("offline")), patch(
+        with patch(
+            "utils.network_status.is_internet_available", return_value=True
+        ), patch(
+            "utils.network_status.urllib.request.urlopen", side_effect=OSError("offline")
+        ), patch(
             "core.manifest_provider.check_health", return_value={"status": "healthy"}
         ) as facade_health:
             network_status.run_connection_check(provider_id="hubcap")

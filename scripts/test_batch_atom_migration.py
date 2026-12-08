@@ -680,6 +680,104 @@ class TestMigrationOrdering(unittest.TestCase):
             self.assertEqual(original.read_bytes(), b"emulator")
             self.assertEqual(backup.read_bytes(), b"original")
 
+class TestZipInjectionReloadOrdering(unittest.TestCase):
+    """Pinned manifests must be on disk before SLSsteam is told to reload.
+
+    The smart injection used to notify the reload from inside the depot/key
+    branch, then write the pinned GIDs afterwards, so SLSsteam reloaded a
+    config that did not contain the pins. A rollback that injected nothing
+    never reloaded at all.
+    """
+
+    def _dialog(self, intent="Rollback", pin=False):
+        dlg = MagicMock()
+        dlg.result_data = {
+            "appid": "5039370",
+            "game_name": "Ordered Game",
+            "intent": intent,
+        }
+        dlg.pin_checkbox.isChecked.return_value = pin
+        return dlg
+
+    def _run(self, dlg, game_data, cfg, observed, manifest_write=None):
+        from ui.dialogs.zip_confirm_dialog import ZipImportConfirmationDialog
+
+        def _reload():
+            observed["cfg_at_reload"] = cfg.read_text(encoding="utf-8")
+            observed.setdefault("order", []).append("reload")
+
+        patches = [
+            patch("utils.yaml_config_manager.get_user_config_path", return_value=cfg),
+            patch(
+                "core.native_steam.steam_manifest_pinning.resolve_pinned_manifests",
+                return_value={"5039371": "987654321"},
+            ),
+            patch("utils.plugin_games.SLSBridge.notify_reload", side_effect=_reload),
+        ]
+        with patches[0], patches[1], patches[2]:
+            if manifest_write is None:
+                ZipImportConfirmationDialog._smart_inject_atom_missing_info(dlg, game_data)
+            else:
+                real_set = __import__(
+                    "core.native_steam.steam_manifest_pinning", fromlist=["set_manifest_ids"]
+                ).set_manifest_ids
+
+                def _set(path, manifests, comment=""):
+                    observed.setdefault("order", []).append("write_pins")
+                    if manifest_write:
+                        return real_set(path, manifests, comment=comment)
+                    return False
+
+                with patch(
+                    "core.native_steam.steam_manifest_pinning.set_manifest_ids",
+                    side_effect=_set,
+                ):
+                    ZipImportConfirmationDialog._smart_inject_atom_missing_info(dlg, game_data)
+
+    def test_pins_are_written_before_the_reload(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.yaml"
+            cfg.write_text(
+                "AdditionalApps:\nAdditionalDepots:\nDecryptionKeys:\n", encoding="utf-8"
+            )
+            observed = {}
+            self._run(self._dialog(intent="Rollback"), {}, cfg, observed)
+
+            self.assertIn("cfg_at_reload", observed, "a rollback that pinned must still reload")
+            self.assertIn("ManifestIds", observed["cfg_at_reload"])
+            self.assertIn("5039371", observed["cfg_at_reload"])
+
+    def test_failed_pin_write_does_not_reload(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.yaml"
+            cfg.write_text("AdditionalApps:\n", encoding="utf-8")
+            observed = {}
+            self._run(
+                self._dialog(intent="Rollback"), {}, cfg, observed, manifest_write=False
+            )
+
+            self.assertEqual(observed.get("order", []), ["write_pins"])
+            self.assertNotIn("cfg_at_reload", observed)
+
+    def test_plain_injection_still_reloads_once(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.yaml"
+            cfg.write_text(
+                "AdditionalApps:\nAdditionalDepots:\nDecryptionKeys:\n", encoding="utf-8"
+            )
+            observed = {}
+            game_data = {"depot_keys": {"5039371": "a" * 64}, "depots": {"5039371": {"desc": "Content"}}}
+            self._run(self._dialog(intent="Update", pin=False), game_data, cfg, observed)
+
+            self.assertEqual(observed.get("order"), ["reload"])
+            self.assertIn("5039371", cfg.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     print("=== Running Batch AT0-M Migration Test Suite ===")

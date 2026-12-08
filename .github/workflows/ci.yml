@@ -220,6 +220,9 @@ jobs:
                        test_update_checker \
                        test_sls_lua_config_and_dialogs \
                        test_atom_dlc_and_byparr \
+                       test_download_depots_task_proxy \
+                       test_task_runner_lifecycle \
+                       test_app_update_manager_qt \
                        test_arm64_gating \
                        test_platform_updates \
                        test_steam_updates \

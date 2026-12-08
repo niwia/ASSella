@@ -79,7 +79,35 @@ def patch_sls_config(
       - AdditionalApps: [appid] or [dlc_appids] (if DLC-only mode)
       - AdditionalDepots: [depot_ids] with readable comments (# Game [Desc] (AppID))
       - DecryptionKeys: {depot/app: key}
+
+    The whole read-modify-write runs under ``config_write_lock``, the same
+    process-local lock ``BatchConfigEditor`` holds, so a concurrent AT0-M edit
+    cannot interleave between our read and our write and lose either change.
     """
+    from utils.yaml_config_manager import config_write_lock
+
+    with config_write_lock(config_path):
+        return _patch_sls_config_locked(
+            config_path,
+            appid,
+            game_name,
+            depot_keys,
+            selected_depots=selected_depots,
+            game_data=game_data,
+            dlc_appids=dlc_appids,
+        )
+
+
+def _patch_sls_config_locked(
+    config_path: Path,
+    appid: str,
+    game_name: str,
+    depot_keys: Dict[str, str],
+    selected_depots: Optional[List[str]] = None,
+    game_data: Optional[Dict[str, Any]] = None,
+    dlc_appids: Optional[List[str]] = None,
+) -> PatchResult:
+    """Body of :func:`patch_sls_config`; callers must already hold the config lock."""
     backup_path: Optional[Path] = None
     unkeyed_depots: List[str] = []
 

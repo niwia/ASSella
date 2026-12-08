@@ -82,6 +82,7 @@ from utils.yaml.core import (  # noqa: F401
     _write_in_place,
     batch_config_edit,
     calculate_file_sha256,
+    config_write_lock,
     get_user_config_path,
     is_depot_shared_with_other_games,
 )

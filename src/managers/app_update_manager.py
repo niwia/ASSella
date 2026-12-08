@@ -474,7 +474,14 @@ def _extract_release_assets(release_data: Dict[str, Any]) -> Tuple[str, Optional
 
 
 def _resolve_sha256_sidecar(release_data: Dict[str, Any], download_url: str) -> Tuple[Optional[str], bool]:
-    """Return ``(sidecar_url, advertised)`` strictly for the selected release AppImage asset."""
+    """Return ``(sidecar_url, advertised)`` for the selected release AppImage asset.
+
+    A ``.sha256`` asset that the release API lists wins. Otherwise fall back to
+    the conventional ``<asset URL>.sha256`` beside the download, which is where
+    the release job publishes the checksum even when the API does not list it.
+    ``advertised`` stays False for the derived URL, so a 404 is tolerated unless
+    ``ASSELLA_REQUIRE_SHA256`` is set.
+    """
     if not download_url:
         return None, False
     dl_basename = download_url.rstrip("/").rsplit("/", 1)[-1].lower()
@@ -488,7 +495,9 @@ def _resolve_sha256_sidecar(release_data: Dict[str, Any], download_url: str) -> 
             continue
         if name == preferred:
             return url, True
-    return None, False
+    if dl_basename.endswith((".sha256", ".zsync")):
+        return None, False
+    return f"{download_url}.sha256", False
 
 
 def _fetch_github_release_data(tag: str, channel: Optional[str] = None) -> Dict[str, Any]:

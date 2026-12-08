@@ -56,6 +56,49 @@ class TestPatchSlsConfig(unittest.TestCase):
             self.assertIsNone(second.backup_path)
 
 
+class TestPatchSlsConfigLocking(unittest.TestCase):
+    """The patch must not interleave with a BatchConfigEditor read-modify-write.
+
+    Both write paths used to read the file unguarded: an editor commit landing
+    between this patch's read and its write was silently overwritten, losing
+    whichever change came second.
+    """
+
+    def test_patch_waits_for_the_config_write_lock(self):
+        import threading
+        import time
+
+        from utils.yaml.core import config_write_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yaml"
+            config.write_text(
+                "Plugins: yes\nAdditionalApps:\nAdditionalDepots:\nDecryptionKeys:\n",
+                encoding="utf-8",
+            )
+            done = threading.Event()
+            result = {}
+
+            def _run():
+                result["patch"] = patch_sls_config(
+                    config, "42", "Test Game", {"42": "b" * 64}
+                )
+                done.set()
+
+            with config_write_lock(config):
+                thread = threading.Thread(target=_run, daemon=True)
+                thread.start()
+                self.assertFalse(
+                    done.wait(0.3),
+                    "patch_sls_config wrote while another writer held the lock",
+                )
+
+            thread.join(timeout=10)
+            self.assertTrue(done.is_set(), "patch_sls_config never returned after the lock was released")
+            self.assertTrue(result["patch"].ok)
+            self.assertIn("42", config.read_text(encoding="utf-8"))
+
+
 class TestPollLicenseUnlocked(unittest.TestCase):
     def test_matches_license_event_in_temp_log(self):
         with tempfile.TemporaryDirectory() as tmp:
