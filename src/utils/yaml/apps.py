@@ -277,7 +277,7 @@ def has_game_config_entries(
         return False
 
     try:
-        from ui.assets import DEPOT_BLACKLIST
+        from core.depot_blacklist import DEPOT_BLACKLIST
         all_shared = {str(d) for d in DEPOT_BLACKLIST} | SHARED_REDISTS
     except Exception:
         all_shared = SHARED_REDISTS

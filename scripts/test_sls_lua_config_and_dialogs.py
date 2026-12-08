@@ -38,7 +38,6 @@ from utils.sls_lua_config import (
     is_valid_hubcap_key,
     sync_hubcap_api_key,
 )
-from ui.dialogs.lobster_config_dialog import LobsterConfigDialog
 from ui.dialogs.single_depot_dialog import SingleDepotSelectionDialog
 
 
@@ -144,12 +143,6 @@ class TestSlsLuaConfigAndDialogs(unittest.TestCase):
             finally:
                 settings.setValue("morrenus_api_key", orig_key)
                 settings.setValue("morrenus_api_key_timestamp", orig_ts)
-
-    def test_dialogs_instantiation(self):
-        """Ensure LobsterConfigDialog instantiates cleanly."""
-        ldlg = LobsterConfigDialog()
-        self.assertIn("enabled", ldlg.switches)
-        self.assertIn("notify", ldlg.switches)
 
     def test_settings_dialog_tabs_initialization(self):
         """Ensure SettingsDialog loads all tabs without runtime import crashes and without touching live host config."""

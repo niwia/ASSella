@@ -19,7 +19,7 @@ NON_DEPOT_KEYS = {
 }
 
 try:
-    from ui.assets import DEPOT_BLACKLIST
+    from core.depot_blacklist import DEPOT_BLACKLIST
     BLACKLISTED_DEPOTS = {str(d) for d in DEPOT_BLACKLIST} | {"228980", "1034630"}
 except Exception:
     BLACKLISTED_DEPOTS = {"228980", "1034630"}

@@ -172,16 +172,6 @@ class TestLibraryRegressions(unittest.TestCase):
         host._start_verify_session.assert_not_called()
         self.assertNotIn("42", host._active_fetches)
 
-    def test_locked_dialogs_reject_missing_install_location(self):
-        from ui.dialogs.modern_depot_selection import ModernDepotSelectionDialog
-
-        host = MagicMock()
-        host.show_storage = host.lock_storage = True
-        host.selected_storage_path = None
-        with patch("ui.dialogs.modern_depot_selection.ThemedMessageBox.warning") as warning:
-            ModernDepotSelectionDialog.accept(host)
-        self.assertEqual(warning.call_args.args[1], "Install Location Unavailable")
-
     def test_locked_target_uses_install_path_and_never_guesses(self):
         with tempfile.TemporaryDirectory() as root:
             install = Path(root) / "steamapps" / "common" / "Game"

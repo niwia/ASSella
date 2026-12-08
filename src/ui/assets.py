@@ -1,36 +1,6 @@
-DEPOT_BLACKLIST = [
-    228981,
-    228982,
-    228983,
-    228984,
-    228985,
-    228986,
-    228987,
-    228988,
-    228989,
-    229000,
-    229001,
-    229002,
-    229003,
-    229004,
-    229005,
-    229006,
-    229007,
-    229010,
-    229011,
-    229012,
-    229020,
-    229030,
-    229031,
-    229032,
-    229033,
-    228990,
-    239142,
-    798541,
-    798542,
-    798543,
-    1034630,
-]
+# Canonical list lives in core.depot_blacklist (Qt-free); re-exported here
+# so existing ``from ui.assets import DEPOT_BLACKLIST`` keeps working.
+from core.depot_blacklist import DEPOT_BLACKLIST, DEPOT_BLACKLIST_STR  # noqa: E402, F401
 
 MINIMIZE = r"""
 <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><g id="SVGRepo_bgCarrier" stroke-width="0"></g><g id="SVGRepo_tracerCarrier" stroke-linecap="round" stroke-linejoin="round"></g><g id="SVGRepo_iconCarrier"> <path d="M6 11H18V13H6V11Z" fill="#000000" style="--darkreader-inline-fill: var(--darkreader-background-000000, #000000);" data-darkreader-inline-fill=""></path> </g></svg>

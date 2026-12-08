@@ -6,7 +6,7 @@ import logging
 import tempfile
 from typing import Dict, Optional, Tuple
 
-from ui.assets import DEPOT_BLACKLIST
+from core.depot_blacklist import DEPOT_BLACKLIST
 from core.ini_parser import parse_depots_ini
 from utils.helpers import get_base_path
 from utils.lua_parsing import (

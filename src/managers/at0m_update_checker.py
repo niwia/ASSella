@@ -56,7 +56,7 @@ from utils.yaml_config_manager import (
 )
 
 try:
-    from ui.assets import DEPOT_BLACKLIST
+    from core.depot_blacklist import DEPOT_BLACKLIST
 except ImportError:
     DEPOT_BLACKLIST = set()
 

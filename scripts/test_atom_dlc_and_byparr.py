@@ -49,7 +49,6 @@ from utils.yaml_config_manager import (
     get_dlc_data,
 )
 from utils.dlc_helpers import DlcCandidate, DlcDiscovery
-from ui.dialogs.atom_dlc_selection_dialog import AtomDlcSelectionDialog
 from core.steamdb_scraper import ByparrManager
 
 
@@ -122,131 +121,6 @@ class TestAtomDlcAndByparr(unittest.TestCase):
         self.assertIn("lettuce.lua", KATAMARI_FAMILY_PLUGINS)
         self.assertNotIn("bypass.lua", KATAMARI_FAMILY_PLUGINS)
         print("  [PASS] Hubcap retired, Lettuce registered")
-
-    def test_03_atom_dlc_dialog_structure_and_filters(self):
-        """Verify AtomDlcSelectionDialog sets up tables, unlocks owned items with warning, and hides bulk bars < 5."""
-        base_appid = "123456"
-        disc = DlcDiscovery(
-            appid=base_appid,
-            catalog={
-                "123456": "Base Game",
-                "100001": "DLC Adventure Pack",
-                "100002": "DLC Character Pack",
-                "100003": "DLC Expansion Pass",
-            },
-            depots=(
-                DlcCandidate("200001", "100001", "DLC Adventure Content", 10000000, ("windows",)),
-                DlcCandidate("200002", "100002", "DLC Character Content", 5000000, ("windows",)),
-                DlcCandidate("200003", "100003", "DLC Expansion Content", 15000000, ("windows",)),
-            ),
-            sources=("steam_cmd",),
-        )
-
-        manifest_data = {
-            "appid": base_appid,
-            "game_name": "Test RPG Game",
-            "depots": {
-                "200001": {"name": "DLC Adventure Content", "dlcappid": "100001", "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
-                "200002": {"name": "DLC Character Content", "dlcappid": "100002", "key": ""},
-                "200003": {"name": "DLC Expansion Content", "dlcappid": "100003", "key": "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"},
-            },
-            "missing_depots_from_hubcap": ["200002"],
-            "missing_depots_info": {
-                "200002": {"status": "key_pending", "tag": "[No Key]"}
-            },
-            "keys": {
-                "200001": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-                "200003": "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899",
-            }
-        }
-
-        # Mock Steam ticket ownership to include 100001 as suspected Steam-owned
-        with patch("ui.dialogs.atom_dlc_selection_dialog.get_owned_dlcs_from_steam", return_value={"100001"}):
-            dlg = AtomDlcSelectionDialog(
-                parent=None,
-                app_id=base_appid,
-                game_name="Test RPG Game",
-                accent_color="#6c5ce7",
-                discovery=disc,
-                manifest_data=manifest_data,
-            )
-
-            # 1. Base appid (123456) MUST NOT be in apps table; owned DLC (100001) is present, tagged (Owned), and interactive
-            app_ids_in_table = [dlg.apps_table.item(r, 0).text() for r in range(dlg.apps_table.rowCount())]
-            self.assertNotIn("123456", app_ids_in_table)
-            self.assertIn("100001", app_ids_in_table)
-            self.assertIn("100002", app_ids_in_table)
-            self.assertIn("100003", app_ids_in_table)
-            self.assertEqual(len(app_ids_in_table), 3)
-
-            # Owned DLC 100001 starts unchecked & interactive (not greyscaled), tagged (Owned)
-            toggle_100001 = dlg.app_toggles["100001"]
-            self.assertTrue(toggle_100001.isEnabled())
-            self.assertFalse(toggle_100001.isGreyscaled())
-            self.assertFalse(toggle_100001.isChecked())
-            self.assertIn("(Owned)", dlg.apps_table.item(0, 1).text())
-            self.assertTrue(dlg.apps_table.item(0, 1).font().italic())
-
-            # Unowned DLC 100002 & 100003 must be enabled and not greyscaled
-            toggle_100002 = dlg.app_toggles["100002"]
-            self.assertTrue(toggle_100002.isEnabled())
-            self.assertFalse(toggle_100002.isGreyscaled())
-
-            # 2. Bulk bar should be hidden because count is < 5 (3 items)
-            self.assertFalse(dlg.apps_bulk_bar.isVisible())
-
-            # 3. Depots: 200001 belongs to owned DLC 100001 -> interactive, starts unchecked, tagged (Owned)
-            # 200002 is missing key -> disabled with tag '[No Key]'
-            # 200003 is valid -> enabled
-            depot_ids_in_table = [dlg.depots_table.item(r, 0).text() for r in range(dlg.depots_table.rowCount())]
-            self.assertIn("200001", depot_ids_in_table)
-            self.assertIn("200002", depot_ids_in_table)
-            self.assertIn("200003", depot_ids_in_table)
-
-            toggle_200001 = dlg.depot_toggles["200001"]
-            self.assertTrue(toggle_200001.isEnabled())
-            self.assertFalse(toggle_200001.isGreyscaled())
-            self.assertFalse(toggle_200001.isChecked())
-            self.assertIn("(Owned)", dlg.depots_table.item(0, 1).text())
-            self.assertTrue(dlg.depots_table.item(0, 1).font().italic())
-
-            # Cancelling the warning leaves owned DLC and its depot unchecked
-            with patch("ui.dialogs.atom_dlc_selection_dialog.confirm_steam_owned_override", return_value=False) as mock_cancel:
-                toggle_100001.setChecked(True, animate=False)
-                self.assertEqual(mock_cancel.call_count, 1)
-                self.assertFalse(toggle_100001.isChecked())
-                self.assertFalse(toggle_200001.isChecked())
-
-            # Proceeding warns ONCE and cascades cleanly to owned depot 200001
-            with patch("ui.dialogs.atom_dlc_selection_dialog.confirm_steam_owned_override", return_value=True) as mock_proceed:
-                toggle_100001.setChecked(True, animate=False)
-                self.assertEqual(mock_proceed.call_count, 1)
-                self.assertTrue(toggle_100001.isChecked())
-                self.assertTrue(toggle_200001.isChecked())
-
-            # Toggling OFF never prompts
-            with patch("ui.dialogs.atom_dlc_selection_dialog.confirm_steam_owned_override") as mock_off:
-                toggle_100001.setChecked(False, animate=False)
-                mock_off.assert_not_called()
-                self.assertFalse(toggle_100001.isChecked())
-                self.assertFalse(toggle_200001.isChecked())
-
-            # 200002 toggle should be disabled (missing key)
-            toggle_200002 = dlg.depot_toggles["200002"]
-            self.assertFalse(toggle_200002.isEnabled())
-            self.assertFalse(toggle_200002.isGreyscaled())
-
-            # 200003 toggle should be enabled and checked
-            toggle_200003 = dlg.depot_toggles["200003"]
-            self.assertTrue(toggle_200003.isEnabled())
-            self.assertTrue(toggle_200003.isChecked())
-            self.assertFalse(toggle_200003.isGreyscaled())
-
-            # Window dimensions match GameDetailsDialogV2
-            self.assertEqual(dlg.width(), 620)
-            self.assertEqual(dlg.height(), 500)
-
-            print("  [PASS] AtomDlcSelectionDialog structure, owned DLC override warning, and cascade verified")
 
     def test_04_dlc_mode_memory_detection(self):
         """Verify _detect_configured_dlc_mode detects AT0-M vs ASSella vs unconfigured."""

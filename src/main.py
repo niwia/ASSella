@@ -7,9 +7,9 @@ from PyQt6.QtGui import QFont, QIcon
 from PyQt6.QtWidgets import QApplication
 from utils.paths import Paths
 from PyQt6.QtCore import QTimer, Qt
-from ui.main_window import MainWindow
-from ui.theme import update_appearance
-from managers.cli_manager import run_cli_mode, open_cli_terminal
+# NOTE: ui.main_window / ui.theme / managers.cli_manager are imported
+# lazily inside main() so --cli/--headless invocations don't pay the full
+# GUI import cost. Do not add them back at module scope.
 from utils.logger import setup_logging
 from utils.main_thread import post_to_main_thread
 from utils.settings import get_settings
@@ -269,7 +269,10 @@ def main():
     except OSError as e:
         logger.warning(f"Failed to check GreenLuma status: {e}")
 
-    # 4. Apply Appearance
+    # 4. Apply Appearance (lazy GUI imports — see header note)
+    from ui.main_window import MainWindow
+    from ui.theme import update_appearance
+
     font_ok, font_info = update_appearance(
         app, accent_color, bg_color, font=font_to_use, font_file=font_file
     )

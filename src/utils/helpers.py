@@ -15,7 +15,12 @@ from typing import TYPE_CHECKING, Any, Optional, Tuple
 from utils.dlc_helpers import get_dlc_only_info, is_dlc_only_mode
 from utils.paths import Paths
 
-from PyQt6.QtGui import QFont
+# NOTE: PyQt6 is imported at module scope (annotations are resolved by
+# get_type_hints at runtime, incl. the smoke gate), but ui.widgets is NOT:
+# widget factories import it lazily inside the function and ``__getattr__``
+# below re-exports the widget classes lazily, so importing this module does
+# not pull in the UI layer.
+from PyQt6.QtGui import QFont  # noqa: F401  (annotation + re-export)
 from PyQt6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
@@ -26,11 +31,9 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from ui.widgets.custom_widgets import (
-    CheckboxSetting,
-    FontSelectionDialog,
-    Material3Switch,
-)
+
+if TYPE_CHECKING:
+    from ui.widgets.custom_widgets import CheckboxSetting  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -1042,7 +1045,7 @@ def create_checkbox_setting(
     parent_widget: Optional[QWidget] = None,
     tooltip: Optional[str] = None,
     show_description: bool = True,
-) -> CheckboxSetting:
+) -> Any:  # CheckboxSetting, lazily imported (see NOTE below)
     """Helper function to create a checkbox setting."""
     from ui.widgets.custom_widgets import CheckboxSetting
 

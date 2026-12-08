@@ -730,7 +730,7 @@ def is_depot_shared_with_other_games(
 
     # 1. Known redistributables / shared runtime depots
     try:
-        from ui.assets import DEPOT_BLACKLIST
+        from core.depot_blacklist import DEPOT_BLACKLIST
         shared_known = {str(d) for d in DEPOT_BLACKLIST} | SHARED_REDISTS
     except Exception:
         shared_known = SHARED_REDISTS
