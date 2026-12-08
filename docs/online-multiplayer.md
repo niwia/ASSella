@@ -4,6 +4,12 @@ ASSella and SLSsteam provide built-in, native support for playing multiplayer ga
 
 This guide explains how each online component works, how to enable them in ASSella's UI, how they modify your configuration under the hood, and how to safely edit `config.yaml` manually.
 
+::: warning Important Limitations & Compatibility
+- **Unsupported with SLS Bypass (at the time of writing):** Games from **Ubisoft**, games with **custom servers** (such as *Phasmophobia*, etc.), and some **Xbox games** (such as *Grounded 1*, *Grounded 2*, etc.) will **not** work with the SLS bypass alone — you will need an **Online-Fix.me** fix for these titles.
+- **Mod-Based Multiplayer:** Games that require a separate mod to make multiplayer work need additional setup beyond ASSella's built-in toggles.
+- **Official Servers Compatibility:** For games playable on official servers, see the [Online-Fix.me Official Servers List](https://online-fix.me/games/officialservers/). Although this list is maintained by Online-Fix.me, ASSella uses the same underlying method of playing games, meaning titles on this list can work with ASSella as well.
+:::
+
 ---
 
 ## Overview: The 3 Pillars of Online Play
@@ -37,7 +43,9 @@ SLSsteam handles this at the client hook level via the `FakeAppIds` configuratio
 3. Click the **SLSonline** material tile:
    - The tile will highlight in your theme accent color and display **Active**.
    - An **FID** (Fake AppID) input box appears next to the tile, pre-filled with `480` (Spacewar).
-4. *(Optional)* If your game's multiplayer fix uses a custom AppID (such as `251040` for PAYDAY 2 Demo or `1007` for Syndicate), type the target AppID into the **FID** box.
+4. *(Optional)* **Playing with Online-Fix.me Users & Custom AppIDs:**
+   - Games enabled with SLSonline are playable directly with friends using **Online-Fix.me** fixes, as both default to **Spacewar (`480`)**.
+   - If a game does **not** use Spacewar (`480`), ask your partner to check their `OnlineFix.ini` file for the `FakeAppId=xxx` entry, and enter that exact `xxx` AppID into the **FID** box in ASSella.
 5. Close the dialog or launch the game through Steam.
 
 ::: tip Global SLSonline
@@ -133,7 +141,7 @@ FakeAppIds:
 ### Netsock Modification (`LaunchOptions`)
 ```yaml
 LaunchOptions:
-  1245620: "env LD_AUDIT=\"/home/deck/.config/SLSsteam/tools/netsock/netsock.so\" %command%"
+  1245620: "env LD_AUDIT=\"/home/<user>/.config/SLSsteam/tools/netsock/netsock.so\" %command%"
 ```
 
 *(Note: On Flatpak Steam environments, the path automatically maps to the Flatpak runtime's SLS directory).*
@@ -157,9 +165,8 @@ To open and edit your configuration:
 
 ::: danger If You Encounter Config Errors
 If you make a formatting mistake, experience YAML syntax errors, or SLSsteam acts unexpectedly:
-1. Open **ASSella → Settings → Health**.
-2. Run the **Config Fixer** / validation check to automatically repair structure, indentation, and missing sections.
-3. You can also revert to an automatic timestamped backup at any time via **Settings → Tools → Restore Config Backup**.
+1. Open **ASSella → Settings → Tools** and run the **Config Fixer** to automatically repair structure, indentation, and missing sections.
+2. You can also revert to an automatic timestamped backup at any time via **Settings → Health → Restore Config Backup**.
 :::
 
 ### Configuration File Layout
@@ -171,7 +178,6 @@ A standard SLSsteam configuration file with games, decryption keys, and online f
 
 # Master switches
 Plugins: yes
-SmartTickets: 0x1
 LogLevels: 0x2
 API: yes
 
@@ -197,7 +203,7 @@ FakeAppIds:
 
 # Runtime environment overrides
 LaunchOptions:
-  1245620: "env LD_AUDIT=\"/home/deck/.config/SLSsteam/tools/netsock/netsock.so\" %command%"
+  1245620: "env LD_AUDIT=\"/home/<user>/.config/SLSsteam/tools/netsock/netsock.so\" %command%"
 ```
 
 ### Strict Configuration Rules & Invariants
@@ -219,7 +225,7 @@ LaunchOptions:
 ## 7. Troubleshooting & FAQ
 
 ### "Failed to connect to lobby" or "No games found"
-- **AppID / Online Fix Compatibility**: Most of the time, ASSella's online spoofing allows you to play directly with players who are using community multiplayer fixes (such as those from Online-Fix.me or similar). To ensure multiplayer lobbies appear, check with your friends which AppID their fix is directing to (most commonly `480` for Spacewar) and ensure your **FID** matches theirs. If they are on `480` and you have a different ID configured (or vice versa), Steam will separate your lobbies.
+- **AppID / Online-Fix.me Compatibility**: Games enabled with ASSella's SLSonline are playable with players using **Online-Fix.me** fixes because both use **Spacewar (`480`)** by default. If your game does not use Spacewar, ask your partner to open their `OnlineFix.ini` file and check `FakeAppId=xxx` — then enter that exact `xxx` value in your **FID** field in ASSella so you both land in the same matchmaking lobby.
 
 ### Game crashes immediately upon launch with Netsock enabled
 - The game likely features anti-cheat (EAC, BattlEye, or proprietary integrity checks) that blocks `LD_AUDIT`.
