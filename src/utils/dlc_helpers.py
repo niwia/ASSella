@@ -169,9 +169,8 @@ def filter_dlc_depots_only(
         desc = d_meta.get("desc", "") if isinstance(d_meta, dict) else ""
         if is_dlc_depot(d_str, desc=desc, base_appid=appid_str, depot_meta=d_meta if isinstance(d_meta, dict) else None, dlc_appids=dlc_set):
             filtered.append(d_str)
-        elif not is_base_game_main_depot(d_str, desc=desc, base_appid=appid_str, depot_meta=d_meta if isinstance(d_meta, dict) else None):
-            if not meta_dict:
-                filtered.append(d_str)
+        # Unknown metadata is NOT evidence of DLC: leave unclassified depots
+        # out of the DLC-only set instead of counting them as DLC.
 
     return filtered
 

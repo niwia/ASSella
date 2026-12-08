@@ -91,6 +91,7 @@ def verify_or_download_manifest(
             # 1. Parse the zip to find manifests inside it and app token
             local_manifests = {}
             app_token = None
+            lua_content = ""
             try:
                 with zipfile.ZipFile(cached_path, "r") as zip_ref:
                     lua_files = [f for f in zip_ref.namelist() if f.endswith(".lua")]

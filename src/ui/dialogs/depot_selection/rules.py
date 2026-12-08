@@ -188,10 +188,8 @@ def get_smart_default_depots(depots: dict, target_platform: str = "linux", langu
                 if _depot_matches_platform(d_data, active_platform):
                     selected.append(str(d_id))
 
-    # If still empty, return all depot keys
-    if not selected:
-        selected = [str(k) for k in depots.keys()]
-
+    # Fail closed: never silently select every depot (macOS/Android/media).
+    # An empty selection forces the user to choose explicitly in the dialog.
     return selected
 def format_size(size_bytes):
     if not size_bytes:

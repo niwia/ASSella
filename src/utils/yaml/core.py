@@ -104,9 +104,31 @@ def config_write_lock(config_path: Path) -> Iterator[None]:
             f"Timed out after {_CONFIG_LOCK_TIMEOUT:.0f}s waiting for the config "
             f"write lock on {config_path}; another writer is still holding it"
         )
+    # Cross-process serialization (GUI vs headless helper vs CLI): hold an
+    # flock on a sidecar lock file for the whole read-modify-write window.
+    # Best-effort on platforms without fcntl; failures just fall back to the
+    # process-local lock above.
+    _flock_fd = None
+    try:
+        import fcntl
+
+        sidecar = config_path.with_suffix(".lock")
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        _flock_fd = os.open(str(sidecar), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(_flock_fd, fcntl.LOCK_EX)
+    except Exception:
+        _flock_fd = None
     try:
         yield
     finally:
+        if _flock_fd is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(_flock_fd, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            os.close(_flock_fd)
         lock.release()
 
 

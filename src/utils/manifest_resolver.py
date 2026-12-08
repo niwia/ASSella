@@ -672,8 +672,15 @@ def race_live_metadata(
                         logger.info(f"[ParallelRace] {src} won the race for App {aid_str} (Live Build: {results['live_buildid']})")
                     if res.get("game_name") and (not results["game_name"] or results["game_name"].startswith("App ")):
                         results["game_name"] = res["game_name"]
-                    if res.get("live_manifests"):
-                        results["live_manifests"].update(res["live_manifests"])
+                    # Manifests come from the WINNING source only. Merging
+                    # every responder's map mixes GIDs from different builds
+                    # into a set that matches no real build. Sources that
+                    # carry no buildid (Hubcap maps) cannot win the race, so
+                    # adopt them only as fallback when no winner exists.
+                    if res.get("live_manifests") and (
+                        results.get("winner") == src or not results["live_buildid"]
+                    ):
+                        results["live_manifests"] = dict(res["live_manifests"])
                     if results["live_buildid"] and results["game_name"] and not results["game_name"].startswith("App "):
                         break
             except Exception as ex:
@@ -698,8 +705,9 @@ def race_live_metadata(
                         results["live_buildid"] = pics_bid
                         if pics_res.get("game_name"):
                             results["game_name"] = pics_res["game_name"]
-                        if pics_res.get("live_manifests"):
-                            results["live_manifests"].update(pics_res["live_manifests"])
+                        # NOTE: PICS manifests are deliberately NOT merged
+                        # here — the winner's set stays coherent; the callback
+                        # below lets the caller refetch if it wants PICS data.
                         results["winner"] = "Steam PICS (ground truth)"
                     else:
                         logger.info(
