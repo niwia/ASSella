@@ -92,6 +92,11 @@ UP_TO_DATE_TTL_SECONDS = 24 * 3600
 NO_DEPOTS_RETRY_SECONDS = 6 * 3600
 # Cooldown for "key_pending" entries before re-checking Hubcap (6 hours)
 KEY_PENDING_COOLDOWN_SECONDS = 6 * 3600
+# A full scan walks every AT0-M game and asks Steam about each one. A second
+# cycle launched moments after the first (a manual refresh right behind the
+# scheduled check) would repeat that whole pass for the same answers, so a
+# recently finished scan is reused instead.
+MIN_RESCAN_INTERVAL_SECONDS = 120
 
 
 class At0mUpdateChecker(QObject):
@@ -118,6 +123,7 @@ class At0mUpdateChecker(QObject):
         self.db = DatabaseManager()
         self._is_checking = False
         self._cancel_requested = False
+        self._last_scan_finished = 0.0
 
     @property
     def is_checking(self) -> bool:
@@ -635,12 +641,18 @@ class At0mUpdateChecker(QObject):
             last_miss = int(settings.value(miss_key, 0) or 0)
         except (TypeError, ValueError):
             last_miss = 0
+        api_paused = False
         if not force_refresh and last_miss and now - last_miss < NO_DEPOTS_RETRY_SECONDS:
             logger.debug(f"[At0mChecker] {appid_str}: Steam had no depots recently, not asking again yet")
             steam_info = self.db.get_app_info(appid_str)
         else:
-            from core.steam_api import fetch_steamcmd_info
+            from core.steam_api import fetch_steamcmd_info, steamcmd_requests_paused
+
+            api_paused = steamcmd_requests_paused()
             steam_info = fetch_steamcmd_info(appid_str, include_header=False)
+            # The breaker can trip inside this very call; either way the empty
+            # answer means "could not ask", not "no depots".
+            api_paused = api_paused or steamcmd_requests_paused()
         if not steam_info or not steam_info.get("depots"):
             # Fallback to DB app info if remote fetch failed
             steam_info = self.db.get_app_info(appid_str)
@@ -655,7 +667,14 @@ class At0mUpdateChecker(QObject):
         if not steam_info or not steam_info.get("depots"):
             # Nobody could be asked. Reporting "up_to_date" would tell the
             # user there is nothing to do, which is not what we know.
-            if not last_miss or now - last_miss >= NO_DEPOTS_RETRY_SECONDS:
+            if api_paused:
+                # Never remember a miss caused by the API being unreachable:
+                # the game may well have depots once the connection is back.
+                logger.debug(
+                    f"[At0mChecker] Not remembering the depot miss for {appid_str}: "
+                    "the SteamCMD API is unavailable."
+                )
+            elif not last_miss or now - last_miss >= NO_DEPOTS_RETRY_SECONDS:
                 settings.setValue(miss_key, now)
             logger.info(f"[At0mChecker] Could not fetch Steam depots for {appid_str}")
             return "cannot_determine", {
@@ -808,11 +827,24 @@ class At0mUpdateChecker(QObject):
     # ── Background Scan Runner ───────────────────────────────────────────────
 
     def check_all_games_async(self, force_refresh: bool = False,
-                              live_games: Optional[List[Dict[str, Any]]] = None) -> None:
-        """Runs the update check asynchronously on a background thread."""
+                              live_games: Optional[List[Dict[str, Any]]] = None) -> bool:
+        """Runs the update check asynchronously on a background thread.
+
+        Returns True when this call started a scan, False when it did not (one
+        is already running, or a finished one is still fresh enough to reuse).
+        Callers use that to know whether a completion signal will follow.
+        """
         if self._is_checking:
             logger.info("[At0mChecker] Scan already running.")
-            return
+            return False
+
+        age = time.time() - self._last_scan_finished
+        if self._last_scan_finished and age < MIN_RESCAN_INTERVAL_SECONDS:
+            logger.info(
+                f"[At0mChecker] Reusing the scan that finished {int(age)}s ago; "
+                f"the next full pass waits {MIN_RESCAN_INTERVAL_SECONDS - int(age)}s."
+            )
+            return False
 
         self._is_checking = True
         self._cancel_requested = False
@@ -889,11 +921,17 @@ class At0mUpdateChecker(QObject):
                 # The completion signal is emitted from the finally block so it
                 # fires exactly once, also when the scan aborted early. Callers
                 # use it to release whatever was queued behind this check.
+                cancelled = self._cancel_requested
                 self._is_checking = False
                 self._cancel_requested = False
+                # Only a completed scan is worth reusing; a cancelled one left
+                # most games unexamined, so the next cycle must run.
+                if not cancelled:
+                    self._last_scan_finished = time.time()
                 self.all_checked.emit()
 
         threading.Thread(target=_worker, daemon=True, name="At0mUpdateCheckerThread").start()
+        return True
 
     # ── Apply / Sync Action ──────────────────────────────────────────────────
 

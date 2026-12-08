@@ -103,17 +103,18 @@ class DepotSelectionDialog(
             from ui.dialogs.single_depot_dialog import SingleDepotSelectionDialog
             return SingleDepotSelectionDialog(*args, **kwargs)
 
-        # Opt-in preview: normal installs use the content-grouped layout when
-        # Settings -> Downloads -> Depot selection -> "Use new depot selector"
-        # is on. DLC-only and AT0-M configuration keep the classic window.
+        # Normal installs use the content-grouped layout by default; Settings ->
+        # Downloads -> Depot selection -> "Use the classic depot selector" opts
+        # back into the single-list window. DLC-only and AT0-M configuration
+        # always keep the classic window.
         is_atom = bool(kwargs.get("is_atom_mode"))
         if not is_dlc and not is_atom:
             try:
                 from utils.settings import get_settings
-                use_new = get_settings().value("use_new_depot_selector", False, type=bool)
+                use_classic = get_settings().value("use_classic_depot_selector", False, type=bool)
             except Exception:
-                use_new = False
-            if use_new:
+                use_classic = False
+            if not use_classic:
                 from ui.dialogs.depot_selection.content_dialog import ContentDepotSelectionDialog
                 return super().__new__(ContentDepotSelectionDialog)
 

@@ -1180,9 +1180,9 @@ class SettingsDialog(QDialog):
                 self.settings.setValue("show_hidden_depots_in_selector", self.show_hidden_depots_selector_checkbox.isChecked())
             except RuntimeError as _silent_err:
                 logger.debug("[settings] _save_download_settings: ignored %s", _silent_err, exc_info=False)
-        if getattr(self, "new_depot_selector_checkbox", None) is not None:
+        if getattr(self, "classic_depot_selector_checkbox", None) is not None:
             try:
-                self.settings.setValue("use_new_depot_selector", self.new_depot_selector_checkbox.isChecked())
+                self.settings.setValue("use_classic_depot_selector", self.classic_depot_selector_checkbox.isChecked())
             except RuntimeError as _silent_err:
                 logger.debug("[settings] _save_download_settings: ignored %s", _silent_err, exc_info=False)
         if getattr(self, "ignore_steam_demos_checkbox", None) is not None:

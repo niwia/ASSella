@@ -207,7 +207,7 @@ def test_dialogs_custom_storage_ui():
     with tempfile.TemporaryDirectory(dir=_non_transient_root()) as td:
         check(storage_targets.is_usable(td), "test library directory is a usable download target")
         test_settings = QSettings(os.path.join(td, "test_settings.ini"), QSettings.Format.IniFormat)
-        test_settings.setValue("use_new_depot_selector", True)
+        test_settings.setValue("use_classic_depot_selector", False)
 
         with patch("utils.settings.get_settings", return_value=test_settings):
             depots_single = {"100": {"desc": "Main Depot", "size": 1024}}
@@ -268,7 +268,7 @@ def test_zero_libraries_custom_ui():
 
     with tempfile.TemporaryDirectory() as td:
         test_settings = QSettings(os.path.join(td, "test_settings.ini"), QSettings.Format.IniFormat)
-        test_settings.setValue("use_new_depot_selector", True)
+        test_settings.setValue("use_classic_depot_selector", False)
 
         with patch("core.steam_helpers.get_steam_libraries", return_value=[]), \
              patch("utils.settings.get_settings", return_value=test_settings):

@@ -236,6 +236,54 @@ def disconnect_shared_client():
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "mistwalker_api_cache")
 CACHE_EXPIRATION_SECONDS = 86400
 
+# SteamCMD is a single third-party host. When it stops answering, every caller
+# pays two 5s connect timeouts per AppID - a full AT0-M scan spends most of its
+# time waiting on a host that is not going to answer. After a few consecutive
+# connection failures requests are paused for a few minutes so update checks
+# finish at their own speed.
+_STEAMCMD_BREAKER_LOCK = threading.Lock()
+_STEAMCMD_FAILURE_STREAK = 0
+_STEAMCMD_DOWN_UNTIL = 0.0
+STEAMCMD_BREAKER_THRESHOLD = 3
+STEAMCMD_BREAKER_SECONDS = 300
+
+
+def _steamcmd_breaker_open() -> bool:
+    with _STEAMCMD_BREAKER_LOCK:
+        return time.time() < _STEAMCMD_DOWN_UNTIL
+
+
+def steamcmd_requests_paused() -> bool:
+    """True while connection failures have paused SteamCMD requests.
+
+    Callers use this to tell "Steam says this AppID has no depots" apart from
+    "Steam could not be asked": only the first is worth remembering.
+    """
+    return _steamcmd_breaker_open()
+
+
+def _steamcmd_note_failure(err: object) -> None:
+    global _STEAMCMD_FAILURE_STREAK, _STEAMCMD_DOWN_UNTIL
+    with _STEAMCMD_BREAKER_LOCK:
+        _STEAMCMD_FAILURE_STREAK += 1
+        if _STEAMCMD_FAILURE_STREAK < STEAMCMD_BREAKER_THRESHOLD:
+            return
+        if time.time() < _STEAMCMD_DOWN_UNTIL:
+            return
+        _STEAMCMD_DOWN_UNTIL = time.time() + STEAMCMD_BREAKER_SECONDS
+        _STEAMCMD_FAILURE_STREAK = 0
+        logger.warning(
+            f"SteamCMD API is unreachable ({err}); pausing requests for "
+            f"{STEAMCMD_BREAKER_SECONDS // 60} min so checks are not held up by connect timeouts."
+        )
+
+
+def _steamcmd_note_success() -> None:
+    global _STEAMCMD_FAILURE_STREAK, _STEAMCMD_DOWN_UNTIL
+    with _STEAMCMD_BREAKER_LOCK:
+        _STEAMCMD_FAILURE_STREAK = 0
+        _STEAMCMD_DOWN_UNTIL = 0.0
+
 
 import concurrent.futures
 
@@ -248,9 +296,13 @@ def fetch_steamcmd_info(app_id: str, include_header: bool = True) -> dict:
     appid_str = str(app_id)
     url = f"https://api.steamcmd.net/v1/info/{appid_str}"
     max_retries = 2
+    if _steamcmd_breaker_open():
+        logger.debug(f"SteamCMD API paused after connection failures; skipping AppID {appid_str}")
+        return {}
     for attempt in range(max_retries):
         try:
             res = requests.get(url, timeout=5)
+            _steamcmd_note_success()
             if res.status_code == 200:
                 payload = res.json()
                 if payload.get("status") == "success":
@@ -328,6 +380,8 @@ def fetch_steamcmd_info(app_id: str, include_header: bool = True) -> dict:
             else:
                 logger.debug(f"SteamCMD API returned HTTP {res.status_code} for AppID {appid_str} (attempt {attempt+1}/{max_retries})")
         except Exception as e:
+            if isinstance(e, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+                _steamcmd_note_failure(e)
             logger.debug(f"SteamCMD API request attempt {attempt+1}/{max_retries} failed for AppID {appid_str}: {e}")
 
         if attempt < max_retries - 1:

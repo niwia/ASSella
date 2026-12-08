@@ -116,6 +116,21 @@ def get_settings() -> QSettings:
         except Exception:
             pass
 
+        # The content-grouped depot selector is the default now. Carry the old
+        # preview toggle over so anyone who deliberately turned it off keeps
+        # the classic list: the legacy key was an opt-in, the new one is an
+        # opt-out, so the value inverts.
+        try:
+            if not _settings_local.instance.value("depot_selector_default_migrated_v33", False, type=bool):
+                if _settings_local.instance.contains("use_new_depot_selector"):
+                    legacy_opted_in = _settings_local.instance.value("use_new_depot_selector", False, type=bool)
+                    _settings_local.instance.setValue("use_classic_depot_selector", not legacy_opted_in)
+                    _settings_local.instance.remove("use_new_depot_selector")
+                _settings_local.instance.setValue("depot_selector_default_migrated_v33", True)
+                _settings_local.instance.sync()
+        except Exception:
+            pass
+
     return _settings_local.instance
 
 

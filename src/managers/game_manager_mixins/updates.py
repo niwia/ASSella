@@ -135,6 +135,11 @@ class GameManagerUpdatesMixin:
         - Otherwise, we only skip games that are already marked 'update_available'.
         - 'up_to_date' entries in the cache are ignored for checks but act as a UI middleman.
         """
+        # Each cycle gets its own number. A stage that belongs to an older
+        # cycle must not end this one: the previous AT0-M scan can finish right
+        # after a new manifest check has already started.
+        self._update_cycle_epoch = getattr(self, "_update_cycle_epoch", 0) + 1
+
         if (
             self.manifest_check_task is not None
             or self.manifest_check_runner is not None
@@ -244,6 +249,7 @@ class GameManagerUpdatesMixin:
 
     def _start_at0m_update_check(self, force_refresh: bool = False) -> None:
         """Launch the AT0-M / DLC update checker (it runs in its own thread)."""
+        self._at0m_stage_epoch = getattr(self, "_update_cycle_epoch", None)
         settings = get_settings()
         if not settings.value("enable_at0m", settings.value("enable_vapor", False, type=bool), type=bool):
             logger.debug("AT0-M mode is disabled in settings, skipping AT0-M update check.")
@@ -269,12 +275,15 @@ class GameManagerUpdatesMixin:
                 logger.debug("AT0-M completion signal was not connected")
             at0m_checker.all_checked.connect(self._on_at0m_stage_finished)
             try:
-                at0m_checker.check_all_games_async(
+                started = at0m_checker.check_all_games_async(
                     force_refresh=force_refresh, live_games=list(self.games)
                 )
             except TypeError:
-                at0m_checker.check_all_games_async(force_refresh=force_refresh)
-            if not at0m_checker.is_checking:
+                started = at0m_checker.check_all_games_async(force_refresh=force_refresh)
+            if not started:
+                # Nothing new to wait for: a scan is already running, or one
+                # finished moments ago. This stage is over for this cycle; the
+                # running scan's own completion belongs to the older cycle.
                 self._on_at0m_stage_finished()
         except Exception as e:
             logger.debug(f"Error launching At0mUpdateChecker: {e}")
@@ -528,6 +537,14 @@ class GameManagerUpdatesMixin:
 
     def _on_at0m_stage_finished(self) -> None:
         """The AT0-M stage is done: the whole update check is over."""
+        stage_epoch = getattr(self, "_at0m_stage_epoch", None)
+        cycle_epoch = getattr(self, "_update_cycle_epoch", None)
+        if stage_epoch is not None and cycle_epoch is not None and stage_epoch != cycle_epoch:
+            logger.debug(
+                "Ignoring AT0-M completion from an earlier update check cycle "
+                f"({stage_epoch} != {cycle_epoch})"
+            )
+            return
         if getattr(self, "_update_checks_finished_emitted", False):
             return
         self._update_checks_finished_emitted = True

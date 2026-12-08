@@ -631,15 +631,16 @@ def create_downloads_tab(dialog) -> QWidget:
         "When enabled, the '▾ Hidden Depots' dropdown expander and filtered depots are visible by default in the depot selection window.",
     )
     sel_card_lay.addWidget(dialog.show_hidden_depots_selector_checkbox)
-    dialog.new_depot_selector_checkbox = create_checkbox_setting(
-        "Use new depot selector (preview)",
-        "use_new_depot_selector",
+    dialog.classic_depot_selector_checkbox = create_checkbox_setting(
+        "Use the classic depot selector",
+        "use_classic_depot_selector",
         False,
         dialog,
-        "Content view for normal installs: base game, DLC, soundtracks and extras on the left, "
-        "their depots on the right. Still being polished; turn off to use the classic list.",
+        "Off by default: normal installs open the content view, with the base game, DLC, soundtracks "
+        "and extras grouped on the left and their depots on the right. Turn this on for the original "
+        "single-list window.",
     )
-    sel_card_lay.addWidget(dialog.new_depot_selector_checkbox)
+    sel_card_lay.addWidget(dialog.classic_depot_selector_checkbox)
     dialog.ignore_steam_demos_checkbox = create_checkbox_setting(
         "Ignore demos from Steam DLC mode",
         "ignore_steam_demos",

@@ -217,7 +217,7 @@ jobs:
                        test_bundle_matrix \
                        test_language_depots \
                        test_depots_tab_state \
-                       test_update_checker \
+                       test_update_checker test_update_check_stage \
                        test_sls_lua_config_and_dialogs \
                        test_atom_dlc_and_byparr \
                        test_download_depots_task_proxy \

@@ -461,21 +461,27 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         bar = QHBoxLayout()
         bar.setSpacing(8)
 
-        from ui.widgets.modern_dropdown import ModernComboBox
-        self._drive_combo = ModernComboBox()
-        self._drive_combo.setFixedHeight(30)
-        self._drive_combo.setFixedWidth(190)
-        self._prev_drive_idx = 0
-        self._fill_drive_combo()
-        self._drive_combo.currentIndexChanged.connect(self._on_drive_changed)
-        bar.addWidget(self._drive_combo)
+        # Update / verify / DLC flows over an installed game keep the game
+        # where it is, so offer no choice at all: a drive picker would imply
+        # the install could be moved, which those paths cannot do.
+        if bool(getattr(self, "lock_storage", False)):
+            self._cs_add_locked_storage(bar)
+        else:
+            from ui.widgets.modern_dropdown import ModernComboBox
+            self._drive_combo = ModernComboBox()
+            self._drive_combo.setFixedHeight(30)
+            self._drive_combo.setFixedWidth(190)
+            self._prev_drive_idx = 0
+            self._fill_drive_combo()
+            self._drive_combo.currentIndexChanged.connect(self._on_drive_changed)
+            bar.addWidget(self._drive_combo)
 
-        browse = next((b for b in self.findChildren(QPushButton) if b.text().startswith("Browse Files")), None)
-        if browse is not None:
-            browse.setText("Browse files")
-            browse.setStyleSheet(self._pill_style())
-            browse.setFixedSize(140, self._drive_combo.height())
-            bar.addWidget(browse)
+            browse = next((b for b in self.findChildren(QPushButton) if b.text().startswith("Browse Files")), None)
+            if browse is not None:
+                browse.setText("Browse files")
+                browse.setStyleSheet(self._pill_style())
+                browse.setFixedSize(140, self._drive_combo.height())
+                bar.addWidget(browse)
 
         bar.addStretch(1)
 
@@ -487,6 +493,49 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         return bar
 
     # --------------------------------------------------------------- drives
+    def _cs_add_locked_storage(self, bar: QHBoxLayout) -> None:
+        """Show the installed game's location, greyed out and non-interactive.
+
+        The classic selector already renders this state through
+        :mod:`ui.dialogs.storage_lock`; the content view needs the same widget
+        instead of a disabled drive picker, which still looked selectable.
+        """
+        from core.steam_helpers import is_path_in_steam_library
+        from ui.dialogs.depot_selection import storage_targets
+        from ui.dialogs.storage_lock import (
+            create_locked_storage_button,
+            resolve_locked_target,
+        )
+
+        target = resolve_locked_target(
+            self.parent(),
+            getattr(self, "app_id", ""),
+            getattr(self, "preferred_library_path", ""),
+            None,
+            True,
+        )
+        if not target:
+            unavailable = QPushButton("Install location unavailable")
+            unavailable.setFixedHeight(30)
+            unavailable.setEnabled(False)
+            unavailable.setToolTip("Could not determine the existing install location.")
+            bar.addWidget(unavailable, 1)
+            return
+
+        described = storage_targets.describe(target)
+        btn = create_locked_storage_button(
+            target,
+            described.label,
+            described.free,
+            height=30,
+            radius=4,
+            accent_color=getattr(self, "accent_color", None),
+        )
+        self._locked_storage_btn = btn
+        self.selected_storage_path = target
+        self.selected_is_standalone = not is_path_in_steam_library(target)
+        bar.addWidget(btn, 1)
+
     def _fill_drive_combo(self) -> None:
         from ui.dialogs.depot_selection import storage_targets
         from core.steam_helpers import is_path_in_steam_library
@@ -837,6 +886,25 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         ll.addWidget(bar)
         self._group_list.setItemWidget(sep, line)
 
+    ROW_CHECKBOX_SIZE = 22
+
+    def _make_row_checkbox(self) -> QCheckBox:
+        """Build a row checkbox that renders fully inside its own box.
+
+        The application stylesheet gives every ``QCheckBox`` 4px padding around
+        a 16px indicator plus a 1.5px border. A fixed 18x18 box therefore cut
+        the indicator off - only its left edge fitted - which is what the
+        "clipped checkbox" rows showed. Dropping the padding and giving the
+        widget the indicator's real footprint keeps the rows compact without
+        clipping.
+        """
+        cb = QCheckBox()
+        cb.setStyleSheet(
+            "QCheckBox { padding: 0px; margin: 0px; spacing: 0px; background: transparent; }"
+        )
+        cb.setFixedSize(self.ROW_CHECKBOX_SIZE, self.ROW_CHECKBOX_SIZE)
+        return cb
+
     def _add_category_header(self, cat: str, cat_groups: List[_Group], collapsed: bool) -> None:
         hdr_item = QListWidgetItem()
         hdr_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -853,8 +921,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         lay.setSpacing(8)
 
         sel_depots = [d for g in cat_groups for d in g.selectable]
-        cb = QCheckBox()
-        cb.setFixedSize(18, 18)
+        cb = self._make_row_checkbox()
         if sel_depots:
             checked_n = sum(1 for d in sel_depots if d.checked)
             cb.setTristate(True)
@@ -927,8 +994,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         lay = QHBoxLayout(w)
         lay.setContentsMargins(6, 0, 6, 0)
         lay.setSpacing(8)
-        cb = QCheckBox()
-        cb.setFixedSize(18, 18)
+        cb = self._make_row_checkbox()
         sel = g.selectable
         if g.key in (str(self.app_id), self.ALL_KEY):
             # Base depots are picked individually on the right; keep the slot so names line up.
