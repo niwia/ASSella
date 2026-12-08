@@ -2,6 +2,10 @@
 
 Read the instructions thoroughly before proceeding!
 
+::: warning Have a USB Keyboard Ready (SteamOS / Game Mode)
+It is strongly recommended to have a **USB keyboard plugged in** during setup. The installation can occasionally get stuck on the **SteamOS Game Mode** boot/loading screen, and you will need a physical keyboard to open a TTY and escape from it using our **[Game Mode Boot Loop Fix (TTY Recovery Guide)](/recovery-tty)**.
+:::
+
 ::: tip Already using ACCELA or previously ran the Into the Wired (ETW) installation script?
 You can skip the Headcrab reset and setup steps and go directly to **[Step 5 — Install ASSella](#_5-install-assella)** to replace ACCELA with ASSella.
 
@@ -201,10 +205,17 @@ chmod +x ASSella.AppImage
 
 ## 6. Final Checklist
 
+::: danger Important for SteamOS / Game Mode (and Big Picture) Users
+Before booting back into **Game Mode** (or Big Picture), **verify in Desktop Mode** that **SLSsteam + ASSella + AT0-M plugins** are all working properly first (check **Settings → Health** in ASSella and confirm Steam launches cleanly in Desktop Mode). Returning to Game Mode before verifying this in Desktop Mode carries a high chance of triggering a **Game Mode boot loop**.
+
+If you do get stuck in a boot loop, use a USB keyboard and follow the **[TTY Recovery Guide](/recovery-tty)** to boot back into Desktop Mode.
+:::
+
 - [x] Obtained your Hubcap Manifest API key.
 - [x] Installed or updated Headcrab if required.
 - [x] Installed ASSella.
 - [x] Configured your Hubcap Manifest API key in ASSella.
+- [x] Verified SLSsteam, ASSella, and plugins work in **Desktop Mode** before switching to Game Mode.
 - [x] Confirmed that the application launches correctly.
 
 ---
