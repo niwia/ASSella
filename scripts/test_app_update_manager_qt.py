@@ -114,6 +114,17 @@ class AppUpdateProgressBridgeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+        cls._orig_force_arm64 = os.environ.pop("ASSELLA_FORCE_ARM64", None)
+        cls._machine_patcher = patch("platform.machine", return_value="x86_64")
+        cls._machine_patcher.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._machine_patcher.stop()
+        if cls._orig_force_arm64 is not None:
+            os.environ["ASSELLA_FORCE_ARM64"] = cls._orig_force_arm64
+        else:
+            os.environ.pop("ASSELLA_FORCE_ARM64", None)
 
     def setUp(self):
         self._threads_before = set(threading.enumerate())
@@ -1622,6 +1633,83 @@ class AppUpdateProgressBridgeTests(unittest.TestCase):
             self.assertFalse(parent_old.succeeded)
             self.assertIn("older than", (parent_old.error or "").lower())
             self.assertEqual(appimage.read_bytes(), b"intact newer beta")
+
+    def test_arm64_selects_arm64_appimage_and_zsync_assets(self):
+        """On aarch64 hosts, updater resolves ASSella-arm64.AppImage and its zsync/sha256 sidecars."""
+        parent = _make_parent("3.1.1", update_server="github", update_channel="stable")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            appimage = Path(temp_dir) / "ASSella-arm64.AppImage"
+            appimage.write_bytes(b"old arm64 bytes")
+            fake_zsync = Path(temp_dir) / "fake_zsync2"
+            fake_zsync.write_text("#!/bin/sh\nexit 0\n")
+            fake_zsync.chmod(0o755)
+            invoked_cmds = []
+            expected_bytes = b"new arm64 bytes"
+            expected_sha = hashlib.sha256(expected_bytes).hexdigest()
+
+            class FakePopen:
+                def __init__(self, cmd, *args, **kwargs):
+                    invoked_cmds.append(cmd)
+                    out_idx = cmd.index("-o") + 1
+                    Path(cmd[out_idx]).write_bytes(expected_bytes)
+                    self.stdout = io.BytesIO(b"100.0% 10.0 kBps\n")
+                    self.returncode = 0
+                    self.pid = 999993
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            def fake_urlopen(request, timeout=None):
+                url = getattr(request, "full_url", "") or ""
+                if "/releases/tags/v3.1.1" in url:
+                    return _FakeResponse(json.dumps({
+                        "tag_name": "v3.1.1",
+                        "prerelease": False,
+                        "target_commitish": "main",
+                        "assets": [
+                            {
+                                "name": "ASSella.AppImage",
+                                "browser_download_url": "https://github.com/v3.1.1/ASSella.AppImage",
+                            },
+                            {
+                                "name": "ASSella-arm64.AppImage",
+                                "browser_download_url": "https://github.com/v3.1.1/ASSella-arm64.AppImage",
+                            },
+                            {
+                                "name": "ASSella-arm64.AppImage.zsync",
+                                "browser_download_url": "https://github.com/v3.1.1/ASSella-arm64.AppImage.zsync",
+                            },
+                        ],
+                    }).encode())
+                if url == "https://github.com/v3.1.1/ASSella-arm64.AppImage.sha256":
+                    return _FakeResponse(f"{expected_sha}  ASSella-arm64.AppImage\n".encode())
+                raise AssertionError(f"Unexpected HTTP call: {url}")
+
+            with (
+                patch("platform.machine", return_value="aarch64"),
+                patch.dict(os.environ, {"APPIMAGE": str(appimage)}),
+                patch(
+                    "managers.app_update_manager.ThemedMessageBox.question",
+                    return_value=ThemedMessageBox.StandardButton.Yes,
+                ),
+                patch("managers.app_update_manager.urllib.request.urlopen", side_effect=fake_urlopen),
+                patch(
+                    "managers.app_update_manager._find_bundled_or_system_tool",
+                    side_effect=lambda name: str(fake_zsync) if name == "zsync2" else "",
+                ),
+                patch("managers.app_update_manager.subprocess.Popen", side_effect=FakePopen),
+            ):
+                AppUpdateManager(parent).run_self_update()
+                _pump_until(self.app, parent.finished.is_set)
+
+            self.assertTrue(parent.succeeded, f"unexpected error: {parent.error}")
+            self.assertEqual(appimage.read_bytes(), expected_bytes)
+            self.assertEqual(len(invoked_cmds), 1)
+            self.assertIn("https://github.com/v3.1.1/ASSella-arm64.AppImage", invoked_cmds[0])
+            self.assertIn("https://github.com/v3.1.1/ASSella-arm64.AppImage.zsync", invoked_cmds[0])
 
 
 if __name__ == "__main__":
