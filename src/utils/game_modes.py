@@ -167,6 +167,47 @@ def is_atom_managed(game: Any) -> bool:
     )
 
 
+# ── Library / Game Details capability tiers ────────────────────────────────
+# The Steam tab lists games ASSella does not own. Game Details used to classify
+# them as "not AT0-M", which left "Verify Files", branch switching, uninstall
+# and "Move to AT0-M" enabled on a Steam-managed install. Every action surface
+# (library row, Game Details, tools) must resolve the same tier from the record
+# itself — never from the library's `_active_tab` or an `is_steam_tab` flag,
+# because details is also opened from the updates panel and terminal.
+TIER_MANAGED = "managed"    # ACCELA/ASSella or AT0-M/plugin install
+TIER_DLC_ONLY = "dlc_only"  # base game is Steam's; only DLC depots are registered
+TIER_CATALOG = "catalog"    # unmanaged Steam catalogue entry
+
+
+def resolve_game_tier(game: Any) -> str:
+    """Resolve which set of Game Details actions a game record may expose.
+
+    DLC-only is checked before managed/AT0-M: a native DLC-only game carries
+    AT0-M flags too, but its base game still belongs to Steam, so it must never
+    offer install/verify/move/uninstall for the base AppID.
+    """
+    if not isinstance(game, dict):
+        return TIER_CATALOG
+
+    appid = str(game.get("appid") or game.get("app_id") or "").strip()
+    dlc_only = bool(
+        game.get("is_dlc_only") or game.get("dlc_only") or game.get("_dlc_only")
+    )
+    if not dlc_only and appid and appid not in ("0", "N/A", "unknown"):
+        try:
+            from utils.dlc_helpers import is_dlc_only_mode
+
+            dlc_only = is_dlc_only_mode(appid)
+        except Exception as e:  # settings layer failures must not grant actions
+            logger.debug(f"[GameModes] DLC-only lookup failed for {appid}: {e}")
+            dlc_only = False
+    if dlc_only:
+        return TIER_DLC_ONLY
+    if is_accela_managed(game) or is_atom_managed(game):
+        return TIER_MANAGED
+    return TIER_CATALOG
+
+
 _ACCELA_MARKER_NAMES = (
     ".assella",
     ".ASSELLA",

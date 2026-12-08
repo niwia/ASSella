@@ -158,6 +158,11 @@ class GameDetailsDialogV2(QDialog):
         self.game_data = game_data
         self.appid = str(game_data.get("appid") or game_data.get("app_id") or "0")
         self.settings = get_settings()
+        # Resolve capabilities from the record, never from the library tab:
+        # this dialog also opens from the updates panel and terminal.
+        from utils.game_modes import resolve_game_tier
+
+        self._game_tier = resolve_game_tier(game_data)
         self._active_fetchers = {}
         self.branches_loaded.connect(self._on_branches_loaded)
 

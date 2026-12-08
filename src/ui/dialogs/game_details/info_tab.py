@@ -97,21 +97,69 @@ def _is_vapor_mode(dialog, status: Optional[str] = None) -> bool:
     )
 
 
+def _game_tier(dialog) -> str:
+    """Resolve (and cache) the game's capability tier for this dialog.
+
+    Details can be opened without any library row context (updates panel,
+    terminal), so the tier must come from the record and the DLC-only setting.
+    """
+    tier = getattr(dialog, "_game_tier", None)
+    if tier:
+        return tier
+    try:
+        from utils.game_modes import resolve_game_tier
+
+        tier = resolve_game_tier(getattr(dialog, "game_data", {}) or {})
+    except Exception as e:
+        logger.debug(f"[InfoTab] Tier resolution failed for {getattr(dialog, 'appid', '')}: {e}")
+        tier = "catalog"
+    dialog._game_tier = tier
+    return tier
+
+
+def _require_managed_tier(dialog, action_label: str) -> bool:
+    """Refuse an ASSella-managed action on a Steam-owned install, with a reason."""
+    from utils.game_modes import TIER_DLC_ONLY, TIER_MANAGED
+    from ui.dialogs.themed_message_box import ThemedMessageBox
+
+    tier = _game_tier(dialog)
+    if tier == TIER_MANAGED:
+        return True
+
+    name = dialog.game_data.get("game_name") or f"App {dialog.appid}"
+    if tier == TIER_DLC_ONLY:
+        message = (
+            f"'{name}' is in DLC-Only mode.\n\n"
+            "Its base game stays managed by Steam, so ASSella cannot "
+            f"{action_label} it.\n\n"
+            "Use Manage DLCs on the library row to change its DLC depots."
+        )
+    else:
+        message = (
+            f"Steam manages '{name}'.\n\n"
+            f"ASSella cannot {action_label} it. Use Download DLCs on the "
+            "library row to configure its DLC depots."
+        )
+    ThemedMessageBox.information(dialog, "Not Available", message)
+    return False
+
+
 def _build_uninstall_tile(dialog, is_vapor_mode: bool) -> MaterialTile:
     """Uninstall tile: opens the unified uninstallation modal."""
-    from utils.dlc_helpers import is_dlc_only_mode
-
     tile = MaterialTile("Uninstall", "Standard", dialog, is_toggle=False)
     tile.update_state(False, dialog.accent_color, inactive_sub="Standard")
     tile.title_lbl.setStyleSheet("font-weight: bold; font-size: 8.5pt; color: #E57373; background: transparent;")
-    is_vapor_dlc = is_vapor_mode and (
-        is_dlc_only_mode(dialog.appid)
-        or bool(dialog.game_data.get("dlc_only"))
-        or bool(dialog.game_data.get("is_dlc_only"))
-    )
-    if is_vapor_dlc:
+
+    from utils.game_modes import TIER_DLC_ONLY, TIER_MANAGED
+
+    tier = _game_tier(dialog)
+    if tier != TIER_MANAGED:
         tile.setEnabled(False)
-        tile.setToolTip("Uninstall DLC-only AT0-M games from Steam.")
+        tile.setToolTip(
+            "DLC-Only games are uninstalled through the library's DLC actions."
+            if tier == TIER_DLC_ONLY
+            else "ASSella cannot uninstall a Steam-managed installation."
+        )
         return tile
 
     tile.setToolTip("Uninstall game files and configure cleanup options.")
@@ -160,6 +208,10 @@ def init_info_tab(dialog) -> None:
         dialog.settings.setValue(f"selected_branch/{dialog.appid}", saved_b)
 
     is_vapor_mode = _is_vapor_mode(dialog)
+    from utils.game_modes import TIER_DLC_ONLY, TIER_MANAGED
+
+    tier = _game_tier(dialog)
+    is_steam_owned = tier != TIER_MANAGED
 
     if is_vapor_mode:
         saved_b = "public"
@@ -174,16 +226,25 @@ def init_info_tab(dialog) -> None:
     dialog.branch_combo.addItem(f"{saved_b} ({installed_bid})" if (installed_bid and not is_vapor_mode) else saved_b, saved_b)
     dialog.branch_combo.setFixedHeight(32)
     dialog.branch_combo.setMaxVisibleItems(5)
-    if is_vapor_mode:
+    if is_vapor_mode or is_steam_owned:
         dialog.branch_combo.setEnabled(False)
-        dialog.branch_combo.setToolTip("Branch selection is disabled for AT0-M games.")
+        dialog.branch_combo.setToolTip(
+            "Branch selection is disabled for AT0-M games."
+            if is_vapor_mode
+            else "Branch selection is disabled: Steam manages this installation."
+        )
     actions_row.addWidget(dialog.branch_combo, 1)  # equal halves with the action button
 
     dialog.validate_btn = ProgressButton("Verify Build" if is_vapor_mode else "Verify Files", dialog)
     dialog.validate_btn.setFixedHeight(32)
-    if is_vapor_mode:
+    if is_vapor_mode or is_steam_owned:
         dialog.validate_btn.setEnabled(False)
-        dialog.validate_btn.setToolTip("Build verification is not available for AT0-M games.")
+        if tier == TIER_DLC_ONLY:
+            dialog.validate_btn.setToolTip("DLC-Only mode: the base game stays managed by Steam.")
+        elif is_vapor_mode:
+            dialog.validate_btn.setToolTip("Build verification is not available for AT0-M games.")
+        else:
+            dialog.validate_btn.setToolTip("Steam manages this installation; ASSella cannot install or verify it.")
         dialog.validate_btn.setStyleSheet("""
             QPushButton, QPushButton:disabled {
                 background-color: rgba(255, 255, 255, 0.04);
@@ -198,11 +259,24 @@ def init_info_tab(dialog) -> None:
         dialog.validate_btn.setStyleSheet("font-weight: bold; background: rgba(255, 255, 255, 0.047); color: rgba(255, 255, 255, 0.294); border: none;")
     actions_row.addWidget(dialog.validate_btn, 1)
 
-    if is_vapor_mode:
-        # Steam owns branch, updates and verification for AT0-M games.
+    if is_vapor_mode or is_steam_owned:
+        # Steam owns branch, updates and verification for AT0-M, DLC-only and
+        # unmanaged Steam installs alike.
         dialog.branch_combo.setVisible(False)
         dialog.validate_btn.setVisible(False)
-        note = QLabel("Steam client manages the properties of the game.")
+        if tier == TIER_DLC_ONLY:
+            note_text = (
+                "DLC-Only mode: the base game and its files belong to Steam. "
+                "DLC depots are configured from the library's Manage DLCs action."
+            )
+        elif is_vapor_mode:
+            note_text = "Steam client manages the properties of the game."
+        else:
+            note_text = (
+                "Steam manages this installation. ASSella cannot install, verify or move it; "
+                "use Download DLCs on the library row to configure its DLC depots."
+            )
+        note = QLabel(note_text)
         note.setWordWrap(True)
         note.setStyleSheet("color: rgba(255,255,255,0.6); font-size: 9pt; border: 1px dashed rgba(255,255,255,0.14);"
                            " border-radius: 8px; padding: 8px 12px; background: transparent;")
@@ -426,7 +500,20 @@ def init_info_tab(dialog) -> None:
     """
 
     from utils.game_modes import is_standalone_game
-    if is_standalone_game(dialog.game_data):
+    if is_steam_owned:
+        reason = (
+            "This game is DLC-only: its base game belongs to Steam. Manage DLCs from the library."
+            if tier == TIER_DLC_ONLY
+            else "Steam manages this installation; ASSella cannot move it to AT0-M."
+        )
+        dialog.move_to_vapor_btn.setEnabled(False)
+        dialog.move_to_vapor_btn.setStyleSheet(trans_disabled_style)
+        dialog.move_to_vapor_btn.setToolTip(reason)
+
+        dialog.remove_from_vapor_btn.setEnabled(False)
+        dialog.remove_from_vapor_btn.setStyleSheet(trans_disabled_style)
+        dialog.remove_from_vapor_btn.setToolTip(reason)
+    elif is_standalone_game(dialog.game_data):
         dialog.move_to_vapor_btn.setEnabled(False)
         dialog.move_to_vapor_btn.setStyleSheet(trans_disabled_style)
         dialog.move_to_vapor_btn.setToolTip("Standalone custom folder games cannot be moved to AT0-M.")
@@ -716,6 +803,12 @@ def update_validate_button(dialog) -> None:
     if not hasattr(dialog, "validate_btn") or not dialog.validate_btn:
         return
 
+    from utils.game_modes import TIER_MANAGED
+
+    if _game_tier(dialog) != TIER_MANAGED:
+        dialog.validate_btn.setEnabled(False)
+        return
+
     is_vm = _is_vapor_mode(dialog)
     if is_vm:
         dialog.validate_btn.setEnabled(False)
@@ -867,6 +960,9 @@ def on_validate_btn_clicked(dialog) -> None:
     parent = getattr(dialog, "parent_window", None)
     if not parent or not hasattr(parent, "_fetch_game_manifest"):
         logger.warning(f"parent_window._fetch_game_manifest unavailable for AppID {dialog.appid}")
+        return
+
+    if not _require_managed_tier(dialog, "install or verify"):
         return
 
     sel_branch = dialog.branch_combo.currentData() or "public" if hasattr(dialog, "branch_combo") else "public"
@@ -2212,6 +2308,9 @@ def _run_atom_move_with_progress(dialog, game_data: dict, game_name: str) -> dic
 
 
 def on_move_to_vapor_clicked(dialog) -> None:
+    if not _require_managed_tier(dialog, "move to AT0-M"):
+        return
+
     game_data = dialog.game_data
     appid = str(dialog.appid)
     game_name = game_data.get("game_name") or f"App {appid}"
@@ -2366,6 +2465,9 @@ def on_move_to_vapor_clicked(dialog) -> None:
 
 
 def on_remove_from_vapor_clicked(dialog) -> None:
+    if not _require_managed_tier(dialog, "move back to ASSella"):
+        return
+
     game_data = dialog.game_data
     appid = str(dialog.appid)
     game_name = game_data.get("game_name") or f"App {appid}"

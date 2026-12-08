@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Steam Tab: One Click, One Action Popup**: A single click on a game in **Library → Steam → Games** now opens a themed action popup with **Game Details**, **Download DLCs** / **Manage DLCs**, **Steam Store**, **SteamDB** and **Open Install Folder** (when installed). Double-click no longer hides a separate DLC action and the Steam right-click menu is gone, so the Steam tab uses the same one-click gesture as every other tab. Details, DLC setup (DepotSelectionDialog with the DLC-only guard and the active manifest provider), Store and SteamDB all reuse their existing paths.
+- **Game Details Respects Steam Ownership**: New `utils.game_modes.resolve_game_tier()` classifies each record as **managed**, **DLC-only** or **catalogue** from the record itself rather than the visible tab or a stale status. Unmanaged Steam installs no longer offer **Verify/Install**, branch switching, **Move to AT0-M** or **Uninstall**; DLC-only installs keep those disabled and leave the base game to Steam. DLC depot, unlock and tool actions stay available for configuring DLCs.
+
+### Fixed
+- Steam-tab context menu no longer calls the nonexistent `_open_install_folder` (the folder action now opens the resolved install path), and the DLC discovery callbacks post through `utils.main_thread.post_to_main_thread` instead of scheduling `QTimer.singleShot` from a worker thread.
+- DLC-Only sorting (`dlc_only_first`) now uses the record-aware predicate, so a record-flagged DLC-only game can no longer sort as a normal game.
+- Game Details' DRM tiles (SLSonline, Netsock, EOS proxy, Steamless, Goldberg) are now disabled for record-flagged DLC-only games, not only for setting-flagged ones.
+
 ## [3.2.0beta3] - 2026-11-29
 
 ### Added

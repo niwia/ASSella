@@ -484,8 +484,11 @@ class LibraryActionsMixin:
         if self._dialog_open:
             return
 
-        # Steam tab games: single click only highlights/selects row. Double-click triggers fetch.
+        # Steam-tab rows are catalogue entries, not ASSella installs. One click
+        # opens the same action surface every other tab uses; the details page
+        # is a destination inside it, not a hidden double-click side effect.
         if getattr(self, "_active_tab", "") == "steam" or game_data.get("is_steam_tab"):
+            self._show_steam_game_chooser(game_data)
             return
 
         # Debounce
@@ -527,9 +530,84 @@ class LibraryActionsMixin:
         finally:
             self._dialog_open = False
 
+    def _show_steam_game_chooser(self, game_data: dict) -> None:
+        """Open the Steam row's action popup (details / DLCs / store / SteamDB / folder).
+
+        Every destination reuses an existing path: DLC setup goes through
+        `_handle_steam_tab_game_clicked` so discovery, DepotSelectionDialog's
+        DLC-only guard and the active manifest provider are unchanged.
+        """
+        if getattr(self, "_dialog_open", False) or getattr(self, "_closing", False):
+            return
+
+        appid = str(game_data.get("appid", "")).strip()
+        if not appid or appid in ("0", "N/A", "unknown"):
+            return
+
+        install_path = str(game_data.get("install_path") or "").strip()
+        if not install_path or not os.path.isdir(install_path):
+            try:
+                from utils.game_modes import resolve_installed_game_location
+
+                resolved = resolve_installed_game_location(appid, game_data)
+                if resolved and resolved.get("install_path"):
+                    install_path = str(resolved["install_path"])
+            except Exception as e:
+                logger.debug(f"[SteamTab] Install path resolution failed for {appid}: {e}")
+
+        try:
+            from utils.dlc_helpers import is_dlc_only_mode
+
+            is_dlc_only = bool(
+                game_data.get("is_dlc_only") or game_data.get("dlc_only")
+            ) or is_dlc_only_mode(appid)
+        except Exception as e:
+            logger.debug(f"[SteamTab] DLC-only check failed for {appid}: {e}")
+            is_dlc_only = bool(game_data.get("is_dlc_only") or game_data.get("dlc_only"))
+
+        from ui.dialogs.library.steam_game_chooser import (
+            CHOICE_DLC,
+            CHOICE_DETAILS,
+            CHOICE_FOLDER,
+            CHOICE_STEAMDB,
+            CHOICE_STORE,
+            SteamGameChooserDialog,
+        )
+
+        self._dialog_open = True
+        try:
+            choice = SteamGameChooserDialog.ask(
+                self,
+                game_data,
+                accent_color=getattr(self, "accent_color", "#a1c9fd"),
+                install_path=install_path,
+                is_dlc_only=is_dlc_only,
+            )
+            if choice == CHOICE_DETAILS:
+                self._show_game_details_dialog(game_data)
+            elif choice == CHOICE_DLC:
+                self._handle_steam_tab_game_clicked(game_data)
+            elif choice == CHOICE_STORE:
+                from PyQt6.QtCore import QUrl
+                from PyQt6.QtGui import QDesktopServices
+
+                QDesktopServices.openUrl(QUrl(f"https://store.steampowered.com/app/{appid}/"))
+            elif choice == CHOICE_STEAMDB:
+                from PyQt6.QtCore import QUrl
+                from PyQt6.QtGui import QDesktopServices
+
+                QDesktopServices.openUrl(QUrl(f"https://steamdb.info/app/{appid}/"))
+            elif choice == CHOICE_FOLDER and install_path:
+                self._open_folder(install_path)
+        finally:
+            self._dialog_open = False
+
     def _on_item_double_clicked(self, item: QListWidgetItem) -> None:
-        """Handle double-click on game item:
-        For Steam tab games, initiates DLC-only manifest fetch and depot selection dialog.
+        """Handle double-click on game item.
+
+        Steam rows deliberately do nothing here: the single click already opened
+        the chooser, and a second, different action on double-click was the
+        inconsistency this replaced.
         """
         if not item or getattr(self, "_batch_mode", False):
             return
@@ -538,9 +616,8 @@ class LibraryActionsMixin:
             return
 
         if getattr(self, "_active_tab", "") == "steam" or game_data.get("is_steam_tab"):
-            self._handle_steam_tab_game_clicked(game_data)
-        else:
-            self._on_item_selected(item)
+            return
+        self._on_item_selected(item)
 
     def _show_steam_loading_overlay(self, label: str) -> None:
         """Shows floating 3x3 pixel wavefront loading overlay on the library parent."""
@@ -607,17 +684,9 @@ class LibraryActionsMixin:
             def _on_done():
                 self._on_dlc_discovery_finished(appid, name, game_data, disc, allow_store)
 
-            if hasattr(self, "_run_on_main_thread"):
-                from PyQt6.QtCore import QMetaObject, Qt, Q_ARG
-                QMetaObject.invokeMethod(
-                    self,
-                    "_run_on_main_thread",
-                    Qt.ConnectionType.QueuedConnection,
-                    Q_ARG(object, _on_done),
-                )
-            else:
-                from PyQt6.QtCore import QTimer
-                QTimer.singleShot(0, _on_done)
+            from utils.main_thread import post_to_main_thread
+
+            post_to_main_thread(_on_done)
 
         self.executor.submit(_bg_discover, False)
 
@@ -664,17 +733,9 @@ class LibraryActionsMixin:
                     def _on_store_done():
                         self._on_dlc_discovery_finished(appid, name, game_data, disc, True)
 
-                    if hasattr(self, "_run_on_main_thread"):
-                        from PyQt6.QtCore import QMetaObject, Qt, Q_ARG
-                        QMetaObject.invokeMethod(
-                            self,
-                            "_run_on_main_thread",
-                            Qt.ConnectionType.QueuedConnection,
-                            Q_ARG(object, _on_store_done),
-                        )
-                    else:
-                        from PyQt6.QtCore import QTimer
-                        QTimer.singleShot(0, _on_store_done)
+                    from utils.main_thread import post_to_main_thread
+
+                    post_to_main_thread(_on_store_done)
 
                 self.executor.submit(_bg_store_discover)
                 return
@@ -1654,33 +1715,10 @@ class LibraryActionsMixin:
             self._show_pending_assella_dialog(game_data)
             return
 
-        # For Steam tab games, offer DLC download and open folder options
+        # Steam rows use the same action popup as a single click; right-click no
+        # longer grows its own menu with a different (and broken) folder action.
         if getattr(self, "_active_tab", "") == "steam" or game_data.get("is_steam_tab"):
-            menu = QMenu(self)
-            menu.setStyleSheet(
-                f"""
-                QMenu {{
-                    background-color: #111111;
-                    color: #FFFFFF;
-                    border: 1px solid #333333;
-                }}
-                QMenu::item:selected {{
-                    background-color: {self.accent_color};
-                    color: #000000;
-                }}
-                """
-            )
-            dlc_action = QAction("Download DLCs", self)
-            dlc_action.triggered.connect(lambda: self._handle_steam_tab_game_clicked(game_data))
-            menu.addAction(dlc_action)
-
-            install_path = game_data.get("install_path")
-            if install_path and os.path.isdir(install_path):
-                open_folder_action = QAction("Open Install Folder", self)
-                open_folder_action.triggered.connect(lambda: self._open_install_folder(install_path))
-                menu.addAction(open_folder_action)
-
-            menu.exec(self.games_list.viewport().mapToGlobal(pos))
+            self._show_steam_game_chooser(game_data)
             return
 
         menu = QMenu(self)

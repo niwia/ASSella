@@ -15,6 +15,12 @@ Verification test suite for DLC-Only mode UX improvements:
      - Unowned DLC depots auto-selected
      - Steam-owned DLCs locked / greyscaled
      - Primary button text 'Register to AT0-M' when is_atom_mode=True
+  6. `utils.game_modes.resolve_game_tier` classifies managed / DLC-only /
+     catalogue from the record, not from the library tab or cached status.
+  7. Steam-tab single-click chooser: destinations, frameless frame, routing
+     through the existing DLC/manifest-provider path, and the click gestures.
+  8. Game Details tier gating: ACCELA-only actions stay hidden/disabled on
+     Steam-owned installs while DLC tools remain available.
 """
 
 import os
@@ -247,6 +253,254 @@ class TestDLCOnlyUX(unittest.TestCase):
         self.assertTrue(dlg.download_btn.text().startswith("Register to AT0-M"))
         self.assertFalse(dlg.move_to_atom_btn.isVisible())
         print("  [PASS] DepotSelectionDialog DLC AT0-M button styling and mode verified")
+
+    def test_06_game_tier_classification(self):
+        """Tiers come from the record, not the library tab or a cached status."""
+        from types import SimpleNamespace
+
+        from utils.game_modes import (
+            TIER_CATALOG,
+            TIER_DLC_ONLY,
+            TIER_MANAGED,
+            resolve_game_tier,
+        )
+
+        assert resolve_game_tier(
+            {"appid": "990001", "game_name": "Steam Game"}
+        ) == TIER_CATALOG, "Plain Steam catalogue rows must be catalog tier"
+
+        assert resolve_game_tier(
+            {"appid": "990002", "game_name": "DLC Game", "is_atom": True, "is_dlc_only": True}
+        ) == TIER_DLC_ONLY, "DLC-only must win over AT0-M flags (base game is Steam's)"
+
+        assert resolve_game_tier(
+            {"appid": "990003", "game_name": "Managed", "is_accela_install": True}
+        ) == TIER_MANAGED, "ACCELA/ASSella installs stay managed"
+
+        assert resolve_game_tier(
+            {"appid": "990004", "game_name": "Atom", "is_atom": True}
+        ) == TIER_MANAGED, "AT0-M installs stay managed"
+
+        # Game Details opened without a library row (updates panel/terminal)
+        # must still land on the catalog tier and not offer install/verify.
+        class _Btn:
+            enabled = True
+
+            def setEnabled(self, value):
+                self.enabled = value
+
+            def setText(self, _text):
+                pass
+
+            def setToolTip(self, _tip):
+                pass
+
+            def setStyleSheet(self, _style):
+                pass
+
+        from ui.dialogs.game_details.info_tab import update_validate_button
+
+        fake = SimpleNamespace(
+            game_data={"appid": "990005", "game_name": "Unmanaged"},
+            appid="990005",
+            validate_btn=_Btn(),
+            branch_combo=SimpleNamespace(),
+        )
+        update_validate_button(fake)
+        assert fake.validate_btn.enabled is False, (
+            "Verify/Install must be disabled for an unmanaged Steam game"
+        )
+        print("  [PASS] Catalog / DLC-only / managed tiers and verify gating verified")
+
+    def test_07_steam_chooser_destinations(self):
+        """Single-click popup exposes Details, DLCs, Store and SteamDB."""
+        from ui.dialogs.library.steam_game_chooser import (
+            CHOICE_DLC,
+            CHOICE_DETAILS,
+            CHOICE_FOLDER,
+            CHOICE_STEAMDB,
+            CHOICE_STORE,
+            SteamGameChooserDialog,
+        )
+
+        game = {"appid": "990010", "game_name": "Chooser Test"}
+        dlg = SteamGameChooserDialog(
+            None, game, accent_color="#a1c9fd", install_path="", is_dlc_only=False
+        )
+        try:
+            assert set(dlg.buttons) == {
+                CHOICE_DETAILS,
+                CHOICE_DLC,
+                CHOICE_STORE,
+                CHOICE_STEAMDB,
+            }, "Unmanaged Steam rows must offer Details/DLCs/Store/SteamDB"
+            assert CHOICE_FOLDER not in dlg.buttons, "No folder button without a path"
+            assert dlg.buttons[CHOICE_DLC].text() == "Download DLCs"
+            assert bool(dlg.windowFlags() & Qt.WindowType.FramelessWindowHint), (
+                "Chooser must use the themed frameless frame"
+            )
+            dlg._choose(CHOICE_STORE)
+            assert dlg.choice == CHOICE_STORE
+        finally:
+            dlg.deleteLater()
+
+        dlg2 = SteamGameChooserDialog(
+            None,
+            game,
+            accent_color="#a1c9fd",
+            install_path=str(REPO_ROOT),
+            is_dlc_only=True,
+        )
+        try:
+            assert CHOICE_FOLDER in dlg2.buttons, "Existing install path shows folder button"
+            assert dlg2.buttons[CHOICE_DLC].text() == "Manage DLCs"
+        finally:
+            dlg2.deleteLater()
+        print("  [PASS] Steam chooser destinations and frameless styling verified")
+
+    def test_08_steam_chooser_routing(self):
+        """Every chooser choice dispatches through an existing library path."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from PyQt6.QtGui import QDesktopServices
+
+        from ui.dialogs.library import actions as actions_mod
+        from ui.dialogs.library.steam_game_chooser import (
+            CHOICE_DETAILS,
+            CHOICE_DLC,
+            CHOICE_FOLDER,
+            CHOICE_STEAMDB,
+            CHOICE_STORE,
+        )
+
+        calls = []
+        host = SimpleNamespace(
+            _dialog_open=False,
+            _closing=False,
+            _active_tab="steam",
+            accent_color="#a1c9fd",
+            _show_game_details_dialog=lambda g: calls.append(("details", g["appid"])),
+            _handle_steam_tab_game_clicked=lambda g: calls.append(("dlc", g["appid"])),
+            _open_folder=lambda p: calls.append(("folder", p)),
+        )
+        game = {"appid": "990020", "game_name": "Route Test", "install_path": str(REPO_ROOT)}
+
+        chooser_cls = __import__(
+            "ui.dialogs.library.steam_game_chooser", fromlist=["SteamGameChooserDialog"]
+        ).SteamGameChooserDialog
+
+        for choice in (CHOICE_DETAILS, CHOICE_DLC, CHOICE_FOLDER):
+            calls.clear()
+            with patch.object(chooser_cls, "ask", return_value=choice):
+                actions_mod.LibraryActionsMixin._show_steam_game_chooser(host, dict(game))
+            assert len(calls) == 1, f"{choice} must dispatch exactly once (got {calls})"
+
+        assert calls[0][0] == "folder"
+        assert host._dialog_open is False, "Dialog guard must be released afterwards"
+
+        assert calls[0][1] == str(REPO_ROOT)
+
+        calls.clear()
+        with patch.object(chooser_cls, "ask", return_value=CHOICE_DETAILS):
+            actions_mod.LibraryActionsMixin._show_steam_game_chooser(host, dict(game))
+        assert calls == [("details", "990020")], f"Details must open once (got {calls})"
+
+        calls.clear()
+        with patch.object(chooser_cls, "ask", return_value=CHOICE_DLC):
+            actions_mod.LibraryActionsMixin._show_steam_game_chooser(host, dict(game))
+        assert calls == [("dlc", "990020")], f"DLC setup must open once (got {calls})"
+
+        opened = []
+        with patch.object(QDesktopServices, "openUrl", side_effect=lambda u: opened.append(u.toString())):
+            for choice, needle in ((CHOICE_STORE, "store.steampowered.com"), (CHOICE_STEAMDB, "steamdb.info")):
+                opened.clear()
+                with patch.object(chooser_cls, "ask", return_value=choice):
+                    actions_mod.LibraryActionsMixin._show_steam_game_chooser(host, dict(game))
+                assert len(opened) == 1 and needle in opened[0] and "990020" in opened[0], (
+                    f"{choice} must open {needle} for the row's AppID (got {opened})"
+                )
+
+        # No AppID / unknown rows never open a popup.
+        with patch.object(chooser_cls, "ask") as ask:
+            actions_mod.LibraryActionsMixin._show_steam_game_chooser(host, {"appid": "0"})
+            actions_mod.LibraryActionsMixin._show_steam_game_chooser(host, {})
+            assert not ask.called
+
+        # The gesture itself: one click opens the chooser; double-click is a
+        # no-op so a Steam row never has two different single-destination paths.
+        from PyQt6.QtCore import Qt as _Qt
+        from PyQt6.QtWidgets import QListWidgetItem
+
+        item = QListWidgetItem("Route Test")
+        item.setData(_Qt.ItemDataRole.UserRole, dict(game))
+
+        host._refreshing = False
+        host._select_mode = False
+        host._batch_mode = False
+        host._show_steam_game_chooser = (
+            lambda gd: actions_mod.LibraryActionsMixin._show_steam_game_chooser(host, gd)
+        )
+        calls.clear()
+        with patch.object(chooser_cls, "ask", return_value=None) as ask:
+            actions_mod.LibraryActionsMixin._on_item_selected(host, item)
+            assert ask.called, "One click on a Steam row must open the chooser"
+            assert not calls, "One click must not jump straight to a destination"
+            assert host._dialog_open is False
+
+            ask.reset_mock()
+            actions_mod.LibraryActionsMixin._on_item_double_clicked(host, item)
+            assert not ask.called, "Double-click must not open a second, different action"
+            assert not calls
+        print("  [PASS] Steam chooser routing, guard release, URLs and click gestures verified")
+
+    def test_09_game_details_tier_ui(self):
+        """Game Details must not expose ACCELA-only actions on Steam-owned installs."""
+        from ui.dialogs.gamelibrary_v2 import GameDetailsDialogV2
+
+        cases = [
+            (
+                "catalog",
+                {"appid": "991100", "game_name": "Catalog", "is_installed": True},
+            ),
+            (
+                "dlc_only",
+                {"appid": "991101", "game_name": "Dlc", "is_dlc_only": True, "is_installed": True},
+            ),
+            (
+                "managed",
+                {
+                    "appid": "991102",
+                    "game_name": "Managed",
+                    "is_accela_install": True,
+                    "accela_marker_path": str(REPO_ROOT),
+                    "is_installed": True,
+                },
+            ),
+        ]
+
+        for expected, game in cases:
+            dlg = GameDetailsDialogV2(None, dict(game))
+            try:
+                assert dlg._game_tier == expected, (
+                    f"tier for {expected} resolved to {dlg._game_tier}"
+                )
+                if expected == "managed":
+                    assert not dlg.validate_btn.isHidden(), "Verify must stay visible"
+                    assert not dlg.branch_combo.isHidden(), "Branch must stay visible"
+                    assert dlg.move_to_vapor_btn.isEnabled()
+                else:
+                    assert dlg.validate_btn.isHidden(), "Verify must be hidden"
+                    assert dlg.branch_combo.isHidden(), "Branch must be hidden"
+                    assert not dlg.move_to_vapor_btn.isEnabled()
+                    assert not dlg.remove_from_vapor_btn.isEnabled()
+                    assert not dlg.uninstall_tile.isEnabled(), "Uninstall must be disabled"
+                    assert not dlg.sls_tile.isEnabled()
+                    assert not dlg.b_steamless_aio.isEnabled()
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+        print("  [PASS] Game Details gating verified for catalog, DLC-only and managed")
 
 
 if __name__ == "__main__":

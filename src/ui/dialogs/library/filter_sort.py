@@ -99,8 +99,9 @@ class LibraryFilterSortMixin:
             has_update = game.get("update_status") == "update_available"
             return (0 if has_update else 1, str(game.get("game_name", "")).lower())
         if sort_option == "dlc_only_first":
-            from utils.dlc_helpers import is_dlc_only_mode
-            is_dlc = is_dlc_only_mode(str(game.get("appid", "")))
+            # Same predicate the badge uses: the record flag first, the setting
+            # only as a fallback, so sorting can never disagree with the row.
+            is_dlc = game_is_dlc_only(game)
             return (0 if is_dlc else 1, str(game.get("game_name", "")).lower())
         return str(game.get("game_name", "")).lower()
 
