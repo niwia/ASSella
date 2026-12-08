@@ -11,7 +11,7 @@ You just can't fix it from Game Mode, because Game Mode is the thing that's stuc
 You'll need to type a few commands, so plug in a USB keyboard.
 
 ::: tip SSH Alternative
-You can also **SSH** into the Steam Deck or PC from another computer or mobile device if you configured SSH beforehand. If connected via SSH, you can skip Step 2 and jump straight to [Step 3](#step-3-try-the-simple-fix-first).
+You can also **SSH** into the Steam Deck or PC from another computer or mobile device if you configured SSH beforehand. If connected via SSH, you can skip Step 2 and jump straight to [Step 3](#step-3-quick-fix-boot-to-desktop-mode-steamos).
 :::
 
 ---
@@ -33,51 +33,63 @@ Don't be alarmed when nothing shows up as you type your password. Linux hides it
 :::
 
 ::: details Never set a sudo/deck password?
-If you never set a password, you will need one before you can log in to a TTY. If you can access desktop mode or a terminal terminal window, run `passwd` to create one.
+If you never set a password, you will need one before you can log in to a TTY. If you can access Desktop Mode or a terminal window, run `passwd` to create one.
 :::
 
 ---
 
-## Step 3: Try the Simple Fix First
+## Step 3: Quick Fix — Boot to Desktop Mode (SteamOS)
 
-This completely removes the SLSsteam runtime folder so Steam can boot vanilla without hooks:
+Before trying manual TTY commands, the fastest and easiest way out on **SteamOS / Steam Deck** is to switch directly into **Desktop Mode**:
+
+```bash
+steamos-session-select plasma
+```
+
+You do **not** need to run `sudo reboot` — this immediately switches your session to Desktop Mode.
+
+Once in **Desktop Mode**:
+1. Open **Konsole** and run the Headcrab uninstaller (`reset2vanilla`) to remove Headcrab and SLSsteam:
+   ```bash
+   curl -fsSL "https://raw.githubusercontent.com/Deadboy666/h3adcr-b-modul3s/refs/heads/main/reset2vanilla.sh" | bash
+   ```
+2. Launch **Steam** in Desktop Mode and confirm it loads and works normally.
+3. Once Steam is verified working, you can start the setup over again from the [Installation Guide](/install).
+
+---
+
+## Step 4: Fallback — Manual TTY Fixes (Only If Step 3 Fails)
+
+Only use these fallback steps if `steamos-session-select plasma` does not work (for example, on non-SteamOS Linux distros or if Desktop Mode also fails to start).
+
+### Option A: Remove the SLSsteam Runtime Folder
+
+This removes the SLSsteam runtime folder so Steam can boot vanilla without hooks:
 
 ```bash
 rm -rf ~/.local/share/SLSsteam
 ```
 
 ::: tip No News is Good News
-Copy and run the command exactly as written. Nothing will print when it succeeds. What this does is remove the SLSsteam runtime directory from your system so Steam will boot normally.
+Copy and run the command exactly as written. Nothing will print when it succeeds.
 :::
 
-Then restart the device:
+Then return to your graphical session by pressing <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F1</kbd> (or <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F2</kbd>) — no `sudo reboot` needed.
+
+### Option B: Run the Reset Script Directly in TTY
+
+If Steam is still stuck after Option A, run the `reset2vanilla` script directly in the TTY:
 
 ```bash
-sudo reboot
-```
-
-It will ask for your password again. Give it a minute or two after rebooting, and Steam should load into Game Mode normally.
-
----
-
-## Step 4: Still Stuck? Run the Reset Script
-
-If Steam is still stuck on the loading screen after Step 3, or if you also installed Headcrab, go back to the TTY ([Step 2](#step-2-open-the-tty)) and run the vanilla reset script:
-
-```bash
-curl -fsSL "https://runn.i.ng/Deadboy666/h3adcr-b-modul3s/blob/main/reset2vanilla.sh" | bash
+curl -fsSL "https://raw.githubusercontent.com/Deadboy666/h3adcr-b-modul3s/refs/heads/main/reset2vanilla.sh" | bash
 ```
 
 ### What this script does:
-- This script does not touch the `SLSsteam` folder. Instead, it undoes the changes Headcrab made to how Steam launches, which is a different cause of the same symptom.
+- Undoes the changes Headcrab made to how Steam launches and cleans up Headcrab/SLSsteam hooks.
 - You may see a prompt asking about removing **Millennium**. It will usually skip past it on its own when piped into `bash`. If you also have Millennium installed, let us know on Discord and we will walk you through removing it separately.
 - On **Bazzite**, the script also cleans up legacy files and asks for your password.
 
-Then reboot again:
-
-```bash
-sudo reboot
-```
+Once finished, switch back to your graphical session with <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F1</kbd> (or <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F2</kbd>), or run `steamos-session-select plasma` on SteamOS to enter Desktop Mode.
 
 ---
 
