@@ -235,8 +235,9 @@ jobs:
                        test_nixos_and_gating_fixes test_wipe_sls_only \
                        test_deintegration; do
             echo "::group::$suite"
+            # Bound hangs (especially offscreen modal dialogs) per suite.
             QT_QPA_PLATFORM=offscreen XDG_RUNTIME_DIR=/tmp \
-              python -u "scripts/$suite.py"
+              timeout --verbose --kill-after=10s 120s python -u "scripts/$suite.py"
             echo "::endgroup::"
           done
 

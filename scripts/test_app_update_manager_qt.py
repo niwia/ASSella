@@ -1511,16 +1511,18 @@ class AppUpdateProgressBridgeTests(unittest.TestCase):
         captured_prompts = []
         parent_dg = _make_parent("2.9.9beta", update_server="github", update_channel="beta")
         with (
-            patch.dict(os.environ, {"APPIMAGE": "/tmp/ASSella.AppImage"}),
+            tempfile.TemporaryDirectory() as downgrade_dir,
+            patch.dict(os.environ, {"APPIMAGE": str(Path(downgrade_dir) / "ASSella.AppImage")}),
             patch("managers.app_update_manager.app_version", "3.1.1"),
-            patch("managers.app_update_manager.Path.exists", return_value=True),
-            patch("managers.app_update_manager.Path.is_file", return_value=True),
             patch(
                 "managers.app_update_manager.ThemedMessageBox.question",
                 side_effect=lambda _p, title, body, *_a: captured_prompts.append((title, body))
                 or ThemedMessageBox.StandardButton.No,
             ),
         ):
+            # Exercise the real path checks; mocking pathlib does not cover
+            # os.path.exists and can leave CI waiting on an offscreen dialog.
+            (Path(downgrade_dir) / "ASSella.AppImage").write_bytes(b"installed binary")
             AppUpdateManager(parent_dg).run_self_update()
 
         self.assertEqual(len(captured_prompts), 1)
