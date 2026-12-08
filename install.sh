@@ -551,8 +551,19 @@ run_headcrab_installer() {
 
     local tmp_headcrab
     tmp_headcrab="$(mktemp -t headcrab.XXXXXX.sh)"
-    echo -e "${YELLOW}[INFO] Downloading latest Headcrab installer...${NC}"
+    echo -e "${YELLOW}[INFO] Downloading Headcrab installer...${NC}"
+    # Pinned SHA-256 for headcrab.sh (upstream main @ audit time).
+    # Bump this constant in the same commit as any deliberate upstream change.
+    local headcrab_sha256="08b3a200443fa0a120bfef0414666250ae89f2b2aa56959febc908d9a8f0fe87"
     if curl -fsSL --retry 3 --retry-delay 2 "https://raw.githubusercontent.com/Deadboy666/h3adcr-b/main/headcrab.sh" -o "$tmp_headcrab"; then
+        local actual_sha256
+        actual_sha256="$(sha256sum "$tmp_headcrab" | awk '{print $1}')"
+        if [ "$actual_sha256" != "$headcrab_sha256" ] && [ "${ASSELLA_ALLOW_HEADCRAB_DRIFT:-0}" != "1" ]; then
+            echo -e "${RED}[ERROR] Headcrab installer checksum mismatch (expected ${headcrab_sha256:0:16}..., got ${actual_sha256:0:16}...). Refusing to run unverified script.${NC}"
+            echo -e "${RED}[ERROR] If upstream changed intentionally, set ASSELLA_ALLOW_HEADCRAB_DRIFT=1 to proceed.${NC}"
+            rm -f "$tmp_headcrab"
+            return 1
+        fi
         chmod +x "$tmp_headcrab"
         if [ -t 0 ]; then
             bash "$tmp_headcrab" || true
@@ -1967,10 +1978,11 @@ _attempt_download_and_verify() {
             echo -e "${RED}  expected: $expected_sha${NC}"
             echo -e "${RED}  actual:   $actual_sha${NC}"
             local proceed="n"
-            if [ "${ASSELLA_REQUIRE_SHA256:-0}" != "1" ] && { [ "${SKIP_CHECKSUM:-false}" = true ] || [ "${ASSELLA_SKIP_CHECKSUM:-0}" = "1" ]; }; then
-                echo -e "${YELLOW}[WARN] Checksum mismatch bypassed via flag/environment.${NC}"
+            # Verification is required by default. Explicit opt-out only.
+            if [ "${ASSELLA_ALLOW_UNVERIFIED:-0}" = "1" ] || [ "${SKIP_CHECKSUM:-false}" = true ] || [ "${ASSELLA_SKIP_CHECKSUM:-0}" = "1" ]; then
+                echo -e "${YELLOW}[WARN] Checksum mismatch bypassed via explicit opt-out (insecure).${NC}"
                 proceed="y"
-            elif [ "${ASSELLA_REQUIRE_SHA256:-0}" != "1" ] && [ "$allow_interactive" = true ] && { [ -t 0 ] || [ -r /dev/tty ]; }; then
+            elif [ "$allow_interactive" = true ] && { [ -t 0 ] || [ -r /dev/tty ]; }; then
                 proceed=$(prompt_user "Do you want to ignore the checksum mismatch and proceed anyway? [y/N]: " "n")
             fi
 
@@ -1983,17 +1995,18 @@ _attempt_download_and_verify() {
             ;;
         malformed|notool|fetch_error)
             echo -e "${RED}[ERROR] Cannot verify checksum ($sha_state).${NC}"
-            if [ "${ASSELLA_REQUIRE_SHA256:-0}" != "1" ] && { [ "${SKIP_CHECKSUM:-false}" = true ] || [ "${ASSELLA_SKIP_CHECKSUM:-0}" = "1" ]; }; then
-                echo -e "${YELLOW}[WARN] Checksum verification bypassed via flag/environment ($sha_state).${NC}"
+            if [ "${ASSELLA_ALLOW_UNVERIFIED:-0}" = "1" ] || [ "${SKIP_CHECKSUM:-false}" = true ] || [ "${ASSELLA_SKIP_CHECKSUM:-0}" = "1" ]; then
+                echo -e "${YELLOW}[WARN] Checksum verification bypassed via explicit opt-out (insecure) ($sha_state).${NC}"
                 return 0
             fi
+            echo -e "${RED}[ERROR] Refusing unverified download. Set ASSELLA_ALLOW_UNVERIFIED=1 to opt out explicitly.${NC}"
             rm -f "$DL_TMP"
             return 3
             ;;
         missing)
             echo -e "${YELLOW}[WARN] No published .sha256 for this release; integrity NOT verified.${NC}"
-            if [ "${ASSELLA_REQUIRE_SHA256:-0}" = "1" ]; then
-                echo -e "${RED}[ERROR] ASSELLA_REQUIRE_SHA256=1 set, refusing unverified download.${NC}"
+            if [ "${ASSELLA_ALLOW_UNVERIFIED:-0}" != "1" ]; then
+                echo -e "${RED}[ERROR] Refusing unverified download (no .sha256 published). Set ASSELLA_ALLOW_UNVERIFIED=1 to opt out explicitly.${NC}"
                 rm -f "$DL_TMP"
                 return 3
             fi

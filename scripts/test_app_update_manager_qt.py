@@ -241,7 +241,7 @@ class AppUpdateProgressBridgeTests(unittest.TestCase):
                     return self.returncode
 
             with (
-                patch.dict(os.environ, {"APPIMAGE": str(appimage)}),
+                patch.dict(os.environ, {"APPIMAGE": str(appimage), "ASSELLA_ALLOW_UNVERIFIED": "1"}),
                 patch(
                     "managers.app_update_manager.ThemedMessageBox.question",
                     return_value=ThemedMessageBox.StandardButton.Yes,
@@ -293,7 +293,7 @@ class AppUpdateProgressBridgeTests(unittest.TestCase):
             mgr = AppUpdateManager(parent)
 
             with (
-                patch.dict(os.environ, {"APPIMAGE": str(appimage)}),
+                patch.dict(os.environ, {"APPIMAGE": str(appimage), "ASSELLA_ALLOW_UNVERIFIED": "1"}),
                 patch(
                     "managers.app_update_manager.ThemedMessageBox.question",
                     return_value=ThemedMessageBox.StandardButton.Yes,
@@ -411,7 +411,7 @@ class AppUpdateProgressBridgeTests(unittest.TestCase):
 
             mgr = AppUpdateManager(parent)
             with (
-                patch.dict(os.environ, {"APPIMAGE": str(appimage)}),
+                patch.dict(os.environ, {"APPIMAGE": str(appimage), "ASSELLA_ALLOW_UNVERIFIED": "1"}),
                 patch("managers.app_update_manager.ThemedMessageBox.question", side_effect=fake_question),
                 patch("managers.app_update_manager.urllib.request.urlopen", side_effect=_release_urlopen("v3.1.0")),
                 patch("managers.app_update_manager.shutil.which", return_value=str(fake_updater)),
@@ -452,7 +452,7 @@ class AppUpdateProgressBridgeTests(unittest.TestCase):
                     return self.returncode
 
             with (
-                patch.dict(os.environ, {"APPIMAGE": str(symlink_appimage)}),
+                patch.dict(os.environ, {"APPIMAGE": str(symlink_appimage), "ASSELLA_ALLOW_UNVERIFIED": "1"}),
                 patch(
                     "managers.app_update_manager.ThemedMessageBox.question",
                     return_value=ThemedMessageBox.StandardButton.Yes,
@@ -525,7 +525,7 @@ class AppUpdateProgressBridgeTests(unittest.TestCase):
                 return None
 
             with (
-                patch.dict(os.environ, {"APPIMAGE": str(appimage)}),
+                patch.dict(os.environ, {"APPIMAGE": str(appimage), "ASSELLA_ALLOW_UNVERIFIED": "1"}),
                 patch(
                     "managers.app_update_manager.ThemedMessageBox.question",
                     return_value=ThemedMessageBox.StandardButton.Yes,

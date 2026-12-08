@@ -631,7 +631,7 @@ class CanaryWelcomeDialog(QDialog):
                 headers = {"Authorization": f"Bearer {key}"}
                 url = f"{BASE_URL}/user/stats"
                 resp = execute_hubcap_request(
-                    get_session(), "GET", url, headers=headers, params={"api_key": key}, timeout=10
+                    get_session(), "GET", url, headers=headers, timeout=10
                 )
                 resp.raise_for_status()
                 data = resp.json()
@@ -906,21 +906,64 @@ class CanaryWelcomeDialog(QDialog):
         except Exception as e:
             logger.debug(f"Failed to auto-toggle API: yes: {e}")
 
+    # Pinned SHA-256 for headcrab.sh (upstream main @ audit time).
+    # Bump in the same commit as any deliberate upstream change; must match install.sh.
+    _HEADCRAB_SHA256 = "08b3a200443fa0a120bfef0414666250ae89f2b2aa56959febc908d9a8f0fe87"
+    _HEADCRAB_URL = (
+        "https://raw.githubusercontent.com/Deadboy666/h3adcr-b/main/headcrab.sh"
+    )
+
     def _run_headcrab_installer(self) -> None:
         self.btn_run_headcrab.setEnabled(False)
         self.btn_run_headcrab.setText("Running in Terminal...")
 
-        cmd = "curl -fsSL headcrab.pages.dev | bash; echo ''; echo 'Press Enter to finish...'; read"
-        terminals = [
-            ["konsole", "-e", "bash", "-c", cmd],
-            ["gnome-terminal", "--", "bash", "-c", cmd],
-            ["alacritty", "-e", "bash", "-c", cmd],
-            ["kitty", "bash", "-c", cmd],
-            ["xterm", "-e", "bash", "-c", cmd],
-            ["xdg-terminal-exec", "bash", "-c", cmd],
-        ]
+        def _download_verified() -> tuple[Path | None, str]:
+            """Download headcrab.sh and verify its pinned checksum.
+
+            Never pipes a remote script straight to bash: the bytes are
+            hashed first, and a mismatch aborts unless
+            ASSELLA_ALLOW_HEADCRAB_DRIFT=1 is explicitly set.
+            """
+            import hashlib
+            import tempfile
+            import urllib.request
+
+            try:
+                req = urllib.request.Request(self._HEADCRAB_URL, headers={"User-Agent": "ASSella"})
+                with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 (pinned https host)
+                    data = resp.read(10 * 1024 * 1024)
+                digest = hashlib.sha256(data).hexdigest()
+                if digest != self._HEADCRAB_SHA256 and os.environ.get("ASSELLA_ALLOW_HEADCRAB_DRIFT") != "1":
+                    return None, (
+                        f"Headcrab checksum mismatch (expected {self._HEADCRAB_SHA256[:16]}…, "
+                        f"got {digest[:16]}…). Refusing to run unverified script."
+                    )
+                fd, name = tempfile.mkstemp(prefix="headcrab-", suffix=".sh")
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                os.chmod(name, 0o755)
+                return Path(name), ""
+            except Exception as e:
+                return None, f"Failed to download Headcrab installer: {e}"
 
         def _runner():
+            script_path, error = _download_verified()
+            if script_path is None:
+                logger.error(f"[Headcrab] {error}")
+                self._headcrab_done_signal.emit()
+                return
+
+            # Terminal runs the verified local file, not a remote stream.
+            quoted = "'" + str(script_path).replace("'", "'\\''") + "'"
+            cmd = f"bash {quoted}; echo ''; echo 'Press Enter to finish...'; read"
+            terminals = [
+                ["konsole", "-e", "bash", "-c", cmd],
+                ["gnome-terminal", "--", "bash", "-c", cmd],
+                ["alacritty", "-e", "bash", "-c", cmd],
+                ["kitty", "bash", "-c", cmd],
+                ["xterm", "-e", "bash", "-c", cmd],
+                ["xdg-terminal-exec", "bash", "-c", cmd],
+            ]
             proc = None
             for t in terminals:
                 bin_path = shutil.which(t[0])
@@ -931,10 +974,14 @@ class CanaryWelcomeDialog(QDialog):
                     except Exception:
                         pass
             if proc is None:
-                proc = subprocess.Popen(["bash", "-c", "curl -fsSL headcrab.pages.dev | bash"])
+                proc = subprocess.Popen(["bash", "-c", cmd])
 
             if proc:
                 proc.wait()
+            try:
+                script_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
             self._headcrab_done_signal.emit()
 

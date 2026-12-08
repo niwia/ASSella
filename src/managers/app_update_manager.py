@@ -644,7 +644,12 @@ def _verify_sha256_file(
 ) -> None:
     """Verify ``file_path`` against manifest SHA-256 or a remote ``.sha256`` sidecar."""
     expected = (expected_hex or "").strip().lower() or None
-    strict = bool(require_checksum or (os.environ.get("ASSELLA_REQUIRE_SHA256") == "1"))
+    # Checksums are required by default: an unverified AppImage must not be
+    # installed. Opt out explicitly with ASSELLA_ALLOW_UNVERIFIED=1 (insecure,
+    # for locally-built / legacy releases with no sidecar) or require via
+    # ASSELLA_REQUIRE_SHA256=1 (same as default, kept for compatibility).
+    allow_unverified = os.environ.get("ASSELLA_ALLOW_UNVERIFIED") == "1"
+    strict = bool(require_checksum or not allow_unverified)
 
     if not expected and sidecar_url:
         try:

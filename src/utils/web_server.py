@@ -40,6 +40,48 @@ def get_local_ip() -> str:
     return ip
 
 
+def _validated_local_zip(local_path) -> str | None:
+    """Return the resolved ZIP path if it stays inside the manifest cache.
+
+    ``local_path`` comes from the HTTP client, so it must never be able to
+    point ``ProcessZipTask`` at an arbitrary on-disk file.
+    """
+    if not local_path:
+        return None
+    try:
+        resolved = Path(str(local_path)).resolve()
+    except Exception:
+        return None
+    if resolved.suffix.lower() != ".zip" or not resolved.is_file():
+        return None
+    try:
+        from utils.helpers import get_base_path
+
+        manifests_dir = (Path(get_base_path()) / "hubcap_manifests").resolve()
+    except Exception:
+        return None
+    try:
+        resolved.relative_to(manifests_dir)
+    except ValueError:
+        return None
+    return str(resolved)
+
+
+def _validated_selected_depots(selected_depots) -> list[str] | None:
+    """Return digit-only depot IDs, or None when the value is malformed."""
+    if selected_depots is None:
+        return None
+    if not isinstance(selected_depots, (list, tuple)):
+        return "invalid"
+    cleaned: list[str] = []
+    for item in selected_depots:
+        text = str(item).strip()
+        if not text.isdigit():
+            return "invalid"
+        cleaned.append(text)
+    return cleaned
+
+
 def read_progress_snapshot(main_win) -> tuple:
     """Return ``(progress, speed)`` for the web UI.
 
@@ -81,10 +123,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         expected = getattr(self.server, "auth_token", "")
         if not expected:
             return False
+        # Header-only: tokens in query strings leak into logs, history and
+        # Referer. The bundled UI attaches the header (res/web_ui.html).
         provided = self.headers.get("X-ASSella-Token", "")
-        if not provided:
-            # Allow ?token= for navigation (e.g. the LAN link opened in a browser).
-            provided = parse_qs(urlparse(self.path).query).get("token", [""])[0]
         return hmac.compare_digest(str(provided), str(expected))
 
     def _require_auth(self) -> bool:
@@ -334,8 +375,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             self._set_headers()
             self.wfile.write(json.dumps(res).encode("utf-8"))
         except Exception as e:
-            logger.error(f"Web UI: failed to retrieve status: {e}", exc_info=True)
-            self.send_error(500, str(e))
+            self._send_error_safe(500, "Failed to retrieve status", e)
 
     def _handle_get_search(self, query):
         q_list = query.get("q")
@@ -415,6 +455,22 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             self._set_headers(status=400)
             self.wfile.write(json.dumps({"error": "Missing or invalid appid parameter"}).encode("utf-8"))
             return
+
+        if local_path is not None:
+            validated = _validated_local_zip(local_path)
+            if validated is None:
+                self._set_headers(status=400)
+                self.wfile.write(json.dumps({"error": "Invalid local_path"}).encode("utf-8"))
+                return
+            local_path = validated
+
+        depots_check = _validated_selected_depots(selected_depots)
+        if depots_check == "invalid":
+            self._set_headers(status=400)
+            self.wfile.write(json.dumps({"error": "Invalid depots parameter"}).encode("utf-8"))
+            return
+        if depots_check is not None:
+            selected_depots = depots_check
 
         # Start async manifest fetch + queueing in a separate thread so as not to block HTTP requests
         threading.Thread(
@@ -610,6 +666,11 @@ class WebServerManager:
 
             # Use the bundle for the branch the user selected for this game
             branch = _api.get_selected_branch(appid)
+            if local_path is not None:
+                local_path = _validated_local_zip(local_path)
+                if local_path is None:
+                    logger.warning(f"Web UI: rejected invalid local_path for {appid}")
+                    return
             if not local_path:
                 save_path = _api.get_manifest_zip_path(appid, branch)
                 if save_path.exists():
