@@ -339,8 +339,16 @@ def safe_extract_zip(zip_path: str, dest_dir: str) -> int:
     dest = Path(dest_dir).resolve()
     dest.mkdir(parents=True, exist_ok=True)
 
+    # Zip-bomb guard: cap per-member and total decompressed size. Manifest
+    # bundles are small; anything above these bounds is hostile or corrupt.
+    _MAX_MEMBER = 200 * 1024 * 1024
+    _MAX_TOTAL = 2 * 1024 * 1024 * 1024
+
     with zipfile.ZipFile(zip_path, "r") as archive:
         members = archive.infolist()
+        total = sum(m.file_size for m in members)
+        if any(m.file_size > _MAX_MEMBER for m in members) or total > _MAX_TOTAL:
+            raise ValueError(f"Refusing oversized archive: {total} bytes total")
         for member in members:
             name = member.filename
             # Reject absolute paths and Windows drive/UNC forms outright.

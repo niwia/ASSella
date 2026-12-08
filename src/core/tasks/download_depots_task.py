@@ -211,6 +211,30 @@ class DownloadDepotsTask(QObject):
 
             total_depots = len(commands)
             self.total_download_size_for_this_job = sum(depot_sizes)
+
+            # Disk-space pre-check: fail fast with a clear message instead of
+            # dying mid-download on a full disk. 1.2x margin covers the
+            # unpacked (uncompressed) size overshoot. Unknown sizes (0)
+            # never block the download.
+            if self.total_download_size_for_this_job > 0:
+                try:
+                    import shutil
+
+                    needed = int(self.total_download_size_for_this_job * 1.2)
+                    free = shutil.disk_usage(dest_path).free
+                    if free < needed:
+                        err_msg = (
+                            f"Not enough disk space: need ~{needed / 1e9:.1f} GB, "
+                            f"only {free / 1e9:.1f} GB free at {dest_path}. "
+                            "Free space or choose another download location."
+                        )
+                        logger.error(f"[DownloadDepotsTask] {err_msg}")
+                        self.progress.emit(f"ERROR: {err_msg}")
+                        self._emit_error((RuntimeError, err_msg, None))
+                        return
+                except Exception as _disk_err:
+                    logger.debug(f"[DownloadDepotsTask] Disk-space pre-check skipped: {_disk_err}")
+
             self.actual_download_bytes_for_this_job = 0
             self.actual_uncompressed_bytes_for_this_job = 0
             self.completed_so_far_for_this_job = 0

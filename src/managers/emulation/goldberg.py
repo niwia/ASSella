@@ -46,8 +46,12 @@ class GoldbergMixin:
         prompt_component_missing(self._resolve_goldberg_parent(), key)
 
     def _finalize_goldberg(self, auto_apply: bool):
-        # 5. Goldberg
+        # 5. Goldberg — one DRM strategy per job. Steamless and Goldberg
+        # both patch the same files; running both double-patches them.
         if not (auto_apply and not self.is_cancelling and self.current_dest_path):
+            return
+        if "steamless" in getattr(self, "_job_steps_completed", set()):
+            logger.info("[Goldberg] Steamless already applied to this job; skipping Goldberg.")
             return
 
         # Goldberg is an optional download now. If the user asked for it

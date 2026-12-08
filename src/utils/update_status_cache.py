@@ -31,6 +31,9 @@ CACHE_TTL_SECONDS = 24 * 60 * 60
 # or interrupted update left behind cannot outlive the install it described.
 UPDATE_AVAILABLE_RECHECK_SECONDS = 24 * 60 * 60
 
+# Absolute cap: even with the checker disabled, a stale badge must expire.
+UPDATE_AVAILABLE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+
 # Status values that are considered "conclusively known" and worth persisting
 PERSISTENT_STATUSES = {"update_available", "up_to_date", "standalone"}
 
@@ -83,8 +86,12 @@ class UpdateStatusCache:
             if status not in PERSISTENT_STATUSES:
                 return None
 
-            # "update_available" never expires — user must download the update to clear it
+            # "update_available" is re-validated daily, but has an absolute
+            # 7-day cap so a badge can't stick forever with the checker off.
             if status == "update_available":
+                age = time.time() - entry.get("updated_at", 0)
+                if age > UPDATE_AVAILABLE_MAX_AGE_SECONDS:
+                    return None  # Expired: let the checker re-validate.
                 return status
 
             # "up_to_date" expires after TTL

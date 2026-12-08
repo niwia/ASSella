@@ -472,12 +472,24 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if depots_check is not None:
             selected_depots = depots_check
 
+        # Dedup per AppID: a second concurrent request for the same game
+        # is answered as already_queued instead of spawning another sweep.
+        with self.server._update_lock:
+            if appid in self.server._inflight_appids:
+                self._set_headers()
+                self.wfile.write(json.dumps({"status": "already_queued", "appid": appid}).encode("utf-8"))
+                return
+            self.server._inflight_appids.add(appid)
+
+        def _run_update():
+            try:
+                self.server.download_and_queue_update_sync(appid, selected_depots, local_path)
+            finally:
+                with self.server._update_lock:
+                    self.server._inflight_appids.discard(appid)
+
         # Start async manifest fetch + queueing in a separate thread so as not to block HTTP requests
-        threading.Thread(
-            target=self.server.download_and_queue_update_sync,
-            args=(appid, selected_depots, local_path),
-            daemon=True,
-        ).start()
+        threading.Thread(target=_run_update, daemon=True).start()
 
         self._set_headers()
         self.wfile.write(json.dumps({"status": "queued_update_job", "appid": appid}).encode("utf-8"))
@@ -571,10 +583,21 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             self._send_error_safe(500, "Prepare download failed", e)
 
     def _handle_post_update_all(self):
-        threading.Thread(
-            target=self.server.update_all_flow_sync,
-            daemon=True,
-        ).start()
+        with self.server._update_lock:
+            if self.server._update_all_running:
+                self._set_headers()
+                self.wfile.write(json.dumps({"status": "already_running"}).encode("utf-8"))
+                return
+            self.server._update_all_running = True
+
+        def _run_all():
+            try:
+                self.server.update_all_flow_sync()
+            finally:
+                with self.server._update_lock:
+                    self.server._update_all_running = False
+
+        threading.Thread(target=_run_all, daemon=True).start()
         self._set_headers()
         self.wfile.write(json.dumps({"status": "queued_update_all_job"}).encode("utf-8"))
 
@@ -594,6 +617,10 @@ class WebServer(ThreadingHTTPServer):
         self.port = port
         # Per-session shared secret. Regenerated on every start.
         self.auth_token = auth_token or secrets.token_urlsafe(32)
+        # Dedup: one in-flight update per AppID, one update-all at a time.
+        self._update_lock = threading.Lock()
+        self._inflight_appids: set = set()
+        self._update_all_running = False
         super().__init__((host, port), WebRequestHandler)
 
 

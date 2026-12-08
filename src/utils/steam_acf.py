@@ -100,6 +100,13 @@ def atomic_write_acf(acf_path: str, content: str) -> bool:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        # Rotation: keep only the 3 newest backups per ACF.
+        try:
+            backups = sorted(path.parent.glob(f"{path.name}.assella-bak-*"))
+            for old in backups[:-3]:
+                old.unlink(missing_ok=True)
+        except Exception as _rot_err:
+            logger.debug(f"[SteamACF] Backup rotation skipped: {_rot_err}")
         return True
     except Exception as e:
         logger.warning(f"[SteamACF] Atomic ACF write failed for {acf_path}: {e}")
