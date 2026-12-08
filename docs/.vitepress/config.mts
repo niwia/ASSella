@@ -15,7 +15,6 @@ export default defineConfig({
     siteTitle: 'ASSella',
     nav: [
       { text: 'Installation Guide', link: '/install' },
-      { text: 'ARM64 (Preview)', link: '/arm64' },
       { text: 'Uran', link: '/uran' },
       { text: 'Epsilon', link: '/epsilon' },
       {
@@ -67,10 +66,6 @@ export default defineConfig({
         ]
       },
       {
-        text: 'ARM64',
-        items: [{ text: 'ARM64 & Armada OS (Preview)', link: '/arm64' }]
-      },
-      {
         text: 'Uran',
         items: [{ text: 'Uran (Decky Plugin)', link: '/uran' }]
       },
@@ -99,7 +94,7 @@ export default defineConfig({
     },
     footer: {
       message: 'Assella is a personal passion project, built on top of the Lain project. It was developed over several months by a swarm of AI agents, and tested by a small group of human volunteers.',
-      copyright: 'AI agents involved: Google Gemini (3.8, 3.5, 2.5) · Anthropic Claude (Sonnet 5.5, 4.6) · DeepSeek 4.1 · Kimi 2.5 · MiniMax M3.1 · GLM 5.3 · Codex GPT 6 Luna'
+      copyright: 'AI agents involved: Google Gemini (Hydrogen, Neon, 3.8, 3.5, 2.5) · Anthropic Claude (Sonnet 5.5, 4.6) · DeepSeek 4.1 · Kimi 2.5 · MiniMax M3.1 · GLM 5.3 · Codex GPT (6.2 Astra, 6.1 Sol, 6 Luna)'
     }
   }
 })
