@@ -279,7 +279,7 @@ def register_plugin_game(
     # AdditionalDepots: Base AppIDs and DLC AppIDs must NEVER be in clean_depots
     if is_dlc_only:
         from utils.dlc_helpers import filter_dlc_depots_only
-        clean_depots = filter_dlc_depots_only(depot_ids, appid_str, dlc_appids=clean_dlc_appids)
+        clean_depots = filter_dlc_depots_only(depot_ids, appid_str, dlc_appids=clean_dlc_appids, keep_unknown_explicit=True)
     else:
         clean_depots = [
             str(d).strip() for d in depot_ids

@@ -50,7 +50,8 @@ def _validated_local_zip(local_path) -> str | None:
         return None
     try:
         resolved = Path(str(local_path)).resolve()
-    except Exception:
+    except (ValueError, OSError) as e:
+        logger.debug(f"Web UI: invalid local_path {local_path!r}: {e}")
         return None
     if resolved.suffix.lower() != ".zip" or not resolved.is_file():
         return None
@@ -58,26 +59,32 @@ def _validated_local_zip(local_path) -> str | None:
         from utils.helpers import get_base_path
 
         manifests_dir = (Path(get_base_path()) / "hubcap_manifests").resolve()
-    except Exception:
+    except (ImportError, OSError, RuntimeError) as e:
+        logger.debug(f"Web UI: could not resolve manifest dir: {e}")
         return None
     try:
         resolved.relative_to(manifests_dir)
     except ValueError:
+        logger.debug(f"Web UI: local_path outside manifest cache: {local_path!r}")
         return None
     return str(resolved)
 
 
 def _validated_selected_depots(selected_depots) -> list[str] | None:
-    """Return digit-only depot IDs, or None when the value is malformed."""
+    """Return digit-only depot IDs, or None when not provided.
+
+    Raises ValueError when the client supplied something malformed
+    (a non-list, or a non-digit entry).
+    """
     if selected_depots is None:
         return None
     if not isinstance(selected_depots, (list, tuple)):
-        return "invalid"
+        raise ValueError("depots must be a list of digit IDs")
     cleaned: list[str] = []
     for item in selected_depots:
         text = str(item).strip()
         if not text.isdigit():
-            return "invalid"
+            raise ValueError(f"depot ID is not a digit string: {item!r}")
         cleaned.append(text)
     return cleaned
 
@@ -464,8 +471,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 return
             local_path = validated
 
-        depots_check = _validated_selected_depots(selected_depots)
-        if depots_check == "invalid":
+        try:
+            depots_check = _validated_selected_depots(selected_depots)
+        except ValueError:
             self._set_headers(status=400)
             self.wfile.write(json.dumps({"error": "Invalid depots parameter"}).encode("utf-8"))
             return

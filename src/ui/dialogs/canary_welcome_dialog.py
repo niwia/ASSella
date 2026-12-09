@@ -980,8 +980,8 @@ class CanaryWelcomeDialog(QDialog):
                 proc.wait()
             try:
                 script_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            except OSError as _unlink_err:
+                logger.debug(f"[Headcrab] Could not remove temp script: {_unlink_err}")
 
             self._headcrab_done_signal.emit()
 

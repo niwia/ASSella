@@ -275,7 +275,7 @@ def perform_steam_handoff(
         else:
             selected_depots = [d for d in all_d if str(d) != str(appid)]
     elif is_dlc:
-        selected_depots = filter_dlc_depots_only(selected_depots, appid, depots_meta=depots_meta)
+        selected_depots = filter_dlc_depots_only(selected_depots, appid, depots_meta=depots_meta, keep_unknown_explicit=True)
 
     # Exclude any depots without decryption keys (except shared redists) to avoid Steam DepotWithoutKey errors
     from utils.plugin_games import SHARED_REDISTS

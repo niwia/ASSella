@@ -179,7 +179,9 @@ def main() -> int:
     rfns = [n.name for n in rtree.body if isinstance(n, ast.FunctionDef)]
     rimports = [n for n in rtree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
     check(len(rfns) >= 6, f"rules.py defines {len(rfns)} functions")
-    check(not rimports, "rules.py has no imports at all - pure functions over a dict")
+    # rules.py may import pure shared helpers (utils.text_format), but never Qt.
+    check(all("PyQt6" not in (getattr(n, "module", "") or "") for n in rimports),
+          "rules.py imports no Qt (pure helpers only)")
 
     print()
     if _failures:

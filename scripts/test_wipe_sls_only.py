@@ -69,8 +69,9 @@ class TestWipeSlsOnly(unittest.TestCase):
         mock_cfg.exists.return_value = False
         mock_cfg_path.return_value = mock_cfg
 
-        # Run _wipe_sls_only
-        success, err = LibraryActionsMixin._wipe_sls_only(self.game_data)
+        # Run _wipe_sls_only (instance method: summary lives on the instance)
+        host = LibraryActionsMixin.__new__(LibraryActionsMixin)
+        success, err, _summary = host._wipe_sls_only(self.game_data)
 
         self.assertTrue(success, f"wipe_sls_only failed: {err}")
 
@@ -89,8 +90,8 @@ class TestWipeSlsOnly(unittest.TestCase):
         acf_content = self.acf_path.read_text()
         self.assertIn('"StateFlags"\t\t"6"', acf_content)
 
-        # 5. Summary must be populated with structured categories
-        summary = LibraryActionsMixin.last_wipe_summary
+        # 5. Summary must be populated with structured categories (on the instance)
+        summary = host.last_wipe_summary
         self.assertIsNotNone(summary)
         self.assertIn("[Cleaned]", summary)
         self.assertIn("[Preserved & Adopted]", summary)

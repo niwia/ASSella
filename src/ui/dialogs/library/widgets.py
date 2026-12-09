@@ -86,7 +86,7 @@ def format_size(size_bytes: int) -> str:
     Single canonical implementation lives in
     ``ui.dialogs.depot_selection.rules`` (KiB units, pinned by tests).
     """
-    from ui.dialogs.depot_selection.rules import format_size as _canonical
+    from utils.text_format import format_size as _canonical
 
     return _canonical(size_bytes)
 

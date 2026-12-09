@@ -130,10 +130,17 @@ def filter_dlc_depots_only(
     base_appid: Any,
     depots_meta: Optional[Dict[str, Any]] = None,
     dlc_appids: Optional[Any] = None,
+    *,
+    keep_unknown_explicit: bool = False,
 ) -> List[str]:
     """
     Filter a collection of depot IDs so that ONLY DLC depots are kept.
     Base game content/executable depots and the root AppID are filtered out.
+
+    ``keep_unknown_explicit`` trusts a caller-curated list: depots the user
+    (or the registration flow) explicitly selected are kept even when the
+    classifier has no metadata for them, so their AppToken still gets
+    written. Auto-discovered sets leave it False (unknown is not DLC).
     """
     appid_str = str(base_appid).strip()
     dlc_set = {str(d).strip() for d in (dlc_appids or []) if str(d).strip().isdigit()}
@@ -169,8 +176,11 @@ def filter_dlc_depots_only(
         desc = d_meta.get("desc", "") if isinstance(d_meta, dict) else ""
         if is_dlc_depot(d_str, desc=desc, base_appid=appid_str, depot_meta=d_meta if isinstance(d_meta, dict) else None, dlc_appids=dlc_set):
             filtered.append(d_str)
-        # Unknown metadata is NOT evidence of DLC: leave unclassified depots
-        # out of the DLC-only set instead of counting them as DLC.
+        elif keep_unknown_explicit and not d_meta:
+            # Explicitly selected by the caller: trust it, even unclassified.
+            filtered.append(d_str)
+        # Otherwise unknown metadata is NOT evidence of DLC: leave
+        # unclassified depots out of the DLC-only set.
 
     return filtered
 

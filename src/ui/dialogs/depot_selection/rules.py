@@ -8,6 +8,8 @@ Moved verbatim from ``depotselection``; behaviour is unchanged. Every name is
 re-exported from ``ui.dialogs.depotselection``.
 """
 
+
+from utils.text_format import format_size  # re-exported (implementation: utils.text_format)
 def _depot_matches_platform(depot_data: dict, platform: str) -> bool:
     """Check if a depot matches the given platform (linux/windows).
 
@@ -191,20 +193,6 @@ def get_smart_default_depots(depots: dict, target_platform: str = "linux", langu
     # Fail closed: never silently select every depot (macOS/Android/media).
     # An empty selection forces the user to choose explicitly in the dialog.
     return selected
-def format_size(size_bytes):
-    if not size_bytes:
-        return "0.00 B"
-    try:
-        bytes_val = int(size_bytes)
-        if bytes_val <= 0:
-            return "0.00 B"
-        for unit in ["B", "KiB", "MiB", "GiB", "TiB"]:
-            if bytes_val < 1024.0:
-                return f"{bytes_val:.2f} {unit}"
-            bytes_val /= 1024.0
-        return f"{bytes_val:.2f} PiB"
-    except Exception:
-        return "Unknown"
 
 
 def is_effectively_single_depot(depots: dict, missing_depots=None) -> bool:
