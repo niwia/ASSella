@@ -672,14 +672,13 @@ def race_live_metadata(
                         logger.info(f"[ParallelRace] {src} won the race for App {aid_str} (Live Build: {results['live_buildid']})")
                     if res.get("game_name") and (not results["game_name"] or results["game_name"].startswith("App ")):
                         results["game_name"] = res["game_name"]
-                    # Manifests come from the WINNING source only. Merging
-                    # every responder's map mixes GIDs from different builds
-                    # into a set that matches no real build. Sources that
-                    # carry no buildid (Hubcap maps) cannot win the race, so
-                    # adopt them only as fallback when no winner exists.
+                    # Manifests come from the WINNING source only, unless the
+                    # winner supplied none (e.g. a buildid-only SteamCMD hit).
+                    # Sources without a buildid (Hubcap maps) cannot win, so
+                    # adopt them only when no winner has produced a map yet;
+                    # never merge maps from different builds into one set.
                     if res.get("live_manifests") and (
-                        results.get("winner") == src
-                        or (not results["live_buildid"] and not results["live_manifests"])
+                        results.get("winner") == src or not results["live_manifests"]
                     ):
                         results["live_manifests"] = dict(res["live_manifests"])
                     if results["live_buildid"] and results["game_name"] and not results["game_name"].startswith("App "):
