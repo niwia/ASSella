@@ -46,28 +46,10 @@ class GoldbergMixin:
         prompt_component_missing(self._resolve_goldberg_parent(), key)
 
     def _finalize_goldberg(self, auto_apply: bool):
-        # 5. Goldberg — one DRM strategy per job. Steamless and Goldberg
-        # both patch the same files; running both double-patches them.
+        # Goldberg replaces the Steam API libraries while Steamless patches
+        # the game executable: different files, complementary steps. Never
+        # suppress Goldberg just because Steamless is enabled for the install.
         if not (auto_apply and not self.is_cancelling and self.current_dest_path):
-            return
-        if "steamless" in getattr(self, "_job_steps_completed", set()):
-            logger.info("[Goldberg] Steamless already applied to this job; skipping Goldberg.")
-            return
-        # The worker steps run BEFORE _finalize_job_logic adds "steamless"
-        # to _job_steps_completed, so also check the strategy that *would*
-        # apply: if a Steamless option is enabled for this install, do not
-        # let Goldberg and Steamless both patch the same directory.
-        try:
-            _auto_sl = self.settings.value("auto_run_steamless_post_install", True, type=bool)
-            _sl = _auto_sl and (
-                self.settings.value("use_steamless", False, type=bool)
-                or self.settings.value("use_steamless_aio", False, type=bool)
-            )
-        except Exception as _sl_err:
-            logger.debug(f"[Goldberg] Steamless setting check failed: {_sl_err}")
-            _sl = False
-        if _sl:
-            logger.info("[Goldberg] Steamless is enabled for this install; skipping Goldberg (one DRM strategy per job).")
             return
 
         # Goldberg is an optional download now. If the user asked for it
