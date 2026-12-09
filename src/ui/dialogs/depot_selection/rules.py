@@ -10,6 +10,8 @@ re-exported from ``ui.dialogs.depotselection``.
 
 
 from utils.text_format import format_size  # re-exported (implementation: utils.text_format)
+
+
 def _depot_matches_platform(depot_data: dict, platform: str) -> bool:
     """Check if a depot matches the given platform (linux/windows).
 

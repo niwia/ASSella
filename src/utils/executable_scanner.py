@@ -50,9 +50,9 @@ IGNORED_EXE_PREFIXES = (
 def format_size(size_bytes: int) -> str:
     """Format file size in bytes to a human-readable string.
 
-    Single canonical implementation lives in
-    ``ui.dialogs.depot_selection.rules`` (KiB units, pinned by tests);
-    this delegates so display strings can't diverge.
+    Single canonical implementation lives in ``utils.text_format``
+    (KiB units, pinned by tests); this delegates so display strings
+    can't diverge.
     """
     from utils.text_format import format_size as _canonical
 

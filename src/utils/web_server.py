@@ -663,7 +663,7 @@ class WebServerManager:
             self.server_thread.start()
             # Never log the token: LAN link is shown in the UI (web_bridge)
             # but the token must not land in log files / support bundles.
-            logger.info(f"Web server started on http://{host}:{port} (LAN: http://{get_local_ip()}:{port}/?token=<redacted>)")
+            logger.info(f"Web server started on http://{host}:{port} (LAN: http://{get_local_ip()}:{port}/)")
             logger.info("Web UI requires a per-session token; API calls without it are rejected.")
             return True
         except OSError as e:

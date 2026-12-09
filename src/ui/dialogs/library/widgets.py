@@ -83,8 +83,8 @@ def split_dlc_mode(display_name: str) -> tuple:
 def format_size(size_bytes: int) -> str:
     """Format byte size into human readable string.
 
-    Single canonical implementation lives in
-    ``ui.dialogs.depot_selection.rules`` (KiB units, pinned by tests).
+    Single canonical implementation lives in ``utils.text_format``
+    (KiB units, pinned by tests).
     """
     from utils.text_format import format_size as _canonical
 

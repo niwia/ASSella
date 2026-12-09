@@ -129,7 +129,7 @@ def config_write_lock(config_path: Path) -> Iterator[None]:
                     try:
                         fcntl.flock(_flock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         break
-                    except (BlockingIOError, OSError):
+                    except BlockingIOError:
                         if time.monotonic() >= deadline:
                             raise TimeoutError(
                                 f"Timed out after {_CONFIG_LOCK_TIMEOUT:.0f}s waiting "
@@ -139,8 +139,11 @@ def config_write_lock(config_path: Path) -> Iterator[None]:
             except TimeoutError:
                 raise
             except (ImportError, OSError) as _flock_err:
+                # A filesystem that cannot do flock (ENOLCK/EOPNOTSUPP) must
+                # fall back to the process-local lock, not retry until the
+                # deadline and fail the write. Keep the fd: the finally block
+                # closes it, and LOCK_UN on an unlocked fd is harmless.
                 logger.debug(f"Cross-process config flock unavailable: {_flock_err}")
-                _flock_fd = None
         yield
     finally:
         if _FLOCK_DEPTH.get(_flock_key, 0) <= 1:
