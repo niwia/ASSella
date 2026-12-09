@@ -145,12 +145,18 @@ def is_internet_available(force: bool = False, timeout: float = 1.2) -> bool:
             _logged_offline = False
         elif not _logged_offline:
             _logged_offline = True
-            logger.info(
-                "[Network] Connectivity probe failed (hard_offline=%s); "
-                "background network tasks paused for %ds.",
-                _last_probe_hard_offline,
-                int(_OFFLINE_CACHE_TTL),
-            )
+            if _last_probe_hard_offline:
+                logger.info(
+                    "[Network] Offline state confirmed (hard_offline=True); "
+                    "network tasks paused for %ds.",
+                    int(_OFFLINE_CACHE_TTL),
+                )
+            else:
+                logger.info(
+                    "[Network] Connectivity probe failed (hard_offline=False); "
+                    "speculative checks paused for %ds while direct/bypass requests remain active.",
+                    int(_OFFLINE_CACHE_TTL),
+                )
         return ok
 
 

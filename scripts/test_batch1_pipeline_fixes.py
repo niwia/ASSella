@@ -76,6 +76,109 @@ class TestBatch1PipelineFixes(unittest.TestCase):
         self.assertTrue(tm._job_failed)
         tm.job_finished.assert_called_once()
 
+    def test_measure_install_size_skips_library_root_and_broken_symlinks(self):
+        from utils.steam_acf import _measure_install_size
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lib_root = Path(tmp)
+            (lib_root / "steamapps" / "compatdata" / "999" / "pfx").mkdir(parents=True)
+            broken_link = lib_root / "steamapps" / "compatdata" / "999" / "pfx" / "broken.dll"
+            broken_link.symlink_to("/nonexistent/proton/broken.dll")
+
+            other_game = lib_root / "steamapps" / "common" / "OtherGame"
+            other_game.mkdir(parents=True)
+            (other_game / "big.pak").write_bytes(b"X" * 5000)
+
+            target_game = lib_root / "steamapps" / "common" / "TargetGame"
+            target_game.mkdir(parents=True)
+            (target_game / "game.bin").write_bytes(b"A" * 1234)
+            (target_game / "dangling.so").symlink_to("/nonexistent/lib.so")
+
+            # Passing library root as install_path must NOT measure compatdata or OtherGame
+            wrong_size = _measure_install_size({
+                "appid": "42",
+                "game_name": "TargetGame",
+                "installdir": "TargetGame",
+                "install_path": str(lib_root),
+            })
+            self.assertEqual(wrong_size, 0)
+
+            # Measuring the resolved game dir counts regular files only and ignores broken symlinks
+            with self.assertLogs("utils.steam_acf", level="DEBUG") as cm:
+                import logging
+                logging.getLogger("utils.steam_acf").debug("probe-marker")
+                measured = _measure_install_size({"install_path": str(target_game)})
+            self.assertEqual(measured, 1234)
+            self.assertFalse(any("Could not stat a file" in m for m in cm.output))
+
+    def test_post_install_reconciles_size_off_gui_thread_using_game_dir(self):
+        from managers.finalize.post_install import PostInstallMixin
+
+        class _DummyHost(PostInstallMixin):
+            pass
+
+        host = _DummyHost()
+        with tempfile.TemporaryDirectory() as tmp:
+            lib_root = Path(tmp)
+            (lib_root / "steamapps" / "compatdata" / "111" / "pfx").mkdir(parents=True)
+            (lib_root / "steamapps" / "compatdata" / "111" / "pfx" / "dangling.dll").symlink_to("/missing")
+            sibling = lib_root / "steamapps" / "common" / "Sibling"
+            sibling.mkdir(parents=True)
+            (sibling / "data.pak").write_bytes(b"Z" * 9000)
+            target = lib_root / "steamapps" / "common" / "Kitchen Wars"
+            target.mkdir(parents=True)
+            (target / "kw.exe").write_bytes(b"K" * 432)
+
+            host.current_dest_path = str(lib_root)
+            host.game_data = {"appid": "2955840", "game_name": "Kitchen Wars", "installdir": "Kitchen Wars"}
+            host.is_cancelling = False
+            host._delete_files_on_cancel = False
+            from types import SimpleNamespace
+            host.download_task = SimpleNamespace(
+                total_download_size_for_this_job=999,
+                actual_download_bytes_for_this_job=0,
+                actual_uncompressed_bytes_for_this_job=0,
+                unkeyed_depots=None,
+            )
+            host._download_start_time = 0.0
+            host._stop_speed_monitor = MagicMock()
+            host.main_window = MagicMock()
+            host.settings = MagicMock()
+            host.settings.value.return_value = False
+            host._finalize_cancel_event = MagicMock()
+
+            with patch("core.steam_helpers.is_path_in_steam_library", return_value=True), \
+                 patch("utils.steam_acf._measure_install_size") as mock_measure, \
+                 patch("managers.finalize.post_install.threading.Thread") as mock_thread:
+                host._on_download_complete()
+                mock_measure.assert_not_called()
+                mock_thread.assert_called_once()
+
+            with patch("core.steam_helpers.is_path_in_steam_library", return_value=True):
+                reconciled = host._reconcile_install_size(999)
+            self.assertEqual(reconciled, 432)
+
+    def test_network_status_clarifies_soft_vs_hard_offline(self):
+        from utils import network_status
+        import errno
+
+        network_status.reset_connectivity_cache()
+        try:
+            with patch("utils.network_status._get_configured_proxy_endpoint", return_value=None), \
+                 patch("utils.network_status.socket.create_connection", side_effect=TimeoutError("t/o")), \
+                 self.assertLogs("utils.network_status", level="INFO") as soft_logs:
+                self.assertFalse(network_status.is_internet_available())
+            self.assertTrue(any("hard_offline=False" in m and "direct/bypass requests remain active" in m for m in soft_logs.output))
+
+            network_status.reset_connectivity_cache()
+            with patch("utils.network_status._get_configured_proxy_endpoint", return_value=None), \
+                 patch("utils.network_status.socket.create_connection", side_effect=OSError(errno.ENETUNREACH, "down")), \
+                 self.assertLogs("utils.network_status", level="INFO") as hard_logs:
+                self.assertFalse(network_status.is_internet_available())
+            self.assertTrue(any("hard_offline=True" in m and "network tasks paused" in m for m in hard_logs.output))
+        finally:
+            network_status.reset_connectivity_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

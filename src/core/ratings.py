@@ -548,4 +548,4 @@ def prefetch_protondb_for_appids(appids: list) -> None:
         _enqueue_fetch(appid_str)
         count += 1
     if count:
-        logger.debug(f"Queued {count} ProtonDB fetches (sequential worker).")
+        logger.debug(f"Queued {count} ProtonDB fetches ({_WORKER_COUNT} parallel workers).")

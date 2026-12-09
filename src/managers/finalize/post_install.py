@@ -105,20 +105,6 @@ class PostInstallMixin:
         size_on_disk = 0
         if self.download_task:
             size_on_disk = self.download_task.total_download_size_for_this_job
-        # Reconcile with bytes actually on disk: delta downloads, skipped
-        # chunk retries and partial clears make the download proxy overstate.
-        # Fall back to the proxy when measurement is unavailable.
-        try:
-            if getattr(self, "current_dest_path", None):
-                from utils.steam_acf import _measure_install_size
-
-                game_data = dict(self.game_data or {})
-                game_data.setdefault("install_path", self.current_dest_path)
-                measured = _measure_install_size(game_data)
-                if measured > 0:
-                    size_on_disk = measured
-        except Exception as _meas_err:
-            logger.debug(f"[PostInstall] Size reconciliation skipped: {_meas_err}")
 
         # Capture settings
         auto_apply_goldberg_val = self.settings.value(
@@ -140,6 +126,26 @@ class PostInstallMixin:
             daemon=True,
             name="FinalizeIOWorker",
         ).start()
+
+    def _reconcile_install_size(self, fallback_size: int) -> int:
+        """Measure actual game bytes on disk without walking the library root."""
+        try:
+            dest_path = getattr(self, "current_dest_path", None)
+            if not dest_path:
+                return fallback_size
+            from utils.steam_acf import _measure_install_size
+
+            game_data = dict(self.game_data or {})
+            resolved_dir = get_game_directory(dest_path, game_data)
+            if resolved_dir:
+                game_data["install_path"] = resolved_dir
+            measured = _measure_install_size(game_data)
+            if measured > 0:
+                return measured
+        except Exception as _meas_err:
+            logger.debug(f"[PostInstall] Size reconciliation skipped: {_meas_err}")
+        return fallback_size
+
     def _run_finalize_io_worker(
         self, size_on_disk: int, auto_apply_goldberg: bool, config_enabled: bool
     ):
@@ -149,6 +155,12 @@ class PostInstallMixin:
         cleanly when the user cancels before finalization completes.
         """
         try:
+            if self._finalize_cancel_event.is_set() or self.is_cancelling:
+                return
+            # Reconcile with bytes actually on disk on the worker thread: delta
+            # downloads, skipped chunk retries and partial clears make the
+            # download proxy overstate. Fall back to the proxy when unavailable.
+            size_on_disk = self._reconcile_install_size(size_on_disk)
             if self._finalize_cancel_event.is_set() or self.is_cancelling:
                 return
             # Bracket the whole phase so the log reads as a narrative and the

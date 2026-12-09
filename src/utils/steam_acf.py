@@ -373,9 +373,35 @@ def _insert_installed_depots_block(
     return content[: m.end()] + "\n" + new_block + content[m.end():], list(wanted)
 
 
+_NON_GAME_STEAM_DIR_NAMES = frozenset(
+    ("steamapps", "compatdata", "common", "shadercache", "workshop", "depotcache")
+)
+
+
+def _is_non_game_steam_root(path: str) -> bool:
+    """True when *path* looks like a Steam library root or SteamApps system folder."""
+    try:
+        p = Path(os.path.normpath(path))
+        if p.name.lower() in _NON_GAME_STEAM_DIR_NAMES:
+            return True
+        if (p / "steamapps").is_dir():
+            return True
+    except OSError:
+        return False
+    return False
+
+
 def _measure_install_size(game_data: Dict[str, Any]) -> int:
     """Total size of the already-downloaded install, in bytes (0 when unknown)."""
+    import stat
+
     install_path = game_data.get("install_path")
+    if install_path and _is_non_game_steam_root(str(install_path)):
+        logger.debug(
+            f"[SteamACF] Ignoring non-game directory for install size measurement: {install_path}"
+        )
+        install_path = None
+
     if not install_path and game_data.get("library_path"):
         folder_name = game_data.get("installdir") or game_data.get("game_name")
         if folder_name:
@@ -387,15 +413,25 @@ def _measure_install_size(game_data: Dict[str, Any]) -> int:
         return 0
 
     actual_size = 0
+    skipped = 0
+    last_err: Optional[OSError] = None
     try:
-        for root, _, files in os.walk(install_path):
+        for root, _, files in os.walk(install_path, followlinks=False):
             for file in files:
+                fpath = os.path.join(root, file)
                 try:
-                    actual_size += os.path.getsize(os.path.join(root, file))
+                    st = os.lstat(fpath)
+                    if stat.S_ISREG(st.st_mode):
+                        actual_size += st.st_size
                 except OSError as e:
-                    logger.debug(f"[SteamACF] Could not stat a file while measuring the install size: {e}")
+                    skipped += 1
+                    last_err = e
     except OSError as e:
         logger.warning(f"[SteamACF] Error calculating size: {e}")
+    if skipped:
+        logger.debug(
+            f"[SteamACF] Skipped {skipped} unreadable entry(ies) while measuring {install_path}: {last_err}"
+        )
     return actual_size
 
 
