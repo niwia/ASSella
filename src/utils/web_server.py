@@ -188,8 +188,13 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         query = parse_qs(parsed_url.query)
 
         if path == "/":
-            # The UI shell is public; the token is injected into the served HTML
-            # so the page itself can authenticate its API calls.
+            # Threat model (accepted): the bind is the defense. The UI shell
+            # is public and the session token is injected into the served
+            # HTML so the page can authenticate API calls — i.e. anyone who
+            # can reach / on a LAN-enabled server can also read the token.
+            # LAN access is opt-in (loopback by default); do not enable it
+            # on untrusted networks. Header-only API auth is still enforced
+            # for direct API calls; it only stops non-browser clients.
             self._serve_web_ui()
             return
 
@@ -656,8 +661,9 @@ class WebServerManager:
             
             self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
             self.server_thread.start()
-            lan_url = f"http://{get_local_ip()}:{port}/?token={self.auth_token}"
-            logger.info(f"Web server started on http://{host}:{port} (LAN: {lan_url})")
+            # Never log the token: LAN link is shown in the UI (web_bridge)
+            # but the token must not land in log files / support bundles.
+            logger.info(f"Web server started on http://{host}:{port} (LAN: http://{get_local_ip()}:{port}/?token=<redacted>)")
             logger.info("Web UI requires a per-session token; API calls without it are rejected.")
             return True
         except OSError as e:

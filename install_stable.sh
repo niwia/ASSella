@@ -447,10 +447,10 @@ run_headcrab_installer() {
         local actual_sha256
         actual_sha256="$(sha256sum "$tmp_headcrab" | awk '{print $1}')"
         if [ "$actual_sha256" != "$headcrab_sha256" ] && [ "${ASSELLA_ALLOW_HEADCRAB_DRIFT:-0}" != "1" ]; then
-            echo -e "${RED}[ERROR] Headcrab installer checksum mismatch (expected ${headcrab_sha256:0:16}..., got ${actual_sha256:0:16}...). Refusing to run unverified script.${NC}"
-            echo -e "${RED}[ERROR] If upstream changed intentionally, set ASSELLA_ALLOW_HEADCRAB_DRIFT=1 to proceed.${NC}"
+            echo -e "${YELLOW}[WARN] Headcrab installer checksum mismatch (expected ${headcrab_sha256:0:16}..., got ${actual_sha256:0:16}...). Skipping Headcrab step, continuing install.${NC}"
+            echo -e "${YELLOW}[WARN] If upstream changed intentionally, set ASSELLA_ALLOW_HEADCRAB_DRIFT=1 to run it.${NC}"
             rm -f "$tmp_headcrab"
-            return 1
+            return 0
         fi
         chmod +x "$tmp_headcrab"
         if [ -t 0 ]; then

@@ -678,7 +678,8 @@ def race_live_metadata(
                     # carry no buildid (Hubcap maps) cannot win the race, so
                     # adopt them only as fallback when no winner exists.
                     if res.get("live_manifests") and (
-                        results.get("winner") == src or not results["live_buildid"]
+                        results.get("winner") == src
+                        or (not results["live_buildid"] and not results["live_manifests"])
                     ):
                         results["live_manifests"] = dict(res["live_manifests"])
                     if results["live_buildid"] and results["game_name"] and not results["game_name"].startswith("App "):

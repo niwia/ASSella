@@ -53,6 +53,22 @@ class GoldbergMixin:
         if "steamless" in getattr(self, "_job_steps_completed", set()):
             logger.info("[Goldberg] Steamless already applied to this job; skipping Goldberg.")
             return
+        # The worker steps run BEFORE _finalize_job_logic adds "steamless"
+        # to _job_steps_completed, so also check the strategy that *would*
+        # apply: if a Steamless option is enabled for this install, do not
+        # let Goldberg and Steamless both patch the same directory.
+        try:
+            _auto_sl = self.settings.value("auto_run_steamless_post_install", True, type=bool)
+            _sl = _auto_sl and (
+                self.settings.value("use_steamless", False, type=bool)
+                or self.settings.value("use_steamless_aio", False, type=bool)
+            )
+        except Exception as _sl_err:
+            logger.debug(f"[Goldberg] Steamless setting check failed: {_sl_err}")
+            _sl = False
+        if _sl:
+            logger.info("[Goldberg] Steamless is enabled for this install; skipping Goldberg (one DRM strategy per job).")
+            return
 
         # Goldberg is an optional download now. If the user asked for it
         # automatically but it is not installed, remember that so the GUI can
