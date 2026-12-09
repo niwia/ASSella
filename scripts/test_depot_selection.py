@@ -179,9 +179,15 @@ def main() -> int:
     rfns = [n.name for n in rtree.body if isinstance(n, ast.FunctionDef)]
     rimports = [n for n in rtree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
     check(len(rfns) >= 6, f"rules.py defines {len(rfns)} functions")
-    # rules.py may import pure shared helpers (utils.text_format), but never Qt.
-    check(all("PyQt6" not in (getattr(n, "module", "") or "") for n in rimports),
-          "rules.py imports no Qt (pure helpers only)")
+    # rules.py may import pure shared helpers (utils.text_format), but never
+    # Qt or the UI layer (both "from ui.x import y" and "import ui.x").
+    def _touches_ui(node):
+        modules = [getattr(node, "module", "") or ""]
+        modules.extend(alias.name for alias in node.names)
+        return any(m.split(".")[0] in {"PyQt6", "ui"} for m in modules if m)
+
+    check(not any(_touches_ui(n) for n in rimports),
+          "rules.py imports no Qt/UI modules (pure helpers only)")
 
     print()
     if _failures:

@@ -92,14 +92,14 @@ class MainWindowWebBridgeMixin:
         # 1. Check if the local web server manager is running in this GUI instance
         if self.web_server_manager and self.web_server_manager.is_running():
             port = self.web_server_manager.server.port
-            token = self.web_server_manager.auth_token
-            # The UI is same-origin and already carries the token, so the plain
-            # loopback URL is enough here. LAN access needs the token in the URL.
+            # The page gets a fresh session token injected when it loads, so
+            # the plain URL works for loopback and LAN alike. Never put the
+            # token in a URL: it leaks into history and logs for no gain.
             if allow_lan:
-                self.web_ui_status_value.setText(f"http://{get_local_ip()}:{port}/?token={token}")
+                self.web_ui_status_value.setText(f"http://{get_local_ip()}:{port}/")
                 self.web_ui_status_value.setToolTip(
                     "Anyone on your local network can open this link while the server is running.\n"
-                    "The token is regenerated every time the server starts."
+                    "The page receives a fresh session token when it loads."
                 )
             else:
                 self.web_ui_status_value.setText(f"http://127.0.0.1:{port}")

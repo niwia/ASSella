@@ -562,6 +562,9 @@ run_headcrab_installer() {
             echo -e "${YELLOW}[WARN] Headcrab installer checksum mismatch (expected ${headcrab_sha256:0:16}..., got ${actual_sha256:0:16}...). Skipping Headcrab step, continuing install.${NC}"
             echo -e "${YELLOW}[WARN] If upstream changed intentionally, set ASSELLA_ALLOW_HEADCRAB_DRIFT=1 to run it.${NC}"
             rm -f "$tmp_headcrab"
+            if [ -n "$backup_config" ]; then
+                rm -f "$backup_config"
+            fi
             return 0
         fi
         chmod +x "$tmp_headcrab"
