@@ -26,7 +26,7 @@
   },
   "version": 1,
   "description": "ASSella Recommended & Tested Game Builds (Voices)",
-  "updated_at": "2026-11-26",
+  "updated_at": "2026-12-09",
   "games": {
     "2161700": {
       "game_name": "Persona 3 Reload",
@@ -431,6 +431,20 @@
       "manifest_overrides": {
         "4078431": "2758459333337832979",
         "4554460": "8263595189143129981"
+      }
+    },
+    "3259780": {
+      "game_name": "FINAL FANTASY RESONANCE",
+      "aliases": [
+        "final fantasy resonance",
+        "ff resonance",
+        "ffr"
+      ],
+      "recommended_build_id": "24250053",
+      "reason": "Known stable and compatible build",
+      "depots": [],
+      "manifest_overrides": {
+        "3259781": "4382455441785374673"
       }
     }
   },
