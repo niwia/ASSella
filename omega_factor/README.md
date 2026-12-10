@@ -14,9 +14,10 @@ DepotDownloaderMod contract) and downloads depots from Steam's CDN with:
   not set), lazily opens one anonymous CM session via `steamroom`, mints
   and caches a `(depot, host)` CDN token, and retries that host once
   before rotating away.
-- **End-game hedging** — when `<= 2` fetches remain in flight (and no
-  proxy is configured), duplicates a straggler chunk to a second host
-  after `2×` latency EWMA and cancels the loser.
+- **End-game hedging** — a chunk slower than `2×` its host's latency
+  EWMA is duplicated onto a second host (max 2 concurrent hedges, no
+  proxy), loser cancelled; wire bytes count received bytes honestly,
+  including duplicates and failed attempts.
 - **Global dedup & bounded pipelining** — omega_factor's own scheduler
   pipelines up to 32 files per depot (48-chunk sliding window per file),
   shares one job-global chunk deduplication cache (cross-depot in-flight
@@ -36,9 +37,27 @@ DepotDownloaderMod contract) and downloads depots from Steam's CDN with:
 - **Delta reuse** — previous installs (`.DepotDownloader/depot.json` +
   saved manifests, or ASSella's `.DepotDownloader/{depot}_{gid}.manifest`
   sidecars) provide chunk-layout reuse and stale-file removal.
-- **Typed events** — a small serde enum streamed as NDJSON in machine
-  mode (`progress` includes both `completed_bytes` and `wire_bytes_total`);
-  no stdout scraping.
+- **Typed events with honest counters** — a small serde enum streamed as
+  NDJSON in machine mode; `progress` separates assembled bytes,
+  job-global wire bytes, local `verified_bytes` (SHA-1 hash passes),
+  `reused_bytes`, and `planned_wire_bytes`, and each file emits a
+  `FilePlan` with its exact fetch wire cost. Speed/ETA consumers should
+  rate wire bytes during fetching only — never fold verify time in.
+- **Resumable jobs** — every run persists `.omega/job.json` (keys and
+  proxy credentials stripped; key SHA-1 fingerprints verify on resume)
+  alongside the journal. `omega_factor incomplete -dir <out>` lists
+  depots a previous run started but never finished;
+  `omega_factor resume -dir <out> -depotkeys <file>` respawns the job
+  from staging/journal state. In `--machine` mode, stdin EOF cancels
+  cleanly (staging preserved) instead of orphaning the worker.
+- **ASSella/DDM compat artifacts** — on depot success, flat
+  `.DepotDownloader/{depot}_{gid}.manifest` + raw-SHA-1 `.manifest.sha`
+  sidecars are written next to the native `depot.json` state, matching
+  what ASSella's update-check/verify/delta-seeding already reads.
+- **Workshop input** — `-ugc <id>` mirrors the old DDM invocation
+  contract used by ASSella's workshop task: depot defaults to `-app`,
+  manifest GID comes from `-manifest` or the manifest's own metadata,
+  keys use the usual `depotid;hex` file (depot = consumer app id).
 
 Manifest parsing and chunk decryption/decompression primitives come
 from the spike-verified `steamroom` crate (MIT OR Apache-2.0); server
@@ -124,9 +143,11 @@ OMEGA_LIVE_MANIFEST=… OMEGA_LIVE_KEY=… \
 ## Roadmap (deliberately deferred)
 
 - Session layer beyond token minting: PICS app-info, manifest request
-  codes, server-side depot keys, branch resolution, workshop/pubfile
-  resolution. (Anonymous CDN auth-token minting already ships — see
-  Features — and is the seam the rest of the session layer plugs into.)
+  codes, server-side depot keys, branch resolution, and workshop/pubfile
+  *resolution* (omega accepts provider-resolved workshop manifests via
+  `-ugc`; resolving them itself is future work). (Anonymous CDN
+  auth-token minting already ships — see Features — and is the seam the
+  rest of the session layer plugs into.)
 - Chunk-level journal records inside huge multi-GB files (v1 already
   journals file/depot/job completions and reuses partial `.part` chunks
   in place on crash/cancel).

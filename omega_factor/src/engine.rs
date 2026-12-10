@@ -22,7 +22,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use steamroom::depot::chunk::{self, ChunkError};
 use steamroom::depot::manifest::{DepotManifest, ManifestChunk, ManifestFile};
 use steamroom::depot::{ChunkId, DepotId, DepotKey, ManifestId};
@@ -39,6 +39,7 @@ use crate::cdn::{
 };
 use crate::error::{OmegaError, Result};
 use crate::fetcher::{build_client, spawn_aimd_controller, Control, FetchError, SmartFetcher};
+use crate::jobspec::save_job_spec;
 use crate::journal::{
     compact_journal, file_stat_hints, incomplete_completed_files, replay, JournalWriter, Record,
 };
@@ -55,7 +56,7 @@ const CHUNK_WINDOW: usize = 48;
 const DEDUP_LRU_CAP: usize = 32;
 
 /// One depot to download: a local manifest file plus its hex depot key.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DepotSpec {
     pub depot_id: u32,
     pub manifest_id: u64,
@@ -63,7 +64,7 @@ pub struct DepotSpec {
     pub key_hex: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServerSource {
     /// Steam public directory for `cell_id` (0 = caller geolocation).
     Directory { cell_id: u32 },
@@ -99,6 +100,10 @@ pub struct JobRequest {
     /// Allow lazy anonymous CM session fallback on `401/403` when using
     /// `ServerSource::Directory` without `-proxy`.
     pub allow_anonymous_session: bool,
+    /// Persist depot keys in the on-disk job spec (`.omega/job.json`) so a
+    /// job can resume without re-supplying keys. Default false: keys are
+    /// fingerprinted only and must be re-supplied on resume.
+    pub persist_keys: bool,
 }
 
 impl std::fmt::Debug for JobRequest {
@@ -132,6 +137,7 @@ impl JobRequest {
             dir_cache_path: default_dir_cache_path(),
             token_broker: None,
             allow_anonymous_session: true,
+            persist_keys: false,
         }
     }
 }
@@ -149,13 +155,37 @@ pub enum OmegaEvent {
         depot_id: u32,
         manifest_id: u64,
         total_bytes: u64,
+        /// Upper bound on network bytes for this depot (manifest metadata
+        /// compressed total; exact fetch wire is refined by `FilePlan`).
+        total_compressed_bytes: u64,
         total_files: u64,
+    },
+    /// Per-file plan known once reuse decisions are made: exact network
+    /// bytes this file will fetch. Sum over files = exact depot wire total.
+    FilePlan {
+        depot_id: u32,
+        filename: String,
+        fetch_chunks: u64,
+        fetch_wire_bytes: u64,
+        reused_bytes: u64,
     },
     Progress {
         depot_id: u32,
+        /// Assembled bytes (fetched + reused + skipped) vs total_bytes.
         completed_bytes: u64,
         total_bytes: u64,
+        /// Job-global network bytes received so far (receive-time counted,
+        /// includes failed/hedge-duplicate transfers).
         wire_bytes_total: u64,
+        /// Bytes hashed by whole-file SHA-1 verification (fast-skip check
+        /// and final assembled-file verify) for this depot. This is local
+        /// disk work, *not* download progress — speed consumers must not
+        /// fold it into network rate.
+        verified_bytes: u64,
+        /// Bytes satisfied from local reuse (in-place/copy) for this depot.
+        reused_bytes: u64,
+        /// Cumulative planned fetch wire bytes (sum of `FilePlan` so far).
+        planned_wire_bytes: u64,
     },
     FileCompleted {
         depot_id: u32,
@@ -740,6 +770,10 @@ pub async fn run_job(
         let _ = j.write_record(&Record::job_started(&job_id, req.depots.len()));
         let _ = j.sync();
     }
+    // Persist the job spec so the job can be resumed after this process
+    // (or the embedding app) exits. Keys/proxy secrets are not stored
+    // unless persist_keys was opted into; see jobspec.rs.
+    let _ = save_job_spec(&req.output_dir, &req, "running", Some(job_id.clone()));
 
     let filelist_lines: Option<Vec<String>> = match &req.filelist {
         Some(path) => {
@@ -980,6 +1014,16 @@ pub async fn run_job(
         let _ = j.write_record(&Record::job_finished(&job_id, false));
         let _ = j.sync();
     }
+    let _ = save_job_spec(
+        &req.output_dir,
+        &req,
+        if report.success() {
+            "completed"
+        } else {
+            "failed"
+        },
+        Some(job_id.clone()),
+    );
     let _ = events
         .send(OmegaEvent::JobFinished {
             job_id,
@@ -1094,6 +1138,7 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             depot_id: ctx.spec.depot_id,
             manifest_id: ctx.spec.manifest_id,
             total_bytes,
+            total_compressed_bytes: manifest.total_compressed_size.unwrap_or(0),
             total_files,
         })
         .await;
@@ -1151,6 +1196,11 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
     }
 
     let completed_bytes = Arc::new(AtomicU64::new(0));
+    // Phase counters for speed/ETA honesty: whole-file hash verify work,
+    // local reuse satisfaction, and planned fetch wire bytes.
+    let verified_bytes = Arc::new(AtomicU64::new(0));
+    let reused_bytes_total = Arc::new(AtomicU64::new(0));
+    let planned_wire_bytes = Arc::new(AtomicU64::new(0));
     let mut dir_cache: HashSet<PathBuf> = HashSet::new();
     let mut files_completed = 0u64;
     let mut files_skipped = 0u64;
@@ -1229,6 +1279,9 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             let journal_skip_files = journal_skip_files.clone();
             let stat_hints = stat_hints.clone();
             let completed_bytes_c = completed_bytes.clone();
+            let verified_c = verified_bytes.clone();
+            let reused_c = reused_bytes_total.clone();
+            let planned_c = planned_wire_bytes.clone();
             let depot_cancel_c = depot_cancel.clone();
             let depot_id_u32 = ctx.spec.depot_id;
             let verify = ctx.verify;
@@ -1251,6 +1304,9 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                     cpu_sem,
                     events,
                     completed_bytes: completed_bytes_c,
+                    verified_bytes: verified_c,
+                    reused_bytes_total: reused_c,
+                    planned_wire_bytes: planned_c,
                     total_bytes,
                     journal_skip_files,
                     stat_hints,
@@ -1342,6 +1398,9 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                         completed_bytes: done,
                         total_bytes,
                         wire_bytes_total: ctx.fetcher.wire_bytes(),
+                        verified_bytes: verified_bytes.load(Ordering::Relaxed),
+                        reused_bytes: reused_bytes_total.load(Ordering::Relaxed),
+                        planned_wire_bytes: planned_wire_bytes.load(Ordering::Relaxed),
                     })
                     .await;
             }
@@ -1377,6 +1436,9 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             completed_bytes: total_bytes,
             total_bytes,
             wire_bytes_total: ctx.fetcher.wire_bytes(),
+            verified_bytes: verified_bytes.load(Ordering::Relaxed),
+            reused_bytes: reused_bytes_total.load(Ordering::Relaxed),
+            planned_wire_bytes: planned_wire_bytes.load(Ordering::Relaxed),
         })
         .await;
     let depot_done_rec =
@@ -1395,6 +1457,24 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             manifest_id,
             &manifest_bytes,
         );
+        // ASSella/DepotDownloaderMod compat artifacts: flat
+        // `.DepotDownloader/{depot}_{gid}.manifest` + 20-byte raw SHA-1
+        // `.manifest.sha` sidecar, read by ASSella's update-check,
+        // verify flow, and delta seeding. Best-effort: ASSella's seeder
+        // can still reconstruct these from depotcache if this fails.
+        {
+            use sha1::{Digest, Sha1};
+            if let Ok(()) = std::fs::create_dir_all(DepotConfig::config_dir(&ctx.output_dir)) {
+                let flat = DepotConfig::config_dir(&ctx.output_dir)
+                    .join(format!("{}_{}.manifest", depot_id.0, manifest_id.0));
+                if std::fs::write(&flat, &manifest_bytes).is_ok() {
+                    let digest = Sha1::digest(&manifest_bytes);
+                    let mut sha_path = flat.clone().into_os_string();
+                    sha_path.push(".sha");
+                    let _ = std::fs::write(sha_path, digest);
+                }
+            }
+        }
         let mut cfg = DepotConfig::load(&ctx.output_dir);
         cfg.set_installed(depot_id, manifest_id, &key);
         let _ = cfg.save(&ctx.output_dir);
@@ -1432,6 +1512,9 @@ struct FileTask {
     cpu_sem: Arc<Semaphore>,
     events: mpsc::Sender<OmegaEvent>,
     completed_bytes: Arc<AtomicU64>,
+    verified_bytes: Arc<AtomicU64>,
+    reused_bytes_total: Arc<AtomicU64>,
+    planned_wire_bytes: Arc<AtomicU64>,
     total_bytes: u64,
     journal_skip_files: Arc<HashSet<String>>,
     stat_hints: Arc<HashMap<String, (u64, u128)>>,
@@ -1518,20 +1601,20 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
     let sha_content = task.file.sha_content;
     let dest_check = task.dest_path.clone();
 
-    let skipped_mtime: Option<Option<u128>> = {
+    let (skipped_mtime, hashed_for_verify): (Option<Option<u128>>, bool) = {
         let _cpu = task
             .cpu_sem
             .acquire()
             .await
             .map_err(|_| "cpu pool closed".to_owned())?;
         tokio::task::spawn_blocking(
-            move || -> std::result::Result<Option<Option<u128>>, String> {
+            move || -> std::result::Result<(Option<Option<u128>>, bool), String> {
                 if can_journal_skip {
                     if let Ok(meta) = std::fs::symlink_metadata(&dest_check) {
                         if meta.file_type().is_file() && meta.len() == expected_size {
                             reconcile_executable(&dest_check, flags)
                                 .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                            return Ok(Some(file_mtime_ns(&dest_check)));
+                            return Ok((Some(file_mtime_ns(&dest_check)), false));
                         }
                     }
                 }
@@ -1544,22 +1627,27 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                             {
                                 reconcile_executable(&dest_check, flags)
                                     .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                                return Ok(Some(file_mtime_ns(&dest_check)));
+                                return Ok((Some(file_mtime_ns(&dest_check)), false));
                             }
                         }
                     }
                 }
+                let hashed = sha_content.is_some();
                 if file_matches_sha1(&dest_check, expected_size, sha_content.as_ref()) {
                     reconcile_executable(&dest_check, flags)
                         .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                    return Ok(Some(file_mtime_ns(&dest_check)));
+                    return Ok((Some(file_mtime_ns(&dest_check)), hashed));
                 }
-                Ok(None)
+                Ok((None, hashed))
             },
         )
         .await
         .map_err(|e| format!("verify task panicked: {e}"))??
     };
+    if hashed_for_verify {
+        task.verified_bytes
+            .fetch_add(expected_size, Ordering::Relaxed);
+    }
 
     if let Some(mtime_ns) = skipped_mtime {
         task.completed_bytes
@@ -1682,7 +1770,28 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
     if reused_bytes > 0 {
         task.completed_bytes
             .fetch_add(reused_bytes, Ordering::Relaxed);
+        task.reused_bytes_total
+            .fetch_add(reused_bytes, Ordering::Relaxed);
     }
+    let fetch_wire_bytes: u64 = fetch_indices
+        .iter()
+        .map(|&i| {
+            let c = &task.file.chunks[i];
+            u64::from(c.compressed_size.unwrap_or(c.uncompressed_size))
+        })
+        .sum();
+    task.planned_wire_bytes
+        .fetch_add(fetch_wire_bytes, Ordering::Relaxed);
+    let _ = task
+        .events
+        .send(OmegaEvent::FilePlan {
+            depot_id: task.depot_id,
+            filename: task.norm_name.clone(),
+            fetch_chunks: fetch_indices.len() as u64,
+            fetch_wire_bytes,
+            reused_bytes,
+        })
+        .await;
 
     // Fetch, dedup, decrypt, and write missing chunks through a bounded sliding
     // window (`CHUNK_WINDOW`) so even a 30+ GB file keeps flat memory.
@@ -1766,6 +1875,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
     let dest_p = task.dest_path.clone();
     let non_atomic = task.non_atomic;
     let name_for_err = task.norm_name.clone();
+    let verified_counter = task.verified_bytes.clone();
 
     let mtime_ns =
         tokio::task::spawn_blocking(move || -> std::result::Result<Option<u128>, String> {
@@ -1782,6 +1892,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                         "assembled file '{name_for_err}' failed SHA-1 verification"
                     ));
                 }
+                verified_counter.fetch_add(expected_size, Ordering::Relaxed);
             }
             drop(out_file);
             if !non_atomic {

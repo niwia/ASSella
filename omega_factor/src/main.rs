@@ -31,6 +31,8 @@ USAGE:
                -depotkeys <file> -dir <outdir> [options]
   omega_factor list -depot <id> -manifestfile <file> -depotkeys <file> [--json]
   omega_factor servers [-cellid <n>]
+  omega_factor resume -dir <outdir> [-depotkeys <file>] [-proxy <url>] [--machine]
+  omega_factor incomplete -dir <outdir>
 
 DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
   -app <id>              App ID (required; used for CDN server filtering)
@@ -41,6 +43,8 @@ DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
                          directory containing <depot>_<gid>.manifest files
   -depotkeys <file>      Key file, one `depot_id;<64hex key>` per line
   -depotkey <hex>        Single key applied to a single-depot job
+  -ugc <id>              Workshop item: depot defaults to -app (key is the
+                         depot key for depot=<app>; manifest via -manifestfile)
   -dir <path>            Output directory (default .)
   -max-downloads <n>     Global concurrent chunk fetches (default 16, live-adjustable in --machine)
   -auto-downloads        Enable live AIMD concurrency auto-tuning (capped at -max-downloads)
@@ -87,6 +91,7 @@ struct Cli {
     json: bool,
     branch: Option<String>,
     loginid: Option<String>,
+    ugc: Option<String>,
     help: bool,
     version: bool,
 }
@@ -170,6 +175,7 @@ fn parse_cli() -> Result<Cli, String> {
             "proxy" => cli.proxy = Some(take_value(&mut i)?),
             "filelist" => cli.filelist = Some(PathBuf::from(take_value(&mut i)?)),
             "cdn-server" => cli.cdn_servers.push(take_value(&mut i)?),
+            "ugc" => cli.ugc = Some(take_value(&mut i)?),
             "branch" => cli.branch = Some(take_value(&mut i)?),
             "loginid" => cli.loginid = Some(take_value(&mut i)?),
             other => return Err(format!("unknown flag -{other} (see --help)")),
@@ -183,7 +189,7 @@ fn parse_cli() -> Result<Cli, String> {
 }
 
 fn is_subcommand(s: &str) -> bool {
-    matches!(s, "download" | "list" | "servers")
+    matches!(s, "download" | "list" | "servers" | "resume" | "incomplete")
 }
 
 fn parse_keys_file(path: &std::path::Path) -> Result<HashMap<u32, String>, String> {
@@ -214,10 +220,30 @@ fn gid_from_manifest_name(path: &std::path::Path) -> Option<u64> {
     gid.parse().ok()
 }
 
+/// GID from the manifest's own metadata section (workshop manifests and
+/// arbitrarily-named files don't follow `<depot>_<gid>.manifest`).
+fn gid_from_manifest_metadata(path: &std::path::Path) -> Option<u64> {
+    let bytes = std::fs::read(path).ok()?;
+    steamroom::depot::manifest::DepotManifest::parse(&bytes)
+        .ok()
+        .and_then(|m| m.manifest_id.map(|id| id.0))
+}
+
 fn build_specs(cli: &Cli) -> Result<Vec<DepotSpec>, String> {
-    if cli.depots.is_empty() {
-        return Err("at least one -depot is required".to_owned());
-    }
+    // Workshop input spec (mirrors ASSella's DownloadWorkshopTask -> DDM
+    // `-ugc` invocation): the provider resolves consumer app + hcontent
+    // GID + manifest file + depot key for depot == consumer app, and
+    // passes them via -app/-manifestfile/-depotkeys. `-ugc <id>` therefore
+    // only implies "depot defaults to -app" here; no UGC resolution is
+    // done by omega itself.
+    let depots: Vec<u32> = if cli.depots.is_empty() {
+        match (cli.ugc.is_some(), cli.app) {
+            (true, Some(app)) => vec![app],
+            _ => return Err("at least one -depot is required (or -ugc with -app)".to_owned()),
+        }
+    } else {
+        cli.depots.clone()
+    };
     if cli.manifestfiles.is_empty() {
         return Err("at least one -manifestfile is required".to_owned());
     }
@@ -230,7 +256,7 @@ fn build_specs(cli: &Cli) -> Result<Vec<DepotSpec>, String> {
     let mut files: Vec<PathBuf> = Vec::new();
     if cli.manifestfiles.len() == 1 && cli.manifestfiles[0].is_dir() {
         let dir = &cli.manifestfiles[0];
-        for (idx, depot) in cli.depots.iter().enumerate() {
+        for (idx, depot) in depots.iter().enumerate() {
             let gid = cli.manifests.get(idx).copied();
             let found = gid
                 .map(|g| dir.join(format!("{depot}_{g}.manifest")))
@@ -262,23 +288,24 @@ fn build_specs(cli: &Cli) -> Result<Vec<DepotSpec>, String> {
                 }
             }
         }
-    } else if cli.manifestfiles.len() == cli.depots.len() {
+    } else if cli.manifestfiles.len() == depots.len() {
         files = cli.manifestfiles.clone();
     } else {
         return Err(format!(
             "-manifestfile count ({}) must match -depot count ({}) or be a directory",
             cli.manifestfiles.len(),
-            cli.depots.len()
+            depots.len()
         ));
     }
 
     let mut specs = Vec::new();
-    for (idx, depot) in cli.depots.iter().enumerate() {
+    for (idx, depot) in depots.iter().enumerate() {
         let gid = cli
             .manifests
             .get(idx)
             .copied()
-            .or_else(|| gid_from_manifest_name(&files[idx]));
+            .or_else(|| gid_from_manifest_name(&files[idx]))
+            .or_else(|| gid_from_manifest_metadata(&files[idx]));
         let gid = gid.ok_or_else(|| {
             format!("cannot determine manifest GID for depot {depot} (pass -manifest)")
         })?;
@@ -430,6 +457,11 @@ fn spawn_stdin_commands(control: Arc<Control>) {
                 _ => {}
             }
         }
+        // EOF / read error: the embedding app went away (or closed the
+        // pipe). Cancel cleanly so staging + journal stay resumable
+        // instead of orphaning a still-running worker.
+        control.cancel();
+        eprintln!("omega_factor: stdin closed; cancelling job (staging preserved for resume)");
     });
 }
 
@@ -489,13 +521,16 @@ async fn cmd_download(cli: Cli) -> ExitCode {
     req.servers = servers;
     req.proxy = cli.proxy.clone();
 
-    let control = Control::new(cli.max_downloads);
-    if cli.machine {
+    execute_job(req, cli.machine).await
+}
+
+async fn execute_job(req: JobRequest, machine: bool) -> ExitCode {
+    let control = Control::new(req.max_concurrency);
+    if machine {
         spawn_stdin_commands(control.clone());
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<OmegaEvent>(4096);
-    let machine = cli.machine;
     let printer = tokio::spawn(async move {
         let mut last_pct: HashMap<u32, i64> = HashMap::new();
         while let Some(ev) = rx.recv().await {
@@ -518,7 +553,7 @@ async fn cmd_download(cli: Cli) -> ExitCode {
                             let pct =
                                 ((*completed_bytes as f64 / *total_bytes as f64) * 100.0) as i64;
                             let last = last_pct.get(depot_id).copied().unwrap_or(-1);
-                            if pct >= last + 5 || pct == 100 {
+                            if pct >= last + 5 || (pct == 100 && last != 100) {
                                 last_pct.insert(*depot_id, pct);
                                 eprintln!(
                                     "depot {depot_id}: {pct}% ({completed_bytes}/{total_bytes} bytes)"
@@ -554,7 +589,7 @@ async fn cmd_download(cli: Cli) -> ExitCode {
 
     match result {
         Ok(report) => {
-            if cli.machine {
+            if machine {
                 eprintln!(
                     "omega_factor: success={} wire_bytes={} chunks={} retries={}",
                     report.success(),
@@ -588,6 +623,69 @@ async fn cmd_download(cli: Cli) -> ExitCode {
     }
 }
 
+async fn cmd_incomplete(cli: &Cli) -> ExitCode {
+    let jobs = omega_factor::find_incomplete_jobs(&cli.dir);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&jobs).unwrap_or_else(|_| "[]".into())
+    );
+    ExitCode::SUCCESS
+}
+
+async fn cmd_resume(cli: Cli) -> ExitCode {
+    let spec = match omega_factor::load_job_spec(&cli.dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if spec.request.proxy_present && cli.proxy.is_none() {
+        eprintln!(
+            "warning: interrupted job used a proxy; resuming direct (pass -proxy to restore)"
+        );
+    }
+    let mut keys: HashMap<u32, String> = HashMap::new();
+    if let Some(path) = &cli.depotkeys_file {
+        match parse_keys_file(path) {
+            Ok(m) => keys = m,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if let Some(single) = &cli.depotkey_single {
+        for d in &spec.request.depots {
+            keys.entry(d.depot_id).or_insert_with(|| single.clone());
+        }
+    }
+    match spec.into_request(&keys, cli.proxy.clone()) {
+        Ok(mut req) => {
+            // Explicit servers can be overridden on resume (e.g. the LAN
+            // cache from the interrupted run is gone).
+            if !cli.cdn_servers.is_empty() {
+                let mut list = Vec::new();
+                for raw in &cli.cdn_servers {
+                    match Server::parse_explicit(raw) {
+                        Ok(s) => list.push(s),
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                req.servers = ServerSource::Explicit(list);
+            }
+            execute_job(req, cli.machine).await
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     let cli = match parse_cli() {
@@ -609,6 +707,8 @@ async fn main() -> ExitCode {
     match cli.subcommand.as_str() {
         "servers" => cmd_servers(&cli).await,
         "list" => cmd_list(&cli).await,
+        "incomplete" => cmd_incomplete(&cli).await,
+        "resume" => cmd_resume(cli).await,
         _ => cmd_download(cli).await,
     }
 }

@@ -257,6 +257,46 @@ async fn downloads_fresh_depot_end_to_end() {
     let (records, _) = journal::replay(&out_dir.join(".omega/journal.log")).unwrap();
     assert!(records.iter().any(|r| r.kind == "depot_completed"));
     assert!(records.iter().any(|r| r.kind == "job_finished"));
+
+    // Phase/counter-rich events: per-file plans with exact fetch wire
+    // bytes, and progress carrying verified (local hash) bytes separately
+    // from wire bytes.
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            OmegaEvent::FilePlan { fetch_wire_bytes, .. } if *fetch_wire_bytes > 0
+        )),
+        "expected a FilePlan with fetch_wire_bytes > 0"
+    );
+    let verified = events.iter().find_map(|e| {
+        if let OmegaEvent::Progress { verified_bytes, .. } = e {
+            Some(*verified_bytes)
+        } else {
+            None
+        }
+    });
+    assert!(
+        verified.unwrap_or(0) > 0,
+        "final assembled-file SHA-1 verification should count as verified_bytes"
+    );
+
+    // ASSella/DepotDownloaderMod compat artifacts: flat manifest + .sha.
+    let flat = out_dir
+        .join(".DepotDownloader")
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    assert_eq!(std::fs::read(&flat).unwrap(), manifest_bytes);
+    let sha_path = format!("{}.sha", flat.display());
+    let sha = std::fs::read(&sha_path).unwrap();
+    assert_eq!(sha.len(), 20);
+    assert_eq!(sha.as_slice(), &Sha1Hash::compute(&manifest_bytes).0);
+
+    // Persisted job spec: completed, keys/proxy secrets absent.
+    let spec = omega_factor::load_job_spec(&out_dir).unwrap();
+    assert_eq!(spec.status, "completed");
+    assert!(spec.request.depots[0].key_hex.is_empty());
+    let job_raw = std::fs::read_to_string(omega_factor::jobspec::spec_path(&out_dir)).unwrap();
+    assert!(!job_raw.contains(&hex(&KEY)), "depot key must not persist");
+    assert!(omega_factor::find_incomplete_jobs(&out_dir).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1343,4 +1383,72 @@ async fn hedging_fires_above_two_concurrent_fetches() {
     );
     // Duplicate/loser bytes are counted at receive time.
     assert!(fetcher.wire_bytes() >= 4096);
+}
+
+#[test]
+fn stdin_eof_cancels_job_and_preserves_resume_state() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // Machine mode with stdin already at EOF (embedding app gone): the
+    // worker must cancel promptly, exit 2, and leave journal/job-spec
+    // state that find_incomplete_jobs can discover for a later resume.
+    let (manifest_bytes, _wires, _expected) = build_fixture();
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+
+    // Spawn the binary against a TCP blackhole: connect succeeds (kernel),
+    // no response ever arrives, so without stdin-EOF cancellation this
+    // job would hang until attempt deadlines exhaust every server.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let t0 = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_omega_factor"))
+        .args([
+            "--machine",
+            "-app",
+            "480",
+            "-depot",
+            &DEPOT_ID.to_string(),
+            "-manifest",
+            &MANIFEST_GID.to_string(),
+            "-manifestfile",
+            manifest_path.to_str().unwrap(),
+            "-depotkey",
+            &hex(&KEY),
+            "-dir",
+            out_dir.to_str().unwrap(),
+            "-cdn-server",
+            &format!("http://{addr}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("worker spawns");
+
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("poll child") {
+            break s;
+        }
+        if t0.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("worker did not exit promptly after stdin EOF");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    assert_eq!(status.code(), Some(2), "cancelled job must exit 2");
+    assert!(t0.elapsed() < Duration::from_secs(8));
+    let incomplete = omega_factor::find_incomplete_jobs(&out_dir);
+    assert_eq!(incomplete.len(), 1);
+    assert_eq!(incomplete[0].depot_id, DEPOT_ID);
+    let spec = omega_factor::load_job_spec(&out_dir).unwrap();
+    assert_eq!(spec.status, "failed");
 }
