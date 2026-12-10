@@ -233,7 +233,9 @@ jobs:
                        test_build_identity \
                        test_cef_store_injector \
                        test_nixos_and_gating_fixes test_wipe_sls_only \
-                       test_deintegration; do
+                       test_deintegration \
+                       test_omega_download_task test_omega_resume \
+                       test_stealth_proxy_callers test_pics_unavailable; do
             echo "::group::$suite"
             # Bound hangs (especially offscreen modal dialogs) per suite.
             QT_QPA_PLATFORM=offscreen XDG_RUNTIME_DIR=/tmp \

@@ -1569,6 +1569,30 @@ class TaskManager(
         self.main_window.ui_state.set_download_controls_visible(True)
         self.main_window.ui_state.set_pause_button_text("Pause")
 
+    def start_omega_resume(self, game_data, selected_depots, dest_path):
+        """Resume an interrupted omega_factor download through the standard pipeline."""
+        self.is_processing = True
+        self._job_failed = False
+        self._finalize_error = None
+        self.is_cancelling = False
+        self._delete_files_on_cancel = False
+        game_name = (
+            game_data.get("game_name")
+            or f"App {game_data.get('appid', 'Unknown')}"
+        )
+        self.current_job = game_name
+        self.current_job_metadata = {
+            "game_name": game_name,
+            "from_omega_resume": True,
+        }
+        self.game_data = dict(game_data)
+        self.game_data["selected_depots_list"] = list(selected_depots)
+        logger.info(
+            f"[TaskManager] Resuming interrupted omega download for '{game_name}' "
+            f"(AppID {self.game_data.get('appid')}, {len(selected_depots)} depot(s))"
+        )
+        self._start_download(list(selected_depots), dest_path)
+
     def _start_vapor_install_watcher(self, appid: str):
         """
         Watch for Steam to complete downloading a Vapor game using QFileSystemWatcher.

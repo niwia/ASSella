@@ -1519,6 +1519,25 @@ class DownloadDepotsTask(QObject):
                 manifest_dir, f"{depot_id}_{manifest_id}.manifest"
             )
 
+            # Fallback 0: resume job carried an existing manifest path on disk.
+            resume_paths = game_data.get("_resume_manifest_paths") or {}
+            resume_manifest = resume_paths.get(depot_id_str)
+            if (
+                (not os.path.exists(manifest_file_path) or os.path.getsize(manifest_file_path) == 0)
+                and resume_manifest
+                and os.path.isfile(resume_manifest)
+                and os.path.getsize(resume_manifest) > 0
+            ):
+                try:
+                    import shutil
+                    os.makedirs(manifest_dir, exist_ok=True)
+                    shutil.copy(resume_manifest, manifest_file_path)
+                    self.progress.emit(
+                        f"Restored manifest for resume: {depot_id}_{manifest_id}.manifest"
+                    )
+                except Exception as e:
+                    self.progress.emit(f"Warning: Failed to copy resume manifest: {e}")
+
             # Fallback 1: check if the manifest exists in the library's local depotcache folder
             if not os.path.exists(manifest_file_path) or os.path.getsize(manifest_file_path) == 0:
                 local_depotcache_path = os.path.join(dest_path, "depotcache", f"{depot_id}_{manifest_id}.manifest")

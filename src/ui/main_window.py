@@ -732,6 +732,98 @@ class MainWindow(
         # Run depot key migration in the background (populates depot_keys.db from cached zips)
         self._run_depot_key_migration()
 
+        # Scan once on startup for interrupted omega_factor downloads (.omega/job.json).
+        self._start_incomplete_omega_scan()
+
+    def _start_incomplete_omega_scan(self) -> None:
+        """Scan Steam libraries & custom folders off the GUI thread for .omega/job.json."""
+        if getattr(self, "_omega_resume_scan_started", False):
+            return
+        self._omega_resume_scan_started = True
+        if not self.isVisible():
+            return
+
+        games_snapshot = (
+            list(self.game_manager.get_all_games() or ())
+            if self.game_manager
+            else []
+        )
+
+        def _scan():
+            from core.omega_resume import scan_incomplete_omega_jobs
+
+            return scan_incomplete_omega_jobs(games=games_snapshot)
+
+        self._omega_resume_runner = TaskRunner(self)
+        try:
+            self._omega_resume_runner.run(
+                _scan,
+                on_finished=self._on_incomplete_omega_jobs_found,
+            )
+        except Exception as e:
+            logger.debug(f"[MainWindow] Startup omega resume scan skipped: {e}")
+
+    def _on_incomplete_omega_jobs_found(self, jobs) -> None:
+        """Offer to resume interrupted omega_factor downloads discovered at startup."""
+        if not jobs or not self.isVisible():
+            return
+        if self.task_manager and self.task_manager.is_processing:
+            return
+        if not self.job_queue:
+            return
+
+        from ui.dialogs.themed_message_box import ThemedMessageBox
+        from core.omega_resume import (
+            build_resume_game_data,
+            dismiss_incomplete_omega_job,
+        )
+
+        if len(jobs) == 1:
+            job = jobs[0]
+            depots_str = ", ".join(job.incomplete_depot_ids[:6])
+            if len(job.incomplete_depot_ids) > 6:
+                depots_str += f" (+{len(job.incomplete_depot_ids) - 6} more)"
+            text = (
+                f"An interrupted download was found for '{job.game_name}' "
+                f"(AppID {job.app_id}, depot(s): {depots_str}).\n\n"
+                "Would you like to resume it now?"
+            )
+            informative = (
+                "Some decryption keys are missing from cache; ASSella will attempt recovery from Hubcap."
+                if job.missing_key_depots
+                else f"Destination: {job.output_dir}"
+            )
+        else:
+            lines = [
+                f"- {j.game_name} (AppID {j.app_id}, {len(j.incomplete_depot_ids)} depot(s))"
+                for j in jobs[:6]
+            ]
+            if len(jobs) > 6:
+                lines.append(f"... and {len(jobs) - 6} more")
+            text = (
+                f"Found {len(jobs)} interrupted downloads on disk:\n\n"
+                + "\n".join(lines)
+                + "\n\nWould you like to resume them now?"
+            )
+            informative = "Choose Discard to ignore these interrupted job markers without deleting files."
+
+        choice = ThemedMessageBox.choices(
+            self,
+            "Incomplete Downloads Found",
+            text,
+            [("Resume", "resume"), ("Discard", "discard"), ("Later", "later")],
+            default="resume",
+            severity="question",
+            informative=informative,
+        )
+        if choice == "resume":
+            for job in jobs:
+                game_data, selected_depots, dest_path = build_resume_game_data(job)
+                self.job_queue.add_resume_job(game_data, selected_depots, dest_path)
+        elif choice == "discard":
+            for job in jobs:
+                dismiss_incomplete_omega_job(job.output_dir)
+
     def _queue_after_update_check(self, callback) -> None:
         """Run `callback` once, after the running (or next) update check ends.
 

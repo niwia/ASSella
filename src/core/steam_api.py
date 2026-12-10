@@ -29,8 +29,21 @@ BACKOFF_MULTIPLIER = 2.0
 _batched_consecutive_failures = 0
 _batched_failure_lock = threading.Lock()
 
+def _import_steam_client():
+    try:
+        from steam.client import SteamClient as _SteamClient
+        return _SteamClient
+    except ImportError as err:
+        if getattr(err, "name", None) == "eventemitter":
+            from utils.eventemitter_compat import ensure_eventemitter
+            if ensure_eventemitter():
+                from steam.client import SteamClient as _SteamClient
+                return _SteamClient
+        raise
+
+
 try:
-    from steam.client import SteamClient
+    SteamClient = _import_steam_client()
     # Upstream steam-py bug workaround: Cryptodome raises ValueError on truncated/unpadded packets,
     # but cm.py _recv_messages only catches RuntimeError. Wrap ValueError into RuntimeError
     # so gevent greenlets disconnect cleanly on network drops without dumping raw tracebacks.

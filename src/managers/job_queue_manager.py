@@ -76,6 +76,51 @@ class JobQueueManager(QObject):
                 daemon=True,
             ).start()
 
+    def add_resume_job(self, game_data, selected_depots, dest_path):
+        """Add an interrupted omega_factor download back to the queue."""
+        if threading.current_thread() is not threading.main_thread():
+            payload = {
+                "game_data": game_data,
+                "selected_depots": list(selected_depots),
+                "dest_path": dest_path,
+            }
+            if self.main_window and hasattr(self.main_window, "_main_thread_callable"):
+                self.main_window._main_thread_callable.emit(
+                    lambda p=payload: self.add_resume_job(
+                        p["game_data"], p["selected_depots"], p["dest_path"]
+                    )
+                )
+            return
+
+        display_name = (
+            game_data.get("game_name")
+            or f"App {game_data.get('appid', 'Unknown')}"
+        )
+        job = {
+            "id": uuid.uuid4().hex,
+            "type": "resume_omega",
+            "metadata": {"game_name": f"{display_name} (Resume)"},
+            "resume_data": {
+                "game_data": game_data,
+                "selected_depots": list(selected_depots),
+                "dest_path": dest_path,
+            },
+        }
+        self.job_queue.append(job)
+        logger.info(f"Added resume job to queue: {display_name}")
+        self._update_ui_state()
+
+        if not self.main_window.task_manager.is_processing:
+            logger.info("Not processing, starting resumed omega job from queue.")
+            if (
+                hasattr(self.main_window, "log_output")
+                and self.main_window.log_output
+            ):
+                self.main_window.log_output.clear()
+            self._start_next_job()
+        else:
+            logger.info("App is busy, resume job added to queue.")
+
     def _resolve_workshop_title_async(
         self, job_id: str, wids: list
     ) -> None:
@@ -255,9 +300,11 @@ class JobQueueManager(QObject):
 
         try:
             removed_job = self.job_queue.pop(current_row)
-            job_label = removed_job.get("path") or removed_job.get(
-                "workshop_data", {}
-            ).get("display_name", "Workshop Job")
+            job_label = (
+                removed_job.get("path")
+                or removed_job.get("metadata", {}).get("game_name")
+                or removed_job.get("workshop_data", {}).get("display_name", "Workshop Job")
+            )
             logger.info(
                 f"Removed job from queue: {os.path.basename(str(job_label))}"
             )
@@ -293,6 +340,11 @@ class JobQueueManager(QObject):
             workshop_data = next_job["workshop_data"]
             self.main_window.task_manager.start_workshop_download(
                 workshop_data
+            )
+        elif next_job.get("type") == "resume_omega":
+            rd = next_job["resume_data"]
+            self.main_window.task_manager.start_omega_resume(
+                rd["game_data"], rd["selected_depots"], rd["dest_path"]
             )
         else:
             file_path = next_job["path"]

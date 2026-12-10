@@ -168,6 +168,15 @@ jobs:
           fi
           ./scripts/build-omega.sh "${{ matrix.arch }}-unknown-linux-musl"
 
+      - name: Upload omega_factor Binary Artifact (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: omega-bin-${{ matrix.arch }}
+          path: |
+            src/deps/omega_factor
+            src/deps/omega_factor-aarch64
+          if-no-files-found: ignore
+
       - name: Assemble AppDir
         run: |
           set -e
@@ -569,8 +578,53 @@ jobs:
           QT_QPA_PLATFORM=offscreen AppDir_extract/AppRun --headless --check-updates
           echo "::endgroup::"
 
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-artifacts-${{ matrix.arch }}
+          path: |
+            ${{ matrix.appimage_name }}
+            ${{ matrix.appimage_name }}.zsync
+            ${{ matrix.appimage_name }}.sha256
+            ${{ matrix.appimage_name }}.zsync.sha256
+          if-no-files-found: warn
+
+  package_source:
+    name: Package Companion Source Archives
+    needs: [meta, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Packaging Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip file
+
+      - name: Download Multi-Arch omega_factor Binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: omega-bin-*
+          path: src/deps
+          merge-multiple: true
+
+      - name: Verify Bundled omega_factor Binaries
+        run: |
+          set -euo pipefail
+          chmod +x src/deps/omega_factor src/deps/omega_factor-aarch64
+          test -x src/deps/omega_factor || { echo "::error::Missing x86_64 omega_factor binary"; exit 1; }
+          test -x src/deps/omega_factor-aarch64 || { echo "::error::Missing aarch64 omega_factor binary"; exit 1; }
+          x86_desc=$(file -b src/deps/omega_factor)
+          arm_desc=$(file -b src/deps/omega_factor-aarch64)
+          echo "x86_64 binary: $x86_desc"
+          echo "aarch64 binary: $arm_desc"
+          case "$x86_desc" in *"x86-64"*) ;; *) echo "::error::Unexpected x86_64 ELF: $x86_desc"; exit 1 ;; esac
+          case "$arm_desc" in *"ARM aarch64"*) ;; *) echo "::error::Unexpected aarch64 ELF: $arm_desc"; exit 1 ;; esac
+
       - name: Package Companion Source Code Archives
-        if: matrix.arch == 'x86_64'
         run: |
           set -e
           TAG="${{ needs.meta.outputs.tag }}"
@@ -606,6 +660,7 @@ jobs:
           chmod +x "${PKG_NAME}/bin/run.sh"
 
           cp -r src "${PKG_NAME}/bin/"
+          chmod +x "${PKG_NAME}/bin/src/deps/omega_factor" "${PKG_NAME}/bin/src/deps/omega_factor-aarch64"
           find "${PKG_NAME}" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
           find "${PKG_NAME}" -type f -name "*.pyc" -delete 2>/dev/null || true
           rm -rf "${PKG_NAME}/bin/src/core/omega_factor/target"
@@ -615,6 +670,9 @@ jobs:
           tar -czf "${PKG_NAME}.tar.gz" "${PKG_NAME}"
           zip -qr "${PKG_NAME}.zip" "${PKG_NAME}"
 
+          tar -tzf "${PKG_NAME}.tar.gz" | grep -q "/bin/src/deps/omega_factor$"
+          tar -tzf "${PKG_NAME}.tar.gz" | grep -q "/bin/src/deps/omega_factor-aarch64$"
+
           sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
           sha256sum "${PKG_NAME}.zip" > "${PKG_NAME}.zip.sha256"
 
@@ -622,24 +680,19 @@ jobs:
           echo "Generated companion source archives:"
           ls -lh ASSella-*-linux-source.*
 
-      - name: Upload Build Artifacts
+      - name: Upload Companion Source Archives
         uses: actions/upload-artifact@v4
         with:
-          name: build-artifacts-${{ matrix.arch }}
+          name: source-archive-artifacts
           path: |
-            ${{ matrix.appimage_name }}
-            ${{ matrix.appimage_name }}.zsync
-            ${{ matrix.appimage_name }}.sha256
-            ${{ matrix.appimage_name }}.zsync.sha256
             ASSella-*-linux-source.tar.gz
             ASSella-*-linux-source.tar.gz.sha256
             ASSella-*-linux-source.zip
             ASSella-*-linux-source.zip.sha256
-          if-no-files-found: warn
 
   publish:
     name: Publish Release & Mirror to R2
-    needs: [meta, build]
+    needs: [meta, build, package_source]
     runs-on: ubuntu-24.04
     if: needs.meta.outputs.publish == 'true'
     steps:
@@ -671,8 +724,15 @@ jobs:
           name: build-artifacts-aarch64
           path: ./
 
+      - name: Download Companion Source Archives
+        uses: actions/download-artifact@v4
+        with:
+          name: source-archive-artifacts
+          path: ./
+
       - name: Verify Staged Release Artifacts
         run: |
+          TAG="${{ needs.meta.outputs.tag }}"
           echo "Verifying staged release artifacts:"
           ls -la
           test -f "ASSella.AppImage" || { echo "::error::Missing ASSella.AppImage"; exit 1; }
@@ -683,6 +743,10 @@ jobs:
           test -f "ASSella-arm64.AppImage.zsync" || { echo "::error::Missing ASSella-arm64.AppImage.zsync"; exit 1; }
           test -f "ASSella-arm64.AppImage.sha256" || { echo "::error::Missing ASSella-arm64.AppImage.sha256"; exit 1; }
           test -f "ASSella-arm64.AppImage.zsync.sha256" || { echo "::error::Missing ASSella-arm64.AppImage.zsync.sha256"; exit 1; }
+          test -f "ASSella-${TAG}-linux-source.tar.gz" || { echo "::error::Missing ASSella-${TAG}-linux-source.tar.gz"; exit 1; }
+          test -f "ASSella-${TAG}-linux-source.tar.gz.sha256" || { echo "::error::Missing ASSella-${TAG}-linux-source.tar.gz.sha256"; exit 1; }
+          test -f "ASSella-${TAG}-linux-source.zip" || { echo "::error::Missing ASSella-${TAG}-linux-source.zip"; exit 1; }
+          test -f "ASSella-${TAG}-linux-source.zip.sha256" || { echo "::error::Missing ASSella-${TAG}-linux-source.zip.sha256"; exit 1; }
           test -f "release_notes.md" || { echo "::error::Missing release_notes.md"; exit 1; }
           echo "All required multi-architecture release artifacts present and staged."
 
