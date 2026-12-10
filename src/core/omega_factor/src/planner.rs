@@ -21,6 +21,20 @@ const MAX_REUSE_SOURCES: usize = 512;
 /// prefixes, or empty components.
 pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf> {
     let norm = raw.replace('\\', "/");
+    // Reject the engine's own reserved namespaces: a manifest entry named
+    // `.omega/journal.log` or `.DepotDownloader/depot.json` is a legal
+    // relative path lexically, but writing it would clobber live journal /
+    // job-spec / staging state via the staging-rename path.
+    {
+        let first = norm.split('/').next().unwrap_or("");
+        if first.eq_ignore_ascii_case(".omega")
+            || first.eq_ignore_ascii_case(".depotdownloader")
+        {
+            return Err(OmegaError::Manifest(format!(
+                "path in reserved engine namespace: '{raw}'"
+            )));
+        }
+    }
     let mut clean = PathBuf::new();
     for comp in Path::new(&norm).components() {
         match comp {
@@ -62,7 +76,7 @@ pub fn build_cas(old: &DepotManifest) -> Cas {
         let mut running = 0u64;
         for c in &f.chunks {
             let offset = c.offset.unwrap_or(running);
-            running = offset + u64::from(c.uncompressed_size);
+            running = offset.saturating_add(u64::from(c.uncompressed_size));
             if c.id == ChunkId([0u8; 20]) {
                 continue;
             }
@@ -153,7 +167,7 @@ pub fn chunk_offsets(file: &ManifestFile) -> Vec<u64> {
     for c in &file.chunks {
         let off = c.offset.unwrap_or(running);
         offsets.push(off);
-        running = off + u64::from(c.uncompressed_size);
+        running = off.saturating_add(u64::from(c.uncompressed_size));
     }
     offsets
 }
@@ -305,8 +319,8 @@ pub fn copy_coalesced_runs(
             let sz = c.uncompressed_size as usize;
             if let Some(last) = runs.last_mut() {
                 if last.src_idx == source
-                    && last.src_off + last.len as u64 == src_offset
-                    && last.dst_off + last.len as u64 == dst_off
+                    && last.src_off.saturating_add(last.len as u64) == src_offset
+                    && last.dst_off.saturating_add(last.len as u64) == dst_off
                     && last.len + sz <= 8 * 1024 * 1024
                 {
                     last.len += sz;
@@ -425,7 +439,7 @@ pub fn probe_file_sha1(
         if offset != running {
             return None;
         }
-        running += u64::from(chunk.uncompressed_size);
+        running = running.saturating_add(u64::from(chunk.uncompressed_size));
     }
     let total_planned = running;
     let mut positional = vec![false; chunks.len()];
@@ -607,7 +621,21 @@ pub fn create_symlink(
             }
             std::fs::remove_file(path)?;
         } else if meta.is_dir() {
-            std::fs::remove_dir_all(path)?;
+            // Never recursively delete a directory to make room for a
+            // symlink: a manifest symlink entry colliding with a
+            // pre-existing non-empty directory must refuse, not wipe it.
+            // An empty directory is safe to replace.
+            let mut entries = std::fs::read_dir(path)?;
+            if entries.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "refusing to replace non-empty directory with symlink: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            std::fs::remove_dir(path)?;
         } else {
             std::fs::remove_file(path)?;
         }
@@ -684,32 +712,50 @@ pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    #[cfg(unix)]
-    {
-        // rename(2) atomically replaces an existing destination: concurrent
-        // depots committing the same filename (e.g. OS-variant depots with
-        // overlapping file sets) never observe a missing-file window, and a
-        // crash mid-commit leaves either the old or the new file, not none.
-        std::fs::rename(src, dst)
+    // Durability: journal records claiming `file_completed` are fsync'd, so
+    // the staged file's data must reach disk before the rename that makes
+    // it visible — otherwise a power loss after the journal sync can leave
+    // the destination missing/torn at the right size while the journal
+    // durably claims completion (and the size-only journal skip trusts
+    // it). Sync the file before rename, then the parent directory after.
+    if let Ok(f) = std::fs::File::open(src) {
+        f.sync_all()?;
     }
-    #[cfg(not(unix))]
-    {
-        if std::fs::symlink_metadata(dst).is_ok() {
-            #[cfg(windows)]
-            {
-                if let Ok(meta) = std::fs::metadata(dst) {
-                    let mut perms = meta.permissions();
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    if perms.readonly() {
-                        perms.set_readonly(false);
-                        let _ = std::fs::set_permissions(dst, perms);
+    let result: io::Result<()> = {
+        #[cfg(unix)]
+        {
+            // rename(2) atomically replaces an existing destination: concurrent
+            // depots committing the same filename (e.g. OS-variant depots with
+            // overlapping file sets) never observe a missing-file window, and a
+            // crash mid-commit leaves either the old or the new file, not none.
+            std::fs::rename(src, dst)
+        }
+        #[cfg(not(unix))]
+        {
+            if std::fs::symlink_metadata(dst).is_ok() {
+                #[cfg(windows)]
+                {
+                    if let Ok(meta) = std::fs::metadata(dst) {
+                        let mut perms = meta.permissions();
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        if perms.readonly() {
+                            perms.set_readonly(false);
+                            let _ = std::fs::set_permissions(dst, perms);
+                        }
                     }
                 }
+                std::fs::remove_file(dst)?;
             }
-            std::fs::remove_file(dst)?;
+            std::fs::rename(src, dst)
         }
-        std::fs::rename(src, dst)
+    };
+    if result.is_ok() {
+        if let Some(parent) = dst.parent() {
+            // Best-effort: some filesystems/platforms refuse directory fsync.
+            let _ = std::fs::File::open(parent).map(|d| d.sync_all());
+        }
     }
+    result
 }
 
 pub fn metadata_mtime_ns(meta: &std::fs::Metadata) -> Option<u128> {
@@ -778,6 +824,17 @@ pub fn prune_removed_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_rejects_reserved_engine_namespaces() {
+        // A manifest entry must never land on the engine's own state.
+        assert!(sanitize_rel_path(".omega/journal.log").is_err());
+        assert!(sanitize_rel_path(".omega/job.json").is_err());
+        assert!(sanitize_rel_path(".DepotDownloader/depot.json").is_err());
+        assert!(sanitize_rel_path(".depotdownloader/manifests/x.manifest").is_err());
+        assert!(sanitize_rel_path("game/.omega2/file.bin").is_ok());
+        assert!(sanitize_rel_path("game/bin/game.exe").is_ok());
+    }
 
     #[cfg(unix)]
     #[test]

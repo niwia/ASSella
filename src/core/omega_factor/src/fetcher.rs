@@ -227,7 +227,19 @@ struct ServerState {
     ewma_bps: f64,
     ewma_latency_ms: f64,
     samples: u64,
-    auth_depots: HashSet<u32>,
+    /// Depot -> instant until which this host is excluded for that depot
+    /// after a 401/403. Bounded TTL (see `AUTH_MARK_TTL`): a transient CM
+    /// outage during token minting must not brick the depot on this host
+    /// for the rest of the job.
+    auth_depots: HashMap<u32, Instant>,
+}
+
+impl ServerState {
+    fn auth_blocked(&self, depot_id: u32) -> bool {
+        self.auth_depots
+            .get(&depot_id)
+            .is_some_and(|&until| until > Instant::now())
+    }
 }
 
 struct PoolInner {
@@ -237,15 +249,114 @@ struct PoolInner {
 }
 
 pub struct Pool {
-    inner: Mutex<PoolInner>,
+    inner: Arc<Mutex<PoolInner>>,
     control: Arc<Control>,
     len: usize,
 }
 
+/// How long a 401/403 auth exclusion lasts without a successful fetch
+/// clearing it (or a fresh 403 re-marking it).
+const AUTH_MARK_TTL: Duration = Duration::from_secs(180);
+/// Total budget for waiting on an available host (`Pick::Wait`) within one
+/// chunk fetch. Cooldowns cap at 30s, so this comfortably covers rotation
+/// while guaranteeing a wedged pool fails the chunk instead of hanging.
+const PICK_WAIT_BUDGET: Duration = Duration::from_secs(120);
+/// Default ceiling for one chunk's on-wire body when the manifest carries
+/// no compressed size. Real Steam chunks are ~1 MiB; 64 MiB is generous
+/// headroom that still stops a rogue endpoint from OOMing the worker.
+pub const DEFAULT_MAX_CHUNK_WIRE_BYTES: usize = 64 * 1024 * 1024;
+
+/// RAII lease on one host's `in_flight` slot, incremented by `Pool::pick` /
+/// `Pool::pick_hedge_peer`.
+///
+/// Normal completion paths call `disarm()` after their explicit
+/// `report_success`/`report_failure` bookkeeping (which performs the
+/// decrement). If the owning future is dropped first — a sibling file task
+/// failed and its remaining chunk futures are cancelled — `Drop` releases
+/// the slot instead of leaking it for the life of the pool. Leaked slots
+/// previously saturated every host and spun sibling depots in `Pick::Wait`
+/// forever.
+pub struct Lease {
+    inner: Arc<Mutex<PoolInner>>,
+    idx: usize,
+    armed: bool,
+}
+
+impl Lease {
+    fn new(inner: Arc<Mutex<PoolInner>>, idx: usize) -> Self {
+        Self {
+            inner,
+            idx,
+            armed: true,
+        }
+    }
+
+    pub fn idx(&self) -> usize {
+        self.idx
+    }
+
+    /// The explicit report path already released this slot; `Drop` becomes
+    /// a no-op.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let idx = self.idx;
+        match self.inner.try_lock() {
+            Ok(mut guard) => {
+                if let Some(st) = guard.states.get_mut(idx) {
+                    st.in_flight = st.in_flight.saturating_sub(1);
+                }
+            }
+            Err(_) => {
+                // Contended: hand the release to the runtime. Outside a
+                // runtime (sync test drops) there is nobody to spawn on;
+                // the pool is discarded with the test anyway.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let inner = self.inner.clone();
+                    handle.spawn(async move {
+                        let mut guard = inner.lock().await;
+                        if let Some(st) = guard.states.get_mut(idx) {
+                            st.in_flight = st.in_flight.saturating_sub(1);
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
 enum Pick {
-    Ready { idx: usize },
+    Ready { lease: Lease },
     Wait { duration: Duration },
     AllAuthRequired,
+}
+
+/// RAII guard on one of the (max 2) hedge slots: released on drop, with
+/// `disarm()` for paths that release explicitly. A dropped hedge future
+/// (sibling failure cancelling the owning task) used to leak the slot for
+/// the rest of the job, silently disabling hedging.
+struct HedgeSlotGuard {
+    counter: Arc<AtomicUsize>,
+    armed: bool,
+}
+
+impl Drop for HedgeSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = self.counter.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            });
+        }
+    }
 }
 
 impl Pool {
@@ -260,7 +371,7 @@ impl Pool {
     ) -> Self {
         let len = servers.len();
         Self {
-            inner: Mutex::new(PoolInner {
+            inner: Arc::new(Mutex::new(PoolInner {
                 states: servers
                     .into_iter()
                     .map(|server| {
@@ -275,13 +386,13 @@ impl Pool {
                             ewma_bps,
                             ewma_latency_ms,
                             samples: if ewma_bps > 0.0 { 1 } else { 0 },
-                            auth_depots: HashSet::new(),
+                            auth_depots: HashMap::new(),
                         }
                     })
                     .collect(),
                 cursor: 0,
                 pick_counter: 0,
-            }),
+            })),
             control,
             len,
         }
@@ -301,7 +412,7 @@ impl Pool {
             .await
             .states
             .iter()
-            .filter(|st| !st.auth_depots.contains(&depot_id))
+            .filter(|st| !st.auth_blocked(depot_id))
             .count()
     }
 
@@ -336,7 +447,7 @@ impl Pool {
         let eligible_n = inner
             .states
             .iter()
-            .filter(|st| !st.auth_depots.contains(&depot_id))
+            .filter(|st| !st.auth_blocked(depot_id))
             .count();
         if eligible_n == 0 {
             return Pick::AllAuthRequired;
@@ -353,7 +464,7 @@ impl Pool {
             .states
             .iter()
             .take(top_probe_limit)
-            .filter(|s| s.samples > 0 && !s.auth_depots.contains(&depot_id))
+            .filter(|s| s.samples > 0 && !s.auth_blocked(depot_id))
             .count();
 
         let mut best_non_excl: Option<(usize, f64)> = None;
@@ -369,7 +480,7 @@ impl Pool {
         for offset in 0..n {
             let idx = (start + offset) % n;
             let st = &inner.states[idx];
-            if st.auth_depots.contains(&depot_id) {
+            if st.auth_blocked(depot_id) {
                 continue;
             }
             if let Some(until) = st.cooldown_until {
@@ -405,7 +516,9 @@ impl Pool {
 
         if let Some((idx, _)) = best_non_excl.or(best_any) {
             inner.states[idx].in_flight += 1;
-            return Pick::Ready { idx };
+            return Pick::Ready {
+                lease: Lease::new(self.inner.clone(), idx),
+            };
         }
 
         match earliest_wait {
@@ -420,14 +533,14 @@ impl Pool {
 
     /// Pick a second distinct host for end-game hedging without failing if none
     /// is immediately ready.
-    async fn pick_hedge_peer(&self, depot_id: u32, primary_idx: usize) -> Option<usize> {
+    async fn pick_hedge_peer(&self, depot_id: u32, primary_idx: usize) -> Option<Lease> {
         let mut inner = self.inner.lock().await;
         let n = inner.states.len();
         let now = Instant::now();
         let cap = self.per_host_cap(n);
         let mut best: Option<(usize, f64)> = None;
         for (idx, st) in inner.states.iter().enumerate() {
-            if idx == primary_idx || st.auth_depots.contains(&depot_id) {
+            if idx == primary_idx || st.auth_blocked(depot_id) {
                 continue;
             }
             if st.cooldown_until.is_some_and(|u| u > now) || st.in_flight >= cap {
@@ -446,7 +559,7 @@ impl Pool {
         }
         if let Some((idx, _)) = best {
             inner.states[idx].in_flight += 1;
-            Some(idx)
+            Some(Lease::new(self.inner.clone(), idx))
         } else {
             None
         }
@@ -536,7 +649,8 @@ impl Pool {
         st.in_flight = st.in_flight.saturating_sub(1);
         st.failures += 1;
         if auth_required {
-            st.auth_depots.insert(depot_id);
+            st.auth_depots
+                .insert(depot_id, Instant::now() + AUTH_MARK_TTL);
             return;
         }
         let cooldown = retry_after.unwrap_or_else(|| {
@@ -544,6 +658,30 @@ impl Pool {
             Duration::from_secs(secs)
         });
         st.cooldown_until = Some(Instant::now() + cooldown);
+    }
+
+    /// Penalize a host whose transport succeeded but whose payload failed
+    /// verification (bad decode/checksum): record a failure + exponential
+    /// cooldown so the refetch rotates elsewhere. Unlike `report_failure`
+    /// this does not touch `in_flight` — the successful transport already
+    /// released its lease via `report_success`.
+    async fn penalize(&self, idx: usize) {
+        let mut inner = self.inner.lock().await;
+        let Some(st) = inner.states.get_mut(idx) else {
+            return;
+        };
+        st.failures += 1;
+        let secs = (2u64 << st.failures.min(4)).min(30);
+        st.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    /// A fetch succeeded on this host for this depot: any earlier auth
+    /// exclusion for the pair is stale (token now cached / CM recovered).
+    async fn clear_auth(&self, idx: usize, depot_id: u32) {
+        let mut inner = self.inner.lock().await;
+        if let Some(st) = inner.states.get_mut(idx) {
+            st.auth_depots.remove(&depot_id);
+        }
     }
 }
 
@@ -578,7 +716,8 @@ pub fn build_client(proxy: Option<&str>) -> Result<reqwest::Client, OmegaError> 
         .user_agent("omega_factor/0.1.0");
     if let Some(p) = proxy {
         let proxy = reqwest::Proxy::all(p)
-            .map_err(|e| OmegaError::Config(format!("invalid proxy '{p}': {e}")))?;
+            // Never echo the proxy URL itself: it may embed credentials.
+            .map_err(|e| OmegaError::Config(format!("invalid proxy configuration: {e}")))?;
         builder = builder.proxy(proxy);
     }
     builder
@@ -697,7 +836,7 @@ impl SmartFetcher {
                 in_flight: st.in_flight,
                 ewma_bps: st.ewma_bps as u64,
                 ewma_latency_ms: st.ewma_latency_ms as u64,
-                auth_depots: st.auth_depots.iter().copied().collect(),
+                auth_depots: st.auth_depots.keys().copied().collect(),
                 cooldown_secs: st
                     .cooldown_until
                     .map(|t| t.saturating_duration_since(now).as_secs_f64())
@@ -722,6 +861,7 @@ impl SmartFetcher {
         chunk_id: &ChunkId,
         token_suffix: &str,
         deadline: Duration,
+        max_wire_bytes: Option<usize>,
     ) -> AttemptOutcome {
         let started = Instant::now();
         let url = server.chunk_url(depot_id.0, &chunk_id.to_string(), token_suffix);
@@ -778,9 +918,39 @@ impl SmartFetcher {
         }
 
         let cap = resp.content_length().unwrap_or(0).min(4 * 1024 * 1024) as usize;
+        // Hard ceiling on the accumulated body: without it a buggy/malicious
+        // endpoint (or MITM proxy) can stream gigabytes into this Vec before
+        // any size validation runs. Callers pass the manifest's expected
+        // compressed size (+ slack); `None` falls back to a generous default
+        // (real Steam chunks are ~1 MiB on the wire).
+        let wire_cap = max_wire_bytes.unwrap_or(DEFAULT_MAX_CHUNK_WIRE_BYTES);
+        // With a speed limit, the 60s per-piece stall timeout alone lets a
+        // 1-byte-per-59s trickle hold the attempt forever. Bound the total
+        // duration instead: deadline + generous allowance for throttled
+        // transfer of a full-cap body at the configured limit.
+        let speed_limit = self.control.speed_limit();
+        let hard_duration = if speed_limit > 0 {
+            let expected_secs = (wire_cap as u64) / speed_limit.max(1);
+            deadline + Duration::from_secs(expected_secs.saturating_mul(2).saturating_add(120))
+        } else {
+            deadline
+        };
         let mut body: Vec<u8> = Vec::with_capacity(cap);
         let mut stream = resp.bytes_stream();
         loop {
+            if speed_limit > 0 && started.elapsed() > hard_duration {
+                return AttemptOutcome::Retryable {
+                    message: format!(
+                        "attempt exceeded maximum duration on {} (trickling server?)",
+                        server.host
+                    ),
+                    retry_after: None,
+                    auth_required: false,
+                    not_found: false,
+                    timed_out: true,
+                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
             let remaining_deadline = deadline.saturating_sub(started.elapsed());
             if remaining_deadline.is_zero() && self.control.speed_limit() == 0 {
                 return AttemptOutcome::Retryable {
@@ -832,6 +1002,19 @@ impl SmartFetcher {
                             },
                         };
                     }
+                    if body.len().saturating_add(bytes.len()) > wire_cap {
+                        return AttemptOutcome::Retryable {
+                            message: format!(
+                                "chunk body from {} exceeded {}-byte cap",
+                                server.host, wire_cap
+                            ),
+                            retry_after: None,
+                            auth_required: false,
+                            not_found: false,
+                            timed_out: false,
+                            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        };
+                    }
                     body.extend_from_slice(&bytes);
                 }
                 Some(Err(e)) => {
@@ -862,29 +1045,31 @@ impl SmartFetcher {
     /// by *slot availability*, not total concurrency: a slow chunk may be
     /// duplicated whenever a slot is free, even mid-download at high
     /// limits, while total duplicate traffic stays bounded.
-    fn try_acquire_hedge_slot(&self) -> bool {
+    fn try_acquire_hedge_slot(&self) -> Option<HedgeSlotGuard> {
         if self.hedge_inflight.fetch_add(1, Ordering::SeqCst) < 2 {
-            true
+            Some(HedgeSlotGuard {
+                counter: self.hedge_inflight.clone(),
+                armed: true,
+            })
         } else {
             self.hedge_inflight.fetch_sub(1, Ordering::SeqCst);
-            false
+            None
         }
     }
 
-    fn release_hedge_slot(&self) {
-        let _ = self
-            .hedge_inflight
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                Some(v.saturating_sub(1))
-            });
-    }
-
+    /// Run one attempt for the picked primary host, optionally hedging onto
+    /// a second host. Takes ownership of the primary `Lease` and returns it
+    /// (still armed unless the hedge peer won and its neutral release
+    /// already accounted for it) so the caller can pair it with the final
+    /// `report_success`/`report_failure` + `disarm()`.
     async fn attempt_with_optional_hedge(
         &self,
-        idx1: usize,
+        mut lease1: Lease,
         depot_id: DepotId,
         chunk_id: &ChunkId,
-    ) -> (usize, AttemptOutcome) {
+        max_wire_bytes: Option<usize>,
+    ) -> (Lease, usize, AttemptOutcome) {
+        let idx1 = lease1.idx();
         let server1 = self.pool.server(idx1).await;
         let tok1 = self.cached_token(depot_id.0, &server1.vhost).await;
         let deadline1 = self.pool.attempt_deadline(idx1).await;
@@ -898,52 +1083,63 @@ impl SmartFetcher {
 
         if !can_hedge {
             let outcome = self
-                .attempt(&server1, depot_id, chunk_id, &tok1, deadline1)
+                .attempt(&server1, depot_id, chunk_id, &tok1, deadline1, max_wire_bytes)
                 .await;
-            return (idx1, outcome);
+            return (lease1, idx1, outcome);
         }
 
         let hedge_delay = self.pool.hedge_delay(idx1).await;
-        let fut1 = self.attempt(&server1, depot_id, chunk_id, &tok1, deadline1);
+        let fut1 = self.attempt(&server1, depot_id, chunk_id, &tok1, deadline1, max_wire_bytes);
         tokio::pin!(fut1);
 
         tokio::select! {
             biased;
-            res1 = &mut fut1 => return (idx1, res1),
+            res1 = &mut fut1 => return (lease1, idx1, res1),
             _ = tokio::time::sleep(hedge_delay) => {}
         }
 
         // Primary is genuinely straggling: now compete for a hedge slot.
-        if !self.try_acquire_hedge_slot() {
+        // The guard releases the slot on every exit path, including future
+        // cancellation.
+        let Some(_hedge_guard) = self.try_acquire_hedge_slot() else {
             let res = fut1.await;
-            return (idx1, res);
-        }
-        // Hedge slot held from here; every exit path below releases it.
-
-        let Some(idx2) = self.pool.pick_hedge_peer(depot_id.0, idx1).await else {
-            let res = fut1.await;
-            self.release_hedge_slot();
-            return (idx1, res);
+            return (lease1, idx1, res);
         };
+
+        let Some(mut lease2) = self.pool.pick_hedge_peer(depot_id.0, idx1).await else {
+            let res = fut1.await;
+            return (lease1, idx1, res);
+        };
+        let idx2 = lease2.idx();
 
         let server2 = self.pool.server(idx2).await;
         let tok2 = self.cached_token(depot_id.0, &server2.vhost).await;
         let deadline2 = self.pool.attempt_deadline(idx2).await;
-        let fut2 = self.attempt(&server2, depot_id, chunk_id, &tok2, deadline2);
+        let fut2 = self.attempt(&server2, depot_id, chunk_id, &tok2, deadline2, max_wire_bytes);
         tokio::pin!(fut2);
 
-        let result = tokio::select! {
+        tokio::select! {
             res1 = &mut fut1 => {
                 self.pool.release_neutral(idx2).await;
-                (idx1, res1)
+                lease2.disarm();
+                (lease1, idx1, res1)
             }
             res2 = &mut fut2 => {
                 self.pool.release_neutral(idx1).await;
-                (idx2, res2)
+                lease1.disarm();
+                // The caller's report_success(idx2) releases the peer slot.
+                lease2.disarm();
+                (lease1, idx2, res2)
             }
-        };
-        self.release_hedge_slot();
-        result
+        }
+    }
+
+    /// Penalize the host that served a chunk whose payload failed
+    /// verification (see `Pool::penalize`): the engine calls this after a
+    /// decode/checksum failure so the refetch rotates to a different edge
+    /// instead of trusting the same one again.
+    pub async fn report_host_failure(&self, idx: usize) {
+        self.pool.penalize(idx).await;
     }
 
     /// Fetch raw encrypted chunk bytes using the scored pool, adaptive timeouts,
@@ -953,6 +1149,21 @@ impl SmartFetcher {
         depot_id: DepotId,
         chunk_id: &ChunkId,
     ) -> Result<Bytes, FetchError> {
+        self.fetch_chunk_ex_with_host(depot_id, chunk_id, None)
+            .await
+            .map(|(bytes, _idx)| bytes)
+    }
+
+    /// Like `fetch_chunk_ex`, but also returns the pool index of the host
+    /// that served the chunk (for post-fetch verification failure reports)
+    /// and enforces a hard cap on the response body size (`max_wire_bytes`;
+    /// `None` uses `DEFAULT_MAX_CHUNK_WIRE_BYTES`).
+    pub async fn fetch_chunk_ex_with_host(
+        &self,
+        depot_id: DepotId,
+        chunk_id: &ChunkId,
+        max_wire_bytes: Option<usize>,
+    ) -> Result<(Bytes, usize), FetchError> {
         let _permit = self.control.acquire().await?;
 
         let pool_len = self.pool.len().max(1);
@@ -966,7 +1177,12 @@ impl SmartFetcher {
             if self.control.is_cancelled() {
                 return Err(FetchError::Cancelled);
             }
-            let idx = loop {
+            // Bounded wait for an available host: cooldowns/caps are
+            // transient, but waiting forever turns a sick pool (or leaked
+            // slots from cancelled siblings) into a hung job. Lease guards
+            // make leaks unlikely; this budget is the backstop.
+            let pick_deadline = Instant::now() + PICK_WAIT_BUDGET;
+            let mut lease = loop {
                 match self.pool.pick(depot_id.0, &tried).await {
                     Pick::AllAuthRequired => {
                         return Err(FetchError::AuthRequired(format!(
@@ -974,16 +1190,24 @@ impl SmartFetcher {
                             depot_id.0
                         )));
                     }
-                    Pick::Ready { idx } => break idx,
+                    Pick::Ready { lease } => break lease,
                     Pick::Wait { duration } => {
+                        let remaining = pick_deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(FetchError::Transient(format!(
+                                "timed out waiting for an available CDN server for depot {}",
+                                depot_id.0
+                            )));
+                        }
                         tokio::select! {
                             biased;
                             _ = self.control.cancel.cancelled() => return Err(FetchError::Cancelled),
-                            _ = tokio::time::sleep(duration) => {}
+                            _ = tokio::time::sleep(duration.min(remaining)) => {}
                         }
                     }
                 }
             };
+            let idx = lease.idx();
 
             if attempt > 0 {
                 self.retries.fetch_add(1, Ordering::Relaxed);
@@ -992,9 +1216,10 @@ impl SmartFetcher {
                 tried.push(idx);
             }
 
-            let (used_idx, outcome) = self
-                .attempt_with_optional_hedge(idx, depot_id, chunk_id)
+            let (returned_lease, used_idx, outcome) = self
+                .attempt_with_optional_hedge(lease, depot_id, chunk_id, max_wire_bytes)
                 .await;
+            lease = returned_lease;
 
             match outcome {
                 AttemptOutcome::Success {
@@ -1005,12 +1230,15 @@ impl SmartFetcher {
                     // wire_bytes counted at receive time inside attempt().
                     self.fetched_chunks.fetch_add(1, Ordering::Relaxed);
                     self.pool.report_success(used_idx, bps, latency_ms).await;
-                    return Ok(bytes);
+                    self.pool.clear_auth(used_idx, depot_id.0).await;
+                    lease.disarm();
+                    return Ok((bytes, used_idx));
                 }
                 AttemptOutcome::Cancelled => {
                     self.pool
                         .report_failure(used_idx, depot_id.0, Some(Duration::from_secs(1)), false)
                         .await;
+                    lease.disarm();
                     return Err(FetchError::Cancelled);
                 }
                 AttemptOutcome::Retryable {
@@ -1043,7 +1271,14 @@ impl SmartFetcher {
                                         self.retries.fetch_add(1, Ordering::Relaxed);
                                         let dl = self.pool.attempt_deadline(used_idx).await;
                                         match self
-                                            .attempt(&server, depot_id, chunk_id, &suffix, dl)
+                                            .attempt(
+                                                &server,
+                                                depot_id,
+                                                chunk_id,
+                                                &suffix,
+                                                dl,
+                                                max_wire_bytes,
+                                            )
                                             .await
                                         {
                                             AttemptOutcome::Success {
@@ -1055,7 +1290,11 @@ impl SmartFetcher {
                                                 self.pool
                                                     .report_success(used_idx, bps, latency_ms)
                                                     .await;
-                                                return Ok(bytes);
+                                                self.pool
+                                                    .clear_auth(used_idx, depot_id.0)
+                                                    .await;
+                                                lease.disarm();
+                                                return Ok((bytes, used_idx));
                                             }
                                             AttemptOutcome::Cancelled => {
                                                 self.pool
@@ -1066,6 +1305,7 @@ impl SmartFetcher {
                                                         false,
                                                     )
                                                     .await;
+                                                lease.disarm();
                                                 return Err(FetchError::Cancelled);
                                             }
                                             AttemptOutcome::Retryable {
@@ -1088,6 +1328,7 @@ impl SmartFetcher {
                                                         used_idx, depot_id.0, ra2, auth2,
                                                     )
                                                     .await;
+                                                lease.disarm();
                                                 continue;
                                             }
                                         }
@@ -1103,6 +1344,7 @@ impl SmartFetcher {
                     self.pool
                         .report_failure(used_idx, depot_id.0, retry_after, auth_required)
                         .await;
+                    lease.disarm();
                     if not_found && not_found_servers.len() >= pool_len {
                         return Err(FetchError::NotFound(format!(
                             "chunk {chunk_id} returned 404 on all {pool_len} server(s)"
@@ -1223,23 +1465,31 @@ mod tests {
         let s_fast = Server::parse_explicit("http://fast.example:80").unwrap();
         let pool = Pool::new(vec![s_slow, s_fast], control);
 
-        let p0 = match pool.pick(480, &[]).await {
-            Pick::Ready { idx } => idx,
+        // Leases must stay alive until their report calls: dropping one
+        // releases the in-flight slot (by design — see Lease::drop).
+        let mut lease0 = match pool.pick(480, &[]).await {
+            Pick::Ready { lease } => lease,
             _ => panic!("expected ready"),
         };
-        let p1 = match pool.pick(480, &[]).await {
-            Pick::Ready { idx } => idx,
+        let p0 = lease0.idx();
+        let mut lease1 = match pool.pick(480, &[]).await {
+            Pick::Ready { lease } => lease,
             _ => panic!("expected ready"),
         };
+        let p1 = lease1.idx();
         assert_ne!(p0, p1);
         pool.report_success(p0, 500_000.0, 200.0).await;
+        lease0.disarm();
         pool.report_success(p1, 50_000_000.0, 20.0).await;
+        lease1.disarm();
 
-        let best = match pool.pick(480, &[]).await {
-            Pick::Ready { idx } => idx,
+        let mut lease2 = match pool.pick(480, &[]).await {
+            Pick::Ready { lease } => lease,
             _ => panic!("expected ready"),
         };
-        assert_eq!(best, p1);
+        assert_eq!(lease2.idx(), p1);
+        pool.report_success(p1, 50_000_000.0, 20.0).await;
+        lease2.disarm();
     }
 
     #[tokio::test]
@@ -1256,6 +1506,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lease_drop_releases_in_flight_slot() {
+        // Regression: a chunk future dropped mid-flight (sibling file task
+        // failed) must release its pool slot via Lease::drop instead of
+        // leaking in_flight until every host saturates and sibling depots
+        // spin in Pick::Wait forever.
+        let control = Control::new(4);
+        let s0 = Server::parse_explicit("http://s0.example:80").unwrap();
+        let pool = Pool::new(vec![s0], control);
+
+        let lease = match pool.pick(480, &[]).await {
+            Pick::Ready { lease } => lease,
+            _ => panic!("expected ready"),
+        };
+        assert_eq!(lease.idx(), 0);
+        {
+            let inner = pool.inner.lock().await;
+            assert_eq!(inner.states[0].in_flight, 1);
+        }
+        drop(lease);
+        {
+            let inner = pool.inner.lock().await;
+            assert_eq!(inner.states[0].in_flight, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_mark_expires_after_ttl() {
+        // A 403 during a transient CM outage marks (host, depot) auth; the
+        // mark must expire so the depot is not bricked on that host for the
+        // whole job when the broker later recovers.
+        let control = Control::new(4);
+        let s0 = Server::parse_explicit("http://s0.example:80").unwrap();
+        let pool = Pool::new(vec![s0], control);
+
+        pool.report_failure(0, 100, None, true).await;
+        assert!(matches!(pool.pick(100, &[]).await, Pick::AllAuthRequired));
+
+        {
+            let mut inner = pool.inner.lock().await;
+            inner.states[0]
+                .auth_depots
+                .insert(100, Instant::now() - Duration::from_secs(1));
+        }
+        assert!(matches!(pool.pick(100, &[]).await, Pick::Ready { .. }));
+    }
+
+    #[tokio::test]
     async fn pool_computes_adaptive_deadline_from_latency_ewma() {
         let control = Control::new(4);
         let s0 = Server::parse_explicit("http://s0.example:80").unwrap();
@@ -1266,7 +1563,7 @@ mod tests {
         let pool = Pool::new(vec![s0, s1], control);
         assert_eq!(pool.attempt_deadline(0).await, Duration::from_secs(15));
         let idx = match pool.pick(480, &[]).await {
-            Pick::Ready { idx } => idx,
+            Pick::Ready { lease } => lease.idx(),
             _ => panic!("ready"),
         };
         pool.report_success(idx, 10_000_000.0, 1_500.0).await;

@@ -7,6 +7,8 @@
 //! `ContentManifestPayload`, metadata sections `ContentManifestMetadata`.
 //! V4 manifests use the legacy magics with the same protobuf payloads.
 
+use std::io::Read;
+
 use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::BlockModeDecrypt;
 use aes::cipher::KeyIvInit;
@@ -41,6 +43,17 @@ impl DepotManifest {
     }
 
     pub fn parse(data: &[u8]) -> Result<Self, ManifestError> {
+        // Steam's CDN serves manifests ZIP-wrapped (a `.manifest` entry in
+        // a PKZip archive); unwrap before section parsing so raw CDN
+        // payloads work standalone, not only ASSella-pre-sanitized files.
+        if data.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+            let inner = unzip_manifest(data)?;
+            return Self::parse(&inner);
+        }
+        Self::parse_sections(data)
+    }
+
+    fn parse_sections(data: &[u8]) -> Result<Self, ManifestError> {
         let mut payload: Option<Vec<ManifestFile>> = None;
         let mut metadata: Option<RawMetadata> = None;
         let mut pos = 0usize;
@@ -60,7 +73,7 @@ impl DepotManifest {
                         break;
                     }
                     let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-                    pos += 4 + len;
+                    pos = pos.saturating_add(4).saturating_add(len);
                     continue;
                 }
             };
@@ -135,6 +148,99 @@ impl DepotManifest {
         self.filenames_encrypted = false;
         Ok(())
     }
+
+    /// Structural sanity for assembled files: chunk lists must tile each
+    /// file exactly (sequential, non-overlapping offsets, no gaps, total
+    /// equals the file size), a non-empty regular file must have chunks,
+    /// and paths must be unique. Without this, gaps/overlaps assemble
+    /// silently into zero-filled or garbled files — caught afterwards
+    /// only when the file carries a whole-file SHA-1. Directory and
+    /// symlink entries are exempt (no chunk payload).
+    pub fn validate_structure(&self) -> Result<(), ManifestError> {
+        use std::collections::HashSet;
+        let mut seen: HashSet<String> = HashSet::new();
+        for f in &self.files {
+            let norm = f.normalized_path();
+            if !seen.insert(norm.clone()) {
+                return Err(ManifestError::Malformed(format!(
+                    "duplicate file path in manifest: '{norm}'"
+                )));
+            }
+            const FLAG_DIRECTORY: u32 = 0x40;
+            const FLAG_SYMLINK: u32 = 0x200;
+            if f.flags & FLAG_DIRECTORY != 0
+                || f.flags & FLAG_SYMLINK != 0
+                || f.link_target.is_some()
+            {
+                continue;
+            }
+            if f.size > 0 && f.chunks.is_empty() {
+                return Err(ManifestError::Malformed(format!(
+                    "file '{norm}' has size {} but no chunks",
+                    f.size
+                )));
+            }
+            let mut running: u64 = 0;
+            for c in &f.chunks {
+                let off = c.offset.unwrap_or(running);
+                if off != running {
+                    return Err(ManifestError::Malformed(format!(
+                        "file '{norm}': chunk offset {off} does not continue at {running} (gap or overlap)"
+                    )));
+                }
+                running = off
+                    .checked_add(u64::from(c.uncompressed_size))
+                    .ok_or_else(|| {
+                        ManifestError::Malformed(format!(
+                            "file '{norm}': chunk offsets overflow u64"
+                        ))
+                    })?;
+            }
+            if !f.chunks.is_empty() && running != f.size {
+                return Err(ManifestError::Malformed(format!(
+                    "file '{norm}': chunks cover {running} bytes but manifest size is {}",
+                    f.size
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Unwrap a CDN ZIP-wrapped manifest: read the first `.manifest` entry
+/// (else entry 0), bounded at 128 MiB.
+fn unzip_manifest(data: &[u8]) -> Result<Vec<u8>, ManifestError> {
+    const MAX_ZIPPED_MANIFEST: u64 = 128 * 1024 * 1024;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))
+        .map_err(|e| ManifestError::Malformed(format!("zip-wrapped manifest: {e}")))?;
+    if archive.is_empty() {
+        return Err(ManifestError::Malformed(
+            "zip-wrapped manifest: empty archive".into(),
+        ));
+    }
+    let mut chosen: Option<usize> = None;
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            if entry.name().ends_with(".manifest") {
+                chosen = Some(i);
+                break;
+            }
+        }
+    }
+    let entry = archive
+        .by_index(chosen.unwrap_or(0))
+        .map_err(|e| ManifestError::Malformed(format!("zip-wrapped manifest: {e}")))?;
+    let mut out = Vec::new();
+    entry
+        .take(MAX_ZIPPED_MANIFEST + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| ManifestError::Malformed(format!("zip-wrapped manifest read: {e}")))?;
+    if out.len() as u64 > MAX_ZIPPED_MANIFEST {
+        return Err(ManifestError::Malformed(
+            "zip-wrapped manifest entry too large".into(),
+        ));
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -523,5 +629,74 @@ mod tests {
         m.decrypt_filenames(&key).unwrap();
         assert_eq!(m.files[0].filename, "dir\\file.txt");
         assert!(!m.filenames_encrypted);
+    }
+
+    #[test]
+    fn parses_zip_wrapped_manifest() {
+        // Steam's CDN serves manifests as a ZIP archive containing the
+        // sectioned binary; parse() must unwrap it.
+        let raw = synthetic_manifest();
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("481_3183503801510301321.manifest", opts)
+                .unwrap();
+            std::io::Write::write_all(&mut zw, &raw).unwrap();
+            zw.finish().unwrap();
+        }
+        let m = DepotManifest::parse(&cursor.into_inner()).unwrap();
+        assert_eq!(m.files.len(), 1);
+        assert_eq!(m.files[0].filename, "bin\\game.exe");
+    }
+
+    fn chunk(offset: Option<u64>, size: u32) -> ManifestChunk {
+        let mut c = ManifestChunk::new(ChunkId([7u8; 20]), 0x1122_3344, size);
+        c.offset = offset;
+        c
+    }
+
+    #[test]
+    fn validate_structure_tiles_files_exactly() {
+        // Sequential explicit offsets covering the file: OK.
+        let mut f = ManifestFile::new("a.bin".into(), 100);
+        f.chunks = vec![chunk(Some(0), 40), chunk(Some(40), 60)];
+        let m = DepotManifest::new(vec![f]);
+        assert!(m.validate_structure().is_ok());
+
+        // Offsetless chunks are sequential by construction: OK.
+        let mut f = ManifestFile::new("a.bin".into(), 100);
+        f.chunks = vec![chunk(None, 40), chunk(None, 60)];
+        let m = DepotManifest::new(vec![f]);
+        assert!(m.validate_structure().is_ok());
+
+        // Gap between chunks: rejected.
+        let mut f = ManifestFile::new("a.bin".into(), 100);
+        f.chunks = vec![chunk(Some(0), 40), chunk(Some(50), 50)];
+        let m = DepotManifest::new(vec![f]);
+        assert!(m.validate_structure().is_err());
+
+        // Chunks undershoot the declared size: rejected.
+        let mut f = ManifestFile::new("a.bin".into(), 100);
+        f.chunks = vec![chunk(Some(0), 40)];
+        let m = DepotManifest::new(vec![f]);
+        assert!(m.validate_structure().is_err());
+
+        // Non-empty regular file with no chunks: rejected.
+        let m = DepotManifest::new(vec![ManifestFile::new("a.bin".into(), 10)]);
+        assert!(m.validate_structure().is_err());
+
+        // Duplicate paths: rejected.
+        let mut f = ManifestFile::new("a.bin".into(), 4);
+        f.chunks = vec![chunk(None, 4)];
+        let m = DepotManifest::new(vec![f.clone(), f]);
+        assert!(m.validate_structure().is_err());
+
+        // Symlink entries are exempt from chunk tiling.
+        let mut f = ManifestFile::new("link".into(), 0);
+        f.flags = 0x200;
+        f.link_target = Some("a.bin".into());
+        let m = DepotManifest::new(vec![f]);
+        assert!(m.validate_structure().is_ok());
     }
 }

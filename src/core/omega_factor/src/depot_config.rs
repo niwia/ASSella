@@ -22,6 +22,26 @@ pub struct DepotConfig {
     pub depots: HashMap<u32, DepotInfo>,
 }
 
+/// Write `data` to `path` atomically (tempfile in the same directory +
+/// rename), so a crash mid-write never leaves a torn file at `path`.
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let tmp = parent.join(format!(
+        ".tmp-{}-{}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        std::process::id()
+    ));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
 const CONFIG_DIR: &str = ".DepotDownloader";
 const LEGACY_CONFIG_DIR: &str = ".depotdownloader";
 
@@ -62,7 +82,11 @@ impl DepotConfig {
         let dir = Self::config_dir(install_dir);
         std::fs::create_dir_all(&dir)?;
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(Self::config_path(install_dir), json)
+        // Atomic tmp+rename: a crash mid-write must not leave torn JSON
+        // that `load` silently defaults to empty (which would then
+        // overwrite other depots' installed key/manifest mappings on the
+        // next save).
+        write_atomic(&Self::config_path(install_dir), json.as_bytes())
     }
 
     pub fn is_installing(&self, depot_id: DepotId) -> Option<ManifestId> {
@@ -122,8 +146,8 @@ impl DepotConfig {
     ) -> Result<(), std::io::Error> {
         let dir = Self::manifests_dir(install_dir);
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(
-            dir.join(format!("{}_{}.manifest", depot_id.0, manifest_id.0)),
+        write_atomic(
+            &dir.join(format!("{}_{}.manifest", depot_id.0, manifest_id.0)),
             data,
         )
     }

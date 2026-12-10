@@ -102,7 +102,8 @@ fn percent_decode(s: &str) -> String {
 fn parse_proxy_url(url: &str) -> Result<ProxyAddr, String> {
     let (scheme, rest) = url
         .split_once("://")
-        .ok_or_else(|| format!("proxy URL missing scheme: {url}"))?;
+        // Never echo the URL: it may embed credentials.
+        .ok_or_else(|| "proxy URL missing scheme".to_owned())?;
     let (socks, default_port) = match scheme {
         "socks5" | "socks5h" => (true, 1080u16),
         "http" => (false, 8080u16),

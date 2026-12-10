@@ -53,10 +53,17 @@ impl ChunkCompression {
     }
 }
 
+/// Ceiling on a chunk's claimed uncompressed size. Real Steam chunks are
+/// ~1 MiB; 64 MiB is generous headroom that stops a crafted manifest +
+/// frame pair from forcing multi-gigabyte allocations before validation.
+pub const MAX_CHUNK_UNCOMPRESSED_BYTES: u32 = 64 * 1024 * 1024;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ChunkError {
     #[error("chunk data too short")]
     TooShort,
+    #[error("chunk claims {size} uncompressed bytes, exceeding the {MAX_CHUNK_UNCOMPRESSED_BYTES}-byte ceiling")]
+    Oversized { size: u32 },
     #[error("size mismatch: expected {expected}, got {actual}")]
     SizeMismatch { expected: u32, actual: u32 },
     #[error("checksum mismatch: expected {expected:#010x}, got {actual:#010x}")]
@@ -81,6 +88,11 @@ pub fn process_chunk(
 ) -> Result<Vec<u8>, ChunkError> {
     if data.len() < 32 {
         return Err(ChunkError::TooShort);
+    }
+    if expected_size > MAX_CHUNK_UNCOMPRESSED_BYTES {
+        return Err(ChunkError::Oversized {
+            size: expected_size,
+        });
     }
     let iv = decrypt_ecb_block(&data[..16], &depot_key.0)?;
     let decrypted = decrypt_cbc(&data[16..], &depot_key.0, &iv)?;
@@ -293,6 +305,80 @@ mod tests {
         assert!(process_chunk(&wire, &wrong, plain.len() as u32, steam_adler32(&plain)).is_err());
         // Wrong expected checksum must fail.
         assert!(process_chunk(&wire, &key, plain.len() as u32, 0xDEADBEEF).is_err());
+    }
+
+    fn lzma_stream(plain: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        lzma_rs::lzma_compress(&mut std::io::Cursor::new(plain), &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn vzlzma_roundtrip() {
+        let key = DepotKey([0x42; 32]);
+        let plain: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        let stream = lzma_stream(&plain);
+        // VZa frame: "VZa"(3) + CRC32(4) + props(5) + data(N) + CRC32(4) +
+        // orig_size(4) + "zv"(2). Props/size come from the raw LZMA stream
+        // header (props 5 + uncompressed_size 8) the way Steam writes it.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"VZa");
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&stream[..5]);
+        frame.extend_from_slice(&stream[13..]);
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+        frame.extend_from_slice(b"zv");
+        let wire = encrypt_wire(&key.0, &frame);
+        let out = process_chunk(&wire, &key, plain.len() as u32, steam_adler32(&plain)).unwrap();
+        assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn raw_lzma_roundtrip() {
+        let key = DepotKey([0x42; 32]);
+        let plain: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        let stream = lzma_stream(&plain);
+        // Default LZMA props byte is 0x5D — the sniffing prefix for raw LZMA.
+        assert_eq!(stream[0], 0x5D);
+        let wire = encrypt_wire(&key.0, &stream);
+        let out = process_chunk(&wire, &key, plain.len() as u32, steam_adler32(&plain)).unwrap();
+        assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn zip_roundtrip() {
+        let key = DepotKey([0x42; 32]);
+        let plain: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("chunk", opts).unwrap();
+            std::io::Write::write_all(&mut zw, &plain).unwrap();
+            zw.finish().unwrap();
+        }
+        let wire = encrypt_wire(&key.0, &cursor.into_inner());
+        let out = process_chunk(&wire, &key, plain.len() as u32, steam_adler32(&plain)).unwrap();
+        assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn stored_roundtrip() {
+        let key = DepotKey([0x42; 32]);
+        // No compression magic prefix: stored chunks pass through raw.
+        let plain: Vec<u8> = b"hello stored chunk payload, uncompressed!".repeat(64);
+        let wire = encrypt_wire(&key.0, &plain);
+        let out = process_chunk(&wire, &key, plain.len() as u32, steam_adler32(&plain)).unwrap();
+        assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn oversized_expected_size_rejected() {
+        let key = DepotKey([0x42; 32]);
+        let wire = encrypt_wire(&key.0, b"tiny");
+        let err = process_chunk(&wire, &key, MAX_CHUNK_UNCOMPRESSED_BYTES + 1, 0).unwrap_err();
+        assert!(matches!(err, ChunkError::Oversized { .. }));
     }
 
     #[test]

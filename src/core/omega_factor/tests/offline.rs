@@ -112,6 +112,13 @@ struct TestFile {
 }
 
 fn serialize_manifest(files: &[TestFile]) -> Vec<u8> {
+    serialize_manifest_for(files, DEPOT_ID, MANIFEST_GID)
+}
+
+/// Like `serialize_manifest` but with explicit metadata depot/GID, for
+/// tests whose specs use non-default ids (the engine validates metadata
+/// against the spec, as with real manifests).
+fn serialize_manifest_for(files: &[TestFile], depot_id: u32, gid: u64) -> Vec<u8> {
     let mut payload = Vec::new();
     for f in files {
         let mut mapping = Vec::new();
@@ -132,8 +139,8 @@ fn serialize_manifest(files: &[TestFile]) -> Vec<u8> {
     }
     let total: u64 = files.iter().map(|f| f.content.len() as u64).sum();
     let mut metadata = Vec::new();
-    varint_field(&mut metadata, 1, DEPOT_ID as u64);
-    varint_field(&mut metadata, 2, MANIFEST_GID);
+    varint_field(&mut metadata, 1, depot_id as u64);
+    varint_field(&mut metadata, 2, gid);
     varint_field(&mut metadata, 5, total);
     varint_field(&mut metadata, 6, total);
 
@@ -650,7 +657,7 @@ async fn delta_update_reuses_old_chunks_and_prunes_removed_files() {
             )],
         },
     ];
-    let v1_manifest = serialize_manifest(&v1_files);
+    let v1_manifest = serialize_manifest_for(&v1_files, DEPOT_ID, 111);
 
     // v2 renames keep.bin -> moved/keep.bin (chunk moved to a different file!)
     // and replaces obsolete.txt with fresh.txt.
@@ -676,7 +683,7 @@ async fn delta_update_reuses_old_chunks_and_prunes_removed_files() {
             )],
         },
     ];
-    let v2_manifest = serialize_manifest(&v2_files);
+    let v2_manifest = serialize_manifest_for(&v2_files, DEPOT_ID, 222);
 
     let dir = tempfile::tempdir().unwrap();
     let out_dir = dir.path().join("out");
@@ -761,8 +768,8 @@ async fn deduplicates_chunks_across_concurrent_depots() {
         content: shared_chunk.clone(),
         chunks: vec![(id, adler, shared_chunk.len() as u32, 0)],
     }];
-    let m1 = serialize_manifest(&d1_files);
-    let m2 = serialize_manifest(&d2_files);
+    let m1 = serialize_manifest_for(&d1_files, DEPOT_ID, 1);
+    let m2 = serialize_manifest_for(&d2_files, 732, 2);
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -944,7 +951,7 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
     let (c_new_a_id, c_new_a_wire) = make_wire_chunk(&new_a_bytes);
     let (c_b_keep_id, c_b_keep_wire) = make_wire_chunk(&b_keep_bytes);
 
-    let m_a_v1 = serialize_manifest(&[
+    let m_a_v1 = serialize_manifest_for(&[
         TestFile {
             name: "moved.bin".into(),
             content: moved_bytes.clone(),
@@ -965,8 +972,8 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
                 0,
             )],
         },
-    ]);
-    let m_b_v1 = serialize_manifest(&[TestFile {
+    ], 731, 1);
+    let m_b_v1 = serialize_manifest_for(&[TestFile {
         name: "b_keep.bin".into(),
         content: b_keep_bytes.clone(),
         chunks: vec![(
@@ -975,10 +982,10 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
             b_keep_bytes.len() as u32,
             0,
         )],
-    }]);
+    }], 732, 1);
 
     // v2: moved.bin moves from depot 731 -> depot 732!
-    let m_a_v2 = serialize_manifest(&[TestFile {
+    let m_a_v2 = serialize_manifest_for(&[TestFile {
         name: "new_a.bin".into(),
         content: new_a_bytes.clone(),
         chunks: vec![(
@@ -987,8 +994,8 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
             new_a_bytes.len() as u32,
             0,
         )],
-    }]);
-    let m_b_v2 = serialize_manifest(&[
+    }], 731, 2);
+    let m_b_v2 = serialize_manifest_for(&[
         TestFile {
             name: "b_keep.bin".into(),
             content: b_keep_bytes.clone(),
@@ -1009,7 +1016,7 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
                 0,
             )],
         },
-    ]);
+    ], 732, 2);
 
     let server = MockServer::start().await;
     for (did, id, wire) in [

@@ -25,7 +25,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
-use crate::chunk::{self, ChunkError};
+use crate::chunk;
 use crate::depot_config::DepotConfig;
 use crate::filter::FileFilter;
 use crate::manifest::{DepotManifest, ManifestChunk, ManifestFile};
@@ -313,7 +313,10 @@ fn job_id_now() -> String {
 /// Parse a 64-char hex depot key into steamroom's `DepotKey`.
 pub fn parse_depot_key(hex: &str) -> Result<DepotKey> {
     let hex = hex.trim();
-    if hex.len() != 64 {
+    // ASCII-hexdigit check first: byte-length alone is not enough — a
+    // 64-byte string with multi-byte UTF-8 would panic on the slicing
+    // below at a non-char-boundary index.
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(OmegaError::InvalidKey(format!(
             "expected 64 hex chars, got {}",
             hex.len()
@@ -321,6 +324,7 @@ pub fn parse_depot_key(hex: &str) -> Result<DepotKey> {
     }
     let mut key = [0u8; 32];
     for i in 0..32 {
+        // Safe: all-ASCII input, every byte index is a char boundary.
         let byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
             .map_err(|_| OmegaError::InvalidKey(format!("bad hex at position {}", i * 2)))?;
         key[i] = byte;
@@ -337,6 +341,9 @@ pub fn load_manifest(bytes: &[u8], key: &DepotKey) -> Result<DepotManifest> {
             .decrypt_filenames(key)
             .map_err(|e| OmegaError::Manifest(format!("filename decryption failed: {e}")))?;
     }
+    manifest
+        .validate_structure()
+        .map_err(|e| OmegaError::Manifest(e.to_string()))?;
     Ok(manifest)
 }
 
@@ -691,8 +698,9 @@ impl ChunkDedupCache {
 }
 
 /// Fetch one chunk, decrypt/decompress/verify on the CPU blocking pool.
-/// Retries once on crypto/checksum corruption (bad CDN edge response) before
-/// failing fast for wrong depot key / permanent corruption.
+/// Retries once on any decode/verify failure (bad CDN edge response),
+/// penalizing the serving host, before failing for wrong depot key /
+/// permanent corruption.
 async fn fetch_decrypt_verify(
     depot_id: u32,
     depot_key: &DepotKey,
@@ -706,9 +714,20 @@ async fn fetch_decrypt_verify(
         Err(e) => return Err(e.to_string()),
     };
     let did = DepotId(depot_id);
+    // Hard cap on the wire body from the manifest's expected compressed
+    // size (+ slack for padding/framing variance). The fetcher also has a
+    // generous default when a manifest omits compressed sizes.
+    let max_wire_bytes = chunk_meta.compressed_size.map(|s| {
+        (s as usize)
+            .saturating_add(1024 * 1024)
+            .max(4 * 1024 * 1024)
+    });
     for attempt in 0..2 {
-        let raw = match smart.fetch_chunk_ex(did, &chunk_meta.id).await {
-            Ok(b) => b,
+        let (raw, used_idx) = match smart
+            .fetch_chunk_ex_with_host(did, &chunk_meta.id, max_wire_bytes)
+            .await
+        {
+            Ok(pair) => pair,
             Err(FetchError::Cancelled) => return Err("cancelled".to_owned()),
             Err(FetchError::AuthRequired(m)) | Err(FetchError::NotFound(m)) => return Err(m),
             Err(FetchError::Transient(m)) => {
@@ -732,28 +751,13 @@ async fn fetch_decrypt_verify(
         let expected_id = chunk_meta.id;
 
         let processed =
-            tokio::task::spawn_blocking(move || -> std::result::Result<Bytes, (bool, String)> {
-                let plain = match chunk::process_chunk(
-                    &raw,
-                    &key_clone,
-                    expected_size,
-                    expected_checksum,
-                ) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let is_crypto = matches!(
-                            e,
-                            ChunkError::Crypto(_)
-                                | ChunkError::ChecksumMismatch { .. }
-                                | ChunkError::SizeMismatch { .. }
-                        );
-                        return Err((is_crypto, e.to_string()));
-                    }
-                };
+            tokio::task::spawn_blocking(move || -> std::result::Result<Bytes, String> {
+                let plain = chunk::process_chunk(&raw, &key_clone, expected_size, expected_checksum)
+                    .map_err(|e| e.to_string())?;
                 if expected_id != ChunkId([0u8; 20]) {
                     let actual: [u8; 20] = Sha1::digest(&plain).into();
                     if actual != expected_id.0 {
-                        return Err((true, format!("chunk SHA-1 mismatch for {expected_id}")));
+                        return Err(format!("chunk SHA-1 mismatch for {expected_id}"));
                     }
                 }
                 Ok(Bytes::from(plain))
@@ -763,14 +767,22 @@ async fn fetch_decrypt_verify(
 
         match processed {
             Ok(bytes) => return Ok(bytes),
-            Err((retryable_corrupt, msg)) => {
+            Err(msg) => {
+                // Any decode/verify failure (bad padding, checksum, size,
+                // truncated body, undecodable frame) may be one bad edge
+                // serving a garbage 200 — penalize that host and refetch
+                // once elsewhere before failing the depot. Previously only
+                // Crypto/Checksum/Size errors retried (and nothing was
+                // reported to the pool), so a single garbage response from
+                // one edge killed the whole depot.
                 let _ = events
                     .send(OmegaEvent::ChunkFailed {
                         depot_id,
                         message: msg.clone(),
                     })
                     .await;
-                if !retryable_corrupt || attempt == 1 {
+                smart.report_host_failure(used_idx).await;
+                if attempt == 1 {
                     return Err(format!(
                         "chunk decryption/verification failed (wrong depot key or corrupt chunk): {msg}"
                     ));
@@ -903,7 +915,29 @@ pub async fn run_job(
                 continue;
             }
         };
-        let manifest = match load_manifest(&manifest_bytes, &key) {
+        // The parsed manifest must actually be the depot/GID the caller
+        // asked for: a wrong or appended manifest file would otherwise
+        // download with this spec's key and have its bytes saved under the
+        // spec GID, poisoning later CAS/delta reuse.
+        let manifest = match load_manifest(&manifest_bytes, &key).and_then(|m| {
+            if let Some(d) = m.depot_id {
+                if d.0 != spec.depot_id {
+                    return Err(OmegaError::Manifest(format!(
+                        "manifest depot_id {} does not match requested depot {}",
+                        d.0, spec.depot_id
+                    )));
+                }
+            }
+            if let Some(g) = m.manifest_id {
+                if g.0 != spec.manifest_id {
+                    return Err(OmegaError::Manifest(format!(
+                        "manifest_id {} does not match requested manifest {}",
+                        g.0, spec.manifest_id
+                    )));
+                }
+            }
+            Ok(m)
+        }) {
             Ok(m) => m,
             Err(e) => {
                 let msg = e.to_string();
@@ -1176,12 +1210,13 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
         None => FileFilter::None,
     };
 
+    // Saturating: file sizes are manifest-controlled u64s; a plain sum
+    // panics (debug) or wraps (release) on crafted near-u64::MAX values.
     let total_bytes: u64 = manifest
         .files
         .iter()
         .filter(|f| filter.matches(&f.filename))
-        .map(|f| f.size)
-        .sum();
+        .fold(0u64, |acc, f| acc.saturating_add(f.size));
     let total_files: u64 = manifest
         .files
         .iter()
@@ -1878,13 +1913,12 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         task.reused_bytes_total
             .fetch_add(reused_bytes, Ordering::Relaxed);
     }
-    let fetch_wire_bytes: u64 = fetch_indices
-        .iter()
-        .map(|&i| {
-            let c = &task.file.chunks[i];
-            u64::from(c.compressed_size.unwrap_or(c.uncompressed_size))
-        })
-        .sum();
+    let fetch_wire_bytes: u64 = fetch_indices.iter().fold(0u64, |acc, &i| {
+        let c = &task.file.chunks[i];
+        acc.saturating_add(u64::from(
+            c.compressed_size.unwrap_or(c.uncompressed_size),
+        ))
+    });
     task.planned_wire_bytes
         .fetch_add(fetch_wire_bytes, Ordering::Relaxed);
     let _ = task
