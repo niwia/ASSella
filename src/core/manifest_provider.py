@@ -900,18 +900,62 @@ def _search_steam_store(query: str, limit: int = 100) -> Dict[str, Any]:
     return {"results": results[:limit], "total_count": len(results)}
 
 
+# Community SearchApps is best-effort autocomplete in front of the Store
+# search fallback. When the host stops answering, every live-search
+# generation would otherwise burn a full connect timeout before the
+# fallback runs, so a failure pauses the community endpoint briefly and
+# searches go straight to the Store (same breaker pattern as SteamCMD).
+_COMMUNITY_SEARCH_LOCK = threading.Lock()
+_COMMUNITY_DOWN_UNTIL = 0.0
+COMMUNITY_SEARCH_PAUSE_SECONDS = 120
+
+
+def _community_search_paused() -> bool:
+    with _COMMUNITY_SEARCH_LOCK:
+        return time.time() < _COMMUNITY_DOWN_UNTIL
+
+
+def _community_note_failure(err: object) -> None:
+    global _COMMUNITY_DOWN_UNTIL
+    with _COMMUNITY_SEARCH_LOCK:
+        if time.time() < _COMMUNITY_DOWN_UNTIL:
+            return
+        _COMMUNITY_DOWN_UNTIL = time.time() + COMMUNITY_SEARCH_PAUSE_SECONDS
+    logger.warning(
+        f"[SteamSearch] Community search unreachable ({err}); "
+        f"using Store search directly for {COMMUNITY_SEARCH_PAUSE_SECONDS // 60} min."
+    )
+
+
+def _community_note_success() -> None:
+    global _COMMUNITY_DOWN_UNTIL
+    with _COMMUNITY_SEARCH_LOCK:
+        _COMMUNITY_DOWN_UNTIL = 0.0
+
+
 def _search_steam_community(query: str, limit: int = 100) -> Dict[str, Any]:
-    """Search Steam Community SearchApps endpoint for instant catalog search."""
+    """Search Steam Community SearchApps endpoint for instant catalog search.
+
+    Falls back to Store search when the community endpoint errors, times
+    out, is paused by the breaker above, or simply has no matches (its
+    index and the Store index do not always agree).
+    """
     import urllib.parse
     import requests
+
+    if _community_search_paused():
+        return _search_steam_store(query, limit)
 
     try:
         encoded = urllib.parse.quote(query.strip())
         url = f"https://steamcommunity.com/actions/SearchApps/{encoded}"
-        resp = requests.get(url, timeout=8, headers={"User-Agent": "ASSella/3.0"})
+        resp = requests.get(
+            url, timeout=(3, 5), headers={"User-Agent": "ASSella/3.0"}
+        )
         if resp.status_code == 200:
             data = resp.json()
             if isinstance(data, list):
+                _community_note_success()
                 results = [
                     {
                         "game_id": str(item.get("appid")),
@@ -922,9 +966,11 @@ def _search_steam_community(query: str, limit: int = 100) -> Dict[str, Any]:
                     for item in data
                     if item.get("appid")
                 ]
-                return {"results": results[:limit], "total_count": len(results)}
+                if results:
+                    return {"results": results[:limit], "total_count": len(results)}
     except Exception as e:
         logger.debug(f"[SteamSearch] Community search failed: {e}")
+        _community_note_failure(e)
     return _search_steam_store(query, limit)
 
 
