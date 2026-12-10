@@ -56,6 +56,33 @@ def find_omega_binary() -> Optional[str]:
     return shutil.which("omega_factor")
 
 
+def select_depot_download_task(settings=None):
+    """Return OmegaDownloadTask when enabled and available, else DownloadDepotsTask."""
+    from core.tasks.download_depots_task import DownloadDepotsTask
+
+    try:
+        if settings is None:
+            from utils.settings import get_settings
+
+            settings = get_settings()
+        if settings.value("use_omega_factor", False, type=bool):
+            if find_omega_binary():
+                logger.info(
+                    "[OmegaTask] Using omega_factor engine (use_omega_factor on)"
+                )
+                return OmegaDownloadTask()
+            logger.warning(
+                "[OmegaTask] use_omega_factor is on but no omega_factor binary found; "
+                "falling back to DepotDownloaderMod"
+            )
+    except Exception as err:
+        logger.warning(
+            f"[OmegaTask] omega_factor selection failed ({err}); "
+            "falling back to DepotDownloaderMod"
+        )
+    return DownloadDepotsTask()
+
+
 def _flag_value(cmd, name):
     try:
         idx = cmd.index(name)
@@ -80,6 +107,45 @@ def _fmt_eta(seconds: float) -> str:
     if s < 3600:
         return f"{s // 60}m {s % 60}s remaining"
     return f"{s // 3600}h {(s % 3600) // 60}m remaining"
+
+
+_MAX_STEALTH_ROTATIONS = 2
+
+
+def _should_rotate_stealth(detail: str, stderr_tail: deque) -> bool:
+    """True when worker failure looks like a proxy/network transport drop."""
+    text = f"{detail}\n" + "\n".join(stderr_tail)
+    low = text.lower()
+    if any(
+        fatal in low
+        for fatal in (
+            "wrong key",
+            "decrypt",
+            "invalid key",
+            "no depot key",
+            "fingerprint",
+            "enospc",
+            "permission denied",
+            "no space left",
+        )
+    ):
+        return False
+    return any(
+        hint in low
+        for hint in (
+            "proxy",
+            "socks",
+            "tunnel",
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection refused",
+            "broken pipe",
+            "unexpected eof",
+            "all servers",
+            "hyper",
+        )
+    )
 
 
 class OmegaDownloadTask(QObject):
@@ -163,6 +229,75 @@ class OmegaDownloadTask(QObject):
         else:
             self.progress.emit("[omega] Failed to send pause/resume command.")
 
+    def _acquire_stealth_proxy(self, helper, settings, failover_from=None):
+        """Acquire a stealth proxy with fail-closed retry/direct/cancel prompting.
+
+        Returns `(ok, proxy_url)`. Emits terminal signal on cancel/stop.
+        """
+        while self._is_running:
+            try:
+                return True, helper._setup_stealth_proxy(
+                    settings, failover_from=failover_from
+                )
+            except Exception as e:
+                logger.warning(f"[OmegaTask] Stealth proxy setup failed: {e}")
+                if not self._is_running:
+                    self._emit_completed()
+                    return False, None
+                from utils.kuroko import prompt_stealth_fallback
+
+                user_action = prompt_stealth_fallback(str(e))
+                if user_action == "retry":
+                    self.progress.emit(
+                        "Retrying stealth connection (reconnecting/rotating)..."
+                    )
+                    failover_from = (
+                        getattr(
+                            getattr(helper, "_kuroko_manager", None),
+                            "endpoint_id",
+                            None,
+                        )
+                        or "active"
+                    )
+                    helper._cleanup_stealth_proxy()
+                    continue
+                if user_action == "direct":
+                    self.progress.emit(
+                        "[Warning] Stealth connection failed. Continuing with direct (non-stealth) connection per user request."
+                    )
+                    return True, None
+                self._is_running = False
+                self.progress.emit(
+                    "Download cancelled due to stealth connection failure."
+                )
+                self._emit_error(
+                    (
+                        InterruptedError,
+                        "Download cancelled due to stealth connection failure.",
+                        None,
+                    )
+                )
+                return False, None
+        self._emit_completed()
+        return False, None
+
+    def _run_worker(self, argv, stderr_tail: deque) -> bool:
+        """Spawn one omega_factor worker invocation and consume its NDJSON events."""
+        self.progress.emit(f"[omega] Starting worker: {' '.join(argv[:2])} …")
+        creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        self.process = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creation_flags,
+        )
+        stderr_thread = threading.Thread(
+            target=self._drain_stderr, args=(stderr_tail,), daemon=True
+        )
+        stderr_thread.start()
+        return self._read_events()
+
     # -- main entry ---------------------------------------------------------
     def run(self, game_data, selected_depots, dest_path):
         from core.tasks.download_depots_task import DownloadDepotsTask
@@ -196,59 +331,8 @@ class OmegaDownloadTask(QObject):
 
             settings = get_settings()
 
-            # Stealth proxy setup with the same fail-closed prompt loop the
-            # DDM task uses (retry / continue direct / cancel).
-            proxy_url = None
-            failover_from = None
-            while self._is_running:
-                try:
-                    proxy_url = helper._setup_stealth_proxy(
-                        settings, failover_from=failover_from
-                    )
-                    break
-                except Exception as e:
-                    logger.warning(f"[OmegaTask] Stealth proxy setup failed: {e}")
-                    if not self._is_running:
-                        self._emit_completed()
-                        return
-                    from utils.kuroko import prompt_stealth_fallback
-
-                    user_action = prompt_stealth_fallback(str(e))
-                    if user_action == "retry":
-                        self.progress.emit(
-                            "Retrying stealth connection (reconnecting/rotating)..."
-                        )
-                        failover_from = (
-                            getattr(
-                                getattr(helper, "_kuroko_manager", None),
-                                "endpoint_id",
-                                None,
-                            )
-                            or "active"
-                        )
-                        helper._cleanup_stealth_proxy()
-                        continue
-                    if user_action == "direct":
-                        self.progress.emit(
-                            "[Warning] Stealth connection failed. Continuing with direct (non-stealth) connection per user request."
-                        )
-                        proxy_url = None
-                        break
-                    self._is_running = False
-                    self.progress.emit(
-                        "Download cancelled due to stealth connection failure."
-                    )
-                    self._emit_error(
-                        (
-                            InterruptedError,
-                            "Download cancelled due to stealth connection failure.",
-                            None,
-                        )
-                    )
-                    return
-
-            if not self._is_running:
-                self._emit_completed()
+            ok, proxy_url = self._acquire_stealth_proxy(helper, settings)
+            if not ok:
                 return
 
             # Shared input resolution: keys file, manifest files/GIDs,
@@ -294,38 +378,64 @@ class OmegaDownloadTask(QObject):
                 except Exception as disk_err:
                     logger.debug(f"[OmegaTask] Disk-space pre-check skipped: {disk_err}")
 
+            keys_path = self._extract_keys_path(commands)
             argv = self._build_argv(binary, game_data, commands, proxy_url, settings)
-            self.progress.emit(f"[omega] Starting worker: {' '.join(argv[:2])} …")
-            creation_flags = (
-                subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            )
-            self.process = subprocess.Popen(
-                argv,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                creationflags=creation_flags,
-            )
-
-            stderr_thread = threading.Thread(
-                target=self._drain_stderr, args=(stderr_tail,), daemon=True
-            )
-            stderr_thread.start()
-
-            finished_ok = self._read_events()
-            if not finished_ok:
+            rotations = 0
+            cumulative_wire_bytes = 0
+            while True:
+                stderr_tail.clear()
+                finished_ok = self._run_worker(argv, stderr_tail)
+                cumulative_wire_bytes += self.actual_download_bytes_for_this_job
+                self.actual_download_bytes_for_this_job = cumulative_wire_bytes
+                if finished_ok:
+                    break
                 if not self._is_running:
                     self._emit_completed()
                     return
+
+                detail = getattr(self, "_last_error_detail", "")
+                can_rotate = (
+                    proxy_url is not None
+                    and rotations < _MAX_STEALTH_ROTATIONS
+                    and _should_rotate_stealth(detail, stderr_tail)
+                )
+                if can_rotate:
+                    rotations += 1
+                    prev_ep = (
+                        getattr(
+                            getattr(helper, "_kuroko_manager", None),
+                            "endpoint_id",
+                            None,
+                        )
+                        or "active"
+                    )
+                    self.progress.emit(
+                        f"[omega] Stealth transport failure ({rotations}/{_MAX_STEALTH_ROTATIONS}); "
+                        "rotating endpoint and resuming…"
+                    )
+                    self._shutdown_process()
+                    helper._cleanup_stealth_proxy()
+                    ok, proxy_url = self._acquire_stealth_proxy(
+                        helper, settings, failover_from=prev_ep
+                    )
+                    if not ok:
+                        return
+                    self.actual_download_bytes_for_this_job = 0
+                    argv = self._build_resume_argv(binary, keys_path, proxy_url)
+                    continue
+
                 parts = []
-                if getattr(self, "_last_error_detail", ""):
-                    parts.append(self._last_error_detail)
+                if detail:
+                    parts.append(detail)
                 tail = "\n".join(list(stderr_tail)[-5:]).strip()
                 if tail:
                     parts.append(f"Worker output:\n{tail}")
-                detail = "\n".join(parts) or "omega_factor exited without completing the job"
-                self.progress.emit(f"ERROR: {detail}")
-                self._emit_error((RuntimeError, detail, None))
+                full_detail = (
+                    "\n".join(parts)
+                    or "omega_factor exited without completing the job"
+                )
+                self.progress.emit(f"ERROR: {full_detail}")
+                self._emit_error((RuntimeError, full_detail, None))
                 return
 
             # Match DownloadDepotsTask success side-effects ASSella relies on.
@@ -363,6 +473,22 @@ class OmegaDownloadTask(QObject):
                     )
                 else:
                     self._emit_completed()
+
+    @staticmethod
+    def _extract_keys_path(commands):
+        for cmd in commands:
+            val = _flag_value(cmd, "-depotkeys")
+            if val:
+                return val
+        return None
+
+    def _build_resume_argv(self, binary, keys_path, proxy_url):
+        argv = [binary, "resume", "--machine", "-dir", self.download_dir]
+        if keys_path:
+            argv += ["-depotkeys", keys_path]
+        if proxy_url:
+            argv += ["-proxy", str(proxy_url)]
+        return argv
 
     def _build_argv(self, binary, game_data, commands, proxy_url, settings):
         appid = str(game_data.get("appid", ""))

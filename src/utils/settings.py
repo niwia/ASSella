@@ -214,6 +214,38 @@ def check_and_apply_christmas_theme(settings: QSettings) -> bool:
     return False
 
 
+STEAM_DOWNLOAD_REGIONS = (
+    ("Auto (Geolocation)", 0),
+    ("US - Chicago (ord1)", 1),
+    ("US - Seattle (sea1)", 31),
+    ("South America - Sao Paulo (gru1)", 25),
+    ("UK - London (lhr1)", 4),
+    ("Europe - Frankfurt (fra2)", 5),
+    ("Europe - Warsaw (waw2)", 38),
+    ("Asia - Chennai (maa2)", 141),
+    ("Asia - Hong Kong (hkg1)", 34),
+    ("Oceania - Sydney (syd1)", 52),
+)
+
+
+def get_download_cell_id(settings: QSettings) -> int:
+    """Return configured Steam download region cell_id (0 = auto geolocation).
+
+    Falls back to legacy numeric ``workshop_cell_id`` if ``download_cell_id`` has
+    not been configured yet.
+    """
+    raw = settings.value("download_cell_id", None)
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return max(0, int(str(raw).strip()))
+        except (ValueError, TypeError) as err:
+            logger.debug(f"[Settings] Invalid download_cell_id '{raw}': {err}")
+    legacy = str(settings.value("workshop_cell_id", "", type=str) or "").strip()
+    if legacy.isdigit():
+        return max(0, int(legacy))
+    return 0
+
+
 def is_canary_welcome_needed() -> bool:
     """True if the Canary Welcome Slideshow should be shown (first Canary launch / onboarding)."""
     s = get_settings()

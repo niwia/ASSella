@@ -23,6 +23,7 @@ from core.steam_helpers import (
 )
 from core.tasks.process_zip_task import ProcessZipTask
 from core.tasks.download_depots_task import DownloadDepotsTask
+from core.tasks.omega_download_task import select_depot_download_task
 from core.morrenus_api import download_manifest as download_morrenus_manifest
 
 from utils.settings import get_settings
@@ -653,9 +654,9 @@ def run_cli_download_flow(
 
     console.print(f"[bold cyan]Install target:[/] [green]{target_dest}[/green]")
 
-    # 7. Start Download using DepotDownloader with Rich Live Progress
+    # 7. Start Download using selected depot engine (omega_factor or DepotDownloaderMod)
     game_data["selected_depots_list"] = selected_depots
-    download_task = DownloadDepotsTask()
+    download_task = select_depot_download_task(get_settings())
     success = run_download_with_rich_progress(
         download_task, game_data, selected_depots, target_dest, console, logger
     )
@@ -917,7 +918,7 @@ def run_cli_mode(
 
         game_data["selected_depots_list"] = selected_depots
 
-        download_task = DownloadDepotsTask()
+        download_task = select_depot_download_task(settings)
         success = run_download_with_rich_progress(
             download_task, game_data, selected_depots, dest_path, console, logger
         )

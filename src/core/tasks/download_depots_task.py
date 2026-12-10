@@ -1666,6 +1666,12 @@ class DownloadDepotsTask(QObject):
             login_id = random.randint(1, 2147483647)
             cmd_args.extend(["-loginid", str(login_id)])
 
+            # 4b. Steam download region (cell_id; 0 = auto geolocation)
+            from utils.settings import get_download_cell_id
+            cell_id = get_download_cell_id(settings)
+            if cell_id > 0:
+                cmd_args.extend(["-cellid", str(cell_id)])
+
             # 5. Selective files list support (-filelist)
             selected_files = game_data.get("selected_files_list")
             if selected_files:

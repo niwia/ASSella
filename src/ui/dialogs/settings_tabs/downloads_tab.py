@@ -373,6 +373,56 @@ def create_downloads_tab(dialog) -> QWidget:
     _refresh_dl_labels()
 
     dl_layout.addLayout(slider_layout)
+
+    # Download Region (Steam Cell ID; 0 = Auto by geolocation)
+    from PyQt6.QtGui import QIntValidator
+    from utils.settings import STEAM_DOWNLOAD_REGIONS, get_download_cell_id
+
+    region_row = QHBoxLayout()
+    region_row.setContentsMargins(2, 2, 2, 2)
+    region_row.setSpacing(10)
+
+    region_label = QLabel("Download Region:")
+    region_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
+    region_label.setToolTip(
+        "Steam CDN cell region. Auto (0) picks edges near your IP/proxy geolocation; override if ISP peering or GeoIP is suboptimal."
+    )
+    region_row.addWidget(region_label, 1)
+
+    dialog.download_region_combo = ModernComboBox()
+    dialog.download_region_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+    for label, cid in STEAM_DOWNLOAD_REGIONS:
+        dialog.download_region_combo.addItem(label, cid)
+    dialog.download_region_combo.addItem("Custom Cell ID...", "custom")
+
+    dialog.download_cell_id_input = QLineEdit()
+    dialog.download_cell_id_input.setPlaceholderText("Cell ID")
+    dialog.download_cell_id_input.setValidator(QIntValidator(0, 999999, dialog.download_cell_id_input))
+    dialog.download_cell_id_input.setFixedWidth(84)
+
+    cur_cell = get_download_cell_id(dialog.settings)
+    preset_idx = dialog.download_region_combo.findData(cur_cell)
+    if preset_idx >= 0:
+        dialog.download_region_combo.setCurrentIndex(preset_idx)
+        dialog.download_cell_id_input.setVisible(False)
+    else:
+        custom_idx = dialog.download_region_combo.findData("custom")
+        dialog.download_region_combo.setCurrentIndex(custom_idx if custom_idx >= 0 else 0)
+        dialog.download_cell_id_input.setText(str(cur_cell))
+        dialog.download_cell_id_input.setVisible(True)
+
+    def _on_region_changed(_idx):
+        is_custom = dialog.download_region_combo.currentData() == "custom"
+        dialog.download_cell_id_input.setVisible(is_custom)
+        if is_custom and not dialog.download_cell_id_input.text().strip():
+            dialog.download_cell_id_input.setFocus()
+
+    dialog.download_region_combo.currentIndexChanged.connect(_on_region_changed)
+    size_control(dialog.download_region_combo, "md")
+    region_row.addWidget(dialog.download_region_combo)
+    region_row.addWidget(dialog.download_cell_id_input)
+    dl_layout.addLayout(region_row)
+
     gen_layout.addWidget(dl_card)
 
     # Manifest & MRC Provider Card

@@ -106,6 +106,8 @@ class SettingsDialog(QDialog):
         self.enable_workshop_downloader_checkbox = None
         self.workshop_max_dl_spinbox = None
         self.auto_tune_checkbox = None
+        self.download_region_combo = None
+        self.download_cell_id_input = None
         self.workshop_auto_tune_checkbox = None
         self.workshop_cell_id_input = None
         self.enable_vapor_checkbox = None
@@ -1156,6 +1158,20 @@ class SettingsDialog(QDialog):
                 "auto_max_downloads",
                 self.auto_tune_checkbox.isChecked(),
             )
+        if getattr(self, "download_region_combo", None) is not None:
+            data = self.download_region_combo.currentData()
+            cell_val = 0
+            if data == "custom":
+                txt = (
+                    self.download_cell_id_input.text().strip()
+                    if getattr(self, "download_cell_id_input", None) is not None
+                    else ""
+                )
+                if txt.isdigit():
+                    cell_val = max(0, int(txt))
+            elif isinstance(data, int):
+                cell_val = max(0, data)
+            self.settings.setValue("download_cell_id", cell_val)
 
 
         if hasattr(self, "depot_toggles"):

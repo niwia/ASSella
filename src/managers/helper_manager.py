@@ -11,6 +11,7 @@ from typing import List, Dict, Any, Optional
 from core.morrenus_api import download_manifest, get_selected_branch
 from core.tasks.process_zip_task import ProcessZipTask
 from core.tasks.download_depots_task import DownloadDepotsTask
+from core.tasks.omega_download_task import select_depot_download_task
 from managers.cli_manager import CLITaskManager
 from core.steam_helpers import get_steam_libraries
 from utils.settings import get_settings
@@ -179,7 +180,7 @@ def run_headless_helper(app_id: int, logger: logging.Logger):
 
     # 4. Download depots
     logger.info("Initializing download task...")
-    download_task = DownloadDepotsTask()
+    download_task = select_depot_download_task(get_settings())
     
     # Direct download logs to logger
     download_task.progress.connect(logger.info)

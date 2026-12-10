@@ -47,6 +47,19 @@ if scenario == "pause":
         if '"resume"' in line:
             break
     cmds.close()
+if scenario == "rotate_resume":
+    hist_path = os.path.join(outdir, "invocations.json")
+    hist = json.load(open(hist_path)) if os.path.exists(hist_path) else []
+    hist.append(sys.argv[1:])
+    with open(hist_path, "w") as f:
+        json.dump(hist, f)
+    if len(hist) == 1:
+        emit({"type":"progress","depot_id":481,"completed_bytes":250,"total_bytes":1000,
+              "wire_bytes_total":200,"verified_bytes":0,"reused_bytes":0,"planned_wire_bytes":500})
+        emit({"type":"depot_failed","depot_id":481,"message":"socks5 proxy connection timed out"})
+        emit({"type":"job_finished","job_id":"fake-1","success":False,
+              "wire_bytes":200,"chunks_fetched":0,"retries":1})
+        sys.exit(2)
 emit({"type":"chunk_completed","depot_id":481,"bytes":1000,"wire_bytes_total":500})
 emit({"type":"progress","depot_id":481,"completed_bytes":1000,"total_bytes":1000,
       "wire_bytes_total":500,"verified_bytes":0,"reused_bytes":0,"planned_wire_bytes":500})
@@ -225,6 +238,92 @@ class TestOmegaDownloadTask(unittest.TestCase):
         manifests = [argv[i + 1] for i, v in enumerate(argv) if v == "-manifest"]
         self.assertEqual(manifests, ["0", "777"])
         self.assertEqual(argv[argv.index("-cellid") + 1], "42")
+
+    def test_stealth_rotation_spawns_resume_with_new_proxy(self):
+        task = self._start("rotate_resume")
+        proxies = ["socks5h://127.0.0.1:1081", "socks5h://127.0.0.1:1082"]
+        with patch.object(
+            DownloadDepotsTask,
+            "_setup_stealth_proxy",
+            side_effect=lambda *a, **kw: proxies.pop(0),
+        ):
+            task.run(self.game_data, ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 1)
+        self.assertEqual(self.events["error"], [])
+        hist = json.loads(Path(self.fake_dir, "invocations.json").read_text())
+        self.assertEqual(len(hist), 2)
+        self.assertNotEqual(hist[0][0], "resume")
+        self.assertIn("socks5h://127.0.0.1:1081", hist[0])
+        self.assertEqual(hist[1][0], "resume")
+        self.assertIn("socks5h://127.0.0.1:1082", hist[1])
+        self.assertIn("-depotkeys", hist[1])
+        self.assertEqual(task.actual_download_bytes_for_this_job, 700)
+
+    def test_select_depot_download_task_uses_setting_and_binary(self):
+        from PyQt6.QtCore import QSettings
+
+        s = QSettings(os.path.join(self.tmp, "sel.ini"), QSettings.Format.IniFormat)
+        s.setValue("use_omega_factor", False)
+        self.assertIsInstance(omega_mod.select_depot_download_task(s), DownloadDepotsTask)
+
+        s.setValue("use_omega_factor", True)
+        with patch.object(omega_mod, "find_omega_binary", return_value=self.fake_bin):
+            self.assertIsInstance(omega_mod.select_depot_download_task(s), OmegaDownloadTask)
+        with patch.object(omega_mod, "find_omega_binary", return_value=None):
+            self.assertIsInstance(omega_mod.select_depot_download_task(s), DownloadDepotsTask)
+
+    def test_download_cell_id_helper_and_ddm_command_flag(self):
+        from PyQt6.QtCore import QSettings
+        from utils.settings import get_download_cell_id
+
+        s = QSettings(os.path.join(self.tmp, "cell.ini"), QSettings.Format.IniFormat)
+        self.assertEqual(get_download_cell_id(s), 0)
+        s.setValue("workshop_cell_id", "141")
+        self.assertEqual(get_download_cell_id(s), 141)
+        s.setValue("download_cell_id", 31)
+        self.assertEqual(get_download_cell_id(s), 31)
+
+        # Verify DownloadDepotsTask._prepare_downloads includes -cellid when > 0.
+        ddm = DownloadDepotsTask()
+        gdata = {
+            "appid": "480",
+            "game_name": "Spacewar",
+            "manifests": {"481": "999"},
+            "depots": {"481": {"size": "1000", "key": "ab" * 32}},
+        }
+        tmp_man_dir = os.path.join(self.tmp, "mistwalker_manifests")
+        os.makedirs(tmp_man_dir, exist_ok=True)
+        Path(tmp_man_dir, "481_999.manifest").write_bytes(b"valid-enough-bytes")
+        with patch("core.tasks.download_depots_task.get_settings", return_value=s), \
+             patch("tempfile.gettempdir", return_value=self.tmp), \
+             patch("utils.manifest_resolver.sanitize_manifest_file"), \
+             patch("utils.manifest_resolver.is_valid_manifest", return_value=True):
+            cmds, skipped, _ = ddm._prepare_downloads(gdata, ["481"], self.out_dir)
+        self.assertEqual(skipped, [])
+        self.assertEqual(cmds[0][cmds[0].index("-cellid") + 1], "31")
+
+    def test_downloads_tab_region_selector_roundtrip(self):
+        from PyQt6.QtCore import QSettings
+        from ui.dialogs.settings import SettingsDialog
+
+        s = QSettings(os.path.join(self.tmp, "ui.ini"), QSettings.Format.IniFormat)
+        s.setValue("download_cell_id", 141)
+
+        with patch("utils.settings.get_settings", return_value=s), \
+             patch("ui.dialog_titlebar.get_settings", return_value=s), \
+             patch("ui.dialogs.settings.get_settings", return_value=s):
+            dlg = SettingsDialog(initial_tab="Downloads")
+        self.assertEqual(dlg.download_region_combo.currentData(), 141)
+        self.assertTrue(dlg.download_cell_id_input.isHidden())
+
+        # Select Custom and save through SettingsDialog._save_download_settings.
+        cidx = dlg.download_region_combo.findData("custom")
+        dlg.download_region_combo.setCurrentIndex(cidx)
+        self.assertFalse(dlg.download_cell_id_input.isHidden())
+        dlg.download_cell_id_input.setText("77")
+        dlg._save_download_settings()
+        dlg.close()
+        self.assertEqual(s.value("download_cell_id", 0, type=int), 77)
 
 
 if __name__ == "__main__":

@@ -331,7 +331,12 @@ class DownloadWorkshopTask(QObject):
 
         # Auto-tune: slider value is the cap when on, exact value when off.
         from utils import auto_tune as _auto_tune
+        from utils.settings import get_download_cell_id
         _settings = get_settings()
+        if not cellid:
+            _cid = get_download_cell_id(_settings)
+            if _cid > 0:
+                cellid = str(_cid)
         _cap = _auto_tune.clamp(int(max_downloads) if str(max_downloads).isdigit() else 8, 1, 30)
         _auto_on = _auto_tune.is_auto_enabled(_settings, "workshop_auto_max_downloads")
         _best_key = "workshop_auto_tune_best"
