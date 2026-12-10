@@ -153,9 +153,11 @@ class OmegaDownloadTask(QObject):
         # Heartbeat state (written by _read_events on the worker thread,
         # read by the heartbeat thread; plain scalars are atomic enough
         # under the GIL for this display-only purpose).
+        self._is_paused = False
         self._last_event_at = 0.0
         self._phase_detail = ""
         self._wire_ema_bps = 0.0
+        self._highest_pct_emitted = -1
 
     @property
     def is_running_flag(self) -> bool:
@@ -209,6 +211,9 @@ class OmegaDownloadTask(QObject):
             )
             return
         if self._send_cmd({"cmd": "pause" if pause else "resume"}):
+            self._is_paused = bool(pause)
+            if pause:
+                self.speed_update.emit("Paused | waiting to resume...")
             self.progress.emit(
                 "Download paused (omega)." if pause else "Download resumed (omega)."
             )
@@ -310,25 +315,33 @@ class OmegaDownloadTask(QObject):
         """
         prev_wire = self.actual_download_bytes_for_this_job
         prev_t = time.time()
-        ema = 0.0
         while not stop.wait(0.5):
-            if not self._is_running:
+            if not self._is_running or self._terminal_signal_emitted:
                 break
             now = time.time()
             wire = self.actual_download_bytes_for_this_job
-            if wire > prev_wire and now > prev_t:
-                inst = (wire - prev_wire) / max(now - prev_t, 0.001)
-                ema = inst if ema == 0 else ema * 0.65 + inst * 0.35
-            elif wire == prev_wire:
-                ema *= 0.5
+            ema = self._wire_ema_bps
+            if self._is_paused:
+                text = "Paused | waiting to resume..."
+            else:
+                if wire > prev_wire and now > prev_t:
+                    inst = (wire - prev_wire) / max(now - prev_t, 0.001)
+                    ema = inst if ema == 0 else ema * 0.65 + inst * 0.35
+                elif wire == prev_wire and ema > 0:
+                    ema *= 0.5
+                self._wire_ema_bps = ema
+                if now - self._last_event_at < 2.0:
+                    prev_wire = wire
+                    prev_t = now
+                    continue
+                text = _format_heartbeat(ema, self._phase_detail)
             prev_wire = wire
             prev_t = now
-            if now - self._last_event_at >= 2.0:
+            if now - self._last_event_at >= 2.0 or self._is_paused:
                 try:
-                    self.speed_update.emit(
-                        _format_heartbeat(ema, self._phase_detail)
-                    )
-                except Exception:
+                    self.speed_update.emit(text)
+                except (RuntimeError, TypeError) as err:
+                    logger.debug(f"[OmegaTask] Heartbeat update stopped: {err}")
                     break
 
     # -- main entry ---------------------------------------------------------
@@ -338,6 +351,8 @@ class OmegaDownloadTask(QObject):
         self.game_data = game_data
         self.dest_path = dest_path
         self._terminal_signal_emitted = False
+        self._is_paused = False
+        self._highest_pct_emitted = -1
         helper = DownloadDepotsTask()
         self._helper = helper
         # Surface helper progress (manifest/key preparation narration).
@@ -633,14 +648,18 @@ class OmegaDownloadTask(QObject):
         proc = self.process
         assert proc is not None and proc.stdout is not None
 
-        totals: dict = {}          # depot_id -> total_bytes (assembled)
+        totals: dict = {}              # depot_id -> total_bytes (assembled)
         completed_by_depot: dict = {}  # depot_id -> effective completed_bytes
-        local_completed: dict = {}  # depot_id -> reused+chunk bytes accumulated here
-        verified_by_depot: dict = {}  # depot_id -> latest verified_bytes
+        engine_completed: dict = {}    # depot_id -> latest authoritative Progress bytes
+        fallback_completed: dict = {}  # depot_id -> raw reused+chunk bytes (never overwritten)
+        verified_by_depot: dict = {}   # depot_id -> latest verified_bytes
         finished_uncompressed: dict = {}  # depot_id -> bytes_downloaded
-        compressed_totals: dict = {}  # depot_id -> total_compressed_bytes
-        planned_wire: dict = {}    # depot_id -> planned fetch wire bytes
-        last_pct = -1
+        compressed_totals: dict = {}   # depot_id -> total_compressed_bytes
+        engine_planned: dict = {}      # depot_id -> authoritative Progress planned_wire_bytes
+        fallback_planned: dict = {}    # depot_id -> summed FilePlan fetch_wire_bytes
+        planned_wire: dict = {}        # depot_id -> max(engine_planned, fallback_planned)
+        active_phases: dict = {}       # (depot_id, filename) -> active large-file phase
+        last_pct = self._highest_pct_emitted
         wire_prev = 0
         wire_time = time.time()
         wire_ema = 0.0
@@ -655,6 +674,20 @@ class OmegaDownloadTask(QObject):
         self._last_error_detail = ""
         self._last_event_at = time.time()
         self._phase_detail = ""
+
+        def refresh_phase_detail(fallback_text=None):
+            if active_phases:
+                (p_did, p_file), p_name = next(reversed(active_phases.items()))
+                self._phase_detail = f"{p_name} {p_file}".strip()
+            elif fallback_text is not None:
+                self._phase_detail = fallback_text
+
+        def sync_depot_completed(did):
+            val = max(engine_completed.get(did, 0), fallback_completed.get(did, 0))
+            tot = totals.get(did, 0)
+            if tot > 0:
+                val = min(val, tot)
+            completed_by_depot[did] = max(completed_by_depot.get(did, 0), val)
 
         def flush_flood(force=False):
             nonlocal flood_count, flood_last, flood_last_emit
@@ -690,6 +723,7 @@ class OmegaDownloadTask(QObject):
                 )
                 if pct > last_pct:
                     last_pct = pct
+                    self._highest_pct_emitted = pct
                     self.progress_percentage.emit(pct)
 
         def sample_speed(wire, verified):
@@ -743,7 +777,7 @@ class OmegaDownloadTask(QObject):
                 totals[did] = ev.get("total_bytes", 0) or 0
                 completed_by_depot.setdefault(did, 0)
                 compressed_totals[did] = ev.get("total_compressed_bytes", 0) or 0
-                self._phase_detail = f"downloading depot {did}"
+                refresh_phase_detail(f"downloading depot {did}")
                 self.progress.emit(
                     f"--- Starting download for depot {did} "
                     f"[Size: {totals[did]} bytes] ---"
@@ -755,60 +789,69 @@ class OmegaDownloadTask(QObject):
                 if did is not None:
                     if total > 0 and not totals.get(did):
                         totals[did] = total
-                    completed_by_depot[did] = max(completed_by_depot.get(did, 0), completed)
-                    # Resync the local chunk accumulator to the engine's
-                    # authoritative counter (includes skipped/reused bytes
-                    # we cannot count locally).
-                    local_completed[did] = max(local_completed.get(did, 0), completed)
+                    engine_completed[did] = max(engine_completed.get(did, 0), completed)
+                    sync_depot_completed(did)
                     verified_by_depot[did] = ev.get("verified_bytes", 0) or 0
                     ev_planned = ev.get("planned_wire_bytes", 0) or 0
                     if ev_planned:
-                        planned_wire[did] = ev_planned
+                        engine_planned[did] = max(engine_planned.get(did, 0), ev_planned)
+                        planned_wire[did] = max(engine_planned[did], fallback_planned.get(did, 0))
                 emit_pct(fallback_total=total)
                 sample_speed(
                     ev.get("wire_bytes_total", 0) or 0,
-                    ev.get("verified_bytes", 0) or 0,
+                    sum(verified_by_depot.values()),
                 )
             elif etype == "phase":
-                # Large-file local stage (hashing/planning): no byte
-                # progress, but the heartbeat label shows this text.
-                self._phase_detail = (
-                    f"{ev.get('phase', '')} {ev.get('filename', '')}".strip()
-                )
+                # Track per-file large local stages so small sibling files finishing
+                # do not wipe out an ongoing large-file hashing/planning status.
+                did = ev.get("depot_id")
+                fname = str(ev.get("filename", "") or "")
+                pname = str(ev.get("phase", "") or "").strip()
+                active_phases[(did, fname)] = pname
+                refresh_phase_detail()
             elif etype == "file_plan":
                 did = ev.get("depot_id")
+                fname = str(ev.get("filename", "") or "")
+                active_phases.pop((did, fname), None)
                 if did is not None:
                     reused = ev.get("reused_bytes", 0) or 0
-                    local_completed[did] = local_completed.get(did, 0) + reused
-                    completed_by_depot[did] = max(
-                        completed_by_depot.get(did, 0), local_completed[did]
-                    )
-                    planned_wire[did] = planned_wire.get(did, 0) + (
+                    fallback_completed[did] = fallback_completed.get(did, 0) + reused
+                    sync_depot_completed(did)
+                    fallback_planned[did] = fallback_planned.get(did, 0) + (
                         ev.get("fetch_wire_bytes", 0) or 0
                     )
-                self._phase_detail = f"downloading {ev.get('filename', '')}"
+                    planned_wire[did] = max(
+                        engine_planned.get(did, 0), fallback_planned[did]
+                    )
+                refresh_phase_detail(f"downloading {fname}" if fname else None)
                 emit_pct()
             elif etype == "chunk_completed":
                 did = ev.get("depot_id")
                 if did is not None:
-                    local_completed[did] = local_completed.get(did, 0) + (
+                    fallback_completed[did] = fallback_completed.get(did, 0) + (
                         ev.get("bytes", 0) or 0
                     )
-                    completed_by_depot[did] = max(
-                        completed_by_depot.get(did, 0), local_completed[did]
-                    )
+                    sync_depot_completed(did)
                 emit_pct()
                 sample_speed(
                     ev.get("wire_bytes_total", 0)
                     or self.actual_download_bytes_for_this_job,
-                    verified_by_depot.get(did, 0),
+                    sum(verified_by_depot.values()),
                 )
             elif etype == "file_completed":
+                did = ev.get("depot_id")
+                fname = str(ev.get("filename", "") or "")
+                active_phases.pop((did, fname), None)
+                refresh_phase_detail()
                 flush_skipped()
-                self.progress.emit(f"Completed: {ev.get('filename', '')}")
+                self.progress.emit(f"Completed: {fname}")
             elif etype == "file_skipped":
+                did = ev.get("depot_id")
+                fname = str(ev.get("filename", "") or "")
+                active_phases.pop((did, fname), None)
+                refresh_phase_detail()
                 skipped_count += 1
-                skipped_last = str(ev.get("filename", ""))
+                skipped_last = fname
                 flush_skipped()
             elif etype == "file_removed":
                 self.progress.emit(f"Removed stale file: {ev.get('filename', '')}")

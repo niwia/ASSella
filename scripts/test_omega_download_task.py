@@ -623,6 +623,137 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertFalse(target_dlc_file.exists())
         self.assertEqual(srun.call_args[0][0][:2], [self.fake_bin, "list"])
 
+    def test_progress_and_chunk_completed_do_not_double_count(self):
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        pcts = []
+        speeds = []
+        task.progress_percentage.connect(pcts.append)
+        task.speed_update.connect(speeds.append)
+
+        # Out-of-order mix: FilePlan (2M reused, 4M planned), Progress (4M completed,
+        # 4M planned), then ChunkCompleted (1M -> max stays 4M, then +2M -> 5M).
+        lines = [
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 10_000_000, "total_compressed_bytes": 0, "total_files": 1},
+            {"type": "file_plan", "depot_id": 481, "filename": "big.pck", "fetch_chunks": 2, "fetch_wire_bytes": 4_000_000, "reused_bytes": 2_000_000},
+            {"type": "progress", "depot_id": 481, "completed_bytes": 4_000_000, "total_bytes": 10_000_000, "planned_wire_bytes": 4_000_000, "wire_bytes_total": 0},
+            {"type": "chunk_completed", "depot_id": 481, "bytes": 1_000_000, "wire_bytes_total": 1_000_000},
+            {"type": "chunk_completed", "depot_id": 481, "bytes": 2_000_000, "wire_bytes_total": 2_000_000},
+            {"type": "job_finished", "job_id": "j1", "success": True, "wire_bytes": 2_000_000, "chunks_fetched": 2, "retries": 0},
+        ]
+        # Advance mocked clock by 1.0s per time.time() call so sample_speed emits on the last chunk.
+        tick = {"t": 1000.0}
+
+        def fake_time():
+            tick["t"] += 0.3
+            return tick["t"]
+
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in lines) + "\n").encode())
+        with patch("core.tasks.omega_download_task.time.time", side_effect=fake_time):
+            self.assertTrue(task._read_events())
+        self.assertEqual(pcts, [20, 40, 50])
+        self.assertTrue(any("ETA: 1s remaining" in s for s in speeds), speeds)
+
+    def test_concurrent_phase_preserved_across_small_sibling_events(self):
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        phase_on_small_complete = []
+
+        def on_progress(msg):
+            if msg == "Completed: tiny.txt":
+                phase_on_small_complete.append(task._phase_detail)
+
+        task.progress.connect(on_progress)
+        lines = [
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 500, "total_files": 3},
+            {"type": "phase", "depot_id": 481, "filename": "big.pck", "phase": "hashing"},
+            {"type": "file_plan", "depot_id": 481, "filename": "tiny.txt", "fetch_chunks": 1, "fetch_wire_bytes": 10, "reused_bytes": 0},
+            {"type": "file_completed", "depot_id": 481, "filename": "tiny.txt"},
+            {"type": "file_skipped", "depot_id": 481, "filename": "readme.txt"},
+            {"type": "file_plan", "depot_id": 481, "filename": "big.pck", "fetch_chunks": 1, "fetch_wire_bytes": 490, "reused_bytes": 0},
+            {"type": "job_finished", "job_id": "j1", "success": True, "wire_bytes": 500, "chunks_fetched": 2, "retries": 0},
+        ]
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in lines) + "\n").encode())
+        self.assertTrue(task._read_events())
+        self.assertEqual(phase_on_small_complete, ["hashing big.pck"])
+        self.assertEqual(task._phase_detail, "downloading big.pck")
+
+    def test_pause_sets_state_and_heartbeat_respects_paused(self):
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        proc = MagicMock()
+        proc.poll.return_value = None
+        proc.stdin = io.BytesIO()
+        task.process = proc
+
+        speeds = []
+        msgs = []
+        task.speed_update.connect(speeds.append)
+        task.progress.connect(msgs.append)
+
+        task.toggle_pause(True)
+        self.assertTrue(task._is_paused)
+        self.assertEqual(speeds[-1], "Paused | waiting to resume...")
+        self.assertIn("Download paused (omega).", msgs)
+        self.assertIn(b'"cmd": "pause"', proc.stdin.getvalue())
+
+        task._last_event_at = time.time() - 5.0
+        task._phase_detail = "downloading depot 481"
+        stop = threading.Event()
+        hb = threading.Thread(target=task._heartbeat_loop, args=(stop,), daemon=True)
+        hb.start()
+        deadline = time.time() + 1.5
+        while time.time() < deadline and len(speeds) < 2:
+            self.app.processEvents()
+            time.sleep(0.05)
+        stop.set()
+        hb.join(timeout=2.0)
+        self.app.processEvents()
+        self.assertTrue(all(s == "Paused | waiting to resume..." for s in speeds), speeds)
+
+        task.toggle_pause(False)
+        self.assertFalse(task._is_paused)
+        self.assertIn(b'"cmd": "resume"', proc.stdin.getvalue())
+
+    def test_monotonic_progress_preserved_across_resume_retries(self):
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        pcts = []
+        task.progress_percentage.connect(pcts.append)
+
+        attempt1 = [
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 1000, "total_files": 1},
+            {"type": "progress", "depot_id": 481, "completed_bytes": 600, "total_bytes": 1000, "wire_bytes_total": 600},
+            {"type": "job_finished", "job_id": "j1", "success": False, "wire_bytes": 600, "chunks_fetched": 1, "retries": 0},
+        ]
+        attempt2 = [
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 1000, "total_files": 1},
+            {"type": "progress", "depot_id": 481, "completed_bytes": 200, "total_bytes": 1000, "wire_bytes_total": 200},
+            {"type": "progress", "depot_id": 481, "completed_bytes": 800, "total_bytes": 1000, "wire_bytes_total": 800},
+            {"type": "progress", "depot_id": 481, "completed_bytes": 1000, "total_bytes": 1000, "wire_bytes_total": 1000},
+            {"type": "job_finished", "job_id": "j2", "success": True, "wire_bytes": 1000, "chunks_fetched": 2, "retries": 0},
+        ]
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in attempt1) + "\n").encode())
+        self.assertFalse(task._read_events())
+
+        task.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in attempt2) + "\n").encode())
+        self.assertTrue(task._read_events())
+        self.assertEqual(pcts, [60, 80, 100])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
