@@ -14,7 +14,7 @@
 //!   was in effect.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -111,6 +111,12 @@ impl JobSpecFile {
         keys: &HashMap<u32, String>,
         proxy: Option<String>,
     ) -> Result<JobRequest> {
+        if self.request.proxy_present && proxy.is_none() {
+            return Err(OmegaError::Config(
+                "interrupted job requires a proxy; explicit consent is required to resume direct"
+                    .into(),
+            ));
+        }
         let mut depots = self.request.depots.clone();
         for depot in &mut depots {
             if depot.key_hex.is_empty() {
@@ -156,48 +162,38 @@ pub fn save_job_spec(
     status: &str,
     job_id: Option<String>,
 ) -> io::Result<()> {
-    let path = spec_path(output_dir);
-    let omega_dir = path.parent().unwrap_or(output_dir);
-    std::fs::create_dir_all(omega_dir)?;
+    let omega_dir = output_dir.join(".omega");
+    std::fs::create_dir_all(&omega_dir)?;
+    save_job_spec_in(&omega_dir, req, status, job_id)
+}
+
+pub(crate) fn save_job_spec_in(
+    omega_dir: &Path,
+    req: &JobRequest,
+    status: &str,
+    job_id: Option<String>,
+) -> io::Result<()> {
+    let path = omega_dir.join("job.json");
     let mut spec = JobSpecFile::from_request(req, status, job_id, req.persist_keys);
     // Snapshot external (often /tmp) selective filelists inside `.omega/filelist.txt`
     // so ASSella's post-exit temp cleanup or a reboot never drops selective filters
     // on resume. Remove stale snapshots when a subsequent job omits `-filelist`.
     let saved_filelist = omega_dir.join("filelist.txt");
+    let logical_filelist = req.output_dir.join(".omega/filelist.txt");
     spec.request.filelist = match &req.filelist {
-        Some(src) if src == &saved_filelist => Some(saved_filelist),
-        Some(src) => match std::fs::read(src) {
-            Ok(bytes) => {
-                let fl_tmp = omega_dir.join(format!("filelist.txt.tmp-{}", std::process::id()));
-                let wrote = std::fs::File::create(&fl_tmp)
-                    .and_then(|mut f| {
-                        f.write_all(&bytes)?;
-                        f.sync_data()
-                    })
-                    .and_then(|_| std::fs::rename(&fl_tmp, &saved_filelist));
-                if wrote.is_ok() {
-                    Some(saved_filelist)
-                } else {
-                    let _ = std::fs::remove_file(&fl_tmp);
-                    Some(src.clone())
-                }
-            }
-            Err(_) if saved_filelist.is_file() => Some(saved_filelist),
-            Err(_) => Some(src.clone()),
-        },
+        Some(src) if src == &logical_filelist => Some(logical_filelist.clone()),
+        Some(src) => {
+            let bytes = std::fs::read(src)?;
+            crate::depot_config::write_atomic(&saved_filelist, &bytes)?;
+            Some(logical_filelist.clone())
+        }
         None => {
             let _ = std::fs::remove_file(&saved_filelist);
             None
         }
     };
     let json = serde_json::to_string_pretty(&spec).map_err(io::Error::other)?;
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(json.as_bytes())?;
-        f.sync_data()?;
-    }
-    std::fs::rename(&tmp, &path)
+    crate::depot_config::write_atomic(&path, json.as_bytes())
 }
 
 pub fn load_job_spec(output_dir: &Path) -> Result<JobSpecFile> {
@@ -302,13 +298,20 @@ mod tests {
         // Resume with the correct key (fingerprint must match).
         let mut keys = HashMap::new();
         keys.insert(481, "ab".repeat(32));
-        let restored = spec.clone().into_request(&keys, None).unwrap();
+        assert!(spec.clone().into_request(&keys, None).is_err());
+        let restored = spec
+            .clone()
+            .into_request(&keys, Some("socks5h://127.0.0.1:1080".into()))
+            .unwrap();
         assert_eq!(restored.depots[0].key_hex, "ab".repeat(32));
-        assert!(restored.proxy.is_none());
+        assert_eq!(restored.proxy.as_deref(), Some("socks5h://127.0.0.1:1080"));
 
         // Wrong key is rejected by fingerprint.
         keys.insert(481, "cd".repeat(32));
-        assert!(spec.into_request(&keys, None).is_err());
+        let error = spec
+            .into_request(&keys, Some("socks5h://127.0.0.1:1080".into()))
+            .unwrap_err();
+        assert!(error.to_string().contains("fingerprint"));
     }
 
     #[test]

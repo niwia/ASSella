@@ -951,52 +951,34 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
     let (c_new_a_id, c_new_a_wire) = make_wire_chunk(&new_a_bytes);
     let (c_b_keep_id, c_b_keep_wire) = make_wire_chunk(&b_keep_bytes);
 
-    let m_a_v1 = serialize_manifest_for(&[
-        TestFile {
-            name: "moved.bin".into(),
-            content: moved_bytes.clone(),
-            chunks: vec![(
-                c_moved_id,
-                SteamAdler32::compute(&moved_bytes).0,
-                moved_bytes.len() as u32,
-                0,
-            )],
-        },
-        TestFile {
-            name: "gone.txt".into(),
-            content: gone_bytes.clone(),
-            chunks: vec![(
-                c_gone_id,
-                SteamAdler32::compute(&gone_bytes).0,
-                gone_bytes.len() as u32,
-                0,
-            )],
-        },
-    ], 731, 1);
-    let m_b_v1 = serialize_manifest_for(&[TestFile {
-        name: "b_keep.bin".into(),
-        content: b_keep_bytes.clone(),
-        chunks: vec![(
-            c_b_keep_id,
-            SteamAdler32::compute(&b_keep_bytes).0,
-            b_keep_bytes.len() as u32,
-            0,
-        )],
-    }], 732, 1);
-
-    // v2: moved.bin moves from depot 731 -> depot 732!
-    let m_a_v2 = serialize_manifest_for(&[TestFile {
-        name: "new_a.bin".into(),
-        content: new_a_bytes.clone(),
-        chunks: vec![(
-            c_new_a_id,
-            SteamAdler32::compute(&new_a_bytes).0,
-            new_a_bytes.len() as u32,
-            0,
-        )],
-    }], 731, 2);
-    let m_b_v2 = serialize_manifest_for(&[
-        TestFile {
+    let m_a_v1 = serialize_manifest_for(
+        &[
+            TestFile {
+                name: "moved.bin".into(),
+                content: moved_bytes.clone(),
+                chunks: vec![(
+                    c_moved_id,
+                    SteamAdler32::compute(&moved_bytes).0,
+                    moved_bytes.len() as u32,
+                    0,
+                )],
+            },
+            TestFile {
+                name: "gone.txt".into(),
+                content: gone_bytes.clone(),
+                chunks: vec![(
+                    c_gone_id,
+                    SteamAdler32::compute(&gone_bytes).0,
+                    gone_bytes.len() as u32,
+                    0,
+                )],
+            },
+        ],
+        731,
+        1,
+    );
+    let m_b_v1 = serialize_manifest_for(
+        &[TestFile {
             name: "b_keep.bin".into(),
             content: b_keep_bytes.clone(),
             chunks: vec![(
@@ -1005,18 +987,52 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
                 b_keep_bytes.len() as u32,
                 0,
             )],
-        },
-        TestFile {
-            name: "moved.bin".into(),
-            content: moved_bytes.clone(),
+        }],
+        732,
+        1,
+    );
+
+    // v2: moved.bin moves from depot 731 -> depot 732!
+    let m_a_v2 = serialize_manifest_for(
+        &[TestFile {
+            name: "new_a.bin".into(),
+            content: new_a_bytes.clone(),
             chunks: vec![(
-                c_moved_id,
-                SteamAdler32::compute(&moved_bytes).0,
-                moved_bytes.len() as u32,
+                c_new_a_id,
+                SteamAdler32::compute(&new_a_bytes).0,
+                new_a_bytes.len() as u32,
                 0,
             )],
-        },
-    ], 732, 2);
+        }],
+        731,
+        2,
+    );
+    let m_b_v2 = serialize_manifest_for(
+        &[
+            TestFile {
+                name: "b_keep.bin".into(),
+                content: b_keep_bytes.clone(),
+                chunks: vec![(
+                    c_b_keep_id,
+                    SteamAdler32::compute(&b_keep_bytes).0,
+                    b_keep_bytes.len() as u32,
+                    0,
+                )],
+            },
+            TestFile {
+                name: "moved.bin".into(),
+                content: moved_bytes.clone(),
+                chunks: vec![(
+                    c_moved_id,
+                    SteamAdler32::compute(&moved_bytes).0,
+                    moved_bytes.len() as u32,
+                    0,
+                )],
+            },
+        ],
+        732,
+        2,
+    );
 
     let server = MockServer::start().await;
     for (did, id, wire) in [
@@ -1468,6 +1484,696 @@ fn stdin_eof_cancels_job_and_preserves_resume_state() {
     assert_eq!(spec.status, "failed");
 }
 
+fn empty_request(
+    root: &std::path::Path,
+    out: &std::path::Path,
+    depot: u32,
+    gid: u64,
+    names: &[&str],
+) -> JobRequest {
+    let manifest_path = root.join(format!("{depot}_{gid}.manifest"));
+    let files: Vec<_> = names
+        .iter()
+        .map(|name| TestFile {
+            name: (*name).into(),
+            content: Vec::new(),
+            chunks: Vec::new(),
+        })
+        .collect();
+    std::fs::write(&manifest_path, serialize_manifest_for(&files, depot, gid)).unwrap();
+    let mut req = JobRequest::new(480, out.to_path_buf());
+    req.depots = vec![DepotSpec {
+        depot_id: depot,
+        manifest_id: gid,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req
+}
+
+async fn run_offline(req: JobRequest) -> omega_factor::Result<omega_factor::JobReport> {
+    let (tx, drain) = drain_events();
+    let result = omega_factor::run_job(req, Control::new(2), tx).await;
+    drain.await.unwrap();
+    result
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn selective_updates_defer_deletions_until_a_full_reconciliation() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    assert!(run_offline(empty_request(
+        dir.path(),
+        &out,
+        100,
+        10,
+        &["keep.txt", "old.txt"]
+    ))
+    .await
+    .unwrap()
+    .success());
+    let filelist = dir.path().join("selection.txt");
+    std::fs::write(&filelist, "keep.txt\n").unwrap();
+    let mut selective = empty_request(dir.path(), &out, 100, 11, &["keep.txt"]);
+    selective.filelist = Some(filelist);
+    assert!(run_offline(selective).await.unwrap().success());
+    assert!(out.join("old.txt").exists());
+    let state = omega_factor::depot_config::DepotConfig::load(&out);
+    assert!(state.depots[&100]
+        .pending_prune
+        .iter()
+        .any(|p| p == "old.txt"));
+    for path in [
+        out.join(".DepotDownloader/100_10.manifest"),
+        out.join(".DepotDownloader/manifests/100_10.manifest"),
+    ] {
+        let _ = std::fs::remove_file(path);
+    }
+    assert!(
+        run_offline(empty_request(dir.path(), &out, 100, 11, &["keep.txt"]))
+            .await
+            .unwrap()
+            .success()
+    );
+    assert!(!out.join("old.txt").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_a_parent_during_download_cannot_redirect_the_commit() {
+    struct SwapParent {
+        install: PathBuf,
+        outside: PathBuf,
+        wire: Vec<u8>,
+    }
+    impl wiremock::Respond for SwapParent {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            std::fs::rename(self.install.join("assets"), self.install.join("retired")).unwrap();
+            std::os::unix::fs::symlink(&self.outside, self.install.join("assets")).unwrap();
+            ResponseTemplate::new(200).set_body_bytes(self.wire.clone())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("app.bin"), b"keep me").unwrap();
+    let data = b"new content".to_vec();
+    let (id, wire) = make_wire_chunk(&data);
+    let manifest_path = dir.path().join("swap.manifest");
+    std::fs::write(
+        &manifest_path,
+        serialize_manifest(&[TestFile {
+            name: "assets/app.bin".into(),
+            chunks: vec![(id, SteamAdler32::compute(&data).0, data.len() as u32, 0)],
+            content: data,
+        }]),
+    )
+    .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(SwapParent {
+            install: out.clone(),
+            outside: outside.clone(),
+            wire,
+        })
+        .mount(&server)
+        .await;
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
+    assert!(
+        !run_offline(req).await.unwrap().success(),
+        "claimed success after destination changed"
+    );
+    assert_eq!(std::fs::read(outside.join("app.bin")).unwrap(), b"keep me");
+    assert!(out
+        .join(format!(".omega/staging/{DEPOT_ID}/0.part"))
+        .exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_error_cancels_paused_sibling_file_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let data = b"waiting for a network permit".to_vec();
+    let (id, _) = make_wire_chunk(&data);
+    let manifest_path = dir.path().join("bad-path.manifest");
+    std::fs::write(
+        &manifest_path,
+        serialize_manifest(&[
+            TestFile {
+                name: "waiting.bin".into(),
+                chunks: vec![(id, SteamAdler32::compute(&data).0, data.len() as u32, 0)],
+                content: data,
+            },
+            TestFile {
+                name: "../escape.txt".into(),
+                chunks: Vec::new(),
+                content: Vec::new(),
+            },
+        ]),
+    )
+    .unwrap();
+    let mut req = JobRequest::new(480, out);
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers =
+        ServerSource::Explicit(vec![Server::parse_explicit("http://127.0.0.1:9").unwrap()]);
+    let control = Control::new(1);
+    control.set_paused(true);
+    let (tx, drain) = drain_events();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        omega_factor::run_job(req, control, tx),
+    )
+    .await
+    .expect("path error hung behind paused sibling")
+    .unwrap();
+    drain.await.unwrap();
+    assert!(!result.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proxied_resume_requires_explicit_permission_to_go_direct() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let mut req = empty_request(dir.path(), &out, 731, 10, &["ok.txt"]);
+    req.proxy = Some("socks5h://127.0.0.1:9".into());
+    assert!(run_offline(req).await.unwrap().success());
+    let before = std::fs::read(out.join(".omega/job.json")).unwrap();
+    let args = [
+        "resume",
+        "-dir",
+        out.to_str().unwrap(),
+        "-depotkey",
+        &hex(&KEY),
+    ];
+    let denied = std::process::Command::new(env!("CARGO_BIN_EXE_omega_factor"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        !denied.status.success(),
+        "silently resumed a proxied job directly"
+    );
+    assert_eq!(std::fs::read(out.join(".omega/job.json")).unwrap(), before);
+    let allowed = std::process::Command::new(env!("CARGO_BIN_EXE_omega_factor"))
+        .args(args)
+        .arg("-allow-direct-resume")
+        .output()
+        .unwrap();
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancellation_interrupts_an_unresponsive_token_broker() {
+    struct StalledBroker(std::sync::Arc<tokio::sync::Notify>);
+    impl omega_factor::TokenBroker for StalledBroker {
+        fn get_token(&self, _: u32, _: u32, _: &str) -> omega_factor::session::TokenFuture<'_> {
+            Box::pin(async move {
+                self.0.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let control = Control::new(1);
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let fetcher = omega_factor::fetcher::SmartFetcher::new_configured(
+        omega_factor::fetcher::build_client(None).unwrap(),
+        vec![Server::parse_explicit(&format!("http://{}", server.address())).unwrap()],
+        480,
+        control.clone(),
+        Default::default(),
+        Some(std::sync::Arc::new(StalledBroker(entered.clone()))),
+        false,
+    );
+    let fetch = tokio::spawn(async move {
+        fetcher
+            .fetch_chunk_ex(omega_factor::types::DepotId(731), &ChunkId([7; 20]))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    control.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_millis(500), fetch)
+        .await
+        .expect("cancel did not interrupt token minting")
+        .unwrap();
+    assert!(matches!(result, Err(omega_factor::FetchError::Cancelled)));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn private_journal_and_staging_links_cannot_modify_outside_files() {
+    for staging in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("install");
+        let outside = dir.path().join("precious.txt");
+        std::fs::write(&outside, b"keep me").unwrap();
+        let linked = if staging {
+            out.join(format!(".omega/staging/{DEPOT_ID}/0.part"))
+        } else {
+            out.join(".omega/journal.log")
+        };
+        std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        if staging {
+            std::fs::hard_link(&outside, &linked).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&outside, &linked).unwrap();
+        }
+        let (manifest_bytes, _, _) = build_fixture();
+        let manifest_path = dir.path().join("links.manifest");
+        std::fs::write(&manifest_path, manifest_bytes).unwrap();
+        let mut req = JobRequest::new(480, out);
+        req.depots = vec![DepotSpec {
+            depot_id: DEPOT_ID,
+            manifest_id: MANIFEST_GID,
+            manifest_path,
+            key_hex: hex(&KEY),
+        }];
+        req.servers =
+            ServerSource::Explicit(vec![Server::parse_explicit("http://127.0.0.1:9").unwrap()]);
+        let result = run_offline(req).await;
+        assert!(result.is_err() || !result.unwrap().success());
+        assert_eq!(std::fs::read(outside).unwrap(), b"keep me");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn aliased_destinations_in_one_manifest_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    std::fs::create_dir_all(out.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", out.join("alias")).unwrap();
+    let req = empty_request(
+        dir.path(),
+        &out,
+        731,
+        10,
+        &["alias/same.bin", "real/same.bin"],
+    );
+    assert!(run_offline(req).await.is_err());
+    assert!(!out.join("real/same.bin").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subset_resume_preserves_completed_sibling_overlay_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let old = b"older shared content".to_vec();
+    let new = b"newer shared content".to_vec();
+    let extra = b"previously failed content".to_vec();
+    let (old_id, _) = make_wire_chunk(&old);
+    let (new_id, new_wire) = make_wire_chunk(&new);
+    let (extra_id, extra_wire) = make_wire_chunk(&extra);
+    let file = |name: &str, data: Vec<u8>, id| TestFile {
+        name: name.into(),
+        chunks: vec![(id, SteamAdler32::compute(&data).0, data.len() as u32, 0)],
+        content: data,
+    };
+    let a_path = dir.path().join("a.manifest");
+    let b_path = dir.path().join("b.manifest");
+    std::fs::write(
+        &a_path,
+        serialize_manifest_for(
+            &[
+                file("shared.bin", old, old_id),
+                file("extra.bin", extra.clone(), extra_id),
+            ],
+            731,
+            10,
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &b_path,
+        serialize_manifest_for(&[file("shared.bin", new.clone(), new_id)], 732, 20),
+    )
+    .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(path(format!("/depot/731/chunk/{old_id}")))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/depot/732/chunk/{new_id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(new_wire))
+        .mount(&server)
+        .await;
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![
+        DepotSpec {
+            depot_id: 731,
+            manifest_id: 10,
+            manifest_path: a_path,
+            key_hex: hex(&KEY),
+        },
+        DepotSpec {
+            depot_id: 732,
+            manifest_id: 20,
+            manifest_path: b_path,
+            key_hex: hex(&KEY),
+        },
+    ];
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
+    assert!(!run_offline(req.clone()).await.unwrap().success());
+    assert_eq!(std::fs::read(out.join("shared.bin")).unwrap(), new);
+    assert_eq!(omega_factor::find_incomplete_jobs(&out).len(), 1);
+    Mock::given(path(format!("/depot/731/chunk/{extra_id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(extra_wire))
+        .mount(&server)
+        .await;
+    req.depots.truncate(1);
+    assert!(run_offline(req).await.unwrap().success());
+    assert_eq!(std::fs::read(out.join("shared.bin")).unwrap(), new);
+    assert_eq!(std::fs::read(out.join("extra.bin")).unwrap(), extra);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_prune_can_resume_after_the_new_manifest_was_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let first = empty_request(dir.path(), &out, 731, 10, &["assets/old.txt"]);
+    assert!(run_offline(first).await.unwrap().success());
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("old.txt"), b"do not delete").unwrap();
+    std::fs::rename(out.join("assets"), out.join("retired")).unwrap();
+    std::os::unix::fs::symlink(&outside, out.join("assets")).unwrap();
+    let update = empty_request(dir.path(), &out, 731, 11, &["current.txt"]);
+    assert!(!run_offline(update.clone()).await.unwrap().success());
+    assert_eq!(
+        omega_factor::depot_config::DepotConfig::load(&out).depots[&731].manifest_id,
+        11
+    );
+    assert_eq!(omega_factor::find_incomplete_jobs(&out).len(), 1);
+    assert_eq!(
+        std::fs::read(outside.join("old.txt")).unwrap(),
+        b"do not delete"
+    );
+    // Old manifests are no longer available: recovery must use the durable
+    // pending deletions, not depend on re-discovering a previous GID.
+    std::fs::remove_file(out.join(".DepotDownloader/731_10.manifest")).unwrap();
+    std::fs::remove_file(out.join(".DepotDownloader/manifests/731_10.manifest")).unwrap();
+    std::fs::remove_file(out.join("assets")).unwrap();
+    std::fs::rename(out.join("retired"), out.join("assets")).unwrap();
+    assert!(run_offline(update).await.unwrap().success());
+    assert!(!out.join("assets/old.txt").exists());
+    assert!(out.join("current.txt").is_file());
+    assert!(omega_factor::find_incomplete_jobs(&out).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_worker_cannot_mutate_a_busy_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let (bytes, _, _) = build_fixture();
+    let manifest_path = dir.path().join("busy.manifest");
+    std::fs::write(&manifest_path, bytes).unwrap();
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers =
+        ServerSource::Explicit(vec![Server::parse_explicit("http://127.0.0.1:9").unwrap()]);
+    let control = Control::new(1);
+    control.set_paused(true);
+    let (tx, mut rx) = mpsc::channel(4096);
+    let worker_control = control.clone();
+    let worker = tokio::spawn(async move { omega_factor::run_job(req, worker_control, tx).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            if matches!(event, OmegaEvent::DepotStarted { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first worker did not start");
+    let before = std::fs::read(out.join(".omega/job.json")).unwrap();
+    // Exercise the actual process lock, not just another task in this runtime.
+    let rejected = std::process::Command::new(env!("CARGO_BIN_EXE_omega_factor"))
+        .args([
+            "resume",
+            "-dir",
+            out.to_str().unwrap(),
+            "-depotkey",
+            &hex(&KEY),
+        ])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("install_busy"));
+    assert_eq!(std::fs::read(out.join(".omega/job.json")).unwrap(), before);
+    control.cancel();
+    while rx.recv().await.is_some() {}
+    assert!(!worker.await.unwrap().unwrap().success());
+    let next = empty_request(dir.path(), &out, DEPOT_ID, MANIFEST_GID + 1, &["ok.txt"]);
+    assert!(
+        run_offline(next).await.unwrap().success(),
+        "lock was not released after cancellation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn duplicate_depot_ids_are_rejected_without_creating_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let mut req = empty_request(dir.path(), &out, 731, 10, &["ok.txt"]);
+    req.depots.push(req.depots[0].clone());
+    assert!(run_offline(req).await.is_err());
+    assert!(!out.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn content_cannot_alias_a_private_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    std::fs::create_dir_all(out.join(".omega")).unwrap();
+    std::os::unix::fs::symlink(".omega", out.join("assets")).unwrap();
+    let req = empty_request(dir.path(), &out, 731, 10, &["assets/journal.log"]);
+    assert!(!run_offline(req).await.unwrap().success());
+    assert_eq!(omega_factor::find_incomplete_jobs(&out).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_metadata_commit_remains_discoverable_and_can_resume() {
+    struct BreakConfig {
+        path: PathBuf,
+        wire: Vec<u8>,
+    }
+    impl wiremock::Respond for BreakConfig {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            std::fs::remove_file(&self.path).unwrap();
+            std::fs::create_dir(&self.path).unwrap();
+            ResponseTemplate::new(200).set_body_bytes(self.wire.clone())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let content = b"downloaded before metadata failure".to_vec();
+    let (id, wire) = make_wire_chunk(&content);
+    let manifest_path = dir.path().join("commit.manifest");
+    std::fs::write(
+        &manifest_path,
+        serialize_manifest(&[TestFile {
+            name: "app.bin".into(),
+            content: content.clone(),
+            chunks: vec![(
+                id,
+                SteamAdler32::compute(&content).0,
+                content.len() as u32,
+                0,
+            )],
+        }]),
+    )
+    .unwrap();
+    let server = MockServer::start().await;
+    let config = out.join(".DepotDownloader/depot.json");
+    Mock::given(method("GET"))
+        .respond_with(BreakConfig {
+            path: config.clone(),
+            wire,
+        })
+        .mount(&server)
+        .await;
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
+    let failed = run_offline(req.clone()).await.unwrap();
+    assert!(!failed.success());
+    let incomplete = omega_factor::find_incomplete_jobs(&out);
+    assert_eq!(
+        incomplete.len(),
+        1,
+        "metadata failure disappeared from recovery"
+    );
+    assert_eq!(incomplete[0].depot_id, DEPOT_ID);
+    std::fs::remove_dir(config).unwrap();
+    let resumed = run_offline(req).await.unwrap();
+    assert!(resumed.success());
+    assert_eq!(resumed.wire_bytes, 0);
+    assert!(omega_factor::find_incomplete_jobs(&out).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_legacy_depots_defer_destructive_pruning() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let first = empty_request(dir.path(), &out, 731, 10, &["shared.txt"]);
+    assert!(run_offline(first).await.unwrap().success());
+    let legacy = empty_request(dir.path(), &out, 732, 20, &["shared.txt"]);
+    std::fs::copy(
+        &legacy.depots[0].manifest_path,
+        out.join(".DepotDownloader/732_20.manifest"),
+    )
+    .unwrap();
+    let update = empty_request(dir.path(), &out, 731, 11, &["a.txt"]);
+    assert!(run_offline(update).await.unwrap().success());
+    assert!(
+        out.join("shared.txt").exists(),
+        "pruned a path without knowing legacy sibling ownership"
+    );
+    assert!(
+        !omega_factor::depot_config::DepotConfig::load(&out).depots[&731]
+            .pending_prune
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn updating_one_depot_preserves_files_of_an_unrequested_installed_depot() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let mut initial = empty_request(dir.path(), &out, 731, 10, &["shared.txt", "a.txt"]);
+    let sibling = empty_request(dir.path(), &out, 732, 20, &["shared.txt", "b.txt"]);
+    initial.depots.extend(sibling.depots);
+    assert!(run_offline(initial).await.unwrap().success());
+    let update = empty_request(dir.path(), &out, 731, 11, &["a.txt"]);
+    assert!(run_offline(update).await.unwrap().success());
+    assert!(
+        out.join("shared.txt").is_file(),
+        "deleted an unrequested depot's file"
+    );
+    let verify = empty_request(dir.path(), &out, 732, 20, &["shared.txt", "b.txt"]);
+    assert_eq!(run_offline(verify).await.unwrap().wire_bytes, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn pruning_an_old_directory_alias_preserves_the_new_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    std::fs::create_dir_all(out.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", out.join("alias")).unwrap();
+    let first = empty_request(dir.path(), &out, 731, 10, &["alias/shared.bin"]);
+    assert!(run_offline(first).await.unwrap().success());
+    let next = empty_request(dir.path(), &out, 731, 11, &["real/shared.bin"]);
+    assert!(run_offline(next).await.unwrap().success());
+    assert!(
+        out.join("real/shared.bin").is_file(),
+        "pruning an alias deleted the retained destination"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn private_state_directory_symlinks_are_rejected_before_writing() {
+    for namespace in [".omega", ".DepotDownloader"] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("install");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, out.join(namespace)).unwrap();
+        let req = empty_request(dir.path(), &out, 731, 10, &["ok.txt"]);
+        assert!(
+            run_offline(req).await.is_err(),
+            "accepted {namespace} directory symlink"
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_file_replacement_preserves_external_hardlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    std::fs::create_dir_all(&out).unwrap();
+    let outside = dir.path().join("precious.txt");
+    std::fs::write(&outside, b"keep me").unwrap();
+    std::fs::hard_link(&outside, out.join("empty.txt")).unwrap();
+    let manifest_path = dir.path().join("empty.manifest");
+    std::fs::write(
+        &manifest_path,
+        serialize_manifest(&[TestFile {
+            name: "empty.txt".into(),
+            content: Vec::new(),
+            chunks: Vec::new(),
+        }]),
+    )
+    .unwrap();
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .unwrap();
+    drain.await.unwrap();
+    assert!(report.success());
+    assert_eq!(std::fs::read(out.join("empty.txt")).unwrap(), b"");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"keep me");
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn symlinked_external_parent_is_rejected_without_escape() {
@@ -1496,16 +2202,21 @@ async fn symlinked_external_parent_is_rejected_without_escape() {
         manifest_path,
         key_hex: hex(&KEY),
     }];
-    req.servers = ServerSource::Explicit(vec![
-        Server::parse_explicit(&format!("http://{}", server.address())).unwrap(),
-    ]);
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
 
     let (tx, drain) = drain_events();
     let report = omega_factor::run_job(req, Control::new(2), tx)
         .await
         .unwrap();
     let _ = drain.await.unwrap();
-    assert!(!report.success(), "escaping symlinked parent must fail depot");
+    assert!(
+        !report.success(),
+        "escaping symlinked parent must fail depot"
+    );
     assert!(!outside.join("probe.txt").exists());
 }
 
@@ -1546,9 +2257,11 @@ async fn intra_depot_symlink_parent_is_allowed() {
         manifest_path,
         key_hex: hex(&KEY),
     }];
-    req.servers = ServerSource::Explicit(vec![
-        Server::parse_explicit(&format!("http://{}", server.address())).unwrap(),
-    ]);
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
 
     let (tx, drain) = drain_events();
     let report = omega_factor::run_job(req, Control::new(2), tx)
@@ -1556,7 +2269,10 @@ async fn intra_depot_symlink_parent_is_allowed() {
         .unwrap();
     let _ = drain.await.unwrap();
     assert!(report.success(), "intra-depot dir link failed: {report:?}");
-    assert_eq!(std::fs::read(out_dir.join("lib64/mod.bin")).unwrap(), payload);
+    assert_eq!(
+        std::fs::read(out_dir.join("lib64/mod.bin")).unwrap(),
+        payload
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1633,9 +2349,11 @@ async fn concurrent_depots_overlapping_path_resolves_deterministically() {
             key_hex: hex(&KEY),
         },
     ];
-    req.servers = ServerSource::Explicit(vec![
-        Server::parse_explicit(&format!("http://{}", server.address())).unwrap(),
-    ]);
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
 
     let (tx, drain) = drain_events();
     let report = omega_factor::run_job(req.clone(), Control::new(4), tx)
@@ -1696,9 +2414,11 @@ async fn persistence_failure_fails_depot_instead_of_reporting_success() {
         manifest_path,
         key_hex: hex(&KEY),
     }];
-    req.servers = ServerSource::Explicit(vec![
-        Server::parse_explicit(&format!("http://{}", server.address())).unwrap(),
-    ]);
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
 
     let (tx, drain) = drain_events();
     let report = omega_factor::run_job(req, Control::new(2), tx)

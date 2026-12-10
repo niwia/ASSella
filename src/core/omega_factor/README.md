@@ -22,7 +22,7 @@ DepotDownloaderMod contract) and downloads depots from Steam's CDN with:
 - **Global dedup & bounded pipelining** — omega_factor's own scheduler
   pipelines up to 32 files per depot (48-chunk sliding window per file),
   shares one job-global chunk deduplication cache (cross-depot in-flight
-  coalescing with error isolation + count-gated plaintext LRU), coalesces
+  coalescing with error isolation + 32-entry/32-MiB plaintext LRU), coalesces
   disk reuse copies, and runs crypto/verify on a bounded CPU pool.
 - **Live control & AIMD** — cooperative pause/resume, cancellation, a
   dynamically resizable global concurrency gate (with optional `-auto-downloads`
@@ -60,11 +60,45 @@ DepotDownloaderMod contract) and downloads depots from Steam's CDN with:
   manifest GID comes from `-manifest` or the manifest's own metadata,
   keys use the usual `depotid;hex` file (depot = consumer app id).
 
-Manifest parsing and chunk decryption/decompression primitives come
-from the spike-verified `steamroom` crate (MIT OR Apache-2.0); server
-discovery, scored pool, fetcher, scheduler, chunk dedup, planner,
-journal, and both CLIs are omega_factor's own layer. See `SPIKE.md`
-for the foundation evaluation and benchmark data.
+Manifest parsing, chunk decryption/decompression, install state, filtering,
+server discovery, scored pool, fetcher, scheduler, chunk dedup, planner,
+journal, and both CLIs are omega-owned. `steamroom` / `steamroom-client`
+(MIT OR Apache-2.0) provide the anonymous CM session/token-minting layer.
+See `SPIKE.md` for the historical foundation evaluation and benchmark data.
+
+## Installation safety and recovery
+
+- One writer per installation: an OS-held `.omega/install.lock` lease rejects
+  competing workers with `install_busy`; process exit releases the lease.
+  Duplicate depot IDs in one request are rejected before creating state.
+- Linux content access resolves parent directories with `openat2(BENEATH |
+  NO_MAGICLINKS)` and pins directory handles for reads, promotion and pruning.
+  This requires Linux 5.6+ and `/proc/self/fd`. Relative internal directory
+  symlinks are supported; escaping links and aliases into private namespaces
+  are rejected. Private state/staging directories never follow symlinks.
+- Empty files use atomic inode replacement too. Mutable staging/journal files
+  must be single-link regular files, and permission reconciliation refuses to
+  chmod a shared hard-linked inode. `-non-atomic` does not bypass those guards.
+- Ownership includes installed depots outside the current request and compares
+  resolved destinations, so stale aliases cannot delete retained files. New
+  depots take precedence in request order; persisted overlay order survives
+  subset resumes and updates. Conflicting aliases within one depot are rejected.
+- Old deletion candidates are persisted in `depot.json` before content changes.
+  Completion is journaled only after required manifests/configuration and
+  pruning are committed. Depot metadata/pruning failures remain discoverable
+  and resumable, including a failure after the new manifest ID was saved.
+- Untracked legacy sidecars conservatively defer pruning (with a stderr warning)
+  and retain pending deletions. Include those depots in a job to establish their
+  ownership before destructive cleanup. Selective/filelist jobs also retain
+  pending deletions for a later full-depot reconciliation. Corrupt native
+  configuration is never silently overwritten with an empty configuration.
+- A formerly proxied job cannot resume directly without explicit
+  `-allow-direct-resume` consent; otherwise re-supply `-proxy`.
+
+These safeguards do not make a whole multi-file update transactional: while a
+job is incomplete, installed files may be a mixture of old and new versions.
+Keep the game closed during updates. Power-loss/filesystem fault testing and
+large-depot performance validation remain important release gates.
 
 ## Build
 
@@ -152,9 +186,16 @@ OMEGA_LIVE_MANIFEST=… OMEGA_LIVE_KEY=… \
 - Chunk-level journal records inside huge multi-GB files (v1 already
   journals file/depot/job completions and reuses partial `.part` chunks
   in place on crash/cancel).
-- ASSella integration (separate effort): swap the `dotnet
-  DepotDownloader.dll` subprocess for this worker behind the existing
-  task signals.
+- Job-global buffered-byte, active-file and descriptor budgets (current
+  scheduling windows are per-file/per-depot, not a whole-job RSS ceiling).
+- Cancellation checkpoints inside long local hash/copy operations; network
+  discovery and token waits are cancellable, token brokers have a 60-second
+  outer deadline, and failed depots cancel paused sibling fetches.
+- Versioned worker capabilities, structured error codes and control
+  acknowledgements; existing ASSella integration continues using typed events
+  and the current stdin controls.
+- Systematic process-kill/power-loss injection, parser fuzzing and sustained
+  large-depot interleaved comparisons with DDM.
 
 ## License
 

@@ -39,22 +39,24 @@ use crate::cdn::{
 };
 use crate::error::{OmegaError, Result};
 use crate::fetcher::{build_client, spawn_aimd_controller, Control, FetchError, SmartFetcher};
-use crate::jobspec::save_job_spec;
+use crate::install_root::{ContentPath, Directory, InstallRoot};
+use crate::jobspec::save_job_spec_in;
 use crate::journal::{
     compact_journal, file_stat_hints, incomplete_completed_files, replay, JournalWriter, Record,
 };
 use crate::planner::{
-    build_cas, chunk_offsets, copy_coalesced_runs, create_symlink, ensure_contained_dir,
-    file_matches_sha1, file_mtime_ns, load_chunk_idx, load_previous_manifest, metadata_mtime_ns,
-    plan_file_reuse, probe_file_sha1, prune_removed_files, reconcile_executable,
-    remove_stale_symlink, replace_file_in, sanitize_rel_path, verify_open_file_sha1, Cas,
-    ChunkSource, ReuseRequest, SymlinkOutcome,
+    build_cas, chunk_offsets, copy_coalesced_runs, create_symlink_scoped, file_matches_sha1,
+    file_mtime_ns, load_chunk_idx, load_previous_manifest, metadata_mtime_ns, plan_file_reuse_in,
+    probe_file_sha1, prune_removed_files_in, reconcile_executable, remove_stale_symlink,
+    sanitize_rel_path, sync_and_rename, verify_open_file_sha1, Cas, ChunkSource, ReuseRequest,
+    SymlinkOutcome,
 };
 use crate::session::{AnonymousTokenBroker, TokenBroker};
 
 const FILE_WINDOW: usize = 32;
 const CHUNK_WINDOW: usize = 48;
 const DEDUP_LRU_CAP: usize = 32;
+const DEDUP_LRU_BYTES: usize = 32 * 1024 * 1024;
 /// Minimum file size for per-file Phase events (hashing/planning). Small
 /// files hash/plan in milliseconds; only large files can leave the UI/driver
 /// silent long enough to need a phase heartbeat.
@@ -480,61 +482,65 @@ impl LazyFetcher {
     }
 
     async fn get(&self) -> std::result::Result<&Arc<SmartFetcher>, FetchError> {
-        self.inner
-            .get_or_try_init(|| async {
-                let http = build_client(self.proxy.as_deref())
-                    .map_err(|e| FetchError::Transient(e.to_string()))?;
-                let (servers, hints) = resolve_servers(
-                    &http,
-                    &self.source,
-                    self.app_id,
-                    self.proxy.as_deref(),
-                    self.dir_cache_path.as_deref(),
-                )
-                .await
+        let initialize = self.inner.get_or_try_init(|| async {
+            let http = build_client(self.proxy.as_deref())
                 .map_err(|e| FetchError::Transient(e.to_string()))?;
+            let (servers, hints) = resolve_servers(
+                &http,
+                &self.source,
+                self.app_id,
+                self.proxy.as_deref(),
+                self.dir_cache_path.as_deref(),
+            )
+            .await
+            .map_err(|e| FetchError::Transient(e.to_string()))?;
 
-                let broker: Option<Arc<dyn TokenBroker>> = if let Some(ref b) = self.token_broker {
-                    Some(b.clone())
-                } else if self.allow_anonymous_session {
-                    if let ServerSource::Directory { cell_id } = self.source {
-                        // CM session goes through the same proxy as CDN
-                        // traffic when one is configured (socks5/http).
-                        Some(Arc::new(
-                            AnonymousTokenBroker::new(cell_id, None).with_proxy(self.proxy.clone()),
-                        ))
-                    } else {
-                        None
-                    }
+            let broker: Option<Arc<dyn TokenBroker>> = if let Some(ref b) = self.token_broker {
+                Some(b.clone())
+            } else if self.allow_anonymous_session {
+                if let ServerSource::Directory { cell_id } = self.source {
+                    // CM session goes through the same proxy as CDN
+                    // traffic when one is configured (socks5/http).
+                    Some(Arc::new(
+                        AnonymousTokenBroker::new(cell_id, None).with_proxy(self.proxy.clone()),
+                    ))
                 } else {
                     None
-                };
-
-                let allow_hedging = self.proxy.is_none();
-                let sf = Arc::new(SmartFetcher::new_configured(
-                    http,
-                    servers,
-                    self.app_id,
-                    self.control.clone(),
-                    hints,
-                    broker,
-                    allow_hedging,
-                ));
-                if let Some((min_n, max_n)) = self.auto_concurrency {
-                    let h = spawn_aimd_controller(
-                        sf.clone(),
-                        self.control.clone(),
-                        min_n,
-                        max_n,
-                        self.aimd_stop.clone(),
-                    );
-                    if let Ok(mut slot) = self.aimd_handle.lock() {
-                        *slot = Some(h);
-                    }
                 }
-                Ok(sf)
-            })
-            .await
+            } else {
+                None
+            };
+
+            let allow_hedging = self.proxy.is_none();
+            let sf = Arc::new(SmartFetcher::new_configured(
+                http,
+                servers,
+                self.app_id,
+                self.control.clone(),
+                hints,
+                broker,
+                allow_hedging,
+            ));
+            if let Some((min_n, max_n)) = self.auto_concurrency {
+                let h = spawn_aimd_controller(
+                    sf.clone(),
+                    self.control.clone(),
+                    min_n,
+                    max_n,
+                    self.aimd_stop.clone(),
+                );
+                if let Ok(mut slot) = self.aimd_handle.lock() {
+                    *slot = Some(h);
+                }
+            }
+            Ok(sf)
+        });
+        let cancel = self.control.cancel_token();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(FetchError::Cancelled),
+            result = initialize => result,
+        }
     }
 
     fn wire_bytes(&self) -> u64 {
@@ -672,14 +678,24 @@ impl ChunkDedupCache {
                             }
                         } else if !st.recent_map.contains_key(&key) {
                             if let Ok(ref bytes) = res {
-                                while st.recent_map.len() >= DEDUP_LRU_CAP {
+                                while st.recent_map.len() >= DEDUP_LRU_CAP
+                                    || st
+                                        .recent_map
+                                        .values()
+                                        .map(Bytes::len)
+                                        .sum::<usize>()
+                                        .saturating_add(bytes.len())
+                                        > DEDUP_LRU_BYTES
+                                {
                                     let Some(old) = st.recent_order.pop_front() else {
                                         break;
                                     };
                                     st.recent_map.remove(&old);
                                 }
-                                st.recent_order.push_back(key);
-                                st.recent_map.insert(key, bytes.clone());
+                                if bytes.len() <= DEDUP_LRU_BYTES {
+                                    st.recent_order.push_back(key);
+                                    st.recent_map.insert(key, bytes.clone());
+                                }
                             }
                         }
                     }
@@ -710,6 +726,9 @@ async fn fetch_decrypt_verify(
     cpu_sem: &Arc<Semaphore>,
     events: &mpsc::Sender<OmegaEvent>,
 ) -> std::result::Result<Bytes, String> {
+    if chunk_meta.uncompressed_size > chunk::MAX_CHUNK_UNCOMPRESSED_BYTES {
+        return Err("manifest chunk exceeds the 64 MiB uncompressed ceiling".to_owned());
+    }
     let smart = match fetcher.get().await {
         Ok(f) => f,
         Err(e) => return Err(e.to_string()),
@@ -753,8 +772,9 @@ async fn fetch_decrypt_verify(
 
         let processed =
             tokio::task::spawn_blocking(move || -> std::result::Result<Bytes, String> {
-                let plain = chunk::process_chunk(&raw, &key_clone, expected_size, expected_checksum)
-                    .map_err(|e| e.to_string())?;
+                let plain =
+                    chunk::process_chunk(&raw, &key_clone, expected_size, expected_checksum)
+                        .map_err(|e| e.to_string())?;
                 if expected_id != ChunkId([0u8; 20]) {
                     let actual: [u8; 20] = Sha1::digest(&plain).into();
                     if actual != expected_id.0 {
@@ -816,10 +836,14 @@ pub async fn run_job(
     if req.depots.is_empty() {
         return Err(OmegaError::Config("job has no depots".to_owned()));
     }
+    let mut depot_ids = HashSet::new();
+    if req.depots.iter().any(|d| !depot_ids.insert(d.depot_id)) {
+        return Err(OmegaError::Config("duplicate depot ID in job".to_owned()));
+    }
     validate_server_source(&req.servers, req.proxy.is_some())?;
 
     let job_id = job_id_now();
-    std::fs::create_dir_all(&req.output_dir)?;
+    let root = Arc::new(InstallRoot::open(&req.output_dir)?);
     let _ = events
         .send(OmegaEvent::JobStarted {
             job_id: job_id.clone(),
@@ -829,20 +853,20 @@ pub async fn run_job(
 
     let fetcher = Arc::new(LazyFetcher::new(&req, control.clone()));
 
-    let journal_path = req.output_dir.join(".omega").join("journal.log");
+    let journal_path = root.omega().join("journal.log");
     let prior_records = replay(&journal_path).map(|(r, _)| r).unwrap_or_default();
     let journal = Arc::new(Mutex::new(
         JournalWriter::create(&journal_path).map_err(OmegaError::Io)?,
     ));
     {
         let mut j = journal.lock().await;
-        let _ = j.write_record(&Record::job_started(&job_id, req.depots.len()));
-        let _ = j.sync();
+        j.write_record(&Record::job_started(&job_id, req.depots.len()))?;
+        j.sync()?;
     }
     // Persist the job spec so the job can be resumed after this process
     // (or the embedding app) exits. Keys/proxy secrets are not stored
     // unless persist_keys was opted into; see jobspec.rs.
-    save_job_spec(&req.output_dir, &req, "running", Some(job_id.clone()))
+    save_job_spec_in(root.omega(), &req, "running", Some(job_id.clone()))
         .map_err(OmegaError::Io)?;
 
     let filelist_lines: Option<Vec<String>> = match &req.filelist {
@@ -972,25 +996,42 @@ pub async fn run_job(
         });
     }
 
-    // Deterministic per-path ownership across concurrent depots in the same job:
-    // last depot in `req.depots` order wins (matching DDM's sequential order),
-    // preventing concurrent replace_file races and double downloads when
-    // depots declare overlapping destination paths.
+    // Installation-wide ownership: new depots take request-order overlay
+    // precedence, retained across partial updates/resumes. Resolve aliases
+    // before scheduling writers to avoid racing for one physical destination.
     let ownership_filter = filelist_lines
         .as_deref()
         .and_then(|lines| FileFilter::from_filelist(lines).ok())
         .unwrap_or(FileFilter::None);
-    let mut path_owners_map: HashMap<PathBuf, u32> = HashMap::new();
-    for prep in &prepared {
-        for f in &prep.manifest.files {
-            if !ownership_filter.matches(&f.filename) {
-                continue;
-            }
-            if let Ok(rel) = sanitize_rel_path(&f.filename) {
-                path_owners_map.insert(rel, prep.spec.depot_id);
+    // A corrupt config is reported by every affected run_depot before any
+    // content writes; never save this planning fallback over installed state.
+    let installed = DepotConfig::load_in(root.config()).unwrap_or_default();
+    let inputs: Vec<_> = prepared
+        .iter()
+        .map(|p| (p.spec.depot_id, &p.manifest))
+        .collect();
+    let plan = crate::install_plan::InstallPlan::build(
+        &root,
+        &installed,
+        &inputs,
+        &ownership_filter,
+        filelist_lines.is_some(),
+    )?;
+    // Persist migration of legacy overlay order too, so an unrequested
+    // sibling cannot receive a different precedence on the next partial job.
+    if let Ok(mut state) = DepotConfig::load_in(root.config()) {
+        let mut changed = false;
+        for (&id, info) in &mut state.depots {
+            if info.install_order == 0 {
+                info.install_order = plan.orders[&id];
+                changed = true;
             }
         }
+        if changed {
+            state.save_in(root.config())?;
+        }
     }
+    let path_owners_map = plan.owners;
     for prep in &prepared {
         for f in &prep.manifest.files {
             if !ownership_filter.matches(&f.filename) {
@@ -1019,13 +1060,12 @@ pub async fn run_job(
     chunk_counts.retain(|_, count| *count > 1);
     let path_owners = Arc::new(path_owners_map);
 
-    let mut keep_files: HashSet<PathBuf> = HashSet::new();
-    for prep in &prepared {
-        for f in &prep.manifest.files {
-            if let Ok(rel) = sanitize_rel_path(&f.filename) {
-                keep_files.insert(rel);
-            }
-        }
+    let keep_files = plan.keep_files;
+    // A selective job must never retire unselected files. Keep its pending
+    // deletions until a later full-depot reconciliation.
+    let defer_pruning = filelist_lines.is_some() || !plan.unknown_legacy.is_empty();
+    if !plan.unknown_legacy.is_empty() {
+        eprintln!("omega_factor: pruning deferred: legacy depots {:?} have no installed ownership state; include them in a job to reconcile", plan.unknown_legacy);
     }
 
     let config_lock = Arc::new(Mutex::new(()));
@@ -1038,12 +1078,15 @@ pub async fn run_job(
 
     let mut set: JoinSet<DepotRunResult> = JoinSet::new();
     for prep in prepared {
+        let install_order = plan.orders[&prep.spec.depot_id];
         let ctx = DepotCtx {
+            install_order,
             spec: prep.spec,
             key: prep.key,
             manifest_bytes: prep.manifest_bytes,
             manifest: prep.manifest,
             output_dir: req.output_dir.clone(),
+            root: root.clone(),
             fetcher: fetcher.clone(),
             control: control.clone(),
             events: events.clone(),
@@ -1088,25 +1131,94 @@ pub async fn run_job(
         }
     }
 
-    // Prune stale files across all succeeded depots against the union of all
-    // depots' target file sets so cross-depot file moves never delete live files.
-    if !old_manifests.is_empty() {
-        let removed = prune_removed_files(&req.output_dir, &old_manifests, &keep_files);
-        for (depot_id, name) in removed {
-            if let Some(r) = reports.iter_mut().find(|r| r.depot_id == depot_id) {
-                r.files_removed += 1;
+    // Pending deletions were persisted before any file promotion/config
+    // commit. Reload them even when this is a retry after the new manifest
+    // was installed: a crash must not forget the old file set.
+    if reports.iter().any(|r| r.ok) {
+        let finalized = (|| -> std::io::Result<Vec<(u32, String)>> {
+            let mut config = DepotConfig::load_in(root.config())?;
+            for r in reports.iter().filter(|r| r.ok) {
+                if let Some(info) = config.depots.get(&r.depot_id) {
+                    let files = info
+                        .pending_prune
+                        .iter()
+                        .map(|p| ManifestFile::new(p.clone(), 0))
+                        .collect();
+                    old_manifests.push((r.depot_id, DepotManifest::new(files)));
+                }
             }
-            let _ = events
-                .send(OmegaEvent::FileRemoved {
-                    depot_id,
-                    filename: name,
-                })
-                .await;
+            let removed = if defer_pruning {
+                Vec::new()
+            } else {
+                prune_removed_files_in(&root, &old_manifests, &keep_files)?
+            };
+            if !defer_pruning {
+                for r in reports.iter().filter(|r| r.ok) {
+                    if let Some(info) = config.depots.get_mut(&r.depot_id) {
+                        info.pending_prune.clear();
+                    }
+                }
+            }
+            config.save_in(root.config())?;
+            Ok(removed)
+        })();
+        match finalized {
+            Ok(removed) => {
+                for (depot_id, name) in removed {
+                    if let Some(r) = reports.iter_mut().find(|r| r.depot_id == depot_id) {
+                        r.files_removed += 1;
+                    }
+                    let _ = events
+                        .send(OmegaEvent::FileRemoved {
+                            depot_id,
+                            filename: name,
+                        })
+                        .await;
+                }
+            }
+            Err(e) => {
+                for r in reports.iter_mut().filter(|r| r.ok) {
+                    r.ok = false;
+                    r.message = format!("finalize installation: {e}");
+                    let mut writer = journal.lock().await;
+                    let _ = writer.write_record(&Record::depot_failed(r.depot_id, &r.message));
+                    let _ = writer.sync();
+                    drop(writer);
+                    let _ = events
+                        .send(OmegaEvent::DepotFailed {
+                            depot_id: r.depot_id,
+                            message: r.message.clone(),
+                        })
+                        .await;
+                }
+            }
         }
     }
 
-    for r in &reports {
+    for r in &mut reports {
         if r.ok {
+            // Completion is a commit point, not merely the end of fetching:
+            // metadata and stale-file reconciliation have succeeded first.
+            let record = Record::depot_completed(r.depot_id, r.manifest_id, r.bytes_downloaded);
+            let result = {
+                let mut writer = journal.lock().await;
+                writer.write_record(&record).and_then(|()| writer.sync())
+            };
+            if let Err(e) = result {
+                r.ok = false;
+                r.message = format!("persist journal completion: {e}");
+                let _ = events
+                    .send(OmegaEvent::DepotFailed {
+                        depot_id: r.depot_id,
+                        message: r.message.clone(),
+                    })
+                    .await;
+                continue;
+            }
+            compacted_records.push(record);
+            // Completion is already durable. Scratch cleanup is best-effort
+            // and never changes whether installed content is committed.
+            let _ = root.cleanup_staging(r.depot_id);
             let _ = events
                 .send(OmegaEvent::DepotFinished {
                     depot_id: r.depot_id,
@@ -1142,8 +1254,8 @@ pub async fn run_job(
         let _ = j.sync();
     }
     let final_ok = report.success() && persist_err.is_none();
-    let spec_res = save_job_spec(
-        &req.output_dir,
+    let spec_res = save_job_spec_in(
+        root.omega(),
         &req,
         if final_ok { "completed" } else { "failed" },
         Some(job_id.clone()),
@@ -1170,11 +1282,13 @@ pub async fn run_job(
 }
 
 struct DepotCtx {
+    install_order: u64,
     spec: DepotSpec,
     key: DepotKey,
     manifest_bytes: Vec<u8>,
     manifest: DepotManifest,
     output_dir: PathBuf,
+    root: Arc<InstallRoot>,
     fetcher: Arc<LazyFetcher>,
     control: Arc<Control>,
     events: mpsc::Sender<OmegaEvent>,
@@ -1283,21 +1397,66 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             total_files,
         })
         .await;
-    {
+    let started = {
         let mut j = ctx.journal.lock().await;
-        let _ = j.write_record(&Record::depot_started(
+        j.write_record(&Record::depot_started(
             ctx.spec.depot_id,
             ctx.spec.manifest_id,
-        ));
+        ))
+        .and_then(|()| j.sync())
+    };
+    if let Err(e) = started {
+        return ctx.fail(format!("persist depot start: {e}")).await;
     }
 
     // Load previous manifest + CAS safely under config_lock.
     let old_manifest: Option<DepotManifest> = {
         let _guard = ctx.config_lock.lock().await;
-        let prev = load_previous_manifest(&ctx.output_dir, depot_id, manifest_id, &key);
-        let mut cfg = DepotConfig::load(&ctx.output_dir);
+        let prev = load_previous_manifest(
+            ctx.root.config(),
+            ctx.root.manifests(),
+            depot_id,
+            manifest_id,
+            &key,
+        );
+        let mut cfg = match DepotConfig::load_in(ctx.root.config()) {
+            Ok(cfg) => cfg,
+            Err(e) => return ctx.fail(format!("read depot config: {e}")).await,
+        };
         cfg.set_installing(depot_id, manifest_id, &key);
-        let _ = cfg.save(&ctx.output_dir);
+        let info = cfg
+            .depots
+            .get_mut(&ctx.spec.depot_id)
+            .expect("just inserted");
+        info.install_order = ctx.install_order;
+        if let Some(old) = &prev {
+            for file in &old.files {
+                if let Ok(path) = sanitize_rel_path(&file.filename) {
+                    info.pending_prune.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        info.pending_prune.sort();
+        info.pending_prune.dedup();
+        let mut paths = if ctx.filelist_lines.is_some() {
+            info.files.take().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        paths.extend(
+            manifest
+                .files
+                .iter()
+                .filter(|f| filter.matches(&f.filename))
+                .filter_map(|f| sanitize_rel_path(&f.filename).ok())
+                .map(|p| p.to_string_lossy().into_owned()),
+        );
+        paths.sort();
+        paths.dedup();
+        info.files = Some(paths);
+        if let Err(e) = cfg.save_in(ctx.root.config()) {
+            return ctx.fail(format!("persist installing state: {e}")).await;
+        }
         prev
     };
     let cas = Arc::new(old_manifest.as_ref().map(build_cas).unwrap_or_default());
@@ -1325,16 +1484,10 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
         ctx.spec.manifest_id,
     )];
 
-    let staging_dir = ctx
-        .output_dir
-        .join(".omega")
-        .join("staging")
-        .join(ctx.spec.depot_id.to_string());
-    if !ctx.non_atomic {
-        if let Err(e) = std::fs::create_dir_all(&staging_dir) {
-            return ctx.fail(format!("create staging dir: {e}")).await;
-        }
-    }
+    let staging_dir = match ctx.root.staging(ctx.spec.depot_id) {
+        Ok(dir) => dir,
+        Err(e) => return ctx.fail(format!("create staging dir: {e}")).await,
+    };
 
     let completed_bytes = Arc::new(AtomicU64::new(0));
     // Shared throttle slot for mid-file Progress events from chunk tasks.
@@ -1344,14 +1497,14 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
     let verified_bytes = Arc::new(AtomicU64::new(0));
     let reused_bytes_total = Arc::new(AtomicU64::new(0));
     let planned_wire_bytes = Arc::new(AtomicU64::new(0));
-    let mut dir_cache: HashSet<PathBuf> = HashSet::new();
     let mut files_completed = 0u64;
     let mut files_skipped = 0u64;
     let mut bytes_downloaded = 0u64;
     let mut last_progress = Instant::now();
     let mut last_pct: i64 = -1;
 
-    let mut active = FuturesUnordered::new();
+    // Dropping a job/depot aborts its file tasks instead of detaching writers.
+    let mut active = JoinSet::new();
     let mut file_iter = manifest.files.iter().enumerate().peekable();
     let mut fatal_err: Option<String> = None;
 
@@ -1390,31 +1543,22 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                 files_skipped += 1;
                 continue;
             }
-            let dest_path = ctx.output_dir.join(&rel);
             let flags = DepotFileFlags::from_bits_retain(file.flags);
-
-            // Handle directories eagerly so parent directories exist cleanly
-            // and never traverse an existing escaping symlink outside `output_dir`.
             if flags.is_directory() {
-                if !dir_cache.contains(&rel) {
-                    if let Err(e) = ensure_contained_dir(&ctx.output_dir, &rel) {
-                        fatal_err = Some(format!("mkdir {}: {e}", dest_path.display()));
-                        break;
-                    }
-                    dir_cache.insert(rel.clone());
+                if let Err(e) = ctx.root.content_directory(&rel, true) {
+                    fatal_err = Some(format!("mkdir {}: {e}", rel.display()));
+                    break;
                 }
                 continue;
             }
-            if let Some(rel_parent) = rel.parent() {
-                if !rel_parent.as_os_str().is_empty() && !dir_cache.contains(rel_parent) {
-                    if let Err(e) = ensure_contained_dir(&ctx.output_dir, rel_parent) {
-                        let parent_abs = ctx.output_dir.join(rel_parent);
-                        fatal_err = Some(format!("mkdir {}: {e}", parent_abs.display()));
-                        break;
-                    }
-                    dir_cache.insert(rel_parent.to_path_buf());
+            let content_path = match ctx.root.content(&rel, true) {
+                Ok(path) => path,
+                Err(e) => {
+                    fatal_err = Some(format!("resolve {}: {e}", rel.display()));
+                    break;
                 }
-            }
+            };
+            let dest_path = content_path.path().to_path_buf();
 
             let file = file.clone();
             let output_dir = ctx.output_dir.clone();
@@ -1437,16 +1581,21 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             let verify = ctx.verify;
             let non_atomic = ctx.non_atomic;
 
-            active.push(tokio::spawn(async move {
+            let scope = Arc::new(FileScope {
+                _root: ctx.root.clone(),
+                content: content_path,
+                staging: staging_dir,
+            });
+            active.spawn(async move {
                 process_one_file(FileTask {
                     depot_id: depot_id_u32,
                     file_idx,
                     file,
                     norm_name,
                     rel_path: rel,
+                    scope,
                     dest_path,
                     output_dir,
-                    staging_dir,
                     key,
                     cas,
                     fetcher,
@@ -1466,10 +1615,13 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                     non_atomic,
                 })
                 .await
-            }));
+            });
         }
 
-        if let Some(joined) = active.next().await {
+        if fatal_err.is_some() {
+            depot_cancel.cancel();
+        }
+        if let Some(joined) = active.join_next().await {
             match joined {
                 Ok(Ok(FileOutcome::Completed {
                     name,
@@ -1485,9 +1637,10 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                         bytes,
                         mtime_ns,
                     );
-                    {
-                        let mut j = ctx.journal.lock().await;
-                        let _ = j.write_record(&rec);
+                    let written = ctx.journal.lock().await.write_record(&rec);
+                    if let Err(e) = written {
+                        fatal_err = Some(format!("persist file completion: {e}"));
+                        depot_cancel.cancel();
                     }
                     depot_records.push(rec);
                     let _ = ctx
@@ -1566,17 +1719,9 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
     if let Some(err) = fatal_err {
         // Clear installing marker cleanly under lock, preserve staging for resume.
         let _guard = ctx.config_lock.lock().await;
-        let mut cfg = DepotConfig::load(&ctx.output_dir);
-        if let Some(info) = cfg.depots.get_mut(&ctx.spec.depot_id) {
-            info.installing = None;
-        }
-        let _ = cfg.save(&ctx.output_dir);
+        // Keep the installing marker for recovery; never erase evidence of
+        // an interrupted update before the final commit.
         return ctx.fail(err).await;
-    }
-
-    // Remove staging dir for this completed depot.
-    if !ctx.non_atomic {
-        let _ = std::fs::remove_dir_all(&*staging_dir);
     }
 
     // Final progress 100% + journal + DepotConfig update (pruning + DepotFinished
@@ -1593,26 +1738,16 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             planned_wire_bytes: planned_wire_bytes.load(Ordering::Relaxed),
         })
         .await;
-    let depot_done_rec =
-        Record::depot_completed(ctx.spec.depot_id, ctx.spec.manifest_id, bytes_downloaded);
-    let journal_err = {
-        let mut j = ctx.journal.lock().await;
-        j.write_record(&depot_done_rec)
-            .and_then(|()| j.sync())
-            .err()
-    };
-    if let Some(e) = journal_err {
-        return ctx.fail(format!("persist journal completion: {e}")).await;
-    }
-    depot_records.push(depot_done_rec);
     let cfg_err: Option<std::io::Error> = {
         let _guard = ctx.config_lock.lock().await;
-        let _ = DepotConfig::save_manifest_decompressed(
-            &ctx.output_dir,
-            depot_id,
-            manifest_id,
+        if let Err(e) = crate::depot_config::write_atomic(
+            &ctx.root
+                .manifests()
+                .join(format!("{}_{}.manifest", depot_id.0, manifest_id.0)),
             &manifest_bytes,
-        );
+        ) {
+            return ctx.fail(format!("persist installed manifest: {e}")).await;
+        }
         // ASSella/DepotDownloaderMod compat artifacts: flat
         // `.DepotDownloader/{depot}_{gid}.manifest` + 20-byte raw SHA-1
         // `.manifest.sha` sidecar, read by ASSella's update-check,
@@ -1620,8 +1755,8 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
         // can still reconstruct these from depotcache if this fails.
         {
             use sha1::{Digest, Sha1};
-            let cfg_dir = DepotConfig::config_dir(&ctx.output_dir);
-            if std::fs::create_dir_all(&cfg_dir).is_ok() {
+            let cfg_dir = ctx.root.config();
+            {
                 let flat = cfg_dir.join(format!("{}_{}.manifest", depot_id.0, manifest_id.0));
                 if crate::depot_config::write_atomic(&flat, &manifest_bytes).is_ok() {
                     let digest = Sha1::digest(&manifest_bytes);
@@ -1631,9 +1766,12 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                 }
             }
         }
-        let mut cfg = DepotConfig::load(&ctx.output_dir);
+        let mut cfg = match DepotConfig::load_in(ctx.root.config()) {
+            Ok(cfg) => cfg,
+            Err(e) => return ctx.fail(format!("read depot config: {e}")).await,
+        };
         cfg.set_installed(depot_id, manifest_id, &key);
-        cfg.save(&ctx.output_dir).err()
+        cfg.save_in(ctx.root.config()).err()
     };
     if let Some(e) = cfg_err {
         return ctx.fail(format!("persist depot config: {e}")).await;
@@ -1655,15 +1793,23 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
     }
 }
 
+// Keep capabilities AND the installation lease alive inside blocking work,
+// which Tokio cannot abort once started (even when its awaiting task is gone).
+struct FileScope {
+    _root: Arc<InstallRoot>,
+    content: ContentPath,
+    staging: Arc<Directory>,
+}
+
 struct FileTask {
     depot_id: u32,
     file_idx: usize,
     file: ManifestFile,
     norm_name: String,
     rel_path: PathBuf,
+    scope: Arc<FileScope>,
     dest_path: PathBuf,
     output_dir: PathBuf,
-    staging_dir: Arc<PathBuf>,
     key: Arc<DepotKey>,
     cas: Arc<Cas>,
     fetcher: Arc<LazyFetcher>,
@@ -1690,11 +1836,17 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
 
     let flags = DepotFileFlags::from_bits_retain(task.file.flags);
     if flags.is_symlink() || task.file.link_target.is_some() {
-        let install_dir = task.output_dir.clone();
         let dest = task.dest_path.clone();
         let target = task.file.link_target.clone();
+        let depth = task
+            .rel_path
+            .parent()
+            .map(|p| p.components().count())
+            .unwrap_or(0) as isize;
+        let scope = task.scope.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            create_symlink(&install_dir, &dest, target.as_deref())
+            let _scope = scope;
+            create_symlink_scoped(&dest, target.as_deref(), depth)
         })
         .await
         .map_err(|e| format!("symlink task failed: {e}"))?
@@ -1714,15 +1866,11 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
     }
 
     if task.file.size == 0 && task.file.chunks.is_empty() {
-        let install_dir = task.output_dir.clone();
-        let rel_path = task.rel_path.clone();
         let dest = task.dest_path.clone();
+        let scope = task.scope.clone();
         let (already_empty, mtime_ns) = tokio::task::spawn_blocking(
             move || -> std::result::Result<(bool, Option<u128>), String> {
-                if let Some(rel_parent) = rel_path.parent() {
-                    ensure_contained_dir(&install_dir, rel_parent)
-                        .map_err(|e| format!("contain {}: {e}", dest.display()))?;
-                }
+                let _scope = scope;
                 if let Ok(meta) = std::fs::symlink_metadata(&dest) {
                     if meta.file_type().is_file() && meta.len() == 0 {
                         reconcile_executable(&dest, flags)
@@ -1732,7 +1880,10 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                 }
                 remove_stale_symlink(&dest)
                     .map_err(|e| format!("unlink {}: {e}", dest.display()))?;
-                std::fs::write(&dest, []).map_err(|e| format!("write {}: {e}", dest.display()))?;
+                // Replace the inode, never truncate it: the old destination may
+                // be hard-linked to a file outside this installation.
+                crate::depot_config::write_atomic(&dest, &[])
+                    .map_err(|e| format!("write {}: {e}", dest.display()))?;
                 reconcile_executable(&dest, flags)
                     .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
                 Ok((false, file_mtime_ns(&dest)))
@@ -1791,7 +1942,9 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
             .map_err(|_| "cpu pool closed".to_owned())?;
         let probe_chunks = task.file.chunks.clone();
         let probe_offsets = offsets.clone();
+        let scope = task.scope.clone();
         tokio::task::spawn_blocking(move || -> ProbeOutcome {
+            let _scope = scope;
             if can_journal_skip {
                 if let Ok(meta) = std::fs::symlink_metadata(&dest_check) {
                     if meta.file_type().is_file() && meta.len() == expected_size {
@@ -1863,8 +2016,16 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         (task.dest_path.clone(), None)
     } else {
         (
-            task.staging_dir.join(format!("{}.part", task.file_idx)),
-            Some(task.staging_dir.join(format!("{}.idx", task.file_idx))),
+            task.scope
+                .staging
+                .path()
+                .join(format!("{}.part", task.file_idx)),
+            Some(
+                task.scope
+                    .staging
+                    .path()
+                    .join(format!("{}.idx", task.file_idx)),
+            ),
         )
     };
 
@@ -1899,30 +2060,29 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         let idx_p = idx_path.clone();
         let dest_p = task.dest_path.clone();
         let install_dir = task.output_dir.clone();
-        let rel_path_plan = task.rel_path.clone();
         let cas = task.cas.clone();
         let chunks = task.file.chunks.clone();
         let offsets_c = offsets.clone();
         let dest_pos = dest_positional;
         let non_atomic = task.non_atomic;
+        let scope = task.scope.clone();
 
         tokio::task::spawn_blocking(move || -> std::result::Result<PreparedFilePlan, String> {
+            let _scope = scope;
             if non_atomic {
-                if let Some(rel_parent) = rel_path_plan.parent() {
-                    ensure_contained_dir(&install_dir, rel_parent)
-                        .map_err(|e| format!("contain {}: {e}", out_p.display()))?;
-                }
                 remove_stale_symlink(&out_p)
                     .map_err(|e| format!("unlink {}: {e}", out_p.display()))?;
             }
             let part_existed = out_p.exists();
-            let f = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&out_p)
-                .map_err(|e| format!("open {}: {e}", out_p.display()))?;
+            let f = crate::install_root::open_private(
+                &out_p,
+                OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false),
+            )
+            .map_err(|e| format!("open {}: {e}", out_p.display()))?;
             let orig_len = f
                 .metadata()
                 .map_err(|e| format!("stat {}: {e}", out_p.display()))?
@@ -1937,28 +2097,31 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                 None
             };
 
-            let reuse = plan_file_reuse(&ReuseRequest {
-                out: &f,
-                out_len: orig_len,
-                dest_path: &dest_p,
-                output_path: &out_p,
-                install_dir: &install_dir,
-                cas: &cas,
-                chunks: &chunks,
-                offsets: &offsets_c,
-                in_place_hint: hint.as_ref(),
-                dest_positional_hint: dest_pos.as_deref(),
-            });
+            let reuse = plan_file_reuse_in(
+                &ReuseRequest {
+                    out: &f,
+                    out_len: orig_len,
+                    dest_path: &dest_p,
+                    output_path: &out_p,
+                    install_dir: &install_dir,
+                    cas: &cas,
+                    chunks: &chunks,
+                    offsets: &offsets_c,
+                    in_place_hint: hint.as_ref(),
+                    dest_positional_hint: dest_pos.as_deref(),
+                },
+                &_scope._root,
+            );
             copy_coalesced_runs(&reuse.sources, &f, &chunks, &offsets_c, &reuse.plan)
                 .map_err(|e| format!("copy reuse {}: {e}", out_p.display()))?;
 
             let idx_handle = match idx_p {
                 Some(p) => {
-                    let idxf = OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&p)
-                        .map_err(|e| format!("open {}: {e}", p.display()))?;
+                    let idxf = crate::install_root::open_private(
+                        &p,
+                        OpenOptions::new().create(true).append(true),
+                    )
+                    .map_err(|e| format!("open {}: {e}", p.display()))?;
                     Some(Arc::new(std::sync::Mutex::new(idxf)))
                 }
                 None => None,
@@ -1991,9 +2154,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
     }
     let fetch_wire_bytes: u64 = fetch_indices.iter().fold(0u64, |acc, &i| {
         let c = &task.file.chunks[i];
-        acc.saturating_add(u64::from(
-            c.compressed_size.unwrap_or(c.uncompressed_size),
-        ))
+        acc.saturating_add(u64::from(c.compressed_size.unwrap_or(c.uncompressed_size)))
     });
     task.planned_wire_bytes
         .fetch_add(fetch_wire_bytes, Ordering::Relaxed);
@@ -2050,14 +2211,17 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
             let planned_c = task.planned_wire_bytes.clone();
             let depot_cancel = task.depot_cancel.clone();
             let total_bytes = task.total_bytes;
+            let scope = task.scope.clone();
 
             chunk_futs.push(async move {
                 if depot_cancel.is_cancelled() {
                     return Err("cancelled".to_owned());
                 }
-                let plain = dedup
-                    .get_or_fetch(depot_id, &key, &c, &fetcher, &cpu_sem, &events)
-                    .await?;
+                let plain = tokio::select! {
+                    biased;
+                    _ = depot_cancel.cancelled() => return Err("cancelled".to_owned()),
+                    result = dedup.get_or_fetch(depot_id, &key, &c, &fetcher, &cpu_sem, &events) => result?,
+                };
                 let written = plain.len() as u64;
                 {
                     let _cpu = cpu_sem
@@ -2065,6 +2229,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                         .await
                         .map_err(|_| "cpu pool closed".to_owned())?;
                     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        let _scope = scope;
                         crate::planner::pwrite_all(&out_file, &plain, off)?;
                         if let Some(ref idx_mtx) = idx_file {
                             if let Ok(mut f) = idx_mtx.lock() {
@@ -2120,9 +2285,9 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         .map_err(|_| "cpu pool closed".to_owned())?;
     let out_p = output_path.clone();
     let idx_p = idx_path.clone();
-    let install_dir_commit = task.output_dir.clone();
-    let rel_commit = task.rel_path.clone();
+    let scope = task.scope.clone();
     let dest_p = task.dest_path.clone();
+    let rel_commit = task.rel_path.clone();
     let non_atomic = task.non_atomic;
     let name_for_err = task.norm_name.clone();
     let verified_counter = task.verified_bytes.clone();
@@ -2145,9 +2310,24 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                 verified_counter.fetch_add(expected_size, Ordering::Relaxed);
             }
             drop(out_file);
+            let current = scope
+                ._root
+                .content(&rel_commit, false)
+                .map_err(|e| format!("recheck destination {name_for_err}: {e}"))?;
+            if current.identity().map_err(|e| e.to_string())?
+                != scope.content.identity().map_err(|e| e.to_string())?
+            {
+                return Err(format!(
+                    "destination directory changed while downloading {name_for_err}"
+                ));
+            }
             if !non_atomic {
-                replace_file_in(&install_dir_commit, &rel_commit, &out_p, &dest_p)
+                sync_and_rename(&out_p, &dest_p)
                     .map_err(|e| format!("commit {name_for_err}: {e}"))?;
+                scope
+                    .content
+                    .sync_parent()
+                    .map_err(|e| format!("sync parent {name_for_err}: {e}"))?;
                 if let Some(ref ip) = idx_p {
                     let _ = std::fs::remove_file(ip);
                 }

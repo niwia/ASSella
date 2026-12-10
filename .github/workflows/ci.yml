@@ -8,6 +8,29 @@ on:
   workflow_dispatch:
 
 jobs:
+  omega-engine:
+    name: Omega Engine (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: src/core/omega_factor
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Lint native engine
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Test native engine and worker (offline fixtures)
+        run: cargo +stable test --locked --all-targets
+      - name: Test optimized engine
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo +stable test --locked --release --all-targets
+
   lint-and-validate:
     strategy:
       fail-fast: false

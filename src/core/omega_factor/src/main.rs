@@ -60,6 +60,7 @@ DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
                            {\"cmd\":\"pause\"|\"resume\"|\"cancel\"}
                            {\"cmd\":\"set_concurrency\",\"value\":N}
                            {\"cmd\":\"set_speed_limit\",\"value\":bytes_per_sec}
+  --allow-direct-resume  Explicitly allow resuming a previously proxied job without a proxy
   --ignore-stdin-eof     Do not auto-cancel in --machine mode when stdin closes (EOF)
   --json                 JSON output for list/servers
 
@@ -90,6 +91,7 @@ struct Cli {
     cdn_servers: Vec<String>,
     machine: bool,
     ignore_stdin_eof: bool,
+    allow_direct_resume: bool,
     json: bool,
     branch: Option<String>,
     loginid: Option<String>,
@@ -144,6 +146,7 @@ fn parse_cli() -> Result<Cli, String> {
             "version" | "V" => cli.version = true,
             "machine" => cli.machine = true,
             "ignore-stdin-eof" => cli.ignore_stdin_eof = true,
+            "allow-direct-resume" => cli.allow_direct_resume = true,
             "json" => cli.json = true,
             "use-lancache" | "lancache" => cli.use_lancache = true,
             "probe-cdn" => {} // scored EWMA pool probes candidates natively
@@ -647,7 +650,7 @@ async fn cmd_incomplete(cli: &Cli) -> ExitCode {
 }
 
 async fn cmd_resume(cli: Cli) -> ExitCode {
-    let spec = match omega_factor::load_job_spec(&cli.dir) {
+    let mut spec = match omega_factor::load_job_spec(&cli.dir) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
@@ -655,9 +658,12 @@ async fn cmd_resume(cli: Cli) -> ExitCode {
         }
     };
     if spec.request.proxy_present && cli.proxy.is_none() {
-        eprintln!(
-            "warning: interrupted job used a proxy; resuming direct (pass -proxy to restore)"
-        );
+        if !cli.allow_direct_resume {
+            eprintln!("error: interrupted job used a proxy; pass -proxy <url> or explicitly opt in with -allow-direct-resume");
+            return ExitCode::from(1);
+        }
+        spec.request.proxy_present = false;
+        eprintln!("warning: resuming direct per explicit -allow-direct-resume consent");
     }
     let mut keys: HashMap<u32, String> = HashMap::new();
     if let Some(path) = &cli.depotkeys_file {

@@ -176,18 +176,19 @@ pub fn build_cas(old: &DepotManifest) -> Cas {
 /// Load a previously-installed manifest for delta reuse from either:
 /// 1. `steamroom`'s `.DepotDownloader/depot.json` + `manifests/{depot}_{gid}.manifest`
 /// 2. ASSella's `.DepotDownloader/{depot}_{gid}.manifest` sidecar layout.
-pub fn load_previous_manifest(
-    output_dir: &Path,
+pub(crate) fn load_previous_manifest(
+    config_dir: &Path,
+    manifests_dir: &Path,
     depot_id: DepotId,
     target_manifest_id: ManifestId,
     current_key: &DepotKey,
 ) -> Option<DepotManifest> {
-    let cfg = DepotConfig::load(output_dir);
+    let cfg = DepotConfig::load_in(config_dir).ok()?;
     if let Some((old_id, old_key)) = cfg.get_installed(depot_id) {
         if old_id != target_manifest_id {
-            if let Some(bytes) =
-                DepotConfig::load_manifest_decompressed(output_dir, depot_id, old_id)
-            {
+            if let Ok(bytes) = crate::install_root::read_private(
+                &manifests_dir.join(format!("{}_{}.manifest", depot_id.0, old_id.0)),
+            ) {
                 if let Ok(mut old) = DepotManifest::parse(&bytes) {
                     if old.filenames_encrypted {
                         let _ = old.decrypt_filenames(&old_key);
@@ -201,9 +202,9 @@ pub fn load_previous_manifest(
     }
 
     // Fallback: ASSella sidecar layout `.DepotDownloader/{depot}_{gid}.manifest`.
-    let ddm_dir = output_dir.join(".DepotDownloader");
+    let ddm_dir = config_dir;
     let prefix = format!("{}_", depot_id.0);
-    let entries = std::fs::read_dir(&ddm_dir).ok()?;
+    let entries = std::fs::read_dir(ddm_dir).ok()?;
     let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
@@ -226,7 +227,7 @@ pub fn load_previous_manifest(
     }
     candidates.sort_by_key(|(gid, _)| *gid);
     let (_, path) = candidates.pop()?;
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = crate::install_root::read_private(&path).ok()?;
     let mut old = DepotManifest::parse(&bytes).ok()?;
     if old.filenames_encrypted {
         let _ = old.decrypt_filenames(current_key);
@@ -281,6 +282,20 @@ pub struct ReuseRequest<'a> {
 }
 
 pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
+    plan_file_reuse_with(req, None)
+}
+
+pub(crate) fn plan_file_reuse_in(
+    req: &ReuseRequest<'_>,
+    root: &crate::install_root::InstallRoot,
+) -> ReusePlan {
+    plan_file_reuse_with(req, Some(root))
+}
+
+fn plan_file_reuse_with(
+    req: &ReuseRequest<'_>,
+    root: Option<&crate::install_root::InstallRoot>,
+) -> ReusePlan {
     let ReuseRequest {
         out,
         out_len,
@@ -360,7 +375,9 @@ pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
             if loc.size as usize == size {
                 let abs = install_dir.join(&loc.rel_path);
                 if abs != output_path {
-                    if let Some(idx) = open_source(&abs, &mut sources, &mut by_path) {
+                    if let Some(idx) =
+                        open_source(&abs, &loc.rel_path, root, &mut sources, &mut by_path)
+                    {
                         if chunk_matches(&sources[idx], &mut buf[..size], loc.offset, id) {
                             plan.push(ChunkSource::CopyFrom {
                                 source: idx,
@@ -431,15 +448,23 @@ pub fn copy_coalesced_runs(
 }
 
 fn open_regular_readonly(path: &Path) -> Option<File> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
     }
-    File::open(path).ok()
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
 }
 
 fn open_source(
     path: &Path,
+    rel: &Path,
+    root: Option<&crate::install_root::InstallRoot>,
     sources: &mut Vec<Arc<File>>,
     by_path: &mut HashMap<PathBuf, usize>,
 ) -> Option<usize> {
@@ -449,7 +474,12 @@ fn open_source(
     if sources.len() >= MAX_REUSE_SOURCES {
         return None;
     }
-    let f = open_regular_readonly(path)?;
+    let f = if let Some(root) = root {
+        let source = root.content(rel, false).ok()?;
+        open_regular_readonly(source.path())?
+    } else {
+        open_regular_readonly(path)?
+    };
     let idx = sources.len();
     sources.push(Arc::new(f));
     by_path.insert(path.to_path_buf(), idx);
@@ -471,7 +501,7 @@ pub fn file_matches_sha1(path: &Path, expected_size: u64, sha_content: Option<&[
     if !meta.file_type().is_file() || meta.len() != expected_size {
         return false;
     }
-    let Ok(mut f) = File::open(path) else {
+    let Some(mut f) = open_regular_readonly(path) else {
         return false;
     };
     let mut hasher = Sha1::new();
@@ -537,7 +567,7 @@ pub fn probe_file_sha1(
         }
     };
     let file_len = meta.len();
-    let Ok(mut f) = File::open(path) else {
+    let Some(mut f) = open_regular_readonly(path) else {
         return Some(Sha1Probe {
             whole_matches: false,
             positional,
@@ -669,6 +699,27 @@ pub fn create_symlink(
     path: &Path,
     target: Option<&str>,
 ) -> io::Result<SymlinkOutcome> {
+    let rel_parent = path
+        .parent()
+        .unwrap_or(install_dir)
+        .strip_prefix(install_dir)
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "symlink outside installation",
+            )
+        })?;
+    ensure_contained_dir(install_dir, rel_parent)?;
+    create_symlink_scoped(path, target, rel_parent.components().count() as isize)
+}
+
+/// The caller holds a verified parent directory handle for `path`.
+#[cfg(unix)]
+pub(crate) fn create_symlink_scoped(
+    path: &Path,
+    target: Option<&str>,
+    mut depth: isize,
+) -> io::Result<SymlinkOutcome> {
     let Some(raw_target) = target else {
         return Ok(SymlinkOutcome::Skipped);
     };
@@ -676,33 +727,16 @@ pub fn create_symlink(
     if norm_target.is_empty() || norm_target.starts_with('/') {
         return Ok(SymlinkOutcome::Skipped);
     }
-    // Keep symlink targets lexically contained within `install_dir`.
-    if let Some(parent) = path.parent() {
-        let mut depth = parent
-            .strip_prefix(install_dir)
-            .map(|rel| rel.components().count() as isize)
-            .unwrap_or(0);
-        for comp in Path::new(&norm_target).components() {
-            match comp {
-                Component::ParentDir => depth -= 1,
-                Component::Normal(_) => depth += 1,
-                Component::CurDir => {}
-                Component::RootDir | Component::Prefix(_) => return Ok(SymlinkOutcome::Skipped),
-            }
-            if depth < 0 {
-                return Ok(SymlinkOutcome::Skipped);
-            }
+    for comp in Path::new(&norm_target).components() {
+        match comp {
+            Component::ParentDir => depth -= 1,
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return Ok(SymlinkOutcome::Skipped),
         }
-    }
-
-    // Ensure the parent directory chain exists within `install_dir` (refusing
-    // pre-existing escaping symlinks) before removing or creating the link.
-    if let Ok(rel_parent) = path
-        .parent()
-        .unwrap_or(install_dir)
-        .strip_prefix(install_dir)
-    {
-        ensure_contained_dir(install_dir, rel_parent)?;
+        if depth < 0 {
+            return Ok(SymlinkOutcome::Skipped);
+        }
     }
 
     if let Ok(meta) = std::fs::symlink_metadata(path) {
@@ -746,6 +780,15 @@ pub fn create_symlink(
     Ok(SymlinkOutcome::Skipped)
 }
 
+#[cfg(not(unix))]
+pub(crate) fn create_symlink_scoped(
+    _path: &Path,
+    _target: Option<&str>,
+    _depth: isize,
+) -> io::Result<SymlinkOutcome> {
+    Ok(SymlinkOutcome::Skipped)
+}
+
 /// Read a staging `.idx` sidecar containing 4-byte LE `u32` chunk indices
 /// written to `.part` before crash/cancel. Truncates nothing; ignores trailing
 /// partial bytes cleanly.
@@ -769,16 +812,10 @@ pub fn remove_stale_symlink(path: &Path) -> io::Result<()> {
 #[cfg(unix)]
 pub fn reconcile_executable(path: &Path, flags: DepotFileFlags) -> io::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
-    // Cosmetic mode fix only: a concurrent depot may have just replaced
-    // this path (or not created it yet); never fail the file over chmod.
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    if !meta.file_type().is_file() {
+    let Some(file) = open_regular_readonly(path) else {
         return Ok(false);
-    }
+    };
+    let meta = file.metadata()?;
     let want_exec = flags.is_executable();
     let mode = meta.permissions().mode();
     let has_exec = mode & 0o111 != 0;
@@ -790,9 +827,17 @@ pub fn reconcile_executable(path: &Path, flags: DepotFileFlags) -> io::Result<bo
     } else {
         mode & !0o111
     };
+    use std::os::unix::fs::MetadataExt;
+    if meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing chmod of a shared hard-linked inode",
+        ));
+    }
     let mut perms = meta.permissions();
     perms.set_mode(new_mode);
-    std::fs::set_permissions(path, perms)?;
+    file.set_permissions(perms)?;
+    file.sync_all()?;
     Ok(true)
 }
 
@@ -801,16 +846,14 @@ pub fn reconcile_executable(_path: &Path, _flags: DepotFileFlags) -> io::Result<
     Ok(false)
 }
 
-fn sync_and_rename(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn sync_and_rename(src: &Path, dst: &Path) -> io::Result<()> {
     // Durability: journal records claiming `file_completed` are fsync'd, so
     // the staged file's data must reach disk before the rename that makes
     // it visible — otherwise a power loss after the journal sync can leave
     // the destination missing/torn at the right size while the journal
     // durably claims completion (and the size-only journal skip trusts
     // it). Sync the file before rename, then the parent directory after.
-    if let Ok(f) = std::fs::File::open(src) {
-        f.sync_all()?;
-    }
+    crate::install_root::open_private(src, std::fs::OpenOptions::new().read(true))?.sync_all()?;
     let result: io::Result<()> = {
         #[cfg(unix)]
         {
@@ -884,6 +927,26 @@ pub fn prune_removed_files(
     old_manifests: &[(u32, DepotManifest)],
     keep_files: &HashSet<PathBuf>,
 ) -> Vec<(u32, String)> {
+    crate::install_root::InstallRoot::open(install_dir)
+        .and_then(|root| prune_removed_files_in(&root, old_manifests, keep_files))
+        .unwrap_or_default()
+}
+
+pub(crate) fn prune_removed_files_in(
+    root: &crate::install_root::InstallRoot,
+    old_manifests: &[(u32, DepotManifest)],
+    keep_files: &HashSet<PathBuf>,
+) -> io::Result<Vec<(u32, String)>> {
+    let mut retained = HashSet::new();
+    for rel in keep_files {
+        match root.content(rel, false) {
+            Ok(path) => {
+                retained.insert(path.identity()?);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     let mut removed = Vec::new();
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
@@ -896,31 +959,39 @@ pub fn prune_removed_files(
             if keep_files.contains(&rel) || !seen_paths.insert(rel.clone()) {
                 continue;
             }
-            // Refuse to unlink through an escaping symlinked parent dir.
-            if let Some(rel_parent) = rel.parent() {
-                if !rel_parent.as_os_str().is_empty()
-                    && verify_contained_existing_dirs(install_dir, rel_parent).is_err()
-                {
-                    continue;
-                }
+            let path = match root.content(&rel, false) {
+                Ok(path) => path,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if retained.contains(&path.identity()?) {
+                continue;
             }
-            let abs = install_dir.join(&rel);
-            if let Ok(meta) = std::fs::symlink_metadata(&abs) {
-                let ok = if meta.is_dir() {
-                    std::fs::remove_dir(&abs).is_ok()
-                } else {
-                    std::fs::remove_file(&abs).is_ok()
-                };
-                if ok {
-                    removed.push((*depot_id, rel.to_string_lossy().replace('\\', "/")));
+            match std::fs::symlink_metadata(path.path()) {
+                Ok(meta) => {
+                    let result = if meta.is_dir() {
+                        std::fs::remove_dir(path.path())
+                    } else {
+                        std::fs::remove_file(path.path())
+                    };
+                    match result {
+                        Ok(()) => {
+                            path.sync_parent()?;
+                            removed.push((*depot_id, rel.to_string_lossy().replace('\\', "/")));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                        Err(e) => return Err(e),
+                    }
                 }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
             let mut cur = rel.parent();
             while let Some(d) = cur {
                 if d.as_os_str().is_empty() {
                     break;
                 }
-                candidate_dirs.push(install_dir.join(d));
+                candidate_dirs.push(d.to_path_buf());
                 cur = d.parent();
             }
         }
@@ -929,10 +1000,17 @@ pub fn prune_removed_files(
     candidate_dirs.sort_by_key(|d| std::cmp::Reverse(d.as_os_str().len()));
     candidate_dirs.dedup();
     for dir in candidate_dirs {
-        let _ = std::fs::remove_dir(dir);
+        if keep_files.contains(&dir) {
+            continue;
+        }
+        if let Ok(path) = root.content(&dir, false) {
+            if !retained.contains(&path.identity()?) && std::fs::remove_dir(path.path()).is_ok() {
+                path.sync_parent()?;
+            }
+        }
     }
 
-    removed
+    Ok(removed)
 }
 
 #[cfg(test)]

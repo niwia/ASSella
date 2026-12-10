@@ -150,7 +150,8 @@ impl JournalWriter {
         // the first bad frame, so anything appended behind garbage would
         // never be read back (and a later compaction would drop it).
         let valid_len = replay(path).map(|(_, len)| len)?;
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file =
+            crate::install_root::open_private(path, OpenOptions::new().create(true).append(true))?;
         if valid_len < file.metadata()?.len() {
             file.set_len(valid_len)?;
         }
@@ -302,6 +303,11 @@ pub fn file_stat_hints(
 /// while preserving `(size, mtime_ns)` rerun hints).
 pub fn compact_journal(path: &Path, active_records: &[Record]) -> io::Result<()> {
     let tmp = path.with_extension("log.tmp");
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     {
         let mut w = JournalWriter::create(&tmp)?;
         w.set_sync_every(usize::MAX);
@@ -310,7 +316,11 @@ pub fn compact_journal(path: &Path, active_records: &[Record]) -> io::Result<()>
         }
         w.sync()?;
     }
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

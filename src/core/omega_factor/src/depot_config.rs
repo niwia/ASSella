@@ -15,6 +15,16 @@ pub struct DepotInfo {
     pub depot_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installing: Option<u64>,
+    /// Stable overlay precedence, retained across partial updates/resumes.
+    #[serde(default)]
+    pub install_order: u64,
+    /// Declared paths of the latest requested manifest (including shadowed
+    /// paths). None means a legacy record; recover it from the saved manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
+    /// Old paths retained until job-level pruning has durably finished.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_prune: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -27,23 +37,33 @@ pub struct DepotConfig {
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path.parent().unwrap_or(Path::new("."));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let tmp = parent.join(format!(
-        ".tmp-{}-{}",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        std::process::id()
+        ".omega-tmp-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed),
     ));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
+    let mut created = false;
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut f = options.open(&tmp)?;
+        created = true;
         f.write_all(data)?;
         f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        std::fs::File::open(parent)?.sync_all()
+    })();
+    if result.is_err() && created {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)?;
-    if let Ok(d) = std::fs::File::open(parent) {
-        let _ = d.sync_all();
-    }
-    Ok(())
+    result
 }
 
 const CONFIG_DIR: &str = ".DepotDownloader";
@@ -82,15 +102,29 @@ impl DepotConfig {
             .unwrap_or_default()
     }
 
+    /// Engine writes use the pinned private directory and never turn corrupt
+    /// installed state into an empty configuration.
+    pub(crate) fn load_in(dir: &Path) -> std::io::Result<Self> {
+        match crate::install_root::read_private(&dir.join("depot.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn save(&self, install_dir: &Path) -> Result<(), std::io::Error> {
         let dir = Self::config_dir(install_dir);
         std::fs::create_dir_all(&dir)?;
+        self.save_in(&dir)
+    }
+
+    pub(crate) fn save_in(&self, dir: &Path) -> std::io::Result<()> {
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         // Atomic tmp+rename: a crash mid-write must not leave torn JSON
         // that `load` silently defaults to empty (which would then
         // overwrite other depots' installed key/manifest mappings on the
         // next save).
-        write_atomic(&Self::config_path(install_dir), json.as_bytes())
+        write_atomic(&dir.join("depot.json"), json.as_bytes())
     }
 
     pub fn is_installing(&self, depot_id: DepotId) -> Option<ManifestId> {
@@ -120,6 +154,9 @@ impl DepotConfig {
             manifest_id: 0,
             depot_key: hex_encode(&depot_key.0),
             installing: None,
+            install_order: 0,
+            files: None,
+            pending_prune: Vec::new(),
         });
         entry.depot_key = hex_encode(&depot_key.0);
         entry.installing = Some(manifest_id.0);
@@ -131,14 +168,10 @@ impl DepotConfig {
         manifest_id: ManifestId,
         depot_key: &DepotKey,
     ) {
-        self.depots.insert(
-            depot_id.0,
-            DepotInfo {
-                manifest_id: manifest_id.0,
-                depot_key: hex_encode(&depot_key.0),
-                installing: None,
-            },
-        );
+        self.set_installing(depot_id, manifest_id, depot_key);
+        let entry = self.depots.get_mut(&depot_id.0).expect("just inserted");
+        entry.manifest_id = manifest_id.0;
+        entry.installing = None;
     }
 
     /// Save decompressed manifest bytes (protobuf sections, pre-filename-decryption).

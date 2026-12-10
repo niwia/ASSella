@@ -352,9 +352,11 @@ impl Drop for HedgeSlotGuard {
     fn drop(&mut self) {
         if self.armed {
             self.armed = false;
-            let _ = self.counter.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                Some(v.saturating_sub(1))
-            });
+            let _ = self
+                .counter
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    Some(v.saturating_sub(1))
+                });
         }
     }
 }
@@ -923,7 +925,9 @@ impl SmartFetcher {
         // any size validation runs. Callers pass the manifest's expected
         // compressed size (+ slack); `None` falls back to a generous default
         // (real Steam chunks are ~1 MiB on the wire).
-        let wire_cap = max_wire_bytes.unwrap_or(DEFAULT_MAX_CHUNK_WIRE_BYTES);
+        let wire_cap = max_wire_bytes
+            .unwrap_or(DEFAULT_MAX_CHUNK_WIRE_BYTES)
+            .min(DEFAULT_MAX_CHUNK_WIRE_BYTES);
         // With a speed limit, the 60s per-piece stall timeout alone lets a
         // 1-byte-per-59s trickle hold the attempt forever. Bound the total
         // duration instead: deadline + generous allowance for throttled
@@ -1083,13 +1087,27 @@ impl SmartFetcher {
 
         if !can_hedge {
             let outcome = self
-                .attempt(&server1, depot_id, chunk_id, &tok1, deadline1, max_wire_bytes)
+                .attempt(
+                    &server1,
+                    depot_id,
+                    chunk_id,
+                    &tok1,
+                    deadline1,
+                    max_wire_bytes,
+                )
                 .await;
             return (lease1, idx1, outcome);
         }
 
         let hedge_delay = self.pool.hedge_delay(idx1).await;
-        let fut1 = self.attempt(&server1, depot_id, chunk_id, &tok1, deadline1, max_wire_bytes);
+        let fut1 = self.attempt(
+            &server1,
+            depot_id,
+            chunk_id,
+            &tok1,
+            deadline1,
+            max_wire_bytes,
+        );
         tokio::pin!(fut1);
 
         tokio::select! {
@@ -1115,7 +1133,14 @@ impl SmartFetcher {
         let server2 = self.pool.server(idx2).await;
         let tok2 = self.cached_token(depot_id.0, &server2.vhost).await;
         let deadline2 = self.pool.attempt_deadline(idx2).await;
-        let fut2 = self.attempt(&server2, depot_id, chunk_id, &tok2, deadline2, max_wire_bytes);
+        let fut2 = self.attempt(
+            &server2,
+            depot_id,
+            chunk_id,
+            &tok2,
+            deadline2,
+            max_wire_bytes,
+        );
         tokio::pin!(fut2);
 
         tokio::select! {
@@ -1258,10 +1283,14 @@ impl SmartFetcher {
                             let server = self.pool.server(used_idx).await;
                             if !minted_for_host.contains(&server.vhost) {
                                 minted_for_host.insert(server.vhost.clone());
-                                if let Ok(Some(suffix)) = broker
-                                    .get_token(self.app_id, depot_id.0, &server.vhost)
-                                    .await
-                                {
+                                let token = tokio::select! {
+                                    biased;
+                                    _ = self.control.cancel.cancelled() => return Err(FetchError::Cancelled),
+                                    token = tokio::time::timeout(Duration::from_secs(60),
+                                        broker.get_token(self.app_id, depot_id.0, &server.vhost)) =>
+                                        token.unwrap_or_else(|_| Err("CDN token broker timed out".to_owned())),
+                                };
+                                if let Ok(Some(suffix)) = token {
                                     if !suffix.is_empty() {
                                         self.tokens.lock().await.insert(
                                             (depot_id.0, server.vhost.clone()),
@@ -1290,9 +1319,7 @@ impl SmartFetcher {
                                                 self.pool
                                                     .report_success(used_idx, bps, latency_ms)
                                                     .await;
-                                                self.pool
-                                                    .clear_auth(used_idx, depot_id.0)
-                                                    .await;
+                                                self.pool.clear_auth(used_idx, depot_id.0).await;
                                                 lease.disarm();
                                                 return Ok((bytes, used_idx));
                                             }
@@ -1600,9 +1627,7 @@ mod tests {
         let fast = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path_regex(r"^/depot/480/chunk/.*$"))
-            .respond_with(
-                ResponseTemplate::new(200).set_delay(Duration::from_secs(5)),
-            )
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
             .mount(&slow)
             .await;
         Mock::given(method("GET"))

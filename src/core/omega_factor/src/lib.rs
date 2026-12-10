@@ -20,6 +20,8 @@ pub mod engine;
 pub mod error;
 pub mod fetcher;
 pub mod filter;
+mod install_plan;
+mod install_root;
 pub mod jobspec;
 pub mod journal;
 pub mod manifest;

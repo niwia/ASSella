@@ -1457,6 +1457,7 @@ dependencies = [
  "lzma-rs",
  "regex",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",
