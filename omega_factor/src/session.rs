@@ -80,11 +80,25 @@ impl AnonymousTokenBroker {
         if let Some(lid) = self.login_id {
             builder = builder.login_id(lid);
         }
-        builder
-            .anonymous()
-            .login()
+        // Bounded: callers hold the single-flight client lock across this
+        // call, so an unbounded login stall would wedge every token waiter.
+        tokio::time::timeout(Duration::from_secs(30), builder.anonymous().login())
             .await
+            .map_err(|_| "anonymous CM login timed out".to_owned())?
             .map_err(|e| format!("anonymous CM login failed: {e}"))
+    }
+
+    /// Cache a negative answer (`None`) briefly: Steam answered cleanly but
+    /// issued no token for this `(depot, host)` (tokenless region/depot, or
+    /// a SteamCache `Fail`). Re-asking per chunk would be an RPC per chunk.
+    async fn remember_negative(&self, cache_key: (u32, String)) {
+        self.cache.lock().await.insert(
+            cache_key,
+            CachedToken {
+                token_suffix: None,
+                expires_at: Some(SystemTime::now() + Duration::from_secs(180)),
+            },
+        );
     }
 }
 
@@ -132,13 +146,7 @@ impl TokenBroker for AnonymousTokenBroker {
                     // Steam answered cleanly over a healthy socket (e.g. SteamCache
                     // hosts or unowned depots don't issue tokens). Cache negative
                     // briefly and return None instead of reconnecting.
-                    self.cache.lock().await.insert(
-                        cache_key,
-                        CachedToken {
-                            token_suffix: None,
-                            expires_at: Some(SystemTime::now() + Duration::from_secs(180)),
-                        },
-                    );
+                    self.remember_negative(cache_key).await;
                     return Ok(None);
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -152,14 +160,10 @@ impl TokenBroker for AnonymousTokenBroker {
                     .await
                     {
                         Ok(Ok(tok)) => tok,
-                        Ok(Err(SteamError::Connection(ConnectionError::ServiceMethodFailed(_)))) => {
-                            self.cache.lock().await.insert(
-                                cache_key,
-                                CachedToken {
-                                    token_suffix: None,
-                                    expires_at: Some(SystemTime::now() + Duration::from_secs(180)),
-                                },
-                            );
+                        Ok(Err(SteamError::Connection(ConnectionError::ServiceMethodFailed(
+                            _,
+                        )))) => {
+                            self.remember_negative(cache_key).await;
                             return Ok(None);
                         }
                         Ok(Err(e)) => return Err(format!("CM get_cdn_auth_token failed: {e}")),
@@ -170,18 +174,17 @@ impl TokenBroker for AnonymousTokenBroker {
 
             let raw_tok = auth.token.unwrap_or_default();
             let suffix = normalize_token_suffix(&raw_tok);
+            // Real responses carry an expiry; if one is ever omitted, fall
+            // back to a bounded TTL instead of caching the token forever
+            // (a stale token self-heals via one 403 + remint, but bounded
+            // is strictly better).
             let expires_at = auth
                 .expiration_time
-                .map(|ts| SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64));
+                .map(|ts| SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64))
+                .or_else(|| Some(SystemTime::now() + Duration::from_secs(300)));
 
             if suffix.is_empty() {
-                self.cache.lock().await.insert(
-                    cache_key,
-                    CachedToken {
-                        token_suffix: None,
-                        expires_at: Some(SystemTime::now() + Duration::from_secs(180)),
-                    },
-                );
+                self.remember_negative(cache_key).await;
                 return Ok(None);
             }
 

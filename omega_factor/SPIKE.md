@@ -27,6 +27,31 @@ non-goal) and `steamkit-rs` (claims a complete SteamKit2 port — unverified).
 Small-depot numbers are latency/startup dominated; they are not a bulk
 throughput claim.
 
+### Interleaved rerun (2026-12-10, after the correctness queue)
+
+Alternating fresh-directory runs (omega/DDM/DDM/omega/omega/DDM) against
+the live CDN to cancel edge-cache warmth drift, Spacewar depot 481:
+
+| Tool | Runs (s) | Median |
+|---|---|---|
+| DepotDownloaderMod DLL | 6.81, 6.36, 6.15 | **6.36 s** |
+| omega_factor (cold dir cache, round 0) | 2.43 | — |
+| omega_factor (warm dir cache) | 0.97, 0.97 | **0.97 s** |
+
+Cold-vs-cold is ~2.4 s vs ~6.5 s: the gap is .NET startup + per-run
+anonymous login + directory fetch, not bulk throughput (the depot is
+1.9 MB). No large-depot interleaved A/B exists yet; the readings below
+are sequential single runs from the 2026-12-10 session and should be
+treated as indicative, not comparative proof:
+
+| Workload | Reading |
+|---|---|
+| App 1163740 (57.9 MB, cold dir cache) | omega 7.18 s / 54.7 MB RSS vs DDM 7.42 s / 153.8 MB RSS |
+| App 1163740 (warm dir cache + EWMA hints) | omega 3.77 s / 52.4 MB RSS (slow edge avoided via persisted hints) |
+| App 3493544 (319.7 MB, 16 symlinks) | omega 9.04 s / 66.5 MB RSS, 0 retries |
+| App 3493544 stat-hint rerun (`verify=false`) | 0.015 s, 46/46 files skipped |
+| App 3493544 `-validate` rerun | 0.212 s, full SHA-1, 0 network calls |
+
 ## LZMA decoder benchmark (Deck APU, single thread, release)
 
 16 MiB corpus at ~4× ratio, .xz preset 6 (Steam VZ chunks are raw LZMA1

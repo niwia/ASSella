@@ -703,7 +703,7 @@ class MainWindowSystemStatusMixin:
         # Hubcap is confirmed reachable and functional: ensure visor connection label reflects Online
         if hasattr(self, "hubcap_conn_value") and self.hubcap_conn_value:
             from utils.isp_bypass import connection_status
-            mode = connection_status if connection_status in ("Direct", "DoH", "Tor", "Wire") else "Online"
+            mode = connection_status if connection_status in ("Direct", "DoH", "Tor", "Wire", "Stealth", "Proxy") else "Online"
             lbl = f"Online ({mode})" if mode not in ("Online", "Direct") else "Online"
             self.hubcap_conn_value.setText(lbl)
             self.hubcap_conn_value.setStyleSheet(self._get_status_style("success"))

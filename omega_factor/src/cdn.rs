@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -154,10 +154,11 @@ pub fn network_fingerprint() -> String {
                     } else {
                         iface
                     };
-                    let mac_tail = std::fs::read_to_string(format!("/sys/class/net/{iface}/address"))
-                        .ok()
-                        .map(|s| s.trim().chars().rev().take(5).collect::<String>())
-                        .unwrap_or_default();
+                    let mac_tail =
+                        std::fs::read_to_string(format!("/sys/class/net/{iface}/address"))
+                            .ok()
+                            .map(|s| s.trim().chars().rev().take(5).collect::<String>())
+                            .unwrap_or_default();
                     return format!("{kind}:{gw}:{mac_tail}");
                 }
             }
@@ -283,15 +284,27 @@ pub async fn fetch_directory(client: &reqwest::Client, cell_id: u32) -> Result<V
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(250 * (1 << attempt))).await;
         }
-        let resp = match client
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, "omega_factor/0.1.0")
-            .send()
-            .await
+        // Per-request timeouts here (the shared client has no total timeout
+        // so throttled chunk bodies can run long; see fetcher::build_client).
+        let resp = match tokio::time::timeout(
+            Duration::from_secs(15),
+            client
+                .get(&url)
+                .header(reqwest::header::USER_AGENT, "omega_factor/0.1.0")
+                .send(),
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(e) => {
-                last_err = Some(OmegaError::Cdn(format!("directory request failed: {e}")));
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                last_err = Some(OmegaError::Cdn(format!(
+                    "directory request failed: {}",
+                    e.without_url()
+                )));
+                continue;
+            }
+            Err(_) => {
+                last_err = Some(OmegaError::Cdn("directory request timed out".to_owned()));
                 continue;
             }
         };
@@ -304,10 +317,12 @@ pub async fn fetch_directory(client: &reqwest::Client, cell_id: u32) -> Result<V
             }
             return Err(err);
         }
-        let value: serde_json::Value = resp
-            .json()
+        let value: serde_json::Value = tokio::time::timeout(Duration::from_secs(15), resp.json())
             .await
-            .map_err(|e| OmegaError::Cdn(format!("directory JSON decode failed: {e}")))?;
+            .map_err(|_| OmegaError::Cdn("directory body timed out".to_owned()))?
+            .map_err(|e| {
+                OmegaError::Cdn(format!("directory JSON decode failed: {}", e.without_url()))
+            })?;
         return parse_directory_json(&value);
     }
     Err(last_err.unwrap_or_else(|| OmegaError::Cdn("directory request failed".to_owned())))

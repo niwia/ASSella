@@ -381,10 +381,7 @@ struct LazyFetcher {
 }
 
 impl LazyFetcher {
-    fn new(
-        req: &JobRequest,
-        control: Arc<Control>,
-    ) -> Self {
+    fn new(req: &JobRequest, control: Arc<Control>) -> Self {
         Self {
             app_id: req.app_id,
             source: req.servers.clone(),
@@ -542,7 +539,10 @@ impl ChunkDedupCache {
         };
 
         let (leader_depot, cell): (u32, SharedChunkCell) = {
-            let mut st = self.state.lock().map_err(|_| "dedup lock poisoned".to_owned())?;
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| "dedup lock poisoned".to_owned())?;
             if let Some(cached) = st.recent_map.get(&key).cloned() {
                 if let Some(rem) = st.remaining_uses.get_mut(&key) {
                     *rem = rem.saturating_sub(1);
@@ -645,29 +645,35 @@ async fn fetch_decrypt_verify(
         let expected_checksum = chunk_meta.checksum;
         let expected_id = chunk_meta.id.clone();
 
-        let processed = tokio::task::spawn_blocking(move || -> std::result::Result<Bytes, (bool, String)> {
-            let plain = match chunk::process_chunk(&raw, &key_clone, expected_size, expected_checksum) {
-                Ok(p) => p,
-                Err(e) => {
-                    let is_crypto = matches!(
-                        e,
-                        ChunkError::Crypto(_)
-                            | ChunkError::ChecksumMismatch { .. }
-                            | ChunkError::SizeMismatch { .. }
-                    );
-                    return Err((is_crypto, e.to_string()));
+        let processed =
+            tokio::task::spawn_blocking(move || -> std::result::Result<Bytes, (bool, String)> {
+                let plain = match chunk::process_chunk(
+                    &raw,
+                    &key_clone,
+                    expected_size,
+                    expected_checksum,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let is_crypto = matches!(
+                            e,
+                            ChunkError::Crypto(_)
+                                | ChunkError::ChecksumMismatch { .. }
+                                | ChunkError::SizeMismatch { .. }
+                        );
+                        return Err((is_crypto, e.to_string()));
+                    }
+                };
+                if expected_id != ChunkId([0u8; 20]) {
+                    let actual = Sha1Hash::compute(&plain).0;
+                    if actual != expected_id.0 {
+                        return Err((true, format!("chunk SHA-1 mismatch for {expected_id}")));
+                    }
                 }
-            };
-            if expected_id != ChunkId([0u8; 20]) {
-                let actual = Sha1Hash::compute(&plain).0;
-                if actual != expected_id.0 {
-                    return Err((true, format!("chunk SHA-1 mismatch for {expected_id}")));
-                }
-            }
-            Ok(Bytes::from(plain))
-        })
-        .await
-        .map_err(|e| format!("decrypt task panicked: {e}"))?;
+                Ok(Bytes::from(plain))
+            })
+            .await
+            .map_err(|e| format!("decrypt task panicked: {e}"))?;
 
         match processed {
             Ok(bytes) => return Ok(bytes),
@@ -1102,19 +1108,13 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
     // Load previous manifest + CAS safely under config_lock.
     let old_manifest: Option<DepotManifest> = {
         let _guard = ctx.config_lock.lock().await;
-        let prev =
-            load_previous_manifest(&ctx.output_dir, depot_id, manifest_id, &key);
+        let prev = load_previous_manifest(&ctx.output_dir, depot_id, manifest_id, &key);
         let mut cfg = DepotConfig::load(&ctx.output_dir);
         cfg.set_installing(depot_id, manifest_id, &key);
         let _ = cfg.save(&ctx.output_dir);
         prev
     };
-    let cas = Arc::new(
-        old_manifest
-            .as_ref()
-            .map(build_cas)
-            .unwrap_or_default(),
-    );
+    let cas = Arc::new(old_manifest.as_ref().map(build_cas).unwrap_or_default());
 
     let journal_skip_files: Arc<HashSet<String>> = if ctx.verify {
         Arc::new(HashSet::new())
@@ -1379,11 +1379,8 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             wire_bytes_total: ctx.fetcher.wire_bytes(),
         })
         .await;
-    let depot_done_rec = Record::depot_completed(
-        ctx.spec.depot_id,
-        ctx.spec.manifest_id,
-        bytes_downloaded,
-    );
+    let depot_done_rec =
+        Record::depot_completed(ctx.spec.depot_id, ctx.spec.manifest_id, bytes_downloaded);
     {
         let mut j = ctx.journal.lock().await;
         let _ = j.write_record(&depot_done_rec);
@@ -1452,11 +1449,12 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         let install_dir = task.output_dir.clone();
         let dest = task.dest_path.clone();
         let target = task.file.link_target.clone();
-        let outcome =
-            tokio::task::spawn_blocking(move || create_symlink(&install_dir, &dest, target.as_deref()))
-                .await
-                .map_err(|e| format!("symlink task failed: {e}"))?
-                .map_err(|e| format!("symlink {}: {e}", task.norm_name))?;
+        let outcome = tokio::task::spawn_blocking(move || {
+            create_symlink(&install_dir, &dest, target.as_deref())
+        })
+        .await
+        .map_err(|e| format!("symlink task failed: {e}"))?
+        .map_err(|e| format!("symlink {}: {e}", task.norm_name))?;
         return Ok(match outcome {
             SymlinkOutcome::Created => FileOutcome::Completed {
                 name: task.norm_name,
@@ -1473,8 +1471,8 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
 
     if task.file.size == 0 && task.file.chunks.is_empty() {
         let dest = task.dest_path.clone();
-        let (already_empty, mtime_ns) =
-            tokio::task::spawn_blocking(move || -> std::result::Result<(bool, Option<u128>), String> {
+        let (already_empty, mtime_ns) = tokio::task::spawn_blocking(
+            move || -> std::result::Result<(bool, Option<u128>), String> {
                 if let Ok(meta) = std::fs::symlink_metadata(&dest) {
                     if meta.file_type().is_file() && meta.len() == 0 {
                         reconcile_executable(&dest, flags)
@@ -1484,14 +1482,14 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                 }
                 remove_stale_symlink(&dest)
                     .map_err(|e| format!("unlink {}: {e}", dest.display()))?;
-                std::fs::write(&dest, [])
-                    .map_err(|e| format!("write {}: {e}", dest.display()))?;
+                std::fs::write(&dest, []).map_err(|e| format!("write {}: {e}", dest.display()))?;
                 reconcile_executable(&dest, flags)
                     .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
                 Ok((false, file_mtime_ns(&dest)))
-            })
-            .await
-            .map_err(|e| format!("empty file task panicked: {e}"))??;
+            },
+        )
+        .await
+        .map_err(|e| format!("empty file task panicked: {e}"))??;
 
         return Ok(if already_empty {
             FileOutcome::Skipped {
@@ -1526,37 +1524,39 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
             .acquire()
             .await
             .map_err(|_| "cpu pool closed".to_owned())?;
-        tokio::task::spawn_blocking(move || -> std::result::Result<Option<Option<u128>>, String> {
-            if can_journal_skip {
-                if let Ok(meta) = std::fs::symlink_metadata(&dest_check) {
-                    if meta.file_type().is_file() && meta.len() == expected_size {
-                        reconcile_executable(&dest_check, flags)
-                            .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                        return Ok(Some(file_mtime_ns(&dest_check)));
-                    }
-                }
-            }
-            if let Some((hint_size, hint_mtime)) = stat_hint {
-                if hint_size == expected_size {
+        tokio::task::spawn_blocking(
+            move || -> std::result::Result<Option<Option<u128>>, String> {
+                if can_journal_skip {
                     if let Ok(meta) = std::fs::symlink_metadata(&dest_check) {
-                        if meta.file_type().is_file()
-                            && meta.len() == expected_size
-                            && metadata_mtime_ns(&meta) == Some(hint_mtime)
-                        {
+                        if meta.file_type().is_file() && meta.len() == expected_size {
                             reconcile_executable(&dest_check, flags)
                                 .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
                             return Ok(Some(file_mtime_ns(&dest_check)));
                         }
                     }
                 }
-            }
-            if file_matches_sha1(&dest_check, expected_size, sha_content.as_ref()) {
-                reconcile_executable(&dest_check, flags)
-                    .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                return Ok(Some(file_mtime_ns(&dest_check)));
-            }
-            Ok(None)
-        })
+                if let Some((hint_size, hint_mtime)) = stat_hint {
+                    if hint_size == expected_size {
+                        if let Ok(meta) = std::fs::symlink_metadata(&dest_check) {
+                            if meta.file_type().is_file()
+                                && meta.len() == expected_size
+                                && metadata_mtime_ns(&meta) == Some(hint_mtime)
+                            {
+                                reconcile_executable(&dest_check, flags)
+                                    .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
+                                return Ok(Some(file_mtime_ns(&dest_check)));
+                            }
+                        }
+                    }
+                }
+                if file_matches_sha1(&dest_check, expected_size, sha_content.as_ref()) {
+                    reconcile_executable(&dest_check, flags)
+                        .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
+                    return Ok(Some(file_mtime_ns(&dest_check)));
+                }
+                Ok(None)
+            },
+        )
         .await
         .map_err(|e| format!("verify task panicked: {e}"))??
     };
@@ -1767,33 +1767,35 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
     let non_atomic = task.non_atomic;
     let name_for_err = task.norm_name.clone();
 
-    let mtime_ns = tokio::task::spawn_blocking(move || -> std::result::Result<Option<u128>, String> {
-        if let Some(expected_sha) = sha_content.as_ref() {
-            let ok = verify_open_file_sha1(&out_file, expected_size, expected_sha)
-                .map_err(|e| format!("verify {name_for_err}: {e}"))?;
-            if !ok {
-                drop(out_file);
-                let _ = std::fs::remove_file(&out_p);
+    let mtime_ns =
+        tokio::task::spawn_blocking(move || -> std::result::Result<Option<u128>, String> {
+            if let Some(expected_sha) = sha_content.as_ref() {
+                let ok = verify_open_file_sha1(&out_file, expected_size, expected_sha)
+                    .map_err(|e| format!("verify {name_for_err}: {e}"))?;
+                if !ok {
+                    drop(out_file);
+                    let _ = std::fs::remove_file(&out_p);
+                    if let Some(ref ip) = idx_p {
+                        let _ = std::fs::remove_file(ip);
+                    }
+                    return Err(format!(
+                        "assembled file '{name_for_err}' failed SHA-1 verification"
+                    ));
+                }
+            }
+            drop(out_file);
+            if !non_atomic {
+                replace_file(&out_p, &dest_p).map_err(|e| format!("commit {name_for_err}: {e}"))?;
                 if let Some(ref ip) = idx_p {
                     let _ = std::fs::remove_file(ip);
                 }
-                return Err(format!("assembled file '{name_for_err}' failed SHA-1 verification"));
             }
-        }
-        drop(out_file);
-        if !non_atomic {
-            replace_file(&out_p, &dest_p)
-                .map_err(|e| format!("commit {name_for_err}: {e}"))?;
-            if let Some(ref ip) = idx_p {
-                let _ = std::fs::remove_file(ip);
-            }
-        }
-        reconcile_executable(&dest_p, flags)
-            .map_err(|e| format!("chmod {name_for_err}: {e}"))?;
-        Ok(file_mtime_ns(&dest_p))
-    })
-    .await
-    .map_err(|e| format!("commit task panicked: {e}"))??;
+            reconcile_executable(&dest_p, flags)
+                .map_err(|e| format!("chmod {name_for_err}: {e}"))?;
+            Ok(file_mtime_ns(&dest_p))
+        })
+        .await
+        .map_err(|e| format!("commit task panicked: {e}"))??;
 
     Ok(FileOutcome::Completed {
         name: task.norm_name,

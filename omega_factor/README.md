@@ -123,12 +123,10 @@ OMEGA_LIVE_MANIFEST=… OMEGA_LIVE_KEY=… \
 
 ## Roadmap (deliberately deferred)
 
-- Session layer: anonymous/token CM login for PICS app-info, manifest
-  request codes, server-side depot keys, and **CDN auth-token minting**
-  (clears auth-required hosts instead of rotating away), branch
-  resolution, workshop/pubfile resolution. The fetcher's auth-required
-  marking is the seam this plugs into.
-- Hedged duplicate chunk requests for stragglers (gated off under `-proxy`).
+- Session layer beyond token minting: PICS app-info, manifest request
+  codes, server-side depot keys, branch resolution, workshop/pubfile
+  resolution. (Anonymous CDN auth-token minting already ships — see
+  Features — and is the seam the rest of the session layer plugs into.)
 - Chunk-level journal records inside huge multi-GB files (v1 already
   journals file/depot/job completions and reuses partial `.part` chunks
   in place on crash/cancel).

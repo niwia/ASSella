@@ -353,11 +353,7 @@ fn chunk_matches(f: &File, buf: &mut [u8], off: u64, id: &[u8; 20]) -> bool {
 }
 
 /// True only when `path` is a regular file with exact size + SHA-1 match.
-pub fn file_matches_sha1(
-    path: &Path,
-    expected_size: u64,
-    sha_content: Option<&[u8; 20]>,
-) -> bool {
+pub fn file_matches_sha1(path: &Path, expected_size: u64, sha_content: Option<&[u8; 20]>) -> bool {
     let Some(expected_sha) = sha_content else {
         return false;
     };

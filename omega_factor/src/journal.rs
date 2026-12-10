@@ -5,7 +5,12 @@
 //!   musl builds free of C dependencies.
 //! - Frame format: `[u32 payload_len LE][u32 crc32_ieee(payload)][payload]`
 //!   where payload is the JSON encoding of a [`Record`].
-//! - Crash safety: torn/corrupt trailing frames stop replay cleanly.
+//! - Crash safety: torn/corrupt trailing frames stop replay cleanly, and
+//!   opening a writer truncates any torn tail first (otherwise new records
+//!   would be appended behind garbage and become invisible to replay).
+//! - Schema: a `journal_header` record with `schema_version` is written to
+//!   fresh journals; replay skips it. Journals predating the header are
+//!   implicitly schema 1.
 //! - Compaction: on clean job completion (`report.success()`), the log is
 //!   rewritten atomically keeping only the latest active install records so it
 //!   never grows unboundedly while preserving `(size, mtime_ns)` rerun hints.
@@ -17,11 +22,17 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+/// Current on-disk journal schema. Bump (with a migration in `replay`
+/// consumers) before changing record semantics incompatibly.
+pub const SCHEMA_VERSION: u32 = 1;
+
 /// One journal record. Kept deliberately flat/forward-compatible: unknown
 /// fields are ignored on replay, unknown kinds are preserved as-is.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Record {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,6 +53,7 @@ impl Record {
     pub fn new(kind: &str) -> Self {
         Self {
             kind: kind.to_owned(),
+            schema_version: None,
             job_id: None,
             depot_id: None,
             manifest_id: None,
@@ -50,6 +62,12 @@ impl Record {
             mtime_ns: None,
             message: None,
         }
+    }
+    /// Schema header written at the start of every fresh journal.
+    pub fn header() -> Self {
+        let mut r = Self::new("journal_header");
+        r.schema_version = Some(SCHEMA_VERSION);
+        r
     }
     pub fn job_started(job_id: &str, depots: usize) -> Self {
         let mut r = Self::new("job_started");
@@ -128,12 +146,23 @@ impl JournalWriter {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // Truncate a torn/corrupt tail BEFORE appending: replay stops at
+        // the first bad frame, so anything appended behind garbage would
+        // never be read back (and a later compaction would drop it).
+        let valid_len = replay(path).map(|(_, len)| len)?;
         let file = OpenOptions::new().create(true).append(true).open(path)?;
-        Ok(Self {
+        if valid_len < file.metadata()?.len() {
+            file.set_len(valid_len)?;
+        }
+        let mut writer = Self {
             inner: BufWriter::new(file),
             since_sync: 0,
             sync_every: 64,
-        })
+        };
+        if valid_len == 0 {
+            writer.write_record(&Record::header())?;
+        }
+        Ok(writer)
     }
 
     pub fn set_sync_every(&mut self, n: usize) {
@@ -184,7 +213,9 @@ pub fn replay(path: &Path) -> io::Result<(Vec<Record>, u64)> {
             break;
         }
         match serde_json::from_slice::<Record>(payload) {
-            Ok(rec) => records.push(rec),
+            // Header records frame the file; they are not data records.
+            Ok(rec) if rec.kind != "journal_header" => records.push(rec),
+            Ok(_) => {}
             Err(_) => break,
         }
         pos += 8 + len;
@@ -255,8 +286,7 @@ pub fn file_stat_hints(
                 }
             }
             "file_completed" if active_manifest == Some(manifest_id) => {
-                if let (Some(name), Some(bytes), Some(mtime)) =
-                    (&rec.name, rec.bytes, rec.mtime_ns)
+                if let (Some(name), Some(bytes), Some(mtime)) = (&rec.name, rec.bytes, rec.mtime_ns)
                 {
                     hints.insert(name.clone(), (bytes, mtime));
                 }
@@ -326,6 +356,43 @@ mod tests {
         let (records2, valid_len2) = replay(&path).unwrap();
         assert_eq!(records2.len(), 3);
         assert_eq!(valid_len2, valid_len);
+    }
+
+    #[test]
+    fn reopen_truncates_torn_tail_so_new_records_stay_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.log");
+        {
+            let mut w = JournalWriter::create(&path).unwrap();
+            w.write_record(&Record::job_started("job-1", 1)).unwrap();
+            w.sync().unwrap();
+        }
+        // Simulate a crash mid-write: garbage tail appended externally.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&100u32.to_le_bytes()).unwrap();
+            f.write_all(&0u32.to_le_bytes()).unwrap();
+            f.write_all(b"garbage-partial-frame").unwrap();
+        }
+        // Reopening must truncate the garbage before appending, otherwise
+        // the next record lands behind it and replay never reaches it.
+        {
+            let mut w = JournalWriter::create(&path).unwrap();
+            w.write_record(&Record::file_completed(481, 100, "x.bin", 5, Some(7)))
+                .unwrap();
+            w.sync().unwrap();
+        }
+        let (records, valid_len) = replay(&path).unwrap();
+        assert_eq!(
+            records.len(),
+            2,
+            "post-crash record must survive: {records:?}"
+        );
+        assert_eq!(records[1].name.as_deref(), Some("x.bin"));
+        assert_eq!(
+            valid_len as usize,
+            std::fs::metadata(&path).unwrap().len() as usize
+        );
     }
 
     #[test]

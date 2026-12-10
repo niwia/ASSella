@@ -389,8 +389,14 @@ async fn deduplicates_repeated_chunks_across_files() {
 
     assert!(report.success(), "report: {report:?}");
     assert_eq!(report.chunks_fetched, 1);
-    assert_eq!(std::fs::read(out_dir.join("copy_a.bin")).unwrap(), shared_chunk);
-    assert_eq!(std::fs::read(out_dir.join("copy_b.bin")).unwrap(), shared_chunk);
+    assert_eq!(
+        std::fs::read(out_dir.join("copy_a.bin")).unwrap(),
+        shared_chunk
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("copy_b.bin")).unwrap(),
+        shared_chunk
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -497,7 +503,10 @@ async fn journal_resume_skips_completed_file_without_rehash() {
     assert_eq!(report.chunks_fetched, 1);
     assert_eq!(report.depots[0].files_skipped, 1);
     assert_eq!(report.depots[0].files_completed, 1);
-    assert_eq!(std::fs::read(out_dir.join("data.bin")).unwrap(), expected[1].1);
+    assert_eq!(
+        std::fs::read(out_dir.join("data.bin")).unwrap(),
+        expected[1].1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -623,7 +632,14 @@ async fn delta_update_reuses_old_chunks_and_prunes_removed_files() {
 
     // Step 1: install v1.
     let srv1 = MockServer::start().await;
-    mount_chunks(&srv1, &[(c_shared_id.clone(), c_shared_wire), (c_stale_id, c_stale_wire)]).await;
+    mount_chunks(
+        &srv1,
+        &[
+            (c_shared_id.clone(), c_shared_wire),
+            (c_stale_id, c_stale_wire),
+        ],
+    )
+    .await;
     let m1_path = dir.path().join(format!("{DEPOT_ID}_111.manifest"));
     std::fs::write(&m1_path, &v1_manifest).unwrap();
     let mut req1 = JobRequest::new(480, out_dir.clone());
@@ -639,7 +655,9 @@ async fn delta_update_reuses_old_chunks_and_prunes_removed_files() {
     ))
     .unwrap()]);
     let (tx1, d1) = drain_events();
-    let r1 = omega_factor::run_job(req1, Control::new(4), tx1).await.unwrap();
+    let r1 = omega_factor::run_job(req1, Control::new(4), tx1)
+        .await
+        .unwrap();
     let _ = d1.await.unwrap();
     assert!(r1.success());
 
@@ -661,7 +679,9 @@ async fn delta_update_reuses_old_chunks_and_prunes_removed_files() {
     ))
     .unwrap()]);
     let (tx2, d2) = drain_events();
-    let r2 = omega_factor::run_job(req2, Control::new(4), tx2).await.unwrap();
+    let r2 = omega_factor::run_job(req2, Control::new(4), tx2)
+        .await
+        .unwrap();
     let _ = d2.await.unwrap();
 
     assert!(r2.success(), "delta update failed: {r2:?}");
@@ -669,7 +689,10 @@ async fn delta_update_reuses_old_chunks_and_prunes_removed_files() {
     assert_eq!(r2.depots[0].files_removed, 2);
     assert!(!out_dir.join("obsolete.txt").exists());
     assert!(!out_dir.join("keep.bin").exists());
-    assert_eq!(std::fs::read(out_dir.join("moved/keep.bin")).unwrap(), shared);
+    assert_eq!(
+        std::fs::read(out_dir.join("moved/keep.bin")).unwrap(),
+        shared
+    );
     assert_eq!(std::fs::read(out_dir.join("fresh.txt")).unwrap(), added);
 }
 
@@ -748,13 +771,10 @@ async fn control_live_scales_up_above_initial_limit() {
     assert_eq!(control.active_count(), 1);
     // Raise limit live from 1 -> 4 while p1 is held: p2 must acquire immediately.
     control.set_limit(4);
-    let p2 = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        control.acquire(),
-    )
-    .await
-    .expect("live scale-up should immediately allow second permit")
-    .unwrap();
+    let p2 = tokio::time::timeout(std::time::Duration::from_millis(200), control.acquire())
+        .await
+        .expect("live scale-up should immediately allow second permit")
+        .unwrap();
     assert_eq!(control.active_count(), 2);
     drop(p2);
     drop(p1);
@@ -853,8 +873,15 @@ async fn token_broker_mints_on_403_and_retries_same_host() {
     let _ = drain.await.unwrap();
 
     assert!(report.success(), "token broker retry failed: {report:?}");
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "token should be cached after 1 mint");
-    assert_eq!(std::fs::read(out_dir.join("hello.txt")).unwrap(), expected[0].1);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "token should be cached after 1 mint"
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("hello.txt")).unwrap(),
+        expected[0].1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -977,7 +1004,9 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
     ];
     req1.servers = ServerSource::Explicit(vec![Server::parse_explicit(&srv_addr).unwrap()]);
     let (tx1, d1) = drain_events();
-    let r1 = omega_factor::run_job(req1, Control::new(4), tx1).await.unwrap();
+    let r1 = omega_factor::run_job(req1, Control::new(4), tx1)
+        .await
+        .unwrap();
     let _ = d1.await.unwrap();
     assert!(r1.success());
 
@@ -1003,16 +1032,24 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
     ];
     req2.servers = ServerSource::Explicit(vec![Server::parse_explicit(&srv_addr).unwrap()]);
     let (tx2, d2) = drain_events();
-    let r2 = omega_factor::run_job(req2, Control::new(4), tx2).await.unwrap();
+    let r2 = omega_factor::run_job(req2, Control::new(4), tx2)
+        .await
+        .unwrap();
     let _ = d2.await.unwrap();
     assert!(r2.success(), "v2 failed: {r2:?}");
-    assert!(!out_dir.join("gone.txt").exists(), "stale gone.txt must be pruned");
+    assert!(
+        !out_dir.join("gone.txt").exists(),
+        "stale gone.txt must be pruned"
+    );
     assert_eq!(
         std::fs::read(out_dir.join("moved.bin")).unwrap(),
         moved_bytes,
         "moved.bin owned by sibling depot must survive prune"
     );
-    assert_eq!(std::fs::read(out_dir.join("new_a.bin")).unwrap(), new_a_bytes);
+    assert_eq!(
+        std::fs::read(out_dir.join("new_a.bin")).unwrap(),
+        new_a_bytes
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1128,7 +1165,10 @@ async fn completed_rerun_uses_stat_hint_and_validate_catches_tamper() {
     let mut tampered = expected[1].1.clone();
     tampered[0] ^= 0xFF;
     {
-        let f = std::fs::OpenOptions::new().write(true).open(&target).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap();
         use std::io::Write;
         (&f).write_all(&tampered).unwrap();
         f.set_modified(orig_mtime).unwrap();
@@ -1159,4 +1199,148 @@ async fn completed_rerun_uses_stat_hint_and_validate_catches_tamper() {
         records.iter().filter(|r| r.kind == "job_finished").count(),
         1
     );
+}
+
+/// Build a one-chunk depot fixture served identically by two mock servers
+/// with configurable delays.
+fn hedge_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let payload = pattern(77, 16_384);
+    let (id, wire) = make_wire_chunk(&payload);
+    let manifest = serialize_manifest(&[TestFile {
+        name: "tail.bin".into(),
+        content: payload.clone(),
+        chunks: vec![(
+            id.clone(),
+            SteamAdler32::compute(&payload).0,
+            payload.len() as u32,
+            0,
+        )],
+    }]);
+    (manifest, wire, payload)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hedge_loser_completing_does_not_block_primary() {
+    use std::time::Duration;
+    // Primary (first server) would finish in ~2s; the hedge peer needs 8s.
+    // The untried-host hedge delay is 1.5s, so a duplicate launches, but
+    // the primary still wins the race at ~2s and the job must not wait
+    // for the loser.
+    let (manifest_bytes, wire, payload) = hedge_fixture();
+    let primary = MockServer::start().await;
+    let loser = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("/depot/{DEPOT_ID}/chunk/.*")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(wire.clone())
+                .set_delay(Duration::from_millis(2_000)),
+        )
+        .mount(&primary)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("/depot/{DEPOT_ID}/chunk/.*")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(wire)
+                .set_delay(Duration::from_secs(8)),
+        )
+        .mount(&loser)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![
+        Server::parse_explicit(&format!("http://{}", primary.address())).unwrap(),
+        Server::parse_explicit(&format!("http://{}", loser.address())).unwrap(),
+    ]);
+
+    let t0 = std::time::Instant::now();
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(4), tx)
+        .await
+        .unwrap();
+    let _ = drain.await.unwrap();
+    let elapsed = t0.elapsed();
+
+    assert!(report.success(), "hedge race failed: {report:?}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "job waited on the losing hedge copy: {elapsed:?}"
+    );
+    assert_eq!(std::fs::read(out_dir.join("tail.bin")).unwrap(), payload);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hedging_fires_above_two_concurrent_fetches() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use steamroom::depot::{ChunkId, DepotId};
+
+    // Slow first server (4s to headers) + instant second server, limit 8:
+    // with the old `active_count() <= 2` gate, hedging could never fire
+    // while 3 fetches were in flight. Slot-based gating must still rescue
+    // whichever chunk landed on the slow host.
+    let slow = MockServer::start().await;
+    let fast = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("/depot/{DEPOT_ID}/chunk/.*")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(b"x".repeat(4096))
+                .set_delay(Duration::from_secs(4)),
+        )
+        .mount(&slow)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("/depot/{DEPOT_ID}/chunk/.*")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".repeat(4096)))
+        .mount(&fast)
+        .await;
+
+    let fetcher = Arc::new(omega_factor::fetcher::SmartFetcher::new_configured(
+        omega_factor::fetcher::build_client(None).unwrap(),
+        vec![
+            Server::parse_explicit(&format!("http://{}", slow.address())).unwrap(),
+            Server::parse_explicit(&format!("http://{}", fast.address())).unwrap(),
+        ],
+        480,
+        Control::new(8),
+        HashMap::new(),
+        None,
+        true,
+    ));
+
+    let t0 = std::time::Instant::now();
+    let mut handles = Vec::new();
+    for i in 1..=3u8 {
+        let f = fetcher.clone();
+        handles.push(tokio::spawn(async move {
+            f.fetch_chunk_ex(DepotId(DEPOT_ID), &ChunkId([i; 20])).await
+        }));
+    }
+    for h in handles {
+        let res = h.await.unwrap().expect("chunk fetch succeeds");
+        assert_eq!(res.len(), 4096);
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "hedging did not fire at limit 8 with 3 fetches in flight: {elapsed:?}"
+    );
+    // Duplicate/loser bytes are counted at receive time.
+    assert!(fetcher.wire_bytes() >= 4096);
 }

@@ -102,7 +102,10 @@ async fn spacewar_anonymous_token_broker_mints_real_token() {
     for s in servers.iter().take(4) {
         for &(app, depot) in &[(480u32, 481u32), (730, 2347770), (228980, 228984)] {
             let res = broker.get_token(app, depot, &s.vhost).await;
-            println!("probe app={app} depot={depot} kind={} vhost={} -> {res:?}", s.kind, s.vhost);
+            println!(
+                "probe app={app} depot={depot} kind={} vhost={} -> {res:?}",
+                s.kind, s.vhost
+            );
             if let Ok(opt) = res {
                 ok_calls += 1;
                 if let Some(tok) = opt {
@@ -118,13 +121,19 @@ async fn spacewar_anonymous_token_broker_mints_real_token() {
         }
     }
 
-    assert!(ok_calls > 0, "expected at least one Ok response from Steam CM GetCDNAuthToken");
+    assert!(
+        ok_calls > 0,
+        "expected at least one Ok response from Steam CM GetCDNAuthToken"
+    );
     if let Some((vhost, tok1)) = minted {
         assert!(
             tok1.starts_with("?__token__=") || tok1.starts_with('?'),
             "unexpected token suffix format: {tok1}"
         );
-        println!("Confirmed token format for {vhost}: prefix={}", &tok1[..tok1.len().min(32)]);
+        println!(
+            "Confirmed token format for {vhost}: prefix={}",
+            &tok1[..tok1.len().min(32)]
+        );
     } else {
         println!("Top CDN servers returned Ok(None) (no token required in this region); negative caching verified!");
     }

@@ -463,9 +463,7 @@ async fn cmd_download(cli: Cli) -> ExitCode {
         }
         ServerSource::Explicit(list)
     } else if cli.use_lancache && cli.proxy.is_some() {
-        eprintln!(
-            "warning: -use-lancache ignored because -proxy is set (prevents local DNS leak)"
-        );
+        eprintln!("warning: -use-lancache ignored because -proxy is set (prevents local DNS leak)");
         ServerSource::Directory {
             cell_id: cli.cell_id,
         }

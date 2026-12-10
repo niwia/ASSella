@@ -443,7 +443,8 @@ impl Pool {
             } else {
                 5_000_000.0 / (1.0 + idx as f64 * 0.25)
             };
-            let score = base / ((1.0 + st.in_flight as f64 * 0.5) * (1.0 + st.failures as f64 * 2.0));
+            let score =
+                base / ((1.0 + st.in_flight as f64 * 0.5) * (1.0 + st.failures as f64 * 2.0));
             if best.is_none_or(|(_, s)| score > s) {
                 best = Some((idx, score));
             }
@@ -488,6 +489,21 @@ impl Pool {
         let mut inner = self.inner.lock().await;
         let st = &mut inner.states[idx];
         st.in_flight = st.in_flight.saturating_sub(1);
+    }
+
+    /// Record a latency sample without success/failure bookkeeping (used
+    /// for attempt-deadline expiries so slow hosts learn longer deadlines).
+    async fn record_latency(&self, idx: usize, latency_ms: f64) {
+        if latency_ms <= 0.0 {
+            return;
+        }
+        let mut inner = self.inner.lock().await;
+        let st = &mut inner.states[idx];
+        st.ewma_latency_ms = if st.ewma_latency_ms == 0.0 {
+            latency_ms
+        } else {
+            st.ewma_latency_ms * 0.8 + latency_ms * 0.2
+        };
     }
 
     async fn report_success(&self, idx: usize, bps: f64, latency_ms: f64) {
@@ -557,9 +573,11 @@ pub struct ServerStats {
 #[allow(deprecated)] // ring provider has no PQ hybrids; acceptable for CDN chunk TLS
 pub fn build_client(proxy: Option<&str>) -> Result<reqwest::Client, OmegaError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    // NOTE: no client-wide total timeout. Attempt deadlines govern chunk
+    // requests, and a total cap here would kill legitimate large chunks
+    // under a low speed limit (body is throttled after headers arrive).
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(60))
         .tcp_keepalive(Duration::from_secs(60))
         .pool_max_idle_per_host(16)
         .user_agent("omega_factor/0.1.0");
@@ -588,6 +606,13 @@ enum AttemptOutcome {
         retry_after: Option<Duration>,
         auth_required: bool,
         not_found: bool,
+        /// True when an attempt deadline expired (headers or body). The
+        /// elapsed time is fed back as a latency sample so the *next*
+        /// attempt on this host gets a longer deadline instead of the
+        /// same untried-host default — otherwise slow links can never
+        /// learn their way past the initial deadline.
+        timed_out: bool,
+        latency_ms: f64,
     },
     Cancelled,
 }
@@ -603,6 +628,8 @@ pub struct SmartFetcher {
     wire_bytes: Arc<AtomicU64>,
     fetched_chunks: Arc<AtomicU64>,
     retries: Arc<AtomicU64>,
+    /// Concurrent hedged duplicate requests currently in flight (cap 2).
+    hedge_inflight: Arc<AtomicUsize>,
 }
 
 impl SmartFetcher {
@@ -639,6 +666,7 @@ impl SmartFetcher {
             wire_bytes: Arc::new(AtomicU64::new(0)),
             fetched_chunks: Arc::new(AtomicU64::new(0)),
             retries: Arc::new(AtomicU64::new(0)),
+            hedge_inflight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -713,16 +741,22 @@ impl SmartFetcher {
             r = tokio::time::timeout(deadline, req.send()) => match r {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => return AttemptOutcome::Retryable {
-                    message: format!("transport error from {}: {e}", server.host),
+                    // without_url(): reqwest embeds the full request URL in
+                    // its Display, which would leak ?__token__=… into logs.
+                    message: format!("transport error from {}: {}", server.host, e.without_url()),
                     retry_after: None,
                     auth_required: false,
                     not_found: false,
+                    timed_out: false,
+                    latency_ms: 0.0,
                 },
                 Err(_) => return AttemptOutcome::Retryable {
                     message: format!("header deadline ({:.1}s) expired on {}", deadline.as_secs_f64(), server.host),
                     retry_after: None,
                     auth_required: false,
                     not_found: false,
+                    timed_out: true,
+                    latency_ms: deadline.as_secs_f64() * 1000.0,
                 },
             }
         };
@@ -743,6 +777,8 @@ impl SmartFetcher {
                 retry_after,
                 auth_required: auth,
                 not_found,
+                timed_out: false,
+                latency_ms: 0.0,
             };
         }
 
@@ -757,6 +793,8 @@ impl SmartFetcher {
                     retry_after: None,
                     auth_required: false,
                     not_found: false,
+                    timed_out: true,
+                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
                 };
             }
             let piece_timeout = if self.control.speed_limit() == 0 {
@@ -774,11 +812,18 @@ impl SmartFetcher {
                         retry_after: None,
                         auth_required: false,
                         not_found: false,
+                        timed_out: true,
+                        latency_ms: started.elapsed().as_secs_f64() * 1000.0,
                     },
                 }
             };
             match piece {
                 Some(Ok(bytes)) => {
+                    // Receive-time wire accounting: bytes counts the moment
+                    // they arrive, so failed attempts and dropped hedge
+                    // losers are honestly included in wire totals.
+                    self.wire_bytes
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     if let Err(e) = self.control.throttle(bytes.len()).await {
                         return match e {
                             FetchError::Cancelled => AttemptOutcome::Cancelled,
@@ -787,6 +832,8 @@ impl SmartFetcher {
                                 retry_after: None,
                                 auth_required: false,
                                 not_found: false,
+                                timed_out: false,
+                                latency_ms: 0.0,
                             },
                         };
                     }
@@ -794,10 +841,12 @@ impl SmartFetcher {
                 }
                 Some(Err(e)) => {
                     return AttemptOutcome::Retryable {
-                        message: format!("stream error from {}: {e}", server.host),
+                        message: format!("stream error from {}: {}", server.host, e.without_url()),
                         retry_after: None,
                         auth_required: false,
                         not_found: false,
+                        timed_out: false,
+                        latency_ms: 0.0,
                     };
                 }
                 None => break,
@@ -814,6 +863,27 @@ impl SmartFetcher {
         }
     }
 
+    /// Try to take one of the (max 2) global hedge slots. Hedging is gated
+    /// by *slot availability*, not total concurrency: a slow chunk may be
+    /// duplicated whenever a slot is free, even mid-download at high
+    /// limits, while total duplicate traffic stays bounded.
+    fn try_acquire_hedge_slot(&self) -> bool {
+        if self.hedge_inflight.fetch_add(1, Ordering::SeqCst) < 2 {
+            true
+        } else {
+            self.hedge_inflight.fetch_sub(1, Ordering::SeqCst);
+            false
+        }
+    }
+
+    fn release_hedge_slot(&self) {
+        let _ = self
+            .hedge_inflight
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            });
+    }
+
     async fn attempt_with_optional_hedge(
         &self,
         idx1: usize,
@@ -824,9 +894,11 @@ impl SmartFetcher {
         let tok1 = self.cached_token(depot_id.0, &server1.vhost).await;
         let deadline1 = self.pool.attempt_deadline(idx1).await;
 
+        // NOTE: the hedge slot is only taken after the hedge delay actually
+        // fires (below), not up front — taking it eagerly lets fast chunks
+        // that complete within the delay starve genuinely slow ones.
         let can_hedge = self.allow_hedging
             && self.control.speed_limit() == 0
-            && self.control.active_count() <= 2
             && self.pool.eligible_count(depot_id.0).await >= 2;
 
         if !can_hedge {
@@ -846,8 +918,17 @@ impl SmartFetcher {
             _ = tokio::time::sleep(hedge_delay) => {}
         }
 
+        // Primary is genuinely straggling: now compete for a hedge slot.
+        if !self.try_acquire_hedge_slot() {
+            let res = fut1.await;
+            return (idx1, res);
+        }
+        // Hedge slot held from here; every exit path below releases it.
+
         let Some(idx2) = self.pool.pick_hedge_peer(depot_id.0, idx1).await else {
-            return (idx1, fut1.await);
+            let res = fut1.await;
+            self.release_hedge_slot();
+            return (idx1, res);
         };
 
         let server2 = self.pool.server(idx2).await;
@@ -856,7 +937,7 @@ impl SmartFetcher {
         let fut2 = self.attempt(&server2, depot_id, chunk_id, &tok2, deadline2);
         tokio::pin!(fut2);
 
-        tokio::select! {
+        let result = tokio::select! {
             res1 = &mut fut1 => {
                 self.pool.release_neutral(idx2).await;
                 (idx1, res1)
@@ -865,7 +946,9 @@ impl SmartFetcher {
                 self.pool.release_neutral(idx1).await;
                 (idx2, res2)
             }
-        }
+        };
+        self.release_hedge_slot();
+        result
     }
 
     /// Fetch raw encrypted chunk bytes using the scored pool, adaptive timeouts,
@@ -924,8 +1007,7 @@ impl SmartFetcher {
                     bps,
                     latency_ms,
                 } => {
-                    self.wire_bytes
-                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    // wire_bytes counted at receive time inside attempt().
                     self.fetched_chunks.fetch_add(1, Ordering::Relaxed);
                     self.pool.report_success(used_idx, bps, latency_ms).await;
                     return Ok(bytes);
@@ -941,21 +1023,27 @@ impl SmartFetcher {
                     retry_after,
                     auth_required,
                     not_found,
+                    timed_out,
+                    latency_ms,
                 } => {
                     last_message = message;
+                    if timed_out && latency_ms > 0.0 {
+                        self.pool.record_latency(used_idx, latency_ms).await;
+                    }
                     if auth_required {
                         if let Some(ref broker) = self.token_broker {
                             let server = self.pool.server(used_idx).await;
                             if !minted_for_host.contains(&server.vhost) {
                                 minted_for_host.insert(server.vhost.clone());
-                                if let Ok(Some(suffix)) =
-                                    broker.get_token(self.app_id, depot_id.0, &server.vhost).await
+                                if let Ok(Some(suffix)) = broker
+                                    .get_token(self.app_id, depot_id.0, &server.vhost)
+                                    .await
                                 {
                                     if !suffix.is_empty() {
-                                        self.tokens
-                                            .lock()
-                                            .await
-                                            .insert((depot_id.0, server.vhost.clone()), suffix.clone());
+                                        self.tokens.lock().await.insert(
+                                            (depot_id.0, server.vhost.clone()),
+                                            suffix.clone(),
+                                        );
                                         // Retry the same host immediately once with the fresh token.
                                         self.retries.fetch_add(1, Ordering::Relaxed);
                                         let dl = self.pool.attempt_deadline(used_idx).await;
@@ -968,8 +1056,6 @@ impl SmartFetcher {
                                                 bps,
                                                 latency_ms,
                                             } => {
-                                                self.wire_bytes
-                                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                                                 self.fetched_chunks.fetch_add(1, Ordering::Relaxed);
                                                 self.pool
                                                     .report_success(used_idx, bps, latency_ms)
@@ -992,13 +1078,20 @@ impl SmartFetcher {
                                                 retry_after: ra2,
                                                 auth_required: auth2,
                                                 not_found: nf2,
+                                                timed_out: to2,
+                                                latency_ms: lat2,
                                             } => {
                                                 last_message = m2;
+                                                if to2 && lat2 > 0.0 {
+                                                    self.pool.record_latency(used_idx, lat2).await;
+                                                }
                                                 if nf2 {
                                                     not_found_servers.insert(used_idx);
                                                 }
                                                 self.pool
-                                                    .report_failure(used_idx, depot_id.0, ra2, auth2)
+                                                    .report_failure(
+                                                        used_idx, depot_id.0, ra2, auth2,
+                                                    )
                                                     .await;
                                                 continue;
                                             }
@@ -1190,7 +1283,24 @@ mod tests {
             _ => panic!("ready"),
         };
         pool.report_success(idx, 10_000_000.0, 1_500.0).await;
-        assert_eq!(pool.attempt_deadline(idx).await, Duration::from_millis(6_000));
+        assert_eq!(
+            pool.attempt_deadline(idx).await,
+            Duration::from_millis(6_000)
+        );
         assert_eq!(pool.hedge_delay(idx).await, Duration::from_millis(3_000));
+    }
+
+    #[tokio::test]
+    async fn pool_records_timeout_latency_for_deadline() {
+        // A deadline expiry must teach the pool a latency sample, otherwise
+        // slow-link hosts stay pinned at the untried 15s deadline forever.
+        let control = Control::new(4);
+        let s0 = Server::parse_explicit("http://s0.example:80").unwrap();
+        let s1 = Server::parse_explicit("http://s1.example:80").unwrap();
+        let pool = Pool::new(vec![s0, s1], control);
+        assert_eq!(pool.attempt_deadline(0).await, Duration::from_secs(15));
+        pool.record_latency(0, 15_000.0).await;
+        // 4x the learned 15s latency, clamped to the 60s ceiling.
+        assert_eq!(pool.attempt_deadline(0).await, Duration::from_secs(60));
     }
 }
