@@ -673,6 +673,7 @@ class GameManagerScanningMixin:
             ".DepotDownloader",
             ".accela",
             ".depotdownloader",
+            ".omega",
         ):
             marker_path = os.path.join(game_path, marker_name)
             if os.path.exists(marker_path):

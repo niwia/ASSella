@@ -149,8 +149,13 @@ class _SteamClientWorker(threading.Thread):
             connected = self.client.connect(retry=max_retries)
             if connected and getattr(self.client, "connected", False):
                 self.client.anonymous_login()
+                # SteamClient.anonymous_login() waits internally for ClientLogOnResponse
+                # and fires 'logged_on' before returning; only wait if not yet logged_on.
+                if getattr(self.client, "logged_on", False):
+                    logger.debug("SteamClientWorker connected & logged on anonymously.")
+                    return True
                 login_ok = self.client.wait_event("logged_on", timeout=timeout)
-                if login_ok is not None:
+                if login_ok is not None or getattr(self.client, "logged_on", False):
                     logger.debug("SteamClientWorker connected & logged on anonymously.")
                     return True
                 else:

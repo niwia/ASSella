@@ -1538,17 +1538,30 @@ class DownloadDepotsTask(QObject):
                 except Exception as e:
                     self.progress.emit(f"Warning: Failed to copy resume manifest: {e}")
 
-            # Fallback 1: check if the manifest exists in the library's local depotcache folder
+            # Fallback 1: check if the manifest exists locally in depotcache,
+            # the game's .DepotDownloader folder, or ACCELA's manifests cache.
             if not os.path.exists(manifest_file_path) or os.path.getsize(manifest_file_path) == 0:
-                local_depotcache_path = os.path.join(dest_path, "depotcache", f"{depot_id}_{manifest_id}.manifest")
-                if os.path.exists(local_depotcache_path) and os.path.getsize(local_depotcache_path) > 0:
-                    try:
-                        import shutil
-                        os.makedirs(manifest_dir, exist_ok=True)
-                        shutil.copy(local_depotcache_path, manifest_file_path)
-                        self.progress.emit(f"Recovered manifest from local depotcache: {depot_id}_{manifest_id}.manifest")
-                    except Exception as e:
-                        self.progress.emit(f"Warning: Failed to copy local depotcache manifest: {e}")
+                from utils.manifest_resolver import is_valid_manifest
+
+                local_candidates = [
+                    os.path.join(dest_path, "depotcache", f"{depot_id}_{manifest_id}.manifest"),
+                    os.path.join(download_dir, ".DepotDownloader", f"{depot_id}_{manifest_id}.manifest"),
+                    os.path.join(get_base_path(), "manifests", f"{depot_id}_{manifest_id}.manifest"),
+                ]
+                for local_mf_cand in local_candidates:
+                    if os.path.isfile(local_mf_cand) and os.path.getsize(local_mf_cand) > 0:
+                        if not is_valid_manifest(local_mf_cand):
+                            continue
+                        try:
+                            import shutil
+                            os.makedirs(manifest_dir, exist_ok=True)
+                            shutil.copy2(local_mf_cand, manifest_file_path)
+                            self.progress.emit(
+                                f"Recovered manifest from local cache: {depot_id}_{manifest_id}.manifest"
+                            )
+                            break
+                        except Exception as e:
+                            self.progress.emit(f"Warning: Failed to copy local cached manifest: {e}")
 
             # Fallback 2: if manifest is missing or empty, generate single manifest directly via at0-m/Hubcap
             prep_gen_err = ""

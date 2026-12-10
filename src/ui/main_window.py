@@ -768,6 +768,9 @@ class MainWindow(
         jobs = getattr(self, "_pending_omega_jobs", None)
         if not jobs:
             return
+        if not self.isVisible():
+            self._pending_omega_jobs = None
+            return
         if self.task_manager and self.task_manager.is_processing:
             QTimer.singleShot(5000, self._retry_pending_omega_prompt)
             return

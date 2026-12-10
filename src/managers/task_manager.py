@@ -2518,14 +2518,16 @@ class TaskManager(
             self.download_task is not None
             and self.download_task.__class__.__name__ == "OmegaDownloadTask"
         ):
-            # omega_factor honours the cooperative cancel command and its
-            # task thread escalates terminate->kill itself; an immediate
-            # SIGKILL here would cut off the journal/status flush. Give it
-            # a grace window, then backstop with the hard kill (no-op if
-            # the worker already exited cleanly).
-            grace = threading.Timer(3.0, self._kill_download_process)
-            grace.daemon = True
-            grace.start()
+            # Pin the specific worker process at cancel time so a stale grace
+            # timer can never SIGKILL a subsequent job's worker if the user
+            # starts a new download within the 3-second grace window.
+            target_proc = getattr(self.download_task, "process", None)
+            if target_proc is not None:
+                grace = threading.Timer(
+                    3.0, self._kill_download_process, args=(target_proc,)
+                )
+                grace.daemon = True
+                grace.start()
         else:
             self._kill_download_process()
 
@@ -2581,15 +2583,22 @@ class TaskManager(
         )
         return reply == ThemedMessageBox.StandardButton.Yes
 
-    def _kill_download_process(self):
-        if self.download_task and self.download_task.process:
+    def _kill_download_process(self, target_proc=None):
+        proc = (
+            target_proc
+            if target_proc is not None
+            else getattr(self.download_task, "process", None)
+        )
+        if proc is not None:
+            if target_proc is not None and proc.poll() is not None:
+                return
             if psutil is None:
                 logger.error(
                     "psutil unavailable; cannot terminate process safely."
                 )
                 return
             try:
-                p = psutil.Process(self.download_task.process.pid)
+                p = psutil.Process(proc.pid)
                 for child in p.children(recursive=True):
                     try:
                         child.kill()

@@ -315,6 +315,8 @@ class OmegaDownloadTask(QObject):
         finally:
             hb_stop.set()
             hb_thread.join(timeout=2.0)
+            self._shutdown_process()
+            stderr_thread.join(timeout=1.0)
 
     def _heartbeat_loop(self, stop: threading.Event):
         """Repaint the speed label during event silence (>=2s).

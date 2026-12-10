@@ -1156,9 +1156,16 @@ class CLITaskManager:
         import tempfile
 
         temp_manifest_dir = os.path.join(tempfile.gettempdir(), "mistwalker_manifests")
-        if not os.path.exists(temp_manifest_dir):
-            return
+        from utils.steam_manifest import get_install_folder_name
 
+        install_folder = get_install_folder_name(self.game_data)
+        game_ddm_dir = (
+            os.path.join(
+                self.current_dest_path, "steamapps", "common", install_folder, ".DepotDownloader"
+            )
+            if install_folder
+            else ""
+        )
         target_depotcache_dir = os.path.join(self.current_dest_path, "depotcache")
 
         try:
@@ -1166,20 +1173,27 @@ class CLITaskManager:
             manifests_map = self.game_data.get("manifests", {})
 
             if not manifests_map:
-                shutil.rmtree(temp_manifest_dir)
+                if os.path.exists(temp_manifest_dir):
+                    shutil.rmtree(temp_manifest_dir)
                 return
 
             moved_count = 0
             for depot_id, manifest_gid in manifests_map.items():
                 manifest_filename = f"{depot_id}_{manifest_gid}.manifest"
-                source_path = os.path.join(temp_manifest_dir, manifest_filename)
+                temp_src = os.path.join(temp_manifest_dir, manifest_filename)
+                ddm_src = os.path.join(game_ddm_dir, manifest_filename) if game_ddm_dir else ""
                 dest = os.path.join(target_depotcache_dir, manifest_filename)
-                if os.path.exists(source_path):
-                    shutil.move(source_path, dest)
+                if os.path.exists(temp_src):
+                    shutil.move(temp_src, dest)
+                    moved_count += 1
+                elif ddm_src and os.path.exists(ddm_src) and not os.path.exists(dest):
+                    shutil.copy2(ddm_src, dest)
                     moved_count += 1
 
-            self.logger.info(f"Moved {moved_count} manifest files to depotcache.")
-            shutil.rmtree(temp_manifest_dir)
+            if moved_count:
+                self.logger.info(f"Moved {moved_count} manifest files to depotcache.")
+            if os.path.exists(temp_manifest_dir):
+                shutil.rmtree(temp_manifest_dir)
         except (OSError, shutil.Error) as e:
             self.logger.error(f"Failed to move manifests to depotcache: {e}")
 

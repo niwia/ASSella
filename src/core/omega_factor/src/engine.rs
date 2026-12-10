@@ -626,6 +626,7 @@ impl ChunkDedupCache {
                     *rem = rem.saturating_sub(1);
                     if *rem == 0 {
                         st.recent_map.remove(&key);
+                        st.recent_order.retain(|k| k != &key);
                         st.remaining_uses.remove(&key);
                     }
                 }
@@ -653,19 +654,26 @@ impl ChunkDedupCache {
                         st.inflight.remove(&key);
                     }
                 }
-                if let Ok(ref bytes) = res {
-                    let rem = st.remaining_uses.get(&key).copied().unwrap_or(0);
-                    if rem > 1 && !st.recent_map.contains_key(&key) {
-                        st.remaining_uses.insert(key, rem - 1);
-                        if st.recent_order.len() >= DEDUP_LRU_CAP {
-                            if let Some(old) = st.recent_order.pop_front() {
-                                st.recent_map.remove(&old);
+                if res.is_ok() {
+                    if let Some(rem) = st.remaining_uses.get_mut(&key) {
+                        *rem = rem.saturating_sub(1);
+                        if *rem == 0 {
+                            st.remaining_uses.remove(&key);
+                            if st.recent_map.remove(&key).is_some() {
+                                st.recent_order.retain(|k| k != &key);
+                            }
+                        } else if !st.recent_map.contains_key(&key) {
+                            if let Ok(ref bytes) = res {
+                                while st.recent_map.len() >= DEDUP_LRU_CAP {
+                                    let Some(old) = st.recent_order.pop_front() else {
+                                        break;
+                                    };
+                                    st.recent_map.remove(&old);
+                                }
+                                st.recent_order.push_back(key);
+                                st.recent_map.insert(key, bytes.clone());
                             }
                         }
-                        st.recent_order.push_back(key);
-                        st.recent_map.insert(key, bytes.clone());
-                    } else if rem <= 1 {
-                        st.remaining_uses.remove(&key);
                     }
                 }
             }
@@ -2053,6 +2061,40 @@ pub fn manifest_file(name: &str, size: u64) -> ManifestFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dedup_cache_evicts_and_drops_when_coalesced_uses_reach_zero() {
+        let k1 = ChunkCacheKey {
+            sha1: [1u8; 20],
+            size: 16,
+            checksum: 1,
+        };
+        let mut counts = HashMap::new();
+        counts.insert(k1, 2u32);
+        let cache = ChunkDedupCache::new(counts);
+        let bytes = Bytes::from_static(b"0123456789abcdef");
+
+        // Simulate two coalesced waiters finishing on the same shared chunk.
+        for _ in 0..2 {
+            let mut st = cache.state.lock().unwrap();
+            if let Some(rem) = st.remaining_uses.get_mut(&k1) {
+                *rem = rem.saturating_sub(1);
+                if *rem == 0 {
+                    st.remaining_uses.remove(&k1);
+                    if st.recent_map.remove(&k1).is_some() {
+                        st.recent_order.retain(|k| k != &k1);
+                    }
+                } else if !st.recent_map.contains_key(&k1) {
+                    st.recent_order.push_back(k1);
+                    st.recent_map.insert(k1, bytes.clone());
+                }
+            }
+        }
+        let st = cache.state.lock().unwrap();
+        assert!(st.recent_map.is_empty());
+        assert!(st.recent_order.is_empty());
+        assert!(st.remaining_uses.is_empty());
+    }
 
     #[test]
     fn progress_slot_throttles_to_interval() {

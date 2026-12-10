@@ -265,6 +265,26 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertTrue(proc.stdin.closed)
         proc.terminate.assert_not_called()
 
+    def test_stale_cancel_grace_timer_does_not_kill_subsequent_job(self):
+        from unittest.mock import MagicMock
+        from managers.task_manager import TaskManager
+
+        tm = TaskManager.__new__(TaskManager)
+        proc1 = MagicMock()
+        proc1.pid = 11111
+        proc1.poll.return_value = 0  # Already exited cleanly before grace fires
+
+        proc2 = MagicMock()
+        proc2.pid = 22222
+        proc2.poll.return_value = None
+
+        tm.download_task = MagicMock()
+        tm.download_task.process = proc2
+
+        with patch("managers.task_manager.psutil.Process") as ps_cls:
+            tm._kill_download_process(target_proc=proc1)
+        ps_cls.assert_not_called()
+
     def test_auto_tune_learns_from_wire_throughput(self):
         from unittest.mock import MagicMock
 

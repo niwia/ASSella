@@ -566,6 +566,83 @@ class TestOmegaResume(unittest.TestCase):
             choices2.assert_called_once()
         self.assertFalse(spec_path.exists())
 
+    def test_prepare_downloads_recovers_from_local_ddm_and_manifests_without_network(self):
+        from PyQt6.QtCore import QSettings
+        from core.tasks.download_depots_task import DownloadDepotsTask
+
+        dest_lib = Path(self.tmp) / "SteamLib"
+        game_dir = dest_lib / "steamapps" / "common" / "Spacewar"
+        ddm_dir = game_dir / ".DepotDownloader"
+        ddm_dir.mkdir(parents=True)
+        local_mf = ddm_dir / "481_999.manifest"
+        local_mf.write_bytes(b"cached-ddm-manifest-bytes")
+
+        game_data = {
+            "appid": "480",
+            "game_name": "Spacewar",
+            "installdir": "Spacewar",
+            "manifests": {"481": "999"},
+            "depots": {"481": {"size": "1000", "key": "ab" * 32}},
+        }
+        s = QSettings(os.path.join(self.tmp, "ddm_cache.ini"), QSettings.Format.IniFormat)
+        temp_root = Path(self.tmp) / "tmp_work"
+        temp_root.mkdir()
+        ddm = DownloadDepotsTask()
+        with patch("core.tasks.download_depots_task.get_settings", return_value=s), \
+             patch("tempfile.gettempdir", return_value=str(temp_root)), \
+             patch("core.steam_helpers.is_path_in_steam_library", return_value=True), \
+             patch("utils.game_modes.resolve_install_layout", return_value=(False, str(game_dir))), \
+             patch("utils.manifest_resolver.sanitize_manifest_file"), \
+             patch("utils.manifest_resolver.is_valid_manifest", return_value=True), \
+             patch("core.morrenus_api.generate_single_manifest") as gen_mock:
+            cmds, skipped, _ = ddm._prepare_downloads(game_data, ["481"], str(dest_lib))
+        gen_mock.assert_not_called()
+        self.assertEqual(skipped, [])
+        mf_flag = cmds[0][cmds[0].index("-manifestfile") + 1]
+        self.assertEqual(Path(mf_flag).read_bytes(), b"cached-ddm-manifest-bytes")
+
+    def test_cli_move_manifests_falls_back_to_game_ddm_dir(self):
+        import logging
+        from managers.cli_manager import CLITaskManager
+
+        dest_lib = Path(self.tmp) / "SteamLib"
+        game_dir = dest_lib / "steamapps" / "common" / "Spacewar"
+        ddm_dir = game_dir / ".DepotDownloader"
+        ddm_dir.mkdir(parents=True)
+        (ddm_dir / "481_999.manifest").write_bytes(b"manifest-from-omega")
+
+        tm = CLITaskManager(MagicMock(), logging.getLogger("test"))
+        tm.game_data = {"appid": "480", "installdir": "Spacewar", "manifests": {"481": "999"}}
+        tm.current_dest_path = str(dest_lib)
+        temp_empty = Path(self.tmp) / "no_temp"
+        with patch("tempfile.gettempdir", return_value=str(temp_empty)):
+            tm._move_manifests_to_depotcache()
+        copied = dest_lib / "depotcache" / "481_999.manifest"
+        self.assertTrue(copied.is_file())
+        self.assertEqual(copied.read_bytes(), b"manifest-from-omega")
+
+    def test_steam_worker_connect_and_login_skips_redundant_wait_when_already_logged_on(self):
+        from core.steam_api import _SteamClientWorker
+
+        worker = _SteamClientWorker()
+        fake_client = MagicMock()
+        fake_client.connect.return_value = True
+        fake_client.connected = True
+        fake_client.logged_on = True
+        with patch.object(worker, "_setup_client", lambda: setattr(worker, "client", fake_client)):
+            ok = worker._connect_and_login(max_retries=1, timeout=8)
+        self.assertTrue(ok)
+        fake_client.anonymous_login.assert_called_once()
+        fake_client.wait_event.assert_not_called()
+
+    def test_scanning_marker_probe_detects_omega_dir(self):
+        from managers.game_manager_mixins.scanning import GameManagerScanningMixin
+
+        gdir = Path(self.tmp) / "OmegaGame"
+        (gdir / ".omega").mkdir(parents=True)
+        found = GameManagerScanningMixin._get_accela_marker_path(str(gdir))
+        self.assertEqual(found, str(gdir / ".omega"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

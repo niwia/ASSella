@@ -104,12 +104,19 @@ class _DumpThread(QThread):
                         depot_key=depot_key,
                     )
                     if raw_manifest:
-                        manifest_file = os.path.join(
-                            dump.temp_dir,
-                            f"{dump.depot_id}_{dump.manifest_id}.manifest",
+                        from utils.manifest_resolver import (
+                            is_valid_manifest,
+                            sanitize_manifest_bytes,
                         )
-                        Path(manifest_file).write_bytes(raw_manifest)
-                        using_omega = os.path.isfile(manifest_file)
+
+                        clean_manifest = sanitize_manifest_bytes(raw_manifest)
+                        if is_valid_manifest(clean_manifest):
+                            manifest_file = os.path.join(
+                                dump.temp_dir,
+                                f"{dump.depot_id}_{dump.manifest_id}.manifest",
+                            )
+                            Path(manifest_file).write_bytes(clean_manifest)
+                            using_omega = os.path.isfile(manifest_file)
                     else:
                         logger.debug(
                             f"[DumpRunner] Provider manifest generation unavailable ({gen_err}); falling back to DepotDownloader listing"
