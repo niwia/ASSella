@@ -157,10 +157,39 @@ pub fn save_job_spec(
     job_id: Option<String>,
 ) -> io::Result<()> {
     let path = spec_path(output_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let spec = JobSpecFile::from_request(req, status, job_id, req.persist_keys);
+    let omega_dir = path.parent().unwrap_or(output_dir);
+    std::fs::create_dir_all(omega_dir)?;
+    let mut spec = JobSpecFile::from_request(req, status, job_id, req.persist_keys);
+    // Snapshot external (often /tmp) selective filelists inside `.omega/filelist.txt`
+    // so ASSella's post-exit temp cleanup or a reboot never drops selective filters
+    // on resume. Remove stale snapshots when a subsequent job omits `-filelist`.
+    let saved_filelist = omega_dir.join("filelist.txt");
+    spec.request.filelist = match &req.filelist {
+        Some(src) if src == &saved_filelist => Some(saved_filelist),
+        Some(src) => match std::fs::read(src) {
+            Ok(bytes) => {
+                let fl_tmp = omega_dir.join(format!("filelist.txt.tmp-{}", std::process::id()));
+                let wrote = std::fs::File::create(&fl_tmp)
+                    .and_then(|mut f| {
+                        f.write_all(&bytes)?;
+                        f.sync_data()
+                    })
+                    .and_then(|_| std::fs::rename(&fl_tmp, &saved_filelist));
+                if wrote.is_ok() {
+                    Some(saved_filelist)
+                } else {
+                    let _ = std::fs::remove_file(&fl_tmp);
+                    Some(src.clone())
+                }
+            }
+            Err(_) if saved_filelist.is_file() => Some(saved_filelist),
+            Err(_) => Some(src.clone()),
+        },
+        None => {
+            let _ = std::fs::remove_file(&saved_filelist);
+            None
+        }
+    };
     let json = serde_json::to_string_pretty(&spec).map_err(io::Error::other)?;
     let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
     {
@@ -300,5 +329,34 @@ mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].depot_id, 481);
         assert_eq!(open[0].manifest_id, 100);
+    }
+
+    #[test]
+    fn save_job_spec_snapshots_filelist_and_clears_when_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp_fl_dir = tempfile::tempdir().unwrap();
+        let tmp_fl = tmp_fl_dir.path().join("selective_filelist_481.txt");
+        std::fs::write(&tmp_fl, "bin/game.exe\nassets/*.pak\n").unwrap();
+
+        let mut req = sample_req(dir.path());
+        req.filelist = Some(tmp_fl.clone());
+        save_job_spec(dir.path(), &req, "running", Some("job-fl".into())).unwrap();
+
+        // Simulate ASSella's _cleanup_temp_files / reboot wiping /tmp.
+        std::fs::remove_file(&tmp_fl).unwrap();
+        let loaded = load_job_spec(dir.path()).unwrap();
+        let persisted = loaded.request.filelist.expect("persisted filelist path");
+        assert!(persisted.ends_with(".omega/filelist.txt"), "{persisted:?}");
+        assert_eq!(
+            std::fs::read_to_string(&persisted).unwrap(),
+            "bin/game.exe\nassets/*.pak\n"
+        );
+
+        // Next full job (filelist = None) clears the stale snapshot.
+        req.filelist = None;
+        save_job_spec(dir.path(), &req, "running", Some("job-full".into())).unwrap();
+        let loaded2 = load_job_spec(dir.path()).unwrap();
+        assert!(loaded2.request.filelist.is_none());
+        assert!(!persisted.exists());
     }
 }

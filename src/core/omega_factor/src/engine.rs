@@ -2062,38 +2062,156 @@ pub fn manifest_file(name: &str, size: u64) -> ManifestFile {
 mod tests {
     use super::*;
 
-    #[test]
-    fn dedup_cache_evicts_and_drops_when_coalesced_uses_reach_zero() {
-        let k1 = ChunkCacheKey {
-            sha1: [1u8; 20],
-            size: 16,
-            checksum: 1,
-        };
-        let mut counts = HashMap::new();
-        counts.insert(k1, 2u32);
-        let cache = ChunkDedupCache::new(counts);
-        let bytes = Bytes::from_static(b"0123456789abcdef");
+    fn test_wire_chunk(key_bytes: &[u8; 32], plaintext: &[u8]) -> (ManifestChunk, Vec<u8>) {
+        use aes::cipher::BlockModeEncrypt;
+        use aes::Aes256;
+        use cbc::cipher::block_padding::{NoPadding, Pkcs7};
+        use cbc::cipher::KeyIvInit;
+        use sha1::{Digest, Sha1};
 
-        // Simulate two coalesced waiters finishing on the same shared chunk.
-        for _ in 0..2 {
-            let mut st = cache.state.lock().unwrap();
-            if let Some(rem) = st.remaining_uses.get_mut(&k1) {
-                *rem = rem.saturating_sub(1);
-                if *rem == 0 {
-                    st.remaining_uses.remove(&k1);
-                    if st.recent_map.remove(&k1).is_some() {
-                        st.recent_order.retain(|k| k != &k1);
-                    }
-                } else if !st.recent_map.contains_key(&k1) {
-                    st.recent_order.push_back(k1);
-                    st.recent_map.insert(k1, bytes.clone());
-                }
+        let compressed = zstd::bulk::compress(plaintext, 3).expect("zstd compress");
+        let crc = crate::journal::crc32_ieee(&compressed);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"VSZa");
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame.extend_from_slice(&compressed);
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame.extend_from_slice(&(plaintext.len() as u64).to_le_bytes());
+        frame.extend_from_slice(b"zsv");
+
+        let iv = [5u8; 16];
+        let enc_iv = cbc::Encryptor::<Aes256>::new_from_slices(key_bytes, &[0u8; 16])
+            .unwrap()
+            .encrypt_padded_vec::<NoPadding>(&iv);
+        let enc_body = cbc::Encryptor::<Aes256>::new_from_slices(key_bytes, &iv)
+            .unwrap()
+            .encrypt_padded_vec::<Pkcs7>(&frame);
+        let mut wire = enc_iv;
+        wire.extend_from_slice(&enc_body);
+
+        let sha1: [u8; 20] = Sha1::digest(plaintext).into();
+        let meta = ManifestChunk {
+            id: ChunkId(sha1),
+            checksum: crate::chunk::steam_adler32(plaintext),
+            offset: Some(0),
+            compressed_size: Some(wire.len() as u32),
+            uncompressed_size: plaintext.len() as u32,
+        };
+        (meta, wire)
+    }
+
+    #[tokio::test]
+    async fn dedup_cache_coalesces_concurrent_get_or_fetch_and_drops_when_exhausted() {
+        use std::sync::atomic::AtomicUsize;
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        let key_bytes = [0x42u8; 32];
+        let key = DepotKey(key_bytes);
+        let plaintext = b"shared-chunk-payload-across-tasks-123456";
+        let (chunk_meta, wire) = test_wire_chunk(&key_bytes, plaintext);
+
+        struct CountingResponder {
+            body: Vec<u8>,
+            hits: Arc<AtomicUsize>,
+        }
+        impl Respond for CountingResponder {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(60))
+                    .set_body_bytes(self.body.clone())
             }
         }
-        let st = cache.state.lock().unwrap();
-        assert!(st.recent_map.is_empty());
-        assert!(st.recent_order.is_empty());
-        assert!(st.remaining_uses.is_empty());
+
+        let server = MockServer::start().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/depot/731/chunk/.*$"))
+            .respond_with(CountingResponder {
+                body: wire,
+                hits: hits.clone(),
+            })
+            .mount(&server)
+            .await;
+
+        let uri = server.uri();
+        let host_port = uri.trim_start_matches("http://");
+        let (host, port_s) = host_port.split_once(':').unwrap();
+        let explicit_server = Server {
+            host: host.to_owned(),
+            vhost: host.to_owned(),
+            port: port_s.parse().unwrap(),
+            https: false,
+            weighted_load: 1.0,
+            allowed_app_ids: Vec::new(),
+            kind: "SteamCache".to_owned(),
+        };
+
+        let mut req = JobRequest::new(730, PathBuf::from("."));
+        req.servers = ServerSource::Explicit(vec![explicit_server]);
+        req.allow_anonymous_session = false;
+        let fetcher = Arc::new(LazyFetcher::new(&req, Control::new(4)));
+        let cpu_sem = Arc::new(Semaphore::new(2));
+        let (tx, _rx) = mpsc::channel(16);
+
+        let cache_key = ChunkCacheKey {
+            sha1: chunk_meta.id.0,
+            size: chunk_meta.uncompressed_size,
+            checksum: chunk_meta.checksum,
+        };
+
+        // Case A: 2 concurrent callers with remaining_uses = 2 -> 1 HTTP fetch, then empty cache.
+        let mut counts = HashMap::new();
+        counts.insert(cache_key, 2u32);
+        let cache = ChunkDedupCache::new(counts);
+        let (r1, r2) = tokio::join!(
+            cache.get_or_fetch(731, &key, &chunk_meta, &fetcher, &cpu_sem, &tx),
+            cache.get_or_fetch(731, &key, &chunk_meta, &fetcher, &cpu_sem, &tx),
+        );
+        assert_eq!(r1.unwrap().as_ref(), plaintext);
+        assert_eq!(r2.unwrap().as_ref(), plaintext);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        {
+            let st = cache.state.lock().unwrap();
+            assert!(st.recent_map.is_empty());
+            assert!(st.recent_order.is_empty());
+            assert!(st.remaining_uses.is_empty());
+            assert!(st.inflight.is_empty());
+        }
+
+        // Case B: 2 concurrent + 1 sequential caller with remaining_uses = 3 -> still 1 HTTP fetch,
+        // cached for the 3rd caller, then evicted completely after the 3rd consumes it.
+        hits.store(0, Ordering::Relaxed);
+        let mut counts3 = HashMap::new();
+        counts3.insert(cache_key, 3u32);
+        let cache3 = ChunkDedupCache::new(counts3);
+        let (b1, b2) = tokio::join!(
+            cache3.get_or_fetch(731, &key, &chunk_meta, &fetcher, &cpu_sem, &tx),
+            cache3.get_or_fetch(731, &key, &chunk_meta, &fetcher, &cpu_sem, &tx),
+        );
+        assert_eq!(b1.unwrap().as_ref(), plaintext);
+        assert_eq!(b2.unwrap().as_ref(), plaintext);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        {
+            let st = cache3.state.lock().unwrap();
+            assert_eq!(st.recent_map.len(), 1);
+            assert_eq!(st.remaining_uses.get(&cache_key).copied(), Some(1));
+        }
+        let b3 = cache3
+            .get_or_fetch(731, &key, &chunk_meta, &fetcher, &cpu_sem, &tx)
+            .await
+            .unwrap();
+        assert_eq!(b3.as_ref(), plaintext);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        {
+            let st = cache3.state.lock().unwrap();
+            assert!(st.recent_map.is_empty());
+            assert!(st.recent_order.is_empty());
+            assert!(st.remaining_uses.is_empty());
+            assert!(st.inflight.is_empty());
+        }
+        fetcher.shutdown().await;
     }
 
     #[test]

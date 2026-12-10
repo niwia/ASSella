@@ -574,12 +574,20 @@ def build_resume_game_data(job: IncompleteOmegaJob) -> Tuple[Dict[str, Any], Lis
 
 
 def dismiss_incomplete_omega_job(output_dir: str) -> bool:
-    """Remove ``.omega/job.json`` so ASSella stops prompting for this directory."""
-    spec_file = Path(output_dir) / ".omega" / "job.json"
+    """Remove ``.omega/job.json`` (and persisted filelist snapshot) so ASSella stops prompting."""
+    omega_dir = Path(output_dir) / ".omega"
+    spec_file = omega_dir / "job.json"
+    removed = False
     try:
         if spec_file.is_file():
             spec_file.unlink()
-            return True
+            removed = True
     except OSError as err:
         logger.debug(f"[OmegaResume] Could not remove {spec_file}: {err}")
-    return False
+    fl_file = omega_dir / "filelist.txt"
+    try:
+        if fl_file.is_file():
+            fl_file.unlink()
+    except OSError as err:
+        logger.debug(f"[OmegaResume] Could not remove {fl_file}: {err}")
+    return removed

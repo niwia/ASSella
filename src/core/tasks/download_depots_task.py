@@ -1541,7 +1541,7 @@ class DownloadDepotsTask(QObject):
             # Fallback 1: check if the manifest exists locally in depotcache,
             # the game's .DepotDownloader folder, or ACCELA's manifests cache.
             if not os.path.exists(manifest_file_path) or os.path.getsize(manifest_file_path) == 0:
-                from utils.manifest_resolver import is_valid_manifest
+                from utils.manifest_resolver import is_valid_manifest, sanitize_manifest_file
 
                 local_candidates = [
                     os.path.join(dest_path, "depotcache", f"{depot_id}_{manifest_id}.manifest"),
@@ -1550,12 +1550,20 @@ class DownloadDepotsTask(QObject):
                 ]
                 for local_mf_cand in local_candidates:
                     if os.path.isfile(local_mf_cand) and os.path.getsize(local_mf_cand) > 0:
-                        if not is_valid_manifest(local_mf_cand):
-                            continue
                         try:
                             import shutil
                             os.makedirs(manifest_dir, exist_ok=True)
                             shutil.copy2(local_mf_cand, manifest_file_path)
+                            try:
+                                sanitize_manifest_file(manifest_file_path)
+                            except Exception as san_err:
+                                logger.debug(f"[DownloadDepotsTask] Local manifest sanitize skipped ({local_mf_cand}): {san_err}")
+                            if not is_valid_manifest(manifest_file_path):
+                                try:
+                                    os.remove(manifest_file_path)
+                                except OSError as rm_err:
+                                    logger.debug(f"[DownloadDepotsTask] Could not remove invalid cached manifest {manifest_file_path}: {rm_err}")
+                                continue
                             self.progress.emit(
                                 f"Recovered manifest from local cache: {depot_id}_{manifest_id}.manifest"
                             )
