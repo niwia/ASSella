@@ -39,6 +39,9 @@ emit({"type":"depot_started","depot_id":481,"manifest_id":999,"total_bytes":1000
       "total_compressed_bytes":500,"total_files":1})
 emit({"type":"file_plan","depot_id":481,"filename":"a.bin","fetch_chunks":1,
       "fetch_wire_bytes":500,"reused_bytes":0})
+if scenario == "silent":
+    emit({"type":"phase","depot_id":481,"filename":"big.pck","phase":"hashing"})
+    time.sleep(3.2)
 if scenario == "pause":
     open(os.path.join(outdir, "ready"), "w").close()
     cmds = open(os.path.join(outdir, "commands.log"), "w")
@@ -270,6 +273,107 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertEqual(pcts, [30, 35, 50, 55])
         self.assertEqual(task.actual_download_bytes_for_this_job, 980)
         self.assertEqual(task.actual_uncompressed_bytes_for_this_job, 2000)
+
+    def test_chunk_completed_drives_progress_without_progress_events(self):
+        # Regression for the frozen bar on single-file depots: percentage
+        # must advance from chunk_completed/file_plan alone (old workers
+        # emit Progress only per finished file), mid-file.
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        pcts = []
+        task.progress_percentage.connect(pcts.append)
+        lines = [
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 500, "total_files": 1},
+            {"type": "file_plan", "depot_id": 481, "filename": "big.pck", "fetch_chunks": 4, "fetch_wire_bytes": 500, "reused_bytes": 0},
+        ]
+        for i in range(1, 5):
+            lines.append({"type": "chunk_completed", "depot_id": 481, "bytes": 250, "wire_bytes_total": 125 * i})
+        lines += [
+            {"type": "depot_finished", "depot_id": 481, "files_completed": 1, "files_skipped": 0, "files_removed": 0, "bytes_downloaded": 1000},
+            {"type": "job_finished", "job_id": "j1", "success": True, "wire_bytes": 500, "chunks_fetched": 4, "retries": 0},
+        ]
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in lines) + "\n").encode())
+        self.assertTrue(task._read_events())
+        self.assertEqual(pcts, [25, 50, 75, 100])
+        self.assertEqual(task.actual_download_bytes_for_this_job, 500)
+
+    def test_file_skipped_is_batched_into_summary(self):
+        # Verify sweeps emit thousands of file_skipped events; each used to
+        # become a progress log line + queued Qt signal (GUI stalls).
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        messages = []
+        task.progress.connect(messages.append)
+        lines = [
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 0, "total_files": 300},
+        ]
+        lines += [
+            {"type": "file_skipped", "depot_id": 481, "filename": f"f{i}.bin"}
+            for i in range(300)
+        ]
+        lines += [
+            {"type": "depot_finished", "depot_id": 481, "files_completed": 0, "files_skipped": 300, "files_removed": 0, "bytes_downloaded": 0},
+            {"type": "job_finished", "job_id": "j1", "success": True, "wire_bytes": 0, "chunks_fetched": 0, "retries": 0},
+        ]
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in lines) + "\n").encode())
+        self.assertTrue(task._read_events())
+        summaries = [m for m in messages if "file(s) skipped" in m]
+        self.assertEqual(len(summaries), 1, messages)
+        self.assertIn("300 file(s) skipped", summaries[0])
+        self.assertIn("f299.bin", summaries[0])
+        self.assertFalse(any(m.startswith("Skipped (up to date):") for m in messages))
+
+    def test_phase_event_and_heartbeat_text(self):
+        import io
+        from unittest.mock import MagicMock
+
+        self.assertEqual(
+            omega_mod._format_heartbeat(0.0, "hashing HallsOfTorment.pck"),
+            "Hashing HallsOfTorment.pck...",
+        )
+        fast = omega_mod._format_heartbeat(3 * 1024 * 1024, "downloading depot 481")
+        self.assertIn("Speed: 3.0 MB/s", fast)
+        self.assertIn("Downloading depot 481", fast)
+
+        task = OmegaDownloadTask()
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(
+            b'{"type":"phase","depot_id":481,"filename":"big.pck","phase":"planning"}\n'
+            b'{"type":"job_finished","job_id":"j","success":true,"wire_bytes":0,"chunks_fetched":0,"retries":0}\n'
+        )
+        self.assertTrue(task._read_events())
+        self.assertEqual(task._phase_detail, "planning big.pck")
+
+    def test_heartbeat_emits_phase_during_silent_worker(self):
+        # Worker emits a phase event then goes silent for >2s; the
+        # heartbeat thread (not a QTimer - _read_events blocks a non-Qt
+        # thread on stdout) must repaint the speed label with the phase.
+        task = self._start("silent")
+        thread = threading.Thread(
+            target=lambda: task.run(self.game_data, ["481"], self.tmp), daemon=True
+        )
+        thread.start()
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            self.app.processEvents()
+            if any("Hashing big.pck" in s for s in self.events["speed"]):
+                break
+            time.sleep(0.05)
+        self.assertTrue(
+            any("Hashing big.pck" in s for s in self.events["speed"]),
+            f"heartbeat never fired during silence: {self.events['speed']}",
+        )
+        thread.join(timeout=10)
+        self.app.processEvents()
+        self.assertEqual(self.events["completed"], 1)
 
     def test_build_argv_aligns_partial_manifests_and_cellid(self):
         from unittest.mock import MagicMock
