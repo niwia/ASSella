@@ -492,6 +492,21 @@ class DepotMetadataMixin:
         except Exception as e:
             logger.debug(f"[DepotSelection] DB cache enrichment lookup error: {e}")
 
+        # Snapshot the placeholder depots up front (main thread): the Store
+        # child-app resolver below must only run for depots that still come
+        # up as "Depot <n>" after the sources above have had their chance,
+        # never for depots whose names are already resolved.
+        _placeholder_depots = [
+            (
+                str(did),
+                str(d_data.get("dlcappid") or "")
+                if isinstance(d_data, dict)
+                else "",
+            )
+            for did, d_data in (self.depots or {}).items()
+            if isinstance(d_data, dict) and depot_metadata.needs_name(d_data)
+        ]
+
         import threading
 
         def _worker():
@@ -507,6 +522,34 @@ class DepotMetadataMixin:
                 # Fast fallback: if SteamDB returned empty or Byparr is not running, query Steam Store API
                 if not depots_info:
                     depots_info = scraper._fetch_depots_fallback_steam_store(str(self.app_id))
+
+                # Depots belonging to Store child apps that neither SteamDB's
+                # base-app page nor listofdlc knows about (soundtrack albums
+                # are the common case) stay placeholders after the scrapes
+                # above. Resolve only those, through the same enrichment
+                # record shape, so live row updates and the existing
+                # soundtrack/DLC/artbook/language classification apply as-is.
+                def _named_by_scrapes(did, dlc_id):
+                    rec = depots_info.get(did) or (depots_info.get(dlc_id) if dlc_id else None)
+                    name = str((rec or {}).get("name") or "").strip()
+                    return bool(name) and not depot_metadata.is_placeholder_desc(name)
+
+                _still_placeholder = [
+                    did for did, dlc_id in _placeholder_depots if not _named_by_scrapes(did, dlc_id)
+                ]
+                if _still_placeholder:
+                    try:
+                        from core.steam_api import resolve_unresolved_depot_names
+                        _extra = resolve_unresolved_depot_names(
+                            str(self.app_id), _still_placeholder
+                        ) or {}
+                        if _extra:
+                            depots_info.update(_extra)
+                    except Exception as e:
+                        logger.debug(
+                            f"[DepotSelection] Store child-app depot resolution failed "
+                            f"for {self.app_id}: {e}"
+                        )
 
                 if depots_info:
                     db = DatabaseManager()

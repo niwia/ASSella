@@ -605,6 +605,12 @@ class ProcessZipTask:
                             else {}
                         )
 
+                        # Enrichment records resolved below for depots the API
+                        # payload does not know (see placeholder resolution);
+                        # merged into the DB enrichments when final depot
+                        # descriptions are built further down.
+                        resolved_enrichments = {}
+
                         # If cached API info has unexpanded DLCs, or came from local DB and is missing depots from zip,
                         # refresh Steam API with DLC expansion. (Avoid redundant refreshes if already fresh from network)
                         if filtered_depots and api_data.get("depots"):
@@ -613,10 +619,78 @@ class ProcessZipTask:
                                 did for did in filtered_depots
                                 if str(did) not in api_d and str(did) != str(game_data.get("appid"))
                             ]
+
+                            _placeholder_re = re.compile(
+                                r"(?:\[.*?\]\s*)?(?:Depot|DLC)\s+\d+", re.IGNORECASE
+                            )
+
+                            def _real_name(value) -> bool:
+                                _name = str(value or "").strip()
+                                return bool(_name) and not _placeholder_re.fullmatch(_name)
+
+                            try:
+                                from managers.db_manager import DatabaseManager
+                                _db_enr = DatabaseManager().get_depot_enrichments(
+                                    str(game_data.get("appid", ""))
+                                ) or {}
+                            except Exception as e:
+                                logger.debug(f"[ProcessZipTask] depot enrichment lookup unavailable: {e}")
+                                _db_enr = {}
+
+                            def _depot_has_real_name(did) -> bool:
+                                # A depot counts as named when any source
+                                # already consulted says more than
+                                # "Depot <n>": a resolved enrichment, the DB
+                                # enrichment cache, the API payload, or the
+                                # bundle description.
+                                if _real_name((resolved_enrichments.get(str(did)) or {}).get("name")):
+                                    return True
+                                if _real_name((_db_enr.get(str(did)) or {}).get("name")):
+                                    return True
+                                if _real_name((api_d.get(str(did)) or {}).get("name")):
+                                    return True
+                                _desc = str((filtered_depots.get(did) or {}).get("desc") or "")
+                                return _real_name(_desc)
+
+                            # Placeholders the Store child-app resolver should
+                            # try to name. Keyed on the placeholder itself,
+                            # not on absence from the API payload: a cached
+                            # payload can carry these depots with generic
+                            # names and no manifests. Depots the API lists
+                            # with manifests are known content depots whose
+                            # naming fallbacks below already apply (this
+                            # excludes the common unnamed base depot, so the
+                            # resolver does not fire for every game).
+                            placeholder_depots = []
+                            for did in filtered_depots:
+                                if str(did) == str(game_data.get("appid")):
+                                    continue
+                                _entry = api_d.get(str(did)) or {}
+                                if _entry.get("manifests") or _entry.get("manifest_id"):
+                                    continue
+                                if not _depot_has_real_name(did):
+                                    placeholder_depots.append(did)
+
+                            if placeholder_depots:
+                                try:
+                                    from core.steam_api import resolve_unresolved_depot_names
+                                    resolved_enrichments = resolve_unresolved_depot_names(
+                                        game_data.get("appid"), placeholder_depots
+                                    ) or {}
+                                except Exception as e:
+                                    logger.debug(
+                                        f"[ProcessZipTask] placeholder depot resolution failed "
+                                        f"for {game_data.get('appid')}: {e}"
+                                    )
+
+                            unresolved_missing = [
+                                did for did in missing_from_api if not _depot_has_real_name(did)
+                            ]
+
                             should_refresh = False
                             if api_data.get("hasdepotsindlc") and not api_data.get("dlcs_expanded"):
                                 should_refresh = True
-                            elif missing_from_api and api_data.get("source") == "database":
+                            elif unresolved_missing and api_data.get("source") == "database":
                                 should_refresh = True
 
                             if should_refresh:
@@ -1116,6 +1190,12 @@ class ProcessZipTask:
                             db_enrichments = DatabaseManager().get_depot_enrichments(str(game_data.get("appid", "")))
                         except Exception as e:
                             logger.debug(f"[ProcessZipTask] depot enrichments unavailable: {e}")
+                        # Placeholder depots resolved through Store child
+                        # apps above take precedence (they were persisted to
+                        # the same cache, but merge anyway in case the save
+                        # was unavailable).
+                        if resolved_enrichments:
+                            db_enrichments = {**db_enrichments, **resolved_enrichments}
 
                         for depot_id, lua_data in filtered_depots.items():
                             final_depot_data = {"key": lua_data["key"]}
@@ -1176,7 +1256,27 @@ class ProcessZipTask:
                                 if ini_desc:
                                     base_description = ini_desc
                                 elif not base_description:
-                                    base_description = f"Depot {depot_id}"
+                                    # The base app's own primary depot carries
+                                    # no name in PICS/SteamCMD/SteamDB (name is
+                                    # None everywhere), so label it with the
+                                    # game name instead of "Depot <n>". Only
+                                    # for depots the base app itself lists
+                                    # with manifests and no DLC/language
+                                    # attribution - shared redistributables
+                                    # and language depots keep the generic
+                                    # label rather than the game title.
+                                    _game_name = str(game_data.get("game_name") or "").strip()
+                                    _is_base_primary = bool(
+                                        details
+                                        and (details.get("manifests") or details.get("manifest_id"))
+                                        and not details.get("dlcappid")
+                                        and not details.get("is_dlc")
+                                        and not details.get("language")
+                                    )
+                                    base_description = (
+                                        _game_name if (_game_name and _is_base_primary)
+                                        else f"Depot {depot_id}"
+                                    )
 
                             if details:
                                 tags = []
@@ -1199,18 +1299,28 @@ class ProcessZipTask:
                                 final_depot_data["oslist"] = details.get("oslist")
                                 if details.get("osarch"):
                                     final_depot_data["osarch"] = details.get("osarch")
-                                final_depot_data["language"] = details.get("language")
+                                final_depot_data["language"] = details.get("language") or (
+                                    (e_info or {}).get("language")
+                                )
                                 if details.get("manifests"):
                                     final_depot_data["manifests"] = details["manifests"]
                                 if details.get("manifest_id"):
                                     final_depot_data["manifest_id"] = str(details["manifest_id"])
                                 dlcappid_val = str(details.get("dlcappid") or "").strip()
+                                if not dlcappid_val:
+                                    # Enrichment-only attribution (e.g. a
+                                    # Store child-app resolver record): keep
+                                    # the owning app id for classification.
+                                    dlcappid_val = str((e_info or {}).get("dlcappid") or "").strip()
                                 if dlcappid_val:
                                     final_depot_data["dlcappid"] = dlcappid_val
                                 is_dlc_flag = bool(details.get("is_dlc"))
                                 if (dlcappid_val and dlcappid_val != base_appid) or (is_dlc_flag and str(depot_id) != base_appid and dlcappid_val != base_appid):
                                     final_depot_data["is_dlc"] = True
-                                if details.get("name"):
+                                _details_name = str(details.get("name") or "").strip()
+                                if _details_name and not re.fullmatch(
+                                    r"(?:\[.*?\]\s*)?Depot\s+\d+", _details_name, re.IGNORECASE
+                                ):
                                     final_depot_data["name"] = details["name"]
                                 elif base_description:
                                     final_depot_data["name"] = base_description
@@ -1218,6 +1328,15 @@ class ProcessZipTask:
                                 final_description = base_description
                                 if base_description:
                                     final_depot_data["name"] = base_description
+                                # No API details for this depot (e.g. resolved
+                                # via Store child apps): carry the enrichment's
+                                # classification fields through so the depot
+                                # selector's DLC/language detection sees them.
+                                if e_info:
+                                    if e_info.get("dlcappid"):
+                                        final_depot_data["dlcappid"] = str(e_info["dlcappid"])
+                                    if e_info.get("language"):
+                                        final_depot_data["language"] = e_info["language"]
 
                             if filter_soundtracks:
                                 lower_desc = final_description.lower()

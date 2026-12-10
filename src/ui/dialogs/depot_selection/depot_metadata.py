@@ -142,6 +142,15 @@ def merge_enrichments(depots: Dict, enrichments: Dict, base_appid: Optional[str]
                 d_data["oslist"] = info["oslist"]
             if info.get("osarch") and not d_data.get("osarch"):
                 d_data["osarch"] = info["osarch"]
+            # Classification fields some enrichment sources carry (e.g. the
+            # Store child-app resolver): fill them like oslist/osarch so the
+            # selector's language/DLC detection sees them on this record.
+            # The DB cache has no column for either, so records read back
+            # from it simply lack the keys and nothing changes.
+            if info.get("language") and not d_data.get("language"):
+                d_data["language"] = info["language"]
+            if info.get("dlcappid") and not d_data.get("dlcappid"):
+                d_data["dlcappid"] = str(info["dlcappid"])
             if not is_base and (info.get("is_dlc") or (d_data.get("dlcappid") and str(d_data.get("dlcappid")) != base_aid_str)):
                 d_data["is_dlc"] = True
 

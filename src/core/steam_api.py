@@ -688,6 +688,145 @@ def expand_dlc_depots(app_info: dict, max_workers: int = 50) -> dict:
     return app_info
 
 
+_PLACEHOLDER_DEPOT_NAME_RE = re.compile(r"^(?:\[.*?\]\s*)?(?:Depot|DLC)\s+\d+$", re.IGNORECASE)
+
+
+def _store_child_appids(app_id: str) -> List[str]:
+    """Child app ids the Store lists for a base app (its ``dlc`` array).
+
+    This is a superset of SteamCMD/PICS ``listofdlc``: soundtrack albums and
+    other music apps linked with ``musicalbumforappid`` appear here but not
+    in ``listofdlc``, so their depots (e.g. a soundtrack's) are invisible to
+    :func:`expand_dlc_depots`. Returns [] when the Store cannot be asked.
+    """
+    appid_str = str(app_id)
+    try:
+        resp = requests.get(
+            f"https://store.steampowered.com/api/appdetails?appids={appid_str}",
+            timeout=5,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+    except Exception as e:
+        logger.debug(f"[SteamAPI] Store child lookup for App {appid_str} failed: {e}")
+        return []
+    if resp.status_code != 200:
+        logger.debug(f"[SteamAPI] Store child lookup for App {appid_str}: HTTP {resp.status_code}")
+        return []
+    try:
+        node = (resp.json() or {}).get(appid_str) or {}
+    except ValueError as e:
+        logger.debug(f"[SteamAPI] Store child lookup for App {appid_str}: bad JSON: {e}")
+        return []
+    if not node.get("success"):
+        return []
+    dlc_ids = (node.get("data") or {}).get("dlc") or []
+    return [str(d) for d in dlc_ids if str(d).isdigit() and str(d) != appid_str]
+
+
+def _fmt_size_str(raw) -> str:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return ""
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if val < 1024.0:
+            return f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{val:.2f} PB"
+
+
+def resolve_unresolved_depot_names(
+    app_id,
+    depot_ids,
+    *,
+    save_to_db: bool = True,
+    _store_children=None,
+    _child_info_fetcher=None,
+) -> Dict[str, dict]:
+    """Name depots that are still generic placeholders ("Depot <n>").
+
+    Some depots in a manifest bundle belong to a child app the base app's
+    SteamCMD/PICS data never lists — soundtrack albums are the common case
+    (``musicalbumforappid`` instead of ``listofdlc``). No existing source
+    (PICS, SteamCMD base info, SteamDB's base-app depot page) carries their
+    names, so they surface as "Depot <n>" and name-based classification
+    (soundtrack/DLC/artbook filtering) cannot see them. This resolves them
+    through the Store's child list plus SteamCMD child info and returns
+    enrichment records keyed by depot id, in the same field shape the depot
+    selector already consumes (name, dlcappid, is_dlc, oslist/osarch,
+    language, size, release state), so existing classification applies
+    unchanged.
+
+    Callers must gate this on placeholders actually remaining (see
+    ``depot_metadata.needs_name``): with no unresolved depot ids this makes
+    no network calls at all. Resolved records are persisted to the depot
+    enrichment cache so later runs hit the DB instead of the network.
+
+    ``_store_children`` / ``_child_info_fetcher`` are dependency-injection
+    seams for tests; production defaults use the Store and SteamCMD.
+    """
+    appid_str = str(app_id or "")
+    wanted = {str(d) for d in (depot_ids or []) if str(d).isdigit()}
+    if not appid_str.isdigit() or not wanted:
+        return {}
+
+    fetch_children = _store_children or _store_child_appids
+    child_ids = [c for c in (fetch_children(appid_str) or []) if str(c).isdigit() and str(c) != appid_str]
+    if not child_ids:
+        return {}
+
+    fetch_info = _child_info_fetcher or (
+        lambda ids: batched_fetch_steamcmd_info(ids, include_header=False)
+    )
+    child_infos = fetch_info(child_ids) or {}
+
+    records: Dict[str, dict] = {}
+    for child_id_str, child_info in child_infos.items():
+        if not isinstance(child_info, dict):
+            continue
+        child_name = str(child_info.get("name") or "").strip()
+        for did, dinfo in (child_info.get("depots") or {}).items():
+            did_str = str(did)
+            if did_str not in wanted or not isinstance(dinfo, dict):
+                continue
+            raw_name = str(dinfo.get("name") or "").strip()
+            if raw_name and not _PLACEHOLDER_DEPOT_NAME_RE.match(raw_name):
+                name = raw_name
+            elif child_name:
+                name = f"[DLC {child_id_str}] {child_name}"
+            else:
+                name = f"DLC {child_id_str}"
+            raw_size = dinfo.get("size")
+            size_bytes = 0
+            if raw_size is not None and str(raw_size).isdigit():
+                size_bytes = int(raw_size)
+            records[did_str] = {
+                "depot_id": did_str,
+                "name": name,
+                "dlcappid": str(child_id_str),
+                "is_dlc": True,
+                "oslist": dinfo.get("oslist"),
+                "osarch": dinfo.get("osarch"),
+                "language": dinfo.get("language"),
+                "size_bytes": size_bytes,
+                "size_str": _fmt_size_str(raw_size) if size_bytes else "",
+                "releasestate": str(child_info.get("releasestate") or "released").lower(),
+                "release_src": "pics" if child_name else "store",
+            }
+
+    if records:
+        logger.info(
+            f"[SteamAPI] Resolved {len(records)} placeholder depot(s) for App {appid_str} "
+            f"via Store child apps: {sorted(records)}"
+        )
+        if save_to_db:
+            try:
+                DatabaseManager().save_depot_enrichments(appid_str, records)
+            except Exception as e:
+                logger.debug(f"[SteamAPI] Could not persist resolved depot enrichments for {appid_str}: {e}")
+    return records
+
+
 def get_depot_info_from_api(app_id, access_token=None, force_refresh=False):
     # 1. Try to get complete info from DB first (unless force_refresh is requested)
     db = DatabaseManager()
