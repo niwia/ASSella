@@ -1127,9 +1127,9 @@ impl SmartFetcher {
             res2 = &mut fut2 => {
                 self.pool.release_neutral(idx1).await;
                 lease1.disarm();
-                // The caller's report_success(idx2) releases the peer slot.
-                lease2.disarm();
-                (lease1, idx2, res2)
+                // Transfer the armed peer lease directly so `Drop` releases
+                // `idx2` if the caller cancels during token minting.
+                (lease2, idx2, res2)
             }
         }
     }
@@ -1586,5 +1586,57 @@ mod tests {
         pool.record_latency(0, 15_000.0).await;
         // 4x the learned 15s latency, clamped to the 60s ceiling.
         assert_eq!(pool.attempt_deadline(0).await, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn hedge_winner_lease_stays_armed_for_peer_on_drop() {
+        // When fut2 (hedge peer) finishes before fut1 in attempt_with_optional_hedge,
+        // the returned Lease must remain armed for `idx2` so dropping/cancelling during
+        // subsequent token minting releases `idx2`'s in_flight slot instead of leaking it.
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let slow = MockServer::start().await;
+        let fast = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/depot/480/chunk/.*$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_delay(Duration::from_secs(5)),
+            )
+            .mount(&slow)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/depot/480/chunk/.*$"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&fast)
+            .await;
+
+        let s_slow = Server::parse_explicit(&format!("http://{}", slow.address())).unwrap();
+        let s_fast = Server::parse_explicit(&format!("http://{}", fast.address())).unwrap();
+        let control = Control::new(4);
+        let client = build_client(None).unwrap();
+        let fetcher = SmartFetcher::new(client, vec![s_slow, s_fast], 480, control);
+        // Teach pool: idx 0 has a 200ms latency sample (1s hedge delay) while
+        // server 0 stalls 5s and server 1 replies 403 immediately.
+        let _ = fetcher.pool.pick(480, &[]).await;
+        fetcher.pool.report_success(0, 500_000.0, 200.0).await;
+        let lease1 = match fetcher.pool.pick(480, &[]).await {
+            Pick::Ready { lease } => lease,
+            _ => panic!("expected ready"),
+        };
+        let chunk = ChunkId([0xABu8; 20]);
+        let (returned_lease, used_idx, _outcome) = fetcher
+            .attempt_with_optional_hedge(lease1, DepotId(480), &chunk, None)
+            .await;
+        // idx 1 (fast) won first -> returned_lease must track idx 1 cleanly.
+        assert_eq!(used_idx, 1);
+        assert_eq!(returned_lease.idx(), 1);
+        drop(returned_lease);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let inner = fetcher.pool.inner.lock().await;
+        assert_eq!(inner.states[0].in_flight, 0);
+        assert_eq!(inner.states[1].in_flight, 0);
+        assert_eq!(fetcher.hedge_inflight.load(Ordering::SeqCst), 0);
     }
 }

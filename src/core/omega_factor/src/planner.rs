@@ -21,20 +21,6 @@ const MAX_REUSE_SOURCES: usize = 512;
 /// prefixes, or empty components.
 pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf> {
     let norm = raw.replace('\\', "/");
-    // Reject the engine's own reserved namespaces: a manifest entry named
-    // `.omega/journal.log` or `.DepotDownloader/depot.json` is a legal
-    // relative path lexically, but writing it would clobber live journal /
-    // job-spec / staging state via the staging-rename path.
-    {
-        let first = norm.split('/').next().unwrap_or("");
-        if first.eq_ignore_ascii_case(".omega")
-            || first.eq_ignore_ascii_case(".depotdownloader")
-        {
-            return Err(OmegaError::Manifest(format!(
-                "path in reserved engine namespace: '{raw}'"
-            )));
-        }
-    }
     let mut clean = PathBuf::new();
     for comp in Path::new(&norm).components() {
         match comp {
@@ -52,7 +38,104 @@ pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf> {
             "empty path in manifest: '{raw}'"
         )));
     }
+    // Reject the engine's own reserved namespaces *after* normalizing `.`
+    // components so `./.omega/journal.log` cannot slip past `.omega/...`.
+    if let Some(Component::Normal(first)) = clean.components().next() {
+        let first_s = first.to_string_lossy();
+        if first_s.eq_ignore_ascii_case(".omega")
+            || first_s.eq_ignore_ascii_case(".depotdownloader")
+        {
+            return Err(OmegaError::Manifest(format!(
+                "path in reserved engine namespace: '{raw}'"
+            )));
+        }
+    }
     Ok(clean)
+}
+
+fn check_existing_dir_contained(root_canon: &Path, path: &Path) -> io::Result<()> {
+    let resolved = std::fs::canonicalize(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("unresolvable/dangling directory link at {}", path.display()),
+            )
+        } else {
+            e
+        }
+    })?;
+    if !resolved.starts_with(root_canon) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "path {} resolves outside install directory ({})",
+                path.display(),
+                resolved.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify that every existing ancestor directory of `rel_dir` under
+/// `install_dir` stays contained inside `canonicalize(install_dir)` (rejecting
+/// symlinks pointing outside the install tree while allowing intra-depot links).
+pub fn verify_contained_existing_dirs(install_dir: &Path, rel_dir: &Path) -> io::Result<()> {
+    let root_canon = std::fs::canonicalize(install_dir)?;
+    let mut cur = install_dir.to_path_buf();
+    for comp in rel_dir.components() {
+        let Component::Normal(part) = comp else {
+            continue;
+        };
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    check_existing_dir_contained(&root_canon, &cur)?;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Create `install_dir/rel_dir` component-by-component, refusing to traverse
+/// or create subdirectories inside any symlink that resolves outside `install_dir`.
+pub fn ensure_contained_dir(install_dir: &Path, rel_dir: &Path) -> io::Result<()> {
+    if rel_dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let root_canon = std::fs::canonicalize(install_dir)?;
+    let mut cur = install_dir.to_path_buf();
+    for comp in rel_dir.components() {
+        let Component::Normal(part) = comp else {
+            continue;
+        };
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    check_existing_dir_contained(&root_canon, &cur)?;
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("non-directory {} blocks subdirectory", cur.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match std::fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {
+                    check_existing_dir_contained(&root_canon, &cur)?;
+                }
+                Err(ce) => return Err(ce),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -612,6 +695,16 @@ pub fn create_symlink(
         }
     }
 
+    // Ensure the parent directory chain exists within `install_dir` (refusing
+    // pre-existing escaping symlinks) before removing or creating the link.
+    if let Ok(rel_parent) = path
+        .parent()
+        .unwrap_or(install_dir)
+        .strip_prefix(install_dir)
+    {
+        ensure_contained_dir(install_dir, rel_parent)?;
+    }
+
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             if let Ok(cur) = std::fs::read_link(path) {
@@ -708,10 +801,7 @@ pub fn reconcile_executable(_path: &Path, _flags: DepotFileFlags) -> io::Result<
     Ok(false)
 }
 
-pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+fn sync_and_rename(src: &Path, dst: &Path) -> io::Result<()> {
     // Durability: journal records claiming `file_completed` are fsync'd, so
     // the staged file's data must reach disk before the rename that makes
     // it visible — otherwise a power loss after the journal sync can leave
@@ -758,6 +848,22 @@ pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     result
 }
 
+pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    sync_and_rename(src, dst)
+}
+
+/// Like `replace_file`, enforcing parent-directory symlink containment under
+/// `install_dir` for relative path `rel`.
+pub fn replace_file_in(install_dir: &Path, rel: &Path, src: &Path, dst: &Path) -> io::Result<()> {
+    if let Some(rel_parent) = rel.parent() {
+        ensure_contained_dir(install_dir, rel_parent)?;
+    }
+    sync_and_rename(src, dst)
+}
+
 pub fn metadata_mtime_ns(meta: &std::fs::Metadata) -> Option<u128> {
     meta.modified()
         .ok()
@@ -789,6 +895,14 @@ pub fn prune_removed_files(
             };
             if keep_files.contains(&rel) || !seen_paths.insert(rel.clone()) {
                 continue;
+            }
+            // Refuse to unlink through an escaping symlinked parent dir.
+            if let Some(rel_parent) = rel.parent() {
+                if !rel_parent.as_os_str().is_empty()
+                    && verify_contained_existing_dirs(install_dir, rel_parent).is_err()
+                {
+                    continue;
+                }
             }
             let abs = install_dir.join(&rel);
             if let Ok(meta) = std::fs::symlink_metadata(&abs) {
@@ -829,11 +943,42 @@ mod tests {
     fn sanitize_rejects_reserved_engine_namespaces() {
         // A manifest entry must never land on the engine's own state.
         assert!(sanitize_rel_path(".omega/journal.log").is_err());
+        assert!(sanitize_rel_path("./.omega/journal.log").is_err());
+        assert!(sanitize_rel_path(".//.DepotDownloader/depot.json").is_err());
         assert!(sanitize_rel_path(".omega/job.json").is_err());
         assert!(sanitize_rel_path(".DepotDownloader/depot.json").is_err());
         assert!(sanitize_rel_path(".depotdownloader/manifests/x.manifest").is_err());
         assert!(sanitize_rel_path("game/.omega2/file.bin").is_ok());
         assert!(sanitize_rel_path("game/bin/game.exe").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_contained_dir_blocks_external_symlinks_and_allows_internal_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Pre-existing external directory symlink: must be refused before creating subdirs.
+        std::os::unix::fs::symlink(&outside, install.join("assets")).unwrap();
+        let err = ensure_contained_dir(&install, Path::new("assets/sub")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!outside.join("sub").exists());
+
+        // Pruning stale files must also refuse traversing into outside/.
+        std::fs::write(outside.join("precious.txt"), b"keep").unwrap();
+        let old = DepotManifest::new(vec![ManifestFile::new("assets/precious.txt".into(), 4)]);
+        let removed = prune_removed_files(&install, &[(1, old)], &HashSet::new());
+        assert!(removed.is_empty());
+        assert!(outside.join("precious.txt").exists());
+
+        // Intra-depot symlink (`lib -> lib64`) stays within install and is allowed.
+        std::fs::create_dir_all(install.join("lib64")).unwrap();
+        std::os::unix::fs::symlink("lib64", install.join("lib")).unwrap();
+        ensure_contained_dir(&install, Path::new("lib/plugins")).unwrap();
+        assert!(install.join("lib64/plugins").is_dir());
     }
 
     #[cfg(unix)]

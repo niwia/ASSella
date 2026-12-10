@@ -24,7 +24,7 @@ pub struct DepotConfig {
 
 /// Write `data` to `path` atomically (tempfile in the same directory +
 /// rename), so a crash mid-write never leaves a torn file at `path`.
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path.parent().unwrap_or(Path::new("."));
     let tmp = parent.join(format!(
@@ -39,7 +39,11 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    if let Ok(d) = std::fs::File::open(parent) {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 const CONFIG_DIR: &str = ".DepotDownloader";

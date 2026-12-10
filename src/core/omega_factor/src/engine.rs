@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -44,10 +44,11 @@ use crate::journal::{
     compact_journal, file_stat_hints, incomplete_completed_files, replay, JournalWriter, Record,
 };
 use crate::planner::{
-    build_cas, chunk_offsets, copy_coalesced_runs, create_symlink, file_matches_sha1,
-    file_mtime_ns, load_chunk_idx, load_previous_manifest, metadata_mtime_ns, plan_file_reuse,
-    probe_file_sha1, prune_removed_files, reconcile_executable, remove_stale_symlink, replace_file,
-    sanitize_rel_path, verify_open_file_sha1, Cas, ChunkSource, ReuseRequest, SymlinkOutcome,
+    build_cas, chunk_offsets, copy_coalesced_runs, create_symlink, ensure_contained_dir,
+    file_matches_sha1, file_mtime_ns, load_chunk_idx, load_previous_manifest, metadata_mtime_ns,
+    plan_file_reuse, probe_file_sha1, prune_removed_files, reconcile_executable,
+    remove_stale_symlink, replace_file_in, sanitize_rel_path, verify_open_file_sha1, Cas,
+    ChunkSource, ReuseRequest, SymlinkOutcome,
 };
 use crate::session::{AnonymousTokenBroker, TokenBroker};
 
@@ -841,7 +842,8 @@ pub async fn run_job(
     // Persist the job spec so the job can be resumed after this process
     // (or the embedding app) exits. Keys/proxy secrets are not stored
     // unless persist_keys was opted into; see jobspec.rs.
-    let _ = save_job_spec(&req.output_dir, &req, "running", Some(job_id.clone()));
+    save_job_spec(&req.output_dir, &req, "running", Some(job_id.clone()))
+        .map_err(OmegaError::Io)?;
 
     let filelist_lines: Option<Vec<String>> = match &req.filelist {
         Some(path) => {
@@ -962,7 +964,43 @@ pub async fn run_job(
                 continue;
             }
         };
-        for f in &manifest.files {
+        prepared.push(PreparedDepot {
+            spec: spec.clone(),
+            key,
+            manifest_bytes,
+            manifest,
+        });
+    }
+
+    // Deterministic per-path ownership across concurrent depots in the same job:
+    // last depot in `req.depots` order wins (matching DDM's sequential order),
+    // preventing concurrent replace_file races and double downloads when
+    // depots declare overlapping destination paths.
+    let ownership_filter = filelist_lines
+        .as_deref()
+        .and_then(|lines| FileFilter::from_filelist(lines).ok())
+        .unwrap_or(FileFilter::None);
+    let mut path_owners_map: HashMap<PathBuf, u32> = HashMap::new();
+    for prep in &prepared {
+        for f in &prep.manifest.files {
+            if !ownership_filter.matches(&f.filename) {
+                continue;
+            }
+            if let Ok(rel) = sanitize_rel_path(&f.filename) {
+                path_owners_map.insert(rel, prep.spec.depot_id);
+            }
+        }
+    }
+    for prep in &prepared {
+        for f in &prep.manifest.files {
+            if !ownership_filter.matches(&f.filename) {
+                continue;
+            }
+            if let Ok(rel) = sanitize_rel_path(&f.filename) {
+                if path_owners_map.get(&rel) != Some(&prep.spec.depot_id) {
+                    continue;
+                }
+            }
             for c in &f.chunks {
                 if c.id.0 == [0u8; 20] {
                     continue;
@@ -976,15 +1014,10 @@ pub async fn run_job(
                 *entry = entry.saturating_add(1);
             }
         }
-        prepared.push(PreparedDepot {
-            spec: spec.clone(),
-            key,
-            manifest_bytes,
-            manifest,
-        });
     }
     // Drop entries with count == 1 so unique chunks occupy zero cache entries.
     chunk_counts.retain(|_, count| *count > 1);
+    let path_owners = Arc::new(path_owners_map);
 
     let mut keep_files: HashSet<PathBuf> = HashSet::new();
     for prep in &prepared {
@@ -1020,6 +1053,7 @@ pub async fn run_job(
             cpu_sem: cpu_sem.clone(),
             prior_records: prior_records.clone(),
             filelist_lines: filelist_lines.clone(),
+            path_owners: path_owners.clone(),
             verify: req.verify,
             non_atomic: req.non_atomic,
         };
@@ -1095,34 +1129,43 @@ pub async fn run_job(
         chunks_fetched: fetcher.fetched_chunks(),
         retries: fetcher.retries(),
     };
+    let mut persist_err: Option<std::io::Error> = None;
     if report.success() {
         compacted_records.push(Record::job_finished(&job_id, true));
         drop(journal);
-        let _ = compact_journal(&journal_path, &compacted_records);
+        if let Err(e) = compact_journal(&journal_path, &compacted_records) {
+            persist_err = Some(e);
+        }
     } else {
         let mut j = journal.lock().await;
         let _ = j.write_record(&Record::job_finished(&job_id, false));
         let _ = j.sync();
     }
-    let _ = save_job_spec(
+    let final_ok = report.success() && persist_err.is_none();
+    let spec_res = save_job_spec(
         &req.output_dir,
         &req,
-        if report.success() {
-            "completed"
-        } else {
-            "failed"
-        },
+        if final_ok { "completed" } else { "failed" },
         Some(job_id.clone()),
     );
+    if let Err(e) = spec_res {
+        if persist_err.is_none() {
+            persist_err = Some(e);
+        }
+    }
+    let emitted_ok = report.success() && persist_err.is_none();
     let _ = events
         .send(OmegaEvent::JobFinished {
             job_id,
-            success: report.success(),
+            success: emitted_ok,
             wire_bytes: report.wire_bytes,
             chunks_fetched: report.chunks_fetched,
             retries: report.retries,
         })
         .await;
+    if let Some(err) = persist_err {
+        return Err(OmegaError::Io(err));
+    }
     Ok(report)
 }
 
@@ -1141,6 +1184,7 @@ struct DepotCtx {
     cpu_sem: Arc<Semaphore>,
     prior_records: Arc<Vec<Record>>,
     filelist_lines: Option<Vec<String>>,
+    path_owners: Arc<HashMap<PathBuf, u32>>,
     verify: bool,
     non_atomic: bool,
 }
@@ -1210,17 +1254,23 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
         None => FileFilter::None,
     };
 
+    let is_owned = |f: &ManifestFile| -> bool {
+        sanitize_rel_path(&f.filename)
+            .ok()
+            .is_none_or(|rel| ctx.path_owners.get(&rel) == Some(&ctx.spec.depot_id))
+    };
+
     // Saturating: file sizes are manifest-controlled u64s; a plain sum
     // panics (debug) or wraps (release) on crafted near-u64::MAX values.
     let total_bytes: u64 = manifest
         .files
         .iter()
-        .filter(|f| filter.matches(&f.filename))
+        .filter(|f| filter.matches(&f.filename) && is_owned(f))
         .fold(0u64, |acc, f| acc.saturating_add(f.size));
     let total_files: u64 = manifest
         .files
         .iter()
-        .filter(|f| filter.matches(&f.filename))
+        .filter(|f| filter.matches(&f.filename) && is_owned(f))
         .count() as u64;
 
     let _ = ctx
@@ -1336,27 +1386,33 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                     break;
                 }
             };
+            if ctx.path_owners.get(&rel) != Some(&ctx.spec.depot_id) {
+                files_skipped += 1;
+                continue;
+            }
             let dest_path = ctx.output_dir.join(&rel);
             let flags = DepotFileFlags::from_bits_retain(file.flags);
 
-            // Handle directories eagerly so parent directories exist cleanly.
+            // Handle directories eagerly so parent directories exist cleanly
+            // and never traverse an existing escaping symlink outside `output_dir`.
             if flags.is_directory() {
-                if !dir_cache.contains(&dest_path) {
-                    if let Err(e) = std::fs::create_dir_all(&dest_path) {
+                if !dir_cache.contains(&rel) {
+                    if let Err(e) = ensure_contained_dir(&ctx.output_dir, &rel) {
                         fatal_err = Some(format!("mkdir {}: {e}", dest_path.display()));
                         break;
                     }
-                    dir_cache.insert(dest_path);
+                    dir_cache.insert(rel.clone());
                 }
                 continue;
             }
-            if let Some(parent) = dest_path.parent() {
-                if !dir_cache.contains(parent) {
-                    if let Err(e) = std::fs::create_dir_all(parent) {
-                        fatal_err = Some(format!("mkdir {}: {e}", parent.display()));
+            if let Some(rel_parent) = rel.parent() {
+                if !rel_parent.as_os_str().is_empty() && !dir_cache.contains(rel_parent) {
+                    if let Err(e) = ensure_contained_dir(&ctx.output_dir, rel_parent) {
+                        let parent_abs = ctx.output_dir.join(rel_parent);
+                        fatal_err = Some(format!("mkdir {}: {e}", parent_abs.display()));
                         break;
                     }
-                    dir_cache.insert(parent.to_path_buf());
+                    dir_cache.insert(rel_parent.to_path_buf());
                 }
             }
 
@@ -1387,6 +1443,7 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                     file_idx,
                     file,
                     norm_name,
+                    rel_path: rel,
                     dest_path,
                     output_dir,
                     staging_dir,
@@ -1538,13 +1595,17 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
         .await;
     let depot_done_rec =
         Record::depot_completed(ctx.spec.depot_id, ctx.spec.manifest_id, bytes_downloaded);
-    {
+    let journal_err = {
         let mut j = ctx.journal.lock().await;
-        let _ = j.write_record(&depot_done_rec);
-        let _ = j.sync();
+        j.write_record(&depot_done_rec)
+            .and_then(|()| j.sync())
+            .err()
+    };
+    if let Some(e) = journal_err {
+        return ctx.fail(format!("persist journal completion: {e}")).await;
     }
     depot_records.push(depot_done_rec);
-    {
+    let cfg_err: Option<std::io::Error> = {
         let _guard = ctx.config_lock.lock().await;
         let _ = DepotConfig::save_manifest_decompressed(
             &ctx.output_dir,
@@ -1559,20 +1620,23 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
         // can still reconstruct these from depotcache if this fails.
         {
             use sha1::{Digest, Sha1};
-            if let Ok(()) = std::fs::create_dir_all(DepotConfig::config_dir(&ctx.output_dir)) {
-                let flat = DepotConfig::config_dir(&ctx.output_dir)
-                    .join(format!("{}_{}.manifest", depot_id.0, manifest_id.0));
-                if std::fs::write(&flat, &manifest_bytes).is_ok() {
+            let cfg_dir = DepotConfig::config_dir(&ctx.output_dir);
+            if std::fs::create_dir_all(&cfg_dir).is_ok() {
+                let flat = cfg_dir.join(format!("{}_{}.manifest", depot_id.0, manifest_id.0));
+                if crate::depot_config::write_atomic(&flat, &manifest_bytes).is_ok() {
                     let digest = Sha1::digest(&manifest_bytes);
-                    let mut sha_path = flat.clone().into_os_string();
+                    let mut sha_path = flat.into_os_string();
                     sha_path.push(".sha");
-                    let _ = std::fs::write(sha_path, digest);
+                    let _ = crate::depot_config::write_atomic(Path::new(&sha_path), &digest);
                 }
             }
         }
         let mut cfg = DepotConfig::load(&ctx.output_dir);
         cfg.set_installed(depot_id, manifest_id, &key);
-        let _ = cfg.save(&ctx.output_dir);
+        cfg.save(&ctx.output_dir).err()
+    };
+    if let Some(e) = cfg_err {
+        return ctx.fail(format!("persist depot config: {e}")).await;
     }
 
     DepotRunResult {
@@ -1596,6 +1660,7 @@ struct FileTask {
     file_idx: usize,
     file: ManifestFile,
     norm_name: String,
+    rel_path: PathBuf,
     dest_path: PathBuf,
     output_dir: PathBuf,
     staging_dir: Arc<PathBuf>,
@@ -1649,9 +1714,15 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
     }
 
     if task.file.size == 0 && task.file.chunks.is_empty() {
+        let install_dir = task.output_dir.clone();
+        let rel_path = task.rel_path.clone();
         let dest = task.dest_path.clone();
         let (already_empty, mtime_ns) = tokio::task::spawn_blocking(
             move || -> std::result::Result<(bool, Option<u128>), String> {
+                if let Some(rel_parent) = rel_path.parent() {
+                    ensure_contained_dir(&install_dir, rel_parent)
+                        .map_err(|e| format!("contain {}: {e}", dest.display()))?;
+                }
                 if let Ok(meta) = std::fs::symlink_metadata(&dest) {
                     if meta.file_type().is_file() && meta.len() == 0 {
                         reconcile_executable(&dest, flags)
@@ -1828,6 +1899,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         let idx_p = idx_path.clone();
         let dest_p = task.dest_path.clone();
         let install_dir = task.output_dir.clone();
+        let rel_path_plan = task.rel_path.clone();
         let cas = task.cas.clone();
         let chunks = task.file.chunks.clone();
         let offsets_c = offsets.clone();
@@ -1836,6 +1908,10 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
 
         tokio::task::spawn_blocking(move || -> std::result::Result<PreparedFilePlan, String> {
             if non_atomic {
+                if let Some(rel_parent) = rel_path_plan.parent() {
+                    ensure_contained_dir(&install_dir, rel_parent)
+                        .map_err(|e| format!("contain {}: {e}", out_p.display()))?;
+                }
                 remove_stale_symlink(&out_p)
                     .map_err(|e| format!("unlink {}: {e}", out_p.display()))?;
             }
@@ -2044,6 +2120,8 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         .map_err(|_| "cpu pool closed".to_owned())?;
     let out_p = output_path.clone();
     let idx_p = idx_path.clone();
+    let install_dir_commit = task.output_dir.clone();
+    let rel_commit = task.rel_path.clone();
     let dest_p = task.dest_path.clone();
     let non_atomic = task.non_atomic;
     let name_for_err = task.norm_name.clone();
@@ -2068,7 +2146,8 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
             }
             drop(out_file);
             if !non_atomic {
-                replace_file(&out_p, &dest_p).map_err(|e| format!("commit {name_for_err}: {e}"))?;
+                replace_file_in(&install_dir_commit, &rel_commit, &out_p, &dest_p)
+                    .map_err(|e| format!("commit {name_for_err}: {e}"))?;
                 if let Some(ref ip) = idx_p {
                     let _ = std::fs::remove_file(ip);
                 }

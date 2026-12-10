@@ -161,7 +161,14 @@ impl DepotManifest {
         let mut seen: HashSet<String> = HashSet::new();
         for f in &self.files {
             let norm = f.normalized_path();
-            if !seen.insert(norm.clone()) {
+            // Collapse leading/repeated `./` so `"./a.bin"` and `"a.bin"`
+            // cannot bypass duplicate detection.
+            let canon_key: String = norm
+                .split('/')
+                .filter(|seg| !seg.is_empty() && *seg != ".")
+                .collect::<Vec<_>>()
+                .join("/");
+            if !seen.insert(canon_key) {
                 return Err(ManifestError::Malformed(format!(
                     "duplicate file path in manifest: '{norm}'"
                 )));

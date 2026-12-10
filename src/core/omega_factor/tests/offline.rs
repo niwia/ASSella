@@ -1467,3 +1467,248 @@ fn stdin_eof_cancels_job_and_preserves_resume_state() {
     let spec = omega_factor::load_job_spec(&out_dir).unwrap();
     assert_eq!(spec.status, "failed");
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn symlinked_external_parent_is_rejected_without_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("install");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, out_dir.join("assets")).unwrap();
+
+    // Manifest with an empty file inside `assets/probe.txt` — pre-existing
+    // external directory symlink must be rejected before creating anything outside.
+    let manifest_bytes = serialize_manifest(&[TestFile {
+        name: "assets/probe.txt".into(),
+        content: Vec::new(),
+        chunks: Vec::new(),
+    }]);
+    let manifest_path = dir.path().join("escape.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+
+    let server = MockServer::start().await;
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![
+        Server::parse_explicit(&format!("http://{}", server.address())).unwrap(),
+    ]);
+
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .unwrap();
+    let _ = drain.await.unwrap();
+    assert!(!report.success(), "escaping symlinked parent must fail depot");
+    assert!(!outside.join("probe.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn intra_depot_symlink_parent_is_allowed() {
+    let payload = pattern(77, 4_096);
+    let (cid, wire) = make_wire_chunk(&payload);
+    let manifest_bytes = serialize_manifest(&[TestFile {
+        name: "lib/mod.bin".into(),
+        content: payload.clone(),
+        chunks: vec![(
+            cid,
+            SteamAdler32::compute(&payload).0,
+            payload.len() as u32,
+            0,
+        )],
+    }]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("install");
+    std::fs::create_dir_all(out_dir.join("lib64")).unwrap();
+    std::os::unix::fs::symlink("lib64", out_dir.join("lib")).unwrap();
+    let manifest_path = dir.path().join("intra.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/depot/{DEPOT_ID}/chunk/{cid}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wire))
+        .mount(&server)
+        .await;
+
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![
+        Server::parse_explicit(&format!("http://{}", server.address())).unwrap(),
+    ]);
+
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .unwrap();
+    let _ = drain.await.unwrap();
+    assert!(report.success(), "intra-depot dir link failed: {report:?}");
+    assert_eq!(std::fs::read(out_dir.join("lib64/mod.bin")).unwrap(), payload);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_depots_overlapping_path_resolves_deterministically() {
+    let old_content = pattern(81, 8_192);
+    let new_content = pattern(82, 12_288);
+    let (cid_old, wire_old) = make_wire_chunk(&old_content);
+    let (cid_new, wire_new) = make_wire_chunk(&new_content);
+
+    // Both depots declare `shared/config.bin` with DIFFERENT contents; depot 732
+    // is listed second and must deterministically own it without racing.
+    let m1 = serialize_manifest_for(
+        &[TestFile {
+            name: "shared/config.bin".into(),
+            content: old_content.clone(),
+            chunks: vec![(
+                cid_old,
+                SteamAdler32::compute(&old_content).0,
+                old_content.len() as u32,
+                0,
+            )],
+        }],
+        731,
+        10,
+    );
+    let m2 = serialize_manifest_for(
+        &[TestFile {
+            name: "./shared/config.bin".into(),
+            content: new_content.clone(),
+            chunks: vec![(
+                cid_new,
+                SteamAdler32::compute(&new_content).0,
+                new_content.len() as u32,
+                0,
+            )],
+        }],
+        732,
+        20,
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("install");
+    let mp1 = dir.path().join("731.manifest");
+    let mp2 = dir.path().join("732.manifest");
+    std::fs::write(&mp1, &m1).unwrap();
+    std::fs::write(&mp2, &m2).unwrap();
+
+    let server = MockServer::start().await;
+    // Only depot 732's chunk should ever be requested!
+    Mock::given(method("GET"))
+        .and(path(format!("/depot/732/chunk/{cid_new}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wire_new))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/depot/731/chunk/{cid_old}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wire_old))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![
+        DepotSpec {
+            depot_id: 731,
+            manifest_id: 10,
+            manifest_path: mp1.clone(),
+            key_hex: hex(&KEY),
+        },
+        DepotSpec {
+            depot_id: 732,
+            manifest_id: 20,
+            manifest_path: mp2.clone(),
+            key_hex: hex(&KEY),
+        },
+    ];
+    req.servers = ServerSource::Explicit(vec![
+        Server::parse_explicit(&format!("http://{}", server.address())).unwrap(),
+    ]);
+
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req.clone(), Control::new(4), tx)
+        .await
+        .unwrap();
+    let _ = drain.await.unwrap();
+    assert!(report.success(), "overlapping-path job failed: {report:?}");
+    assert_eq!(
+        std::fs::read(out_dir.join("shared/config.bin")).unwrap(),
+        new_content
+    );
+
+    // Subsequent -validate verification across both depots must still pass with 0 wire bytes.
+    req.verify = true;
+    let (vtx, vdrain) = drain_events();
+    let vreport = omega_factor::run_job(req, Control::new(4), vtx)
+        .await
+        .unwrap();
+    let _ = vdrain.await.unwrap();
+    assert!(vreport.success());
+    assert_eq!(vreport.wire_bytes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persistence_failure_fails_depot_instead_of_reporting_success() {
+    let payload = pattern(91, 4_096);
+    let (cid, wire) = make_wire_chunk(&payload);
+    let manifest_bytes = serialize_manifest(&[TestFile {
+        name: "app.bin".into(),
+        content: payload.clone(),
+        chunks: vec![(
+            cid,
+            SteamAdler32::compute(&payload).0,
+            payload.len() as u32,
+            0,
+        )],
+    }]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("install");
+    // Pre-create `.DepotDownloader/depot.json` as a directory so DepotConfig::save
+    // rename fails deterministically even on privileged UIDs.
+    std::fs::create_dir_all(out_dir.join(".DepotDownloader/depot.json")).unwrap();
+    let manifest_path = dir.path().join("persist.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/depot/{DEPOT_ID}/chunk/{cid}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wire))
+        .mount(&server)
+        .await;
+
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![
+        Server::parse_explicit(&format!("http://{}", server.address())).unwrap(),
+    ]);
+
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .unwrap();
+    let _ = drain.await.unwrap();
+    assert!(
+        !report.success(),
+        "depot must fail when DepotConfig::save cannot persist"
+    );
+    let spec = omega_factor::load_job_spec(&out_dir).unwrap();
+    assert_eq!(spec.status, "failed");
+}
