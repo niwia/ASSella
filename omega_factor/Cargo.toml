@@ -1,0 +1,39 @@
+[package]
+name = "omega_factor"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Modern Steam depot download engine (DepotDownloaderMod successor core): library + stdio worker"
+repository = "https://github.com/niwia/ASSella"
+
+# Library + binary in one package (src/lib.rs + src/main.rs). Crates are split
+# only once boundaries stabilize; see SPIKE.md for the foundation evaluation.
+
+[dependencies]
+# Protocol/manifest/chunk-processing foundation (spike-verified, see SPIKE.md).
+steamroom = { version = "0.3", features = ["serde"] }
+steamroom-client = { version = "0.3", features = ["serde"] }
+
+bytes = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "socks", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+wiremock = "0.6"
+tempfile = "3"
+aes = "0.9"
+cbc = "0.2"
+cipher = "0.5"
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3

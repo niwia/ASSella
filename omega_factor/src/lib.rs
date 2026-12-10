@@ -1,0 +1,29 @@
+//! omega_factor — modern Steam depot download engine.
+//!
+//! Library-first core replacing DepotDownloaderMod's download pipeline:
+//! caller-supplied manifests + depot keys in, verified files out, with a
+//! scored CDN pool, job-global chunk deduplication, bounded open-file
+//! pipelining, live pause/cancel/concurrency/speed/AIMD control, an
+//! append-only CRC journal, and typed progress events. The `omega_factor`
+//! binary is a thin stdio worker over this library (see README.md).
+//!
+//! Foundation note: manifest parsing and chunk decryption/decompression come
+//! from `steamroom` (spike-verified — see SPIKE.md); everything operational
+//! (server discovery, scored pool, fetcher, scheduler, chunk dedup,
+//! planner, journal, CLI/machine protocol) is omega_factor's own layer.
+
+pub mod cdn;
+pub mod engine;
+pub mod error;
+pub mod fetcher;
+pub mod journal;
+pub mod planner;
+
+pub use engine::{
+    list_manifest, parse_depot_key, run_job, DepotReport, DepotSpec, FileInfo, JobReport,
+    JobRequest, OmegaEvent, ServerSource,
+};
+pub use error::{OmegaError, Result};
+pub use fetcher::{spawn_aimd_controller, Control, FetchError};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,0 +1,134 @@
+# omega_factor
+
+Modern Steam depot download engine — a from-scratch successor to the
+download core of DepotDownloaderMod, built library-first in Rust.
+
+It takes caller-supplied depot manifests + hex depot keys (the
+DepotDownloaderMod contract) and downloads depots from Steam's CDN with:
+
+- **Scored CDN pool** — public directory discovery (with `cell_id`),
+  per-server cooldowns with exponential backoff and `Retry-After`
+  handling, per-host in-flight caps, and EWMA throughput scoring.
+  401/403 marks a host auth-required per `(server, depot)` and rotates
+  away instead of failing the depot or poisoning sibling depots.
+- **Global dedup & bounded pipelining** — omega_factor's own scheduler
+  pipelines up to 32 files per depot, shares one job-global chunk
+  deduplication cache (in-flight coalescing + bounded plaintext LRU),
+  coalesces disk reuse copies, and runs crypto/verify on a bounded CPU
+  pool.
+- **Live control & AIMD** — cooperative pause/resume, cancellation, a
+  dynamically resizable global concurrency gate (with optional `-auto-downloads`
+  AIMD controller), and a token-bucket speed limit, all without killing
+  or freezing the process.
+- **Append-only CRC-framed journal** (`.omega/journal.log`) —
+  pure-Rust, crash-safe file/depot/job records; torn tails replay cleanly
+  and incomplete runs fast-skip verified files on resume.
+- **Multi-depot jobs** — depots run concurrently sharing one fetcher,
+  one pool, one dedup cache, and isolated `.omega/staging/{depot}` dirs.
+- **Delta reuse** — previous installs (`.DepotDownloader/depot.json` +
+  saved manifests, or ASSella's `.DepotDownloader/{depot}_{gid}.manifest`
+  sidecars) provide chunk-layout reuse and stale-file removal.
+- **Typed events** — a small serde enum streamed as NDJSON in machine
+  mode (`progress` includes both `completed_bytes` and `wire_bytes_total`);
+  no stdout scraping.
+
+Manifest parsing and chunk decryption/decompression primitives come
+from the spike-verified `steamroom` crate (MIT OR Apache-2.0); server
+discovery, scored pool, fetcher, scheduler, chunk dedup, planner,
+journal, and both CLIs are omega_factor's own layer. See `SPIKE.md`
+for the foundation evaluation and benchmark data.
+
+## Build
+
+```sh
+cargo build --release
+# static musl binaries (x86_64 + aarch64) — see SPIKE.md for the zig recipe
+```
+
+## Human CLI
+
+```sh
+omega_factor -app 480 -depot 481 -manifest 3183503801510301321 \
+  -manifestfile 481_3183503801510301321.manifest \
+  -depotkeys keys.txt -dir ./out
+```
+
+`keys.txt` lines are `depot_id;<64-char hex key>` (the DepotDownloaderMod
+format). `-manifestfile` accepts one file per depot, or a directory of
+`<depot>_<gid>.manifest` files. Useful extras: `-cellid`, `-use-lancache`
+(ignored when `-proxy` is set), `-cdn-server http://host:port` (repeatable),
+`-proxy socks5h://…`, `-auto-downloads`, `-non-atomic`, `-validate`,
+`-filelist`.
+
+Manifest listing without downloading:
+
+```sh
+omega_factor list -depot 481 -manifestfile 481_....manifest -depotkeys keys.txt
+omega_factor list … --json
+omega_factor servers   # print the CDN directory for your cell
+```
+
+## Machine mode (embedding contract)
+
+```sh
+omega_factor --machine -app … -depot … -manifestfile … -depotkeys … -dir …
+```
+
+- stdout: one `OmegaEvent` JSON object per line
+  (`job_started`, `depot_started`, `progress`, `chunk_completed`,
+  `file_completed`, `file_skipped`, `file_removed`, `chunk_failed`,
+  `depot_finished`, `depot_failed`, `job_finished`).
+- stdin: JSON control commands, applied live:
+  `{"cmd":"pause"}`, `{"cmd":"resume"}`, `{"cmd":"cancel"}`,
+  `{"cmd":"set_concurrency","value":N}`,
+  `{"cmd":"set_speed_limit","value":bytes_per_sec}`.
+- There is **no daemon**: the embedding application owns job lifecycle
+  (one worker process = one job). Exit codes: `0` success,
+  `2` at least one depot failed, `1` usage/config/engine error.
+
+## Library use
+
+```rust
+use omega_factor::{run_job, Control, DepotSpec, JobRequest, ServerSource};
+
+let mut req = JobRequest::new(480, "./out".into());
+req.depots = vec![DepotSpec {
+    depot_id: 481,
+    manifest_id: 3183503801510301321,
+    manifest_path: "481_3183503801510301321.manifest".into(),
+    key_hex: /* 64 hex chars */ String::new(),
+}];
+let control = Control::new(16);
+let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
+let job = tokio::spawn(async move { run_job(req, control.clone(), tx).await });
+while let Some(event) = rx.recv().await { /* drive UI */ }
+let report = job.await.unwrap()?;
+```
+
+## Tests
+
+```sh
+cargo test                                    # offline: journal, CDN, wiremock end-to-end
+OMEGA_LIVE_MANIFEST=… OMEGA_LIVE_KEY=… \
+  cargo test --test live -- --ignored         # Spacewar vs real Steam CDN
+```
+
+## Roadmap (deliberately deferred)
+
+- Session layer: anonymous/token CM login for PICS app-info, manifest
+  request codes, server-side depot keys, and **CDN auth-token minting**
+  (clears auth-required hosts instead of rotating away), branch
+  resolution, workshop/pubfile resolution. The fetcher's auth-required
+  marking is the seam this plugs into.
+- Hedged duplicate chunk requests for stragglers (gated off under `-proxy`).
+- Chunk-level journal records inside huge multi-GB files (v1 already
+  journals file/depot/job completions and reuses partial `.part` chunks
+  in place on crash/cancel).
+- ASSella integration (separate effort): swap the `dotnet
+  DepotDownloader.dll` subprocess for this worker behind the existing
+  task signals.
+
+## License
+
+MIT OR Apache-2.0 (see crate metadata). Steam depot content itself is
+Valve's; manifests/keys are caller-supplied inputs.

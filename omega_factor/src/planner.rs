@@ -1,0 +1,574 @@
+//! File planning, content-addressed reuse, and POSIX/Windows safe file ops.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use sha1::{Digest, Sha1};
+use steamroom::depot::manifest::{DepotManifest, ManifestChunk, ManifestFile};
+use steamroom::depot::{ChunkId, DepotId, DepotKey, ManifestId};
+use steamroom::enums::DepotFileFlags;
+use steamroom::util::checksum::Sha1Hash;
+use steamroom_client::depot_config::DepotConfig;
+
+use crate::error::{OmegaError, Result};
+
+const HASH_READ_BUFFER: usize = 1 << 20;
+const REUSE_BUFFER_CAP: usize = 4 << 20;
+const MAX_REUSE_SOURCES: usize = 512;
+
+/// Normalize a manifest path (`\` -> `/`) and reject traversal (`..`), root
+/// prefixes, or empty components.
+pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf> {
+    let norm = raw.replace('\\', "/");
+    let mut clean = PathBuf::new();
+    for comp in Path::new(&norm).components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(OmegaError::Manifest(format!(
+                    "unsafe path in manifest: '{raw}'"
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(OmegaError::Manifest(format!(
+            "empty path in manifest: '{raw}'"
+        )));
+    }
+    Ok(clean)
+}
+
+#[derive(Clone, Debug)]
+pub struct CasLoc {
+    pub rel_path: PathBuf,
+    pub offset: u64,
+    pub size: u32,
+}
+
+pub type Cas = HashMap<[u8; 20], CasLoc>;
+
+pub fn build_cas(old: &DepotManifest) -> Cas {
+    let mut cas = Cas::new();
+    for f in &old.files {
+        if f.chunks.is_empty() {
+            continue;
+        }
+        let Ok(rel_path) = sanitize_rel_path(&f.filename) else {
+            continue;
+        };
+        let mut running = 0u64;
+        for c in &f.chunks {
+            let offset = c.offset.unwrap_or(running);
+            running = offset + u64::from(c.uncompressed_size);
+            if c.id == ChunkId([0u8; 20]) {
+                continue;
+            }
+            cas.entry(c.id.0).or_insert_with(|| CasLoc {
+                rel_path: rel_path.clone(),
+                offset,
+                size: c.uncompressed_size,
+            });
+        }
+    }
+    cas
+}
+
+/// Load a previously-installed manifest for delta reuse from either:
+/// 1. `steamroom`'s `.DepotDownloader/depot.json` + `manifests/{depot}_{gid}.manifest`
+/// 2. ASSella's `.DepotDownloader/{depot}_{gid}.manifest` sidecar layout.
+pub fn load_previous_manifest(
+    output_dir: &Path,
+    depot_id: DepotId,
+    target_manifest_id: ManifestId,
+    current_key: &DepotKey,
+) -> Option<DepotManifest> {
+    let cfg = DepotConfig::load(output_dir);
+    if let Some((old_id, old_key)) = cfg.get_installed(depot_id) {
+        if old_id != target_manifest_id {
+            if let Some(bytes) =
+                DepotConfig::load_manifest_decompressed(output_dir, depot_id, old_id)
+            {
+                if let Ok(mut old) = DepotManifest::parse(&bytes) {
+                    if old.filenames_encrypted {
+                        let _ = old.decrypt_filenames(&old_key);
+                    }
+                    if !old.filenames_encrypted {
+                        return Some(old);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: ASSella sidecar layout `.DepotDownloader/{depot}_{gid}.manifest`.
+    let ddm_dir = output_dir.join(".DepotDownloader");
+    let prefix = format!("{}_", depot_id.0);
+    let entries = std::fs::read_dir(&ddm_dir).ok()?;
+    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(rest) = name
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".manifest"))
+        {
+            if let Ok(gid) = rest.parse::<u64>() {
+                if gid != target_manifest_id.0 {
+                    candidates.push((gid, p));
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|(gid, _)| *gid);
+    let (_, path) = candidates.pop()?;
+    let bytes = std::fs::read(path).ok()?;
+    let mut old = DepotManifest::parse(&bytes).ok()?;
+    if old.filenames_encrypted {
+        let _ = old.decrypt_filenames(current_key);
+    }
+    if old.filenames_encrypted {
+        return None;
+    }
+    Some(old)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChunkSource {
+    InPlace,
+    CopyFrom { source: usize, src_offset: u64 },
+    Fetch,
+}
+
+pub fn chunk_offsets(file: &ManifestFile) -> Vec<u64> {
+    let mut offsets = Vec::with_capacity(file.chunks.len());
+    let mut running = 0u64;
+    for c in &file.chunks {
+        let off = c.offset.unwrap_or(running);
+        offsets.push(off);
+        running = off + u64::from(c.uncompressed_size);
+    }
+    offsets
+}
+
+pub struct ReusePlan {
+    pub plan: Vec<ChunkSource>,
+    pub sources: Vec<Arc<File>>,
+}
+
+pub struct ReuseRequest<'a> {
+    pub out: &'a File,
+    pub out_len: u64,
+    pub dest_path: &'a Path,
+    pub output_path: &'a Path,
+    pub install_dir: &'a Path,
+    pub cas: &'a Cas,
+    pub chunks: &'a [ManifestChunk],
+    pub offsets: &'a [u64],
+}
+
+pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
+    let ReuseRequest {
+        out,
+        out_len,
+        dest_path,
+        output_path,
+        install_dir,
+        cas,
+        chunks,
+        offsets,
+    } = *req;
+    let cap = chunks
+        .iter()
+        .map(|c| c.uncompressed_size as usize)
+        .max()
+        .unwrap_or(0)
+        .min(REUSE_BUFFER_CAP);
+    let mut buf = vec![0u8; cap];
+    let unidentified = [0u8; 20];
+
+    let mut plan = Vec::with_capacity(chunks.len());
+    let mut sources: Vec<Arc<File>> = Vec::new();
+    let mut by_path: HashMap<PathBuf, usize> = HashMap::new();
+
+    // Existing destination file (when staging to a separate .part file).
+    let target_src = if dest_path != output_path {
+        open_regular_readonly(dest_path).map(|f| {
+            let idx = sources.len();
+            sources.push(Arc::new(f));
+            by_path.insert(dest_path.to_path_buf(), idx);
+            idx
+        })
+    } else {
+        None
+    };
+
+    for (chunk_meta, &offset) in chunks.iter().zip(offsets.iter()) {
+        let size = chunk_meta.uncompressed_size as usize;
+        if size == 0 || size > cap || chunk_meta.id.0 == unidentified {
+            plan.push(ChunkSource::Fetch);
+            continue;
+        }
+        let id = &chunk_meta.id.0;
+        let end = offset.saturating_add(size as u64);
+
+        // 1. Already valid at its offset in the output/staging file (resume or in-place).
+        if end <= out_len && chunk_matches(out, &mut buf[..size], offset, id) {
+            plan.push(ChunkSource::InPlace);
+            continue;
+        }
+
+        // 2. Positional match in the currently-installed destination file.
+        if let Some(ti) = target_src {
+            if chunk_matches(&sources[ti], &mut buf[..size], offset, id) {
+                plan.push(ChunkSource::CopyFrom {
+                    source: ti,
+                    src_offset: offset,
+                });
+                continue;
+            }
+        }
+
+        // 3. Content-addressed match anywhere in the old install.
+        if let Some(loc) = cas.get(id) {
+            if loc.size as usize == size {
+                let abs = install_dir.join(&loc.rel_path);
+                if abs != output_path {
+                    if let Some(idx) = open_source(&abs, &mut sources, &mut by_path) {
+                        if chunk_matches(&sources[idx], &mut buf[..size], loc.offset, id) {
+                            plan.push(ChunkSource::CopyFrom {
+                                source: idx,
+                                src_offset: loc.offset,
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        plan.push(ChunkSource::Fetch);
+    }
+
+    ReusePlan { plan, sources }
+}
+
+/// Coalesce contiguous `CopyFrom` chunks from the same source file into larger
+/// copy runs to minimize pread/pwrite syscall overhead.
+pub fn copy_coalesced_runs(
+    sources: &[Arc<File>],
+    out: &File,
+    chunks: &[ManifestChunk],
+    offsets: &[u64],
+    plan: &[ChunkSource],
+) -> io::Result<u64> {
+    struct Run {
+        src_idx: usize,
+        src_off: u64,
+        dst_off: u64,
+        len: usize,
+    }
+
+    let mut runs: Vec<Run> = Vec::new();
+    for (i, c) in chunks.iter().enumerate() {
+        if let ChunkSource::CopyFrom { source, src_offset } = plan[i] {
+            let dst_off = offsets[i];
+            let sz = c.uncompressed_size as usize;
+            if let Some(last) = runs.last_mut() {
+                if last.src_idx == source
+                    && last.src_off + last.len as u64 == src_offset
+                    && last.dst_off + last.len as u64 == dst_off
+                    && last.len + sz <= 8 * 1024 * 1024
+                {
+                    last.len += sz;
+                    continue;
+                }
+            }
+            runs.push(Run {
+                src_idx: source,
+                src_off: src_offset,
+                dst_off,
+                len: sz,
+            });
+        }
+    }
+
+    let max_len = runs.iter().map(|r| r.len).max().unwrap_or(0);
+    let mut buf = vec![0u8; max_len];
+    let mut copied_bytes = 0u64;
+    for r in runs {
+        pread_exact(&sources[r.src_idx], &mut buf[..r.len], r.src_off)?;
+        pwrite_all(out, &buf[..r.len], r.dst_off)?;
+        copied_bytes += r.len as u64;
+    }
+    Ok(copied_bytes)
+}
+
+fn open_regular_readonly(path: &Path) -> Option<File> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    File::open(path).ok()
+}
+
+fn open_source(
+    path: &Path,
+    sources: &mut Vec<Arc<File>>,
+    by_path: &mut HashMap<PathBuf, usize>,
+) -> Option<usize> {
+    if let Some(&i) = by_path.get(path) {
+        return Some(i);
+    }
+    if sources.len() >= MAX_REUSE_SOURCES {
+        return None;
+    }
+    let f = open_regular_readonly(path)?;
+    let idx = sources.len();
+    sources.push(Arc::new(f));
+    by_path.insert(path.to_path_buf(), idx);
+    Some(idx)
+}
+
+fn chunk_matches(f: &File, buf: &mut [u8], off: u64, id: &[u8; 20]) -> bool {
+    pread_exact(f, buf, off).is_ok() && Sha1Hash::compute(buf).0 == *id
+}
+
+/// True only when `path` is a regular file with exact size + SHA-1 match.
+pub fn file_matches_sha1(
+    path: &Path,
+    expected_size: u64,
+    sha_content: Option<&[u8; 20]>,
+) -> bool {
+    let Some(expected_sha) = sha_content else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() != expected_size {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha1::new();
+    let mut buf = vec![0u8; HASH_READ_BUFFER];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    let actual: [u8; 20] = hasher.finalize().into();
+    actual == *expected_sha
+}
+
+/// Stream-verify an open output file `[0..file_size)` against `expected_sha`.
+pub fn verify_open_file_sha1(
+    file: &File,
+    file_size: u64,
+    expected_sha: &[u8; 20],
+) -> io::Result<bool> {
+    let mut hasher = Sha1::new();
+    let mut buf = vec![0u8; HASH_READ_BUFFER];
+    let mut pos = 0u64;
+    while pos < file_size {
+        let want = (file_size - pos).min(buf.len() as u64) as usize;
+        pread_exact(file, &mut buf[..want], pos)?;
+        hasher.update(&buf[..want]);
+        pos += want as u64;
+    }
+    let actual: [u8; 20] = hasher.finalize().into();
+    Ok(actual == *expected_sha)
+}
+
+pub fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut total = 0;
+        while total < buf.len() {
+            let n = file.seek_read(&mut buf[total..], offset + total as u64)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill buffer",
+                ));
+            }
+            total += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    compile_error!("pread_exact requires unix or windows");
+}
+
+pub fn pwrite_all(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut total = 0;
+        while total < buf.len() {
+            let n = file.seek_write(&buf[total..], offset + total as u64)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            total += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    compile_error!("pwrite_all requires unix or windows");
+}
+
+#[cfg(unix)]
+pub fn create_symlink(path: &Path, target: Option<&str>) -> io::Result<bool> {
+    let Some(target) = target else {
+        return Ok(false);
+    };
+    if std::fs::symlink_metadata(path).is_ok() {
+        std::fs::remove_file(path)?;
+    }
+    std::os::unix::fs::symlink(target, path)?;
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+pub fn create_symlink(_path: &Path, _target: Option<&str>) -> io::Result<bool> {
+    Ok(false)
+}
+
+pub fn remove_stale_symlink(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(path),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(unix)]
+pub fn reconcile_executable(path: &Path, flags: DepotFileFlags) -> io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let want_exec = flags.is_executable();
+    let mode = meta.permissions().mode();
+    let has_exec = mode & 0o111 != 0;
+    if want_exec == has_exec {
+        return Ok(false);
+    }
+    let new_mode = if want_exec {
+        mode | 0o111
+    } else {
+        mode & !0o111
+    };
+    let mut perms = meta.permissions();
+    perms.set_mode(new_mode);
+    std::fs::set_permissions(path, perms)?;
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+pub fn reconcile_executable(_path: &Path, _flags: DepotFileFlags) -> io::Result<bool> {
+    Ok(false)
+}
+
+pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::symlink_metadata(dst).is_ok() {
+        #[cfg(windows)]
+        {
+            if let Ok(meta) = std::fs::metadata(dst) {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(dst, perms);
+                }
+            }
+        }
+        std::fs::remove_file(dst)?;
+    }
+    std::fs::rename(src, dst)
+}
+
+/// Remove files present in `old` that are absent in `new` (except files owned
+/// by other depots in the same job, or paths failing sanitization), then prune
+/// empty parent directories bottom-up.
+pub fn prune_removed_files(
+    install_dir: &Path,
+    old: &DepotManifest,
+    new: &DepotManifest,
+) -> Vec<String> {
+    let new_files: HashSet<PathBuf> = new
+        .files
+        .iter()
+        .filter_map(|f| sanitize_rel_path(&f.filename).ok())
+        .collect();
+
+    let mut removed = Vec::new();
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+
+    for f in &old.files {
+        let Ok(rel) = sanitize_rel_path(&f.filename) else {
+            continue;
+        };
+        if new_files.contains(&rel) {
+            continue;
+        }
+        let abs = install_dir.join(&rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+            let ok = if meta.is_dir() {
+                std::fs::remove_dir(&abs).is_ok()
+            } else {
+                std::fs::remove_file(&abs).is_ok()
+            };
+            if ok {
+                removed.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        let mut cur = rel.parent();
+        while let Some(d) = cur {
+            if d.as_os_str().is_empty() {
+                break;
+            }
+            candidate_dirs.push(install_dir.join(d));
+            cur = d.parent();
+        }
+    }
+
+    candidate_dirs.sort_by_key(|d| std::cmp::Reverse(d.as_os_str().len()));
+    candidate_dirs.dedup();
+    for dir in candidate_dirs {
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    removed
+}
