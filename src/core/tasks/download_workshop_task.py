@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import re
@@ -356,8 +357,11 @@ class DownloadWorkshopTask(QObject):
         else:
             current_n = _cap
 
-        dotnet_exe = get_dotnet_path()
-        if not dotnet_exe:
+        from core.download_engine import resolve_active_omega_binary
+
+        omega_bin = resolve_active_omega_binary(_settings)
+        dotnet_exe = None if omega_bin else get_dotnet_path()
+        if not omega_bin and not dotnet_exe:
             self.log("  [Error] dotnet runtime not found. Please install .NET 9 runtime.")
             self.error.emit((RuntimeError, ".NET 9 runtime not found", None))
             return
@@ -467,15 +471,28 @@ class DownloadWorkshopTask(QObject):
                 _t0 = time.time()
                 _errors = 0
 
-                cmd = [
-                    dotnet_exe, self.ddm_exe,
-                    "-app", appid,
-                    "-ugc", wid,
-                    "-manifestfile", manifest_path,
-                    "-depotkeys", self.keys_file,
-                    "-dir", out_dir,
-                    "-max-downloads", str(current_n),
-                ]
+                if omega_bin:
+                    cmd = [
+                        omega_bin,
+                        "--machine",
+                        "--ignore-stdin-eof",
+                        "-app", appid,
+                        "-ugc", wid,
+                        "-manifestfile", manifest_path,
+                        "-depotkeys", self.keys_file,
+                        "-dir", out_dir,
+                        "-max-downloads", str(current_n),
+                    ]
+                else:
+                    cmd = [
+                        dotnet_exe, self.ddm_exe,
+                        "-app", appid,
+                        "-ugc", wid,
+                        "-manifestfile", manifest_path,
+                        "-depotkeys", self.keys_file,
+                        "-dir", out_dir,
+                        "-max-downloads", str(current_n),
+                    ]
                 if proxy_url:
                     cmd.extend(["-proxy", str(proxy_url)])
                 if cellid:
@@ -497,11 +514,35 @@ class DownloadWorkshopTask(QObject):
                     self._ws_flood = 0
                     self._ws_flood_last = 0.0
                     self._ws_flood_last_line = ""
+                    omega_failed = False
                     for line in proc.stdout:
                         if not self._is_running:
                             proc.terminate()
                             break
                         line_str = line.rstrip()
+                        if omega_bin and line_str.startswith("{"):
+                            try:
+                                ev = json.loads(line_str)
+                            except ValueError as jerr:
+                                logger.debug(f"[WorkshopDownload] Non-JSON line ignored: {jerr}")
+                            else:
+                                etype = ev.get("type", "")
+                                if etype == "progress":
+                                    comp = ev.get("completed_bytes", 0) or 0
+                                    tot = ev.get("total_bytes", 0) or 0
+                                    if tot > 0:
+                                        item_percent = (comp / tot) * 100.0
+                                        total_percent = int(((idx + (item_percent / 100.0)) / total_items) * 100)
+                                        total_percent = max(0, min(100, total_percent))
+                                        self.progress_percentage.emit(total_percent)
+                                elif etype == "file_completed":
+                                    self.log(f"    Completed: {ev.get('filename', '')}")
+                                elif etype == "depot_failed":
+                                    omega_failed = True
+                                    self.log(f"    [Error] {ev.get('message', '')}")
+                                elif etype == "job_finished" and not ev.get("success"):
+                                    omega_failed = True
+                                continue
                         _ll = line_str.lower()
                         if "chunk" in _ll and ("error" in _ll or "timeout" in _ll or "failed" in _ll):
                             _now = time.time()
@@ -557,7 +598,7 @@ class DownloadWorkshopTask(QObject):
                             )
                     self.process = None
 
-                    if proc.returncode == 0:
+                    if proc.returncode == 0 and not omega_failed:
                         self.log(f"  [OK] Download complete -> {out_dir}")
                     else:
                         self.log(f"  [Error] DepotDownloader exited with code {proc.returncode}.")

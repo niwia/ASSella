@@ -14,6 +14,8 @@ from PyQt6.QtWidgets import (
     QComboBox,
 )
 from ui.dialogs.themed_message_box import ThemedMessageBox
+from ui.widgets.modern_dropdown import ModernComboBox
+from ui.sizes import size_control
 
 from utils.color_utils import get_raised_surface_tokens
 from utils.helpers import create_checkbox_setting
@@ -36,6 +38,69 @@ def create_advanced_tab(dialog) -> QWidget:
         dialog.settings.setValue("probe_cdn", True)
     if dialog.settings.value("auto_skip_single_choice") is None:
         dialog.settings.setValue("auto_skip_single_choice", True)
+
+    # Advanced Download Settings Card (Modular Engine Selector)
+    from core.download_engine import (
+        DOWNLOAD_ENGINE_OPTIONS,
+        ENGINE_OMEGA,
+        find_omega_binary,
+        get_selected_download_engine,
+        set_selected_download_engine,
+    )
+
+    eng_card, eng_layout = dialog._create_card_frame("Advanced Download Settings")
+    eng_row = QHBoxLayout()
+    eng_row.setContentsMargins(2, 2, 2, 2)
+    eng_row.setSpacing(10)
+
+    eng_label = QLabel("Download Engine:")
+    eng_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
+    eng_label.setToolTip(
+        "omega_factor is ASSella's default native Rust engine (faster resume, honest wire speed, cooperative pause). "
+        "Switch to DepotDownloaderMod (.NET) if troubleshooting a legacy edge case."
+    )
+    eng_row.addWidget(eng_label, 1)
+
+    dialog.download_engine_combo = ModernComboBox()
+    dialog.download_engine_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+    for label, key in DOWNLOAD_ENGINE_OPTIONS:
+        dialog.download_engine_combo.addItem(label, key)
+
+    cur_engine = get_selected_download_engine(dialog.settings)
+    cur_idx = dialog.download_engine_combo.findData(cur_engine)
+    dialog.download_engine_combo.setCurrentIndex(cur_idx if cur_idx >= 0 else 0)
+    size_control(dialog.download_engine_combo, "lg")
+    eng_row.addWidget(dialog.download_engine_combo)
+    eng_layout.addLayout(eng_row)
+
+    omega_bin = find_omega_binary()
+    status_note = QLabel()
+    status_note.setWordWrap(True)
+    status_note.setStyleSheet("color: rgba(255, 255, 255, 0.65); font-size: 8.5pt; border: none; background: transparent;")
+
+    def _refresh_engine_note():
+        sel = dialog.download_engine_combo.currentData()
+        if sel == ENGINE_OMEGA:
+            if omega_bin:
+                status_note.setText(f"Active engine: omega_factor ({omega_bin}).")
+            else:
+                status_note.setText(
+                    "omega_factor binary not found in deps/ or PATH — downloads will automatically "
+                    "fall back to DepotDownloaderMod (Legacy .NET) until built (scripts/build-omega.sh)."
+                )
+        else:
+            status_note.setText("Active engine: DepotDownloaderMod (Legacy .NET runtime).")
+
+    def _on_engine_changed(_idx):
+        set_selected_download_engine(
+            dialog.settings, dialog.download_engine_combo.currentData()
+        )
+        _refresh_engine_note()
+
+    dialog.download_engine_combo.currentIndexChanged.connect(_on_engine_changed)
+    _refresh_engine_note()
+    eng_layout.addWidget(status_note)
+    layout.addWidget(eng_card)
 
     # Workshop Downloader Settings Card
     ws_card, ws_layout = dialog._create_card_frame("Workshop settings (deprecated)")

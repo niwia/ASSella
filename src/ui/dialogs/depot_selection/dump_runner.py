@@ -55,22 +55,45 @@ class _DumpThread(QThread):
                     self.finished_signal.emit(False, str(me), None)
                     return
 
+            from core.download_engine import resolve_active_omega_binary
             from utils.helpers import get_dotnet_path, resource_path, get_dotnet_env
-            cmd = dump.command(
-                get_dotnet_path(),
-                resource_path(os.path.join("deps", "DepotDownloader.dll")),
-            )
 
-            from utils.kuroko import resolve_stealth_proxy_url
-            try:
-                proxy_url, proxy_mgr = resolve_stealth_proxy_url()
-                if proxy_url:
-                    cmd.extend(["-proxy", proxy_url])
-            except Exception as proxy_err:
-                logger.warning(
-                    f"[DumpRunner] Stealth proxy setup failed for manifest dump, proceeding direct: {proxy_err}"
+            manifest_file = getattr(dump, "manifest_file", None)
+            omega_bin = resolve_active_omega_binary()
+            using_omega = bool(
+                omega_bin
+                and manifest_file
+                and os.path.isfile(manifest_file)
+                and os.path.getsize(manifest_file) > 0
+            )
+            if using_omega:
+                cmd = [
+                    omega_bin,
+                    "list",
+                    "-app", str(dump.app_id),
+                    "-depot", str(dump.depot_id),
+                    "-manifest", str(dump.manifest_id),
+                    "-manifestfile", str(manifest_file),
+                    "-depotkeys", str(dump.keys_path),
+                    "-dir", str(dump.temp_dir),
+                ]
+            else:
+                cmd = dump.command(
+                    get_dotnet_path(),
+                    resource_path(os.path.join("deps", "DepotDownloader.dll")),
                 )
-                proxy_mgr = None
+
+            if not using_omega:
+                from utils.kuroko import resolve_stealth_proxy_url
+                try:
+                    proxy_url, proxy_mgr = resolve_stealth_proxy_url()
+                    if proxy_url:
+                        cmd.extend(["-proxy", proxy_url])
+                except Exception as proxy_err:
+                    logger.warning(
+                        f"[DumpRunner] Stealth proxy setup failed for manifest dump, proceeding direct: {proxy_err}"
+                    )
+                    proxy_mgr = None
 
             env = get_dotnet_env()
             self._proc = subprocess.Popen(

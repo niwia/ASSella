@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import subprocess
@@ -52,33 +53,76 @@ class DirectDownloadThread(QThread):
 
             from utils.helpers import get_dotnet_env
             env = get_dotnet_env()
+            is_machine = "--machine" in cmd
             self.process = subprocess.Popen(
                 cmd,
+                stdin=subprocess.PIPE if is_machine else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
                 env=env,
             )
+            omega_failed_msg = ""
+            omega_job_ok = None
+            totals = {}
+            completed_by_depot = {}
             for line in iter(self.process.stdout.readline, ""):
                 if self._is_cancelled:
                     break
                 line = line.strip()
                 if not line:
                     continue
-                pct_match = re.search(r"(\d+(?:\.\d+)?)%", line)
-                pct = float(pct_match.group(1)) if pct_match else -1.0
-                self.progress_signal.emit(line, pct)
+                if line.startswith("{"):
+                    try:
+                        ev = json.loads(line)
+                    except ValueError as err:
+                        logger.debug(f"[FileSelection] Ignoring non-JSON worker line: {err}")
+                        continue
+                    etype = ev.get("type", "")
+                    if etype == "depot_started":
+                        did = ev.get("depot_id")
+                        totals[did] = ev.get("total_bytes", 0) or 0
+                        completed_by_depot.setdefault(did, 0)
+                    elif etype == "progress":
+                        did = ev.get("depot_id")
+                        comp = ev.get("completed_bytes", 0) or 0
+                        tot = ev.get("total_bytes", 0) or totals.get(did, 0)
+                        if did is not None:
+                            if tot > 0 and not totals.get(did):
+                                totals[did] = tot
+                            completed_by_depot[did] = max(completed_by_depot.get(did, 0), comp)
+                        agg_tot = sum(totals.values()) or tot
+                        agg_comp = sum(completed_by_depot.values()) if completed_by_depot else comp
+                        pct = (agg_comp * 100.0 / agg_tot) if agg_tot > 0 else -1.0
+                        msg = f"Downloading... {int(pct)}%" if pct >= 0 else "Downloading..."
+                        self.progress_signal.emit(msg, pct)
+                    elif etype == "file_completed":
+                        self.progress_signal.emit(f"Completed: {ev.get('filename', '')}", -1.0)
+                    elif etype in ("depot_failed", "chunk_failed"):
+                        omega_failed_msg = str(ev.get("message", ""))
+                    elif etype == "job_finished":
+                        omega_job_ok = bool(ev.get("success"))
+                else:
+                    pct_match = re.search(r"(\d+(?:\.\d+)?)%", line)
+                    pct = float(pct_match.group(1)) if pct_match else -1.0
+                    self.progress_signal.emit(line, pct)
 
             self.process.stdout.close()
+            if self.process.stdin is not None:
+                try:
+                    self.process.stdin.close()
+                except OSError as stdin_err:
+                    logger.debug(f"[FileSelection] Error closing worker stdin: {stdin_err}")
             self.process.wait()
 
             if self._is_cancelled:
                 self.finished_signal.emit(False, "Download cancelled by user.")
-            elif self.process.returncode == 0:
+            elif self.process.returncode == 0 and omega_job_ok is not False:
                 self.finished_signal.emit(True, "")
             else:
-                self.finished_signal.emit(False, f"Download failed with exit code {self.process.returncode}")
+                err_txt = omega_failed_msg or f"Download failed with exit code {self.process.returncode}"
+                self.finished_signal.emit(False, err_txt)
         except Exception as ex:
             self.finished_signal.emit(False, str(ex))
         finally:
@@ -92,10 +136,16 @@ class DirectDownloadThread(QThread):
     def cancel(self):
         self._is_cancelled = True
         if self.process and self.process.poll() is None:
+            if self.process.stdin is not None:
+                try:
+                    self.process.stdin.write('{"cmd":"cancel"}\n')
+                    self.process.stdin.flush()
+                except (BrokenPipeError, OSError, ValueError) as cancel_err:
+                    logger.debug(f"[FileSelection] Stdin cancel skipped: {cancel_err}")
             try:
                 self.process.terminate()
-            except Exception:
-                pass
+            except OSError as term_err:
+                logger.debug(f"[FileSelection] Process terminate skipped: {term_err}")
         mgr, self._proxy_mgr = self._proxy_mgr, None
         if mgr is not None:
             try:
@@ -371,8 +421,8 @@ class FileSelectionDialog(QDialog):
                         chunks = int(parts[1])
                         flags = parts[3]
                         name = parts[4]
-                        # Directory if flag is 40 or size/chunks are 0
-                        is_dir = (flags == "40" or (size == 0 and chunks == 0))
+                        # Directory if flag is 40/64 or size/chunks are 0
+                        is_dir = (flags in ("40", "64") or (size == 0 and chunks == 0))
                         self.all_files.append({
                             "size": size,
                             "name": name,
@@ -673,23 +723,46 @@ class FileSelectionDialog(QDialog):
             ThemedMessageBox.critical(self, "Error", f"Failed to write filelist: {e}")
             return
 
-        from utils.helpers import get_dotnet_path, resource_path
-        dotnet_path = get_dotnet_path()
-        dll_path = resource_path(os.path.join("deps", "DepotDownloader.dll"))
+        from core.download_engine import resolve_active_omega_binary
+        from utils.settings import get_download_cell_id, get_settings
 
-        cmd = [
-            dotnet_path,
-            dll_path,
-            "-app", str(self.app_id),
-            "-depot", str(self.depot_id),
-            "-manifest", str(manifest_id),
-            "-manifestfile", str(manifest_file),
-            "-depotkeys", str(keys_path),
-            "-filelist", fl_path,
-            "-dir", dest_folder,
-            "-validate",
-            "-max-downloads", "8"
-        ]
+        omega_bin = resolve_active_omega_binary()
+        if omega_bin:
+            cmd = [
+                omega_bin,
+                "--machine",
+                "--ignore-stdin-eof",
+                "-app", str(self.app_id),
+                "-depot", str(self.depot_id),
+                "-manifest", str(manifest_id),
+                "-manifestfile", str(manifest_file),
+                "-depotkeys", str(keys_path),
+                "-filelist", fl_path,
+                "-dir", dest_folder,
+                "-validate",
+                "-max-downloads", "8",
+            ]
+            cid = get_download_cell_id(get_settings())
+            if cid > 0:
+                cmd.extend(["-cellid", str(cid)])
+        else:
+            from utils.helpers import get_dotnet_path, resource_path
+            dotnet_path = get_dotnet_path()
+            dll_path = resource_path(os.path.join("deps", "DepotDownloader.dll"))
+
+            cmd = [
+                dotnet_path,
+                dll_path,
+                "-app", str(self.app_id),
+                "-depot", str(self.depot_id),
+                "-manifest", str(manifest_id),
+                "-manifestfile", str(manifest_file),
+                "-depotkeys", str(keys_path),
+                "-filelist", fl_path,
+                "-dir", dest_folder,
+                "-validate",
+                "-max-downloads", "8"
+            ]
 
         progress_dialog = ThemedProgressDialog(f"Downloading {len(selected)} file(s)...", "Cancel", 0, 100, self)
         progress_dialog.setWindowTitle("Downloading Selected Files")

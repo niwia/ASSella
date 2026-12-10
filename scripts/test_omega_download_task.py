@@ -104,7 +104,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         os.environ["FAKE_OMEGA_DIR"] = self.fake_dir
         os.environ["FAKE_OMEGA_SCENARIO"] = scenario
 
-        def fake_prepare(_self, game_data, selected, dest_path, proxy_url=None):
+        def fake_prepare(_self, game_data, selected, dest_path, proxy_url=None, require_dotnet=True):
             _self.download_dir = self.out_dir
             _self.temp_file_list = None
             _self.temp_file_lists = []
@@ -261,16 +261,33 @@ class TestOmegaDownloadTask(unittest.TestCase):
 
     def test_select_depot_download_task_uses_setting_and_binary(self):
         from PyQt6.QtCore import QSettings
+        from core.download_engine import (
+            ENGINE_DDM,
+            ENGINE_OMEGA,
+            get_selected_download_engine,
+            set_selected_download_engine,
+        )
 
         s = QSettings(os.path.join(self.tmp, "sel.ini"), QSettings.Format.IniFormat)
-        s.setValue("use_omega_factor", False)
-        self.assertIsInstance(omega_mod.select_depot_download_task(s), DownloadDepotsTask)
-
-        s.setValue("use_omega_factor", True)
+        # Default (unconfigured) selects omega_factor when binary is available.
+        self.assertEqual(get_selected_download_engine(s), ENGINE_OMEGA)
         with patch.object(omega_mod, "find_omega_binary", return_value=self.fake_bin):
             self.assertIsInstance(omega_mod.select_depot_download_task(s), OmegaDownloadTask)
         with patch.object(omega_mod, "find_omega_binary", return_value=None):
             self.assertIsInstance(omega_mod.select_depot_download_task(s), DownloadDepotsTask)
+
+        set_selected_download_engine(s, ENGINE_DDM)
+        self.assertEqual(get_selected_download_engine(s), ENGINE_DDM)
+        with patch.object(omega_mod, "find_omega_binary", return_value=self.fake_bin):
+            self.assertIsInstance(omega_mod.select_depot_download_task(s), DownloadDepotsTask)
+
+        # Legacy use_omega_factor=False override still works when download_engine unset.
+        s2 = QSettings(os.path.join(self.tmp, "sel2.ini"), QSettings.Format.IniFormat)
+        s2.setValue("use_omega_factor", False)
+        self.assertIsInstance(omega_mod.select_depot_download_task(s2), DownloadDepotsTask)
+        s2.setValue("use_omega_factor", True)
+        with patch.object(omega_mod, "find_omega_binary", return_value=self.fake_bin):
+            self.assertIsInstance(omega_mod.select_depot_download_task(s2), OmegaDownloadTask)
 
     def test_download_cell_id_helper_and_ddm_command_flag(self):
         from PyQt6.QtCore import QSettings
@@ -324,6 +341,135 @@ class TestOmegaDownloadTask(unittest.TestCase):
         dlg._save_download_settings()
         dlg.close()
         self.assertEqual(s.value("download_cell_id", 0, type=int), 77)
+
+    def test_advanced_tab_download_engine_selector_roundtrip(self):
+        from PyQt6.QtCore import QSettings
+        from core.download_engine import ENGINE_DDM, ENGINE_OMEGA, get_selected_download_engine
+        from ui.dialogs.settings import SettingsDialog
+
+        s = QSettings(os.path.join(self.tmp, "adv.ini"), QSettings.Format.IniFormat)
+        with patch("utils.settings.get_settings", return_value=s), \
+             patch("ui.dialog_titlebar.get_settings", return_value=s), \
+             patch("ui.dialogs.settings.get_settings", return_value=s), \
+             patch("core.download_engine.find_omega_binary", return_value=self.fake_bin):
+            dlg = SettingsDialog(initial_tab="Advanced")
+        self.assertEqual(dlg.download_engine_combo.currentData(), ENGINE_OMEGA)
+        ddm_idx = dlg.download_engine_combo.findData(ENGINE_DDM)
+        dlg.download_engine_combo.setCurrentIndex(ddm_idx)
+        dlg._save_download_settings()
+        dlg.close()
+        self.assertEqual(get_selected_download_engine(s), ENGINE_DDM)
+        self.assertFalse(s.value("use_omega_factor", True, type=bool))
+
+    def test_dump_runner_and_fileselection_and_workshop_and_uninstall_omega_paths(self):
+        from unittest.mock import MagicMock
+        from ui.dialogs.depot_selection.dump_runner import _DumpThread
+        from ui.dialogs.depot_selection.manifest_dump import ManifestDump
+        from ui.dialogs.fileselection import DirectDownloadThread
+        from core.tasks.download_workshop_task import DownloadWorkshopTask
+        from managers.game_manager_mixins.uninstall import GameManagerUninstallMixin
+
+        # 1. DumpRunner uses `omega_factor list` when active & local manifest exists.
+        txt = os.path.join(self.tmp, "manifest_481_999.txt")
+        Path(txt).write_text("Size Chunks File SHA Flags Name\n")
+        dump = ManifestDump(
+            app_id="480",
+            depot_id="481",
+            manifest_id="999",
+            manifest_file=self.manifest_file,
+            keys_path=self.keys_file,
+            temp_dir=self.tmp,
+            txt_path=txt,
+        )
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        mock_proc.communicate.return_value = ("", "")
+        with patch("core.download_engine.resolve_active_omega_binary", return_value=self.fake_bin), \
+             patch("ui.dialogs.depot_selection.dump_runner.subprocess.Popen", return_value=mock_proc) as popen_mock:
+            t = _DumpThread(dump=dump)
+            res = []
+            t.finished_signal.connect(lambda ok, err, _d: res.append((ok, err)))
+            t.run()
+        self.assertEqual(popen_mock.call_args[0][0][:2], [self.fake_bin, "list"])
+        self.assertEqual(res, [(True, "")])
+
+        # 2. DirectDownloadThread handles --machine NDJSON progress & success.
+        ndjson_lines = [
+            json.dumps({"type": "depot_started", "depot_id": 481, "total_bytes": 1000}),
+            json.dumps({"type": "progress", "depot_id": 481, "completed_bytes": 500, "total_bytes": 1000}),
+            json.dumps({"type": "job_finished", "job_id": "j", "success": True}),
+            "",
+        ]
+        mproc = MagicMock()
+        mproc.stdout.readline.side_effect = ndjson_lines
+        mproc.stdin = MagicMock()
+        mproc.returncode = 0
+        mproc.poll.return_value = 0
+        dt = DirectDownloadThread([self.fake_bin, "--machine", "--ignore-stdin-eof"])
+        pcts = []
+        done = []
+        dt.progress_signal.connect(lambda _m, p: pcts.append(p))
+        dt.finished_signal.connect(lambda ok, err: done.append((ok, err)))
+        with patch("utils.kuroko.resolve_stealth_proxy_url", return_value=(None, None)), \
+             patch("subprocess.Popen", return_value=mproc):
+            dt.run()
+        self.assertIn(50.0, pcts)
+        self.assertEqual(done, [(True, "")])
+
+        # 3. DownloadWorkshopTask uses omega_factor -ugc when active.
+        from PyQt6.QtCore import QSettings
+
+        s_ws = QSettings(os.path.join(self.tmp, "ws.ini"), QSettings.Format.IniFormat)
+        wt = DownloadWorkshopTask()
+        wproc = MagicMock()
+        wproc.stdout = iter([
+            json.dumps({"type": "progress", "depot_id": 480, "completed_bytes": 50, "total_bytes": 100}) + "\n",
+            json.dumps({"type": "job_finished", "job_id": "w1", "success": True}) + "\n",
+        ])
+        wproc.returncode = 0
+        wproc.poll.return_value = 0
+        wpcts = []
+        wt.progress_percentage.connect(wpcts.append)
+        with patch("core.tasks.download_workshop_task.get_settings", return_value=s_ws), \
+             patch("utils.kuroko.resolve_stealth_proxy_url", return_value=(None, None)), \
+             patch("core.download_engine.resolve_active_omega_binary", return_value=self.fake_bin), \
+             patch("core.tasks.download_workshop_task.get_dotnet_path", return_value=None), \
+             patch("core.tasks.download_workshop_task.subprocess.Popen", return_value=wproc) as wpopen, \
+             patch.object(wt, "fetch_manifest", return_value={"appid": "480", "manifest_id": "999", "depot_key": "ab" * 32, "manifest_path": self.manifest_file}), \
+             patch.object(wt, "key_exists", return_value=True):
+            wt.run({"wids": ["111"], "api_key": "k", "max_downloads": 4, "steam_integration": False, "dest_path": self.out_dir})
+        wcmd = wpopen.call_args[0][0]
+        self.assertEqual(wcmd[0], self.fake_bin)
+        self.assertIn("-ugc", wcmd)
+        self.assertIn(50, wpcts)
+
+        # 4. UninstallMixin._delete_single_dlc_depot uses omega_factor list on local manifest.
+        inst_dir = Path(self.tmp) / "game_dlc"
+        dd_dir = inst_dir / ".DepotDownloader"
+        dd_dir.mkdir(parents=True)
+        (dd_dir / "482_123.manifest").write_bytes(b"mf")
+        target_dlc_file = inst_dir / "dlc_asset.pak"
+        target_dlc_file.write_bytes(b"delete-me")
+
+        class _DummyUninstaller(GameManagerUninstallMixin):
+            pass
+
+        def _fake_omega_list(argv, **_kwargs):
+            out_idx = argv.index("-dir") + 1
+            Path(argv[out_idx], "manifest_482_123.txt").write_text(
+                "Size Chunks File SHA Flags Name\n9 1 " + "0" * 40 + " 0 dlc_asset.pak\n"
+            )
+            r = MagicMock()
+            r.returncode = 0
+            return r
+
+        with patch("core.download_engine.resolve_active_omega_binary", return_value=self.fake_bin), \
+             patch("managers.depot_key_manager.DepotKeyManager") as dkm_cls, \
+             patch("managers.game_manager_mixins.uninstall.subprocess.run", side_effect=_fake_omega_list) as srun:
+            dkm_cls.return_value.get_depot_keys.return_value = {"482": "ab" * 32}
+            _DummyUninstaller()._delete_single_dlc_depot(str(inst_dir), "480", "482", "123")
+        self.assertFalse(target_dlc_file.exists())
+        self.assertEqual(srun.call_args[0][0][:2], [self.fake_bin, "list"])
 
 
 if __name__ == "__main__":

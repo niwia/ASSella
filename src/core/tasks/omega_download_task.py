@@ -33,54 +33,22 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 from utils.helpers import resource_path
 
+from core.download_engine import (
+    find_omega_binary as _find_omega_binary,
+    select_depot_download_task as _select_depot_download_task,
+)
+
 logger = logging.getLogger(__name__)
 
 
 def find_omega_binary() -> Optional[str]:
     """Locate the omega_factor worker binary (deps/ or PATH)."""
-    machine = (platform.machine() or "").lower()
-    suffix = "-aarch64" if machine in ("aarch64", "arm64") else ""
-    names = [f"omega_factor{suffix}"] if suffix else []
-    names.append("omega_factor")
-    candidates = []
-    for name in names:
-        candidates.append(resource_path(os.path.join("deps", name)))
-    # Module-relative fallback (resource_path keys off sys.argv[0], which
-    # is wrong for embedded/test launches): src/core/tasks/ -> src/deps/.
-    src_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    for name in names:
-        candidates.append(os.path.join(src_dir, "deps", name))
-    for cand in candidates:
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    return shutil.which("omega_factor")
+    return _find_omega_binary()
 
 
 def select_depot_download_task(settings=None):
-    """Return OmegaDownloadTask when enabled and available, else DownloadDepotsTask."""
-    from core.tasks.download_depots_task import DownloadDepotsTask
-
-    try:
-        if settings is None:
-            from utils.settings import get_settings
-
-            settings = get_settings()
-        if settings.value("use_omega_factor", False, type=bool):
-            if find_omega_binary():
-                logger.info(
-                    "[OmegaTask] Using omega_factor engine (use_omega_factor on)"
-                )
-                return OmegaDownloadTask()
-            logger.warning(
-                "[OmegaTask] use_omega_factor is on but no omega_factor binary found; "
-                "falling back to DepotDownloaderMod"
-            )
-    except Exception as err:
-        logger.warning(
-            f"[OmegaTask] omega_factor selection failed ({err}); "
-            "falling back to DepotDownloaderMod"
-        )
-    return DownloadDepotsTask()
+    """Return OmegaDownloadTask when active and available, else DownloadDepotsTask."""
+    return _select_depot_download_task(settings, binary_finder=find_omega_binary)
 
 
 def _flag_value(cmd, name):
@@ -338,7 +306,11 @@ class OmegaDownloadTask(QObject):
             # Shared input resolution: keys file, manifest files/GIDs,
             # sizes, skipped depots — identical to the DDM path.
             commands, skipped_depots, depot_sizes = helper._prepare_downloads(
-                game_data, selected_depots, dest_path, proxy_url=proxy_url
+                game_data,
+                selected_depots,
+                dest_path,
+                proxy_url=proxy_url,
+                require_dotnet=False,
             )
             self.download_dir = helper.download_dir
 

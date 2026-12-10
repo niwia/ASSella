@@ -159,6 +159,15 @@ jobs:
           sudo mv squashfs-root /opt/appimagetool
           sudo ln -s /opt/appimagetool/AppRun /usr/local/bin/appimagetool
 
+      - name: Build omega_factor Static Binary (${{ matrix.arch }})
+        run: |
+          sudo apt-get install -y musl-tools
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          ./scripts/build-omega.sh "${{ matrix.arch }}-unknown-linux-musl"
+
       - name: Assemble AppDir
         run: |
           set -e
@@ -249,6 +258,7 @@ jobs:
           # 4. Copy Application Source Code
           cp -r src AppDir/bin/
           find AppDir/bin/src -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+          rm -rf AppDir/bin/src/core/omega_factor/target
           rm -rf AppDir/bin/src/deps/Goldberg AppDir/bin/src/deps/Steamless AppDir/bin/src/deps/SLScheevo AppDir/bin/src/deps/schema-grabber AppDir/bin/src/deps/wireproxy AppDir/bin/src/data/steam_headers.db
           rm -rf AppDir/bin/src/res/jumpscare AppDir/bin/src/res/intro
           BUILD_DATE_UTC="$(date -u +%Y-%m-%d)"
@@ -524,6 +534,8 @@ jobs:
             exit 1
           fi
           echo "OK  appimageupdatetool executes"
+          test -x AppDir_extract/bin/src/deps/omega_factor || test -x AppDir_extract/bin/src/deps/omega_factor-aarch64 \
+            || { echo "::error::omega_factor binary missing from AppImage"; exit 1; }
           test -x AppDir_extract/bin/run.sh || { echo "::error::run.sh missing"; exit 1; }
           test -f AppDir_extract/assella.desktop || { echo "::error::assella.desktop missing"; exit 1; }
           test -f AppDir_extract/AppRun || { echo "::error::AppRun missing"; exit 1; }
@@ -596,7 +608,8 @@ jobs:
           cp -r src "${PKG_NAME}/bin/"
           find "${PKG_NAME}" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
           find "${PKG_NAME}" -type f -name "*.pyc" -delete 2>/dev/null || true
-          rm -rf "${PKG_NAME}/bin/src/deps/Goldberg" "${PKG_NAME}/bin/src/deps/Steamless" "${PKG_NAME}/bin/src/deps/SLScheevo" "${PKG_NAME}/bin/src/deps/schema-grabber" "${PKG_NAME}/bin/src/deps/wireproxy" "${PKG_NAME}/bin/src/data/steam_headers.db"
+          rm -rf "${PKG_NAME}/bin/src/core/omega_factor/target"
+          rm -rf "${PKG_NAME}/bin/src/deps/Goldberg" "${PKG_NAME}/bin/src/deps/Steamless" "${PKG_NAME}/bin/src/deps/SLScheevo" "${PKG_NAME}/bin/src/deps/schema-grabber" "${PKG_NAME}/bin/src/deps/wireproxy" "${PKG_NAME}/bin/src/deps/omega_factor" "${PKG_NAME}/bin/src/deps/omega_factor-aarch64" "${PKG_NAME}/bin/src/data/steam_headers.db"
           rm -rf "${PKG_NAME}/bin/src/res/jumpscare" "${PKG_NAME}/bin/src/res/intro"
 
           tar -czf "${PKG_NAME}.tar.gz" "${PKG_NAME}"

@@ -106,6 +106,7 @@ class SettingsDialog(QDialog):
         self.enable_workshop_downloader_checkbox = None
         self.workshop_max_dl_spinbox = None
         self.auto_tune_checkbox = None
+        self.download_engine_combo = None
         self.download_region_combo = None
         self.download_cell_id_input = None
         self.workshop_auto_tune_checkbox = None
@@ -1172,6 +1173,12 @@ class SettingsDialog(QDialog):
             elif isinstance(data, int):
                 cell_val = max(0, data)
             self.settings.setValue("download_cell_id", cell_val)
+        if getattr(self, "download_engine_combo", None) is not None:
+            from core.download_engine import set_selected_download_engine
+
+            set_selected_download_engine(
+                self.settings, self.download_engine_combo.currentData()
+            )
 
 
         if hasattr(self, "depot_toggles"):

@@ -37,7 +37,10 @@ def get_settings() -> QSettings:
     their own QSettings object (QSettings is not safe to share across threads).
     This avoids creating a new object on every call while still being thread-safe.
     """
-    if not hasattr(_settings_local, "instance"):
+    from PyQt6 import sip
+
+    inst = getattr(_settings_local, "instance", None)
+    if inst is None or sip.isdeleted(inst):
         _settings_local.instance = RobustQSettings(ORG_NAME, APP_NAME)
         # First run preset overrides for ASSella
         if _settings_local.instance.value("assela_initialized") is None:

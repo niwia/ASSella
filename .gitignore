@@ -63,6 +63,7 @@ src/deps/schema-grabber/
 src/deps/wireproxy
 src/deps/omega_factor
 src/deps/omega_factor-aarch64
+src/core/omega_factor/target/
 
 # ── OS junk ─────────────────────────────────────────────────────────────────
 .DS_Store

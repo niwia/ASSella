@@ -1311,6 +1311,7 @@ class DownloadDepotsTask(QObject):
         selected_depots: List[str],
         dest_path: str,
         proxy_url: Optional[str] = None,
+        require_dotnet: bool = True,
     ) -> Tuple[List[List[str]], List[str], List[int]]:
         """
         Prepares the list of commands, identifies skipped depots, and gathers sizes.
@@ -1407,9 +1408,11 @@ class DownloadDepotsTask(QObject):
         # Get the full path to dotnet, checking both PATH and default install location
         dotnet_path = get_dotnet_path()
         if not dotnet_path:
-            raise RuntimeError(
-                "dotnet command not found. Please install .NET 9 runtime manually."
-            )
+            if require_dotnet:
+                raise RuntimeError(
+                    "dotnet command not found. Please install .NET 9 runtime manually."
+                )
+            dotnet_path = "dotnet"
         dotnet_cmd = dotnet_path
         dll_path = resource_path(os.path.join("deps", "DepotDownloader.dll"))
 
