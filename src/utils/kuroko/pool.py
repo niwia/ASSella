@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import get_or_create_warp_config as _default_get_or_create_warp_config
+from .config import invalidate_warp_config as _default_invalidate_warp_config
 from .probe import test_and_benchmark_endpoint as _default_test_and_benchmark_endpoint
 from .profiles import WireguardProfileManager as _default_WireguardProfileManager
 from .scoring import (
@@ -25,6 +26,8 @@ from .tunnel import Kuroko as _default_Kuroko
 logger = logging.getLogger(__name__)
 
 get_or_create_warp_config = _default_get_or_create_warp_config
+invalidate_warp_config = _default_invalidate_warp_config
+SCORE_TTL_SECONDS = 7 * 24 * 3600  # benchmark scores older than this stop ranking endpoints
 test_and_benchmark_endpoint = _default_test_and_benchmark_endpoint
 WireguardProfileManager = _default_WireguardProfileManager
 clear_endpoint_cooldowns = _default_clear_cooldowns
@@ -78,6 +81,22 @@ def is_network_or_proxy_error(error_text: str) -> bool:
     if "accessdenied" in lower or "bad decryption key" in lower or "missing depot key" in lower:
         return False
     return any(sig in lower for sig in NETWORK_ERROR_SIGNATURES)
+
+
+def _invalidate_warp_config_quietly() -> None:
+    """Drop the cached WARP registration after a live-probe failure.
+
+    A cached profile whose peer no longer answers is more likely revoked
+    or rotated than temporarily unlucky; re-registering on the next start
+    is cheaper than trusting it forever. Best-effort only.
+    """
+    try:
+        fn = _resolve_symbol(
+            "invalidate_warp_config", invalidate_warp_config, _default_invalidate_warp_config
+        )
+        fn()
+    except Exception as e:
+        logger.debug(f"[Kuroko] WARP config invalidation skipped: {e}")
 
 
 def _normalize_proxy_url(url: str) -> str:
@@ -193,6 +212,15 @@ class StealthPoolManager:
         def _score_key(c: dict) -> float:
             s = scores.get(c["id"])
             if not s or not s.get("ok"):
+                return -9999.0
+            # Scores never expired before: a months-old benchmark happily
+            # outranked current reality. Past the TTL an endpoint ranks as
+            # unscored (still eligible, just not preferred on stale data).
+            try:
+                age = time.time() - float(s.get("timestamp") or 0)
+            except (TypeError, ValueError):
+                age = SCORE_TTL_SECONDS + 1
+            if age > SCORE_TTL_SECONDS:
                 return -9999.0
             return float(s.get("speed_mbps", 0.0)) - (float(s.get("ping_ms", 0.0)) / 50.0)
 
@@ -324,14 +352,17 @@ class StealthPoolManager:
                         and getattr(shared, "endpoint_id", None) == "warp"
                         and shared.probe_alive(shared.proxy_url)
                     ):
+                        _start_stealth_watchdog(shared, shared.proxy_url)
                         return shared.proxy_url, _SharedKurokoHandle(shared), "warp"
                     cfg = warp_cfg_fn()
                     if not shared.start(cfg, port=0):
                         raise RuntimeError("Failed to start wireproxy for Cloudflare WARP.")
                     if not _probe_with_retry(shared.probe_alive, shared.proxy_url):
                         shared.stop()
+                        _invalidate_warp_config_quietly()
                         raise RuntimeError("Cloudflare WARP endpoint failed live peer connectivity probe.")
                     shared.endpoint_id = "warp"
+                    _start_stealth_watchdog(shared, shared.proxy_url)
                     return shared.proxy_url, _SharedKurokoHandle(shared), "warp"
                 manager = kuroko_cls()
                 cfg = warp_cfg_fn()
@@ -339,6 +370,7 @@ class StealthPoolManager:
                     raise RuntimeError("Failed to start wireproxy for Cloudflare WARP.")
                 if not _probe_with_retry(manager.probe_alive, manager.proxy_url):
                     manager.stop()
+                    _invalidate_warp_config_quietly()
                     raise RuntimeError("Cloudflare WARP endpoint failed live peer connectivity probe.")
                 return manager.proxy_url, manager, "warp"
 
@@ -364,6 +396,7 @@ class StealthPoolManager:
                         and getattr(shared, "endpoint_id", None) == wg_id
                         and shared.probe_alive(shared.proxy_url)
                     ):
+                        _start_stealth_watchdog(shared, shared.proxy_url)
                         return shared.proxy_url, _SharedKurokoHandle(shared), wg_id
                     if not shared.start(conf_path, port=0):
                         raise RuntimeError("Failed to start wireproxy with WireGuard config.")
@@ -373,6 +406,7 @@ class StealthPoolManager:
                             f"WireGuard profile '{Path(conf_path).stem}' failed live peer connectivity probe."
                         )
                     shared.endpoint_id = wg_id
+                    _start_stealth_watchdog(shared, shared.proxy_url)
                     return shared.proxy_url, _SharedKurokoHandle(shared), wg_id
                 manager = kuroko_cls()
                 if not manager.start(conf_path, port=0):
@@ -431,6 +465,7 @@ class StealthPoolManager:
                         logger.warning(f"[Kuroko] Candidate '{c_id}' failed dead peer probe; rotating.")
                         mark_cd_fn(c_id)
                         manager.stop()
+                        _invalidate_warp_config_quietly()
                         last_error = "WARP peer unreachable"
                         continue
                     return manager.proxy_url, manager, c_id
@@ -524,7 +559,7 @@ class StealthChoice(str):
         return self == "cancel"
 
 
-def prompt_stealth_fallback(error_message: str) -> StealthChoice:
+def prompt_stealth_fallback(error_message: str, timeout: float = 120.0) -> StealthChoice:
     """Prompt user on Qt main GUI thread when stealth proxy / VPN connection fails.
 
     Offers three choices:
@@ -536,9 +571,15 @@ def prompt_stealth_fallback(error_message: str) -> StealthChoice:
       - Leaves settings unchanged
       - Returns StealthChoice("retry")
     If user selects Direct:
-      - Sets 'enable_stealth_proxy' to False in QSettings
+      - Proceeds direct for this download only; the stealth setting itself
+        is left untouched (a transient failure must not silently disable
+        stealth for future sessions)
       - Refreshes MainWindow system status visor
       - Returns StealthChoice("direct")
+
+    If nobody answers within ``timeout`` seconds, the prompt gives up and
+    proceeds direct for this download rather than parking the download
+    thread at a modal dialog indefinitely.
     If user selects Cancel or closes dialog:
       - Leaves settings unchanged
       - Returns StealthChoice("cancel")
@@ -584,19 +625,19 @@ def prompt_stealth_fallback(error_message: str) -> StealthChoice:
 
     try:
         post_to_main_thread(_show_dialog)
-        done_event.wait()
+        if not done_event.wait(timeout=timeout):
+            logger.warning(
+                "[Kuroko] Stealth fallback prompt timed out; proceeding direct for this download."
+            )
+            choice[0] = "direct"
     except Exception as e:
         logger.error(f"[Kuroko] Error scheduling fallback dialog on main thread: {e}")
         done_event.set()
 
     if choice[0] == "direct":
         logger.warning(
-            "[Kuroko] User opted to bypass failed stealth proxy and proceed with direct download."
+            "[Kuroko] Bypassing failed stealth proxy and proceeding with direct download (this download only)."
         )
-        from utils.settings import get_settings
-
-        settings = get_settings()
-        settings.setValue("enable_stealth_proxy", False)
 
         def _refresh_visor():
             try:
@@ -624,6 +665,20 @@ _stealth_last_error: str = ""
 # is garbage-collected while its wireproxy subprocess keeps running, which
 # orphans a tunnel on every start-up. Kuroko's atexit hook stops it on exit.
 _warm_tunnel_holder: List[Any] = []
+
+# Last successful live-peer verification of the warm tunnel, and whether the
+# watchdog currently considers the peer dead. "Ready" used to mean only that
+# a wireproxy process was alive locally; a dead WireGuard peer behind a live
+# local SOCKS listener looked identical until a real request failed.
+_stealth_last_verified: float = 0.0
+_stealth_peer_dead: bool = False
+_stealth_watchdog_thread: Optional[threading.Thread] = None
+_stealth_watchdog_token: Any = None
+
+# Custom-proxy mode has no tunnel object to hold; cache its resolved URL so
+# the fast path does not re-probe the custom endpoint on every request.
+_warm_custom_url: Optional[str] = None
+_warm_custom_token: Any = None
 
 # Requests that were meant to go through the proxy but went out direct instead.
 # A green "Stealth active" badge must not hide them, so they are counted.
@@ -658,6 +713,8 @@ def get_stealth_status() -> Dict[str, Any]:
         "failures": _stealth_failures,
         "backoff_remaining": max(0.0, _stealth_backoff_until - now),
         "fallbacks": dict(_stealth_fallbacks),
+        "last_verified_age_s": (now - _stealth_last_verified) if _stealth_last_verified else None,
+        "peer_dead": _stealth_peer_dead,
     }
 
 
@@ -704,26 +761,96 @@ def _note_proxy_success() -> None:
     _stealth_last_error = ""
 
 
-def _get_warm_proxy_url() -> Optional[str]:
-    """Return proxy_url from an already-running singleton or held rotation tunnel."""
+def _desired_stealth_endpoint(settings=None) -> Optional[str]:
+    """Endpoint id the current settings want the warm tunnel to be.
+
+    ``""`` means stealth is disabled (no warm URL qualifies), ``None``
+    means settings could not be read or any endpoint fits (rotation), and
+    anything else is the exact ``endpoint_id`` a tunnel must carry.
+    """
+    try:
+        if settings is None:
+            from utils.settings import get_settings
+
+            settings = get_settings()
+        if not settings.value("enable_stealth_proxy", False, type=bool):
+            return ""
+        if settings.value("stealth_rotation_enabled", False, type=bool):
+            return None
+        mode = str(settings.value("stealth_proxy_mode", "warp") or "warp").strip().lower()
+        if mode == "warp":
+            return "warp"
+        if mode == "custom":
+            return "custom"
+        if mode == "wireguard":
+            profile = str(settings.value("stealth_active_wg_profile", "", type=str) or "").strip()
+            if profile:
+                return f"wg:{profile}"
+            conf_path = str(settings.value("stealth_proxy_wg_path", "", type=str) or "").strip()
+            return f"wg:{Path(conf_path).name}" if conf_path else None
+        return None
+    except Exception as e:
+        logger.debug(f"[Stealth] Could not resolve desired endpoint: {e}")
+        return None
+
+
+def _get_warm_proxy_url(settings=None) -> Optional[str]:
+    """Return proxy_url from an already-running singleton or held rotation tunnel.
+
+    The tunnel must match what settings currently ask for: switching mode
+    or WireGuard profile used to leave the fast path happily returning the
+    previous mode's tunnel until it failed or the app restarted.
+    """
+    desired = _desired_stealth_endpoint(settings)
+    if desired == "":
+        return None
+    if desired == "custom":
+        try:
+            if settings is None:
+                from utils.settings import get_settings
+
+                settings = get_settings()
+            want = _normalize_proxy_url(
+                settings.value("stealth_proxy_custom_url", "socks5h://127.0.0.1:1080") or ""
+            )
+        except Exception:
+            want = None
+        return _warm_custom_url if (want and _warm_custom_url == want) else None
+
+    candidates = []
     try:
         from .tunnel import get_kuroko
-        shared = get_kuroko()
-        if shared.is_running and shared.proxy_url:
-            return shared.proxy_url
+
+        candidates.append(get_kuroko())
     except Exception as e:
         logger.debug(f"[Stealth] Could not read shared tunnel state: {e}")
-    for mgr in reversed(_warm_tunnel_holder):
+    candidates.extend(reversed(_warm_tunnel_holder))
+
+    for mgr in candidates:
         try:
-            if getattr(mgr, "is_running", False) and getattr(mgr, "proxy_url", None):
+            if not getattr(mgr, "is_running", False) or not getattr(mgr, "proxy_url", None):
+                continue
+            endpoint_id = getattr(mgr, "endpoint_id", None)
+            if (
+                desired is None
+                or endpoint_id is None
+                or not isinstance(endpoint_id, str)
+                or endpoint_id == desired
+            ):
                 return mgr.proxy_url
         except Exception as e:
             logger.debug(f"[Stealth] Could not read held tunnel state: {e}")
     return None
 
 
+# Public alias: other subsystems (ISP bypass tiers) may reuse the warm tunnel.
+get_warm_stealth_proxy_url = _get_warm_proxy_url
+
+
 def get_stealth_warmup_state() -> str:
     """Return the current Stealth proxy warmup state ('idle', 'warming', 'ready', 'offline')."""
+    if _stealth_peer_dead:
+        return "offline"
     if _get_warm_proxy_url():
         return "ready"
     return _stealth_warmup_state
@@ -740,16 +867,35 @@ def _replace_warm_tunnel(mgr) -> None:
             logger.debug(f"[Stealth] Could not stop replaced tunnel: {e}")
 
 
-def _probe_with_retry(probe_fn, proxy_url: str, attempts: int = 2, delay: float = 1.5) -> bool:
+def _call_probe(probe_fn, proxy_url: str, timeout: Optional[float]) -> bool:
+    """Call a probe with a timeout when it accepts one (older fakes may not)."""
+    if timeout is None:
+        return bool(probe_fn(proxy_url))
+    try:
+        return bool(probe_fn(proxy_url, timeout=timeout))
+    except TypeError:
+        return bool(probe_fn(proxy_url))
+
+
+def _probe_with_retry(
+    probe_fn,
+    proxy_url: str,
+    attempts: int = 2,
+    delay: float = 1.5,
+    timeouts: Tuple[float, ...] = (3.0, 8.0),
+) -> bool:
     """Probe a freshly started tunnel, giving WARP a moment to converge.
 
     A cold WARP handshake can take well over ten seconds. A single short probe
     used to kill the tunnel immediately, so several wireproxy processes were
-    born in a row and none of them was ever allowed to become usable.
+    born in a row and none of them was ever allowed to become usable. The
+    first attempt uses a short timeout so a dead peer is rejected quickly;
+    the retry gets the full budget for slow handshakes.
     """
     for attempt in range(1, attempts + 1):
+        attempt_timeout = timeouts[min(attempt - 1, len(timeouts) - 1)] if timeouts else None
         try:
-            if probe_fn(proxy_url):
+            if _call_probe(probe_fn, proxy_url, attempt_timeout):
                 return True
         except Exception as e:
             logger.debug(f"[Stealth] Probe attempt {attempt} failed: {e}")
@@ -758,14 +904,123 @@ def _probe_with_retry(probe_fn, proxy_url: str, attempts: int = 2, delay: float 
     return False
 
 
+def _token_proxy_url(token) -> Optional[str]:
+    """Current proxy URL for a watchdog token (manager object or custom tuple)."""
+    try:
+        if isinstance(token, tuple) and len(token) == 2 and token[0] == "custom":
+            return token[1]
+        if getattr(token, "is_running", False):
+            return getattr(token, "proxy_url", None)
+    except Exception as e:
+        logger.debug(f"[Stealth] Watchdog token read failed: {e}")
+    return None
+
+
+def _start_stealth_watchdog(token, url: Optional[str] = None) -> None:
+    """Periodically verify the warm tunnel's peer is actually passing traffic.
+
+    ``is_running`` only proves the local wireproxy process exists; the
+    WireGuard peer behind it can be long dead. Two consecutive failed
+    probes mark the peer dead (visor goes Offline) and re-arm a rebuild.
+    """
+    global _stealth_watchdog_thread, _stealth_watchdog_token
+    global _stealth_last_verified, _stealth_peer_dead
+    if token is None:
+        return
+    # Unwrap the shared-tunnel handle so identity is stable across callers.
+    token = getattr(token, "_inner", token)
+    if (
+        _stealth_watchdog_thread is not None
+        and _stealth_watchdog_thread.is_alive()
+        and _stealth_watchdog_token is token
+    ):
+        return
+    _stealth_watchdog_token = token
+    _stealth_last_verified = time.time()
+    _stealth_peer_dead = False
+
+    def _loop():
+        global _stealth_last_verified, _stealth_peer_dead, _stealth_warmup_state
+        failures = 0
+        while _stealth_watchdog_token is token:
+            try:
+                from utils.settings import get_settings
+
+                if not get_settings().value("enable_stealth_proxy", False, type=bool):
+                    break
+            except Exception:
+                pass
+            time.sleep(45.0)
+            if _stealth_watchdog_token is not token:
+                break
+            current_url = _token_proxy_url(token)
+            if not current_url:
+                break
+            try:
+                from .tunnel import Kuroko as _KurokoCls
+
+                alive = _call_probe(_KurokoCls.probe_alive, current_url, 3.5)
+            except Exception as e:
+                logger.debug(f"[Stealth] Watchdog probe failed: {e}")
+                alive = False
+            if alive:
+                failures = 0
+                _stealth_last_verified = time.time()
+                _stealth_peer_dead = False
+            else:
+                failures += 1
+                if failures >= 2:
+                    _stealth_peer_dead = True
+                    _stealth_warmup_state = "offline"
+                    logger.warning(
+                        "[Stealth] Warm tunnel peer failed verification twice; "
+                        "marking offline and re-arming a rebuild."
+                    )
+                    _schedule_stealth_rearm()
+                    break
+
+    thread = threading.Thread(target=_loop, name="kuroko-watchdog", daemon=True)
+    _stealth_watchdog_thread = thread
+    thread.start()
+    logger.debug("[Stealth] Warm-tunnel watchdog started.")
+
+
+def stop_stealth_tunnels() -> None:
+    """Stop held/shared stealth tunnels and reset warmup state (settings off)."""
+    global _stealth_warmup_state, _stealth_last_verified, _stealth_peer_dead
+    global _stealth_watchdog_token, _warm_custom_url, _warm_custom_token
+    _replace_warm_tunnel(None)
+    _warm_custom_url = None
+    _warm_custom_token = None
+    _stealth_watchdog_token = None
+    try:
+        from .tunnel import get_kuroko
+
+        get_kuroko().stop()
+    except Exception as e:
+        logger.debug(f"[Stealth] Could not stop shared tunnel: {e}")
+    _stealth_warmup_state = "idle"
+    _stealth_last_verified = 0.0
+    _stealth_peer_dead = False
+    logger.info("[Stealth] Stealth tunnels stopped.")
+
+
 def _start_stealth_worker() -> None:
     """Build the tunnel once and publish the result for waiters."""
     global _stealth_warmup_state, _stealth_backoff_until, _stealth_last_error
+    global _warm_custom_url, _warm_custom_token
     try:
         url, mgr = resolve_stealth_proxy_url()
         if url:
             if mgr is not None:
                 _replace_warm_tunnel(mgr)
+                _warm_custom_url = None
+                _warm_custom_token = None
+                _start_stealth_watchdog(mgr, url)
+            else:
+                _warm_custom_url = url
+                _warm_custom_token = ("custom", url)
+                _start_stealth_watchdog(_warm_custom_token, url)
             _stealth_warmup_state = "ready"
             _stealth_backoff_until = 0.0
             _stealth_last_error = ""
@@ -788,10 +1043,15 @@ def _ensure_stealth_started(timeout=None):
     for it to finish (warm-up thread); 0 only kicks it off, because requests must
     never stall on tunnel construction.
     """
-    url = _get_warm_proxy_url()
-    if url:
-        return url
-    global _stealth_start_thread, _stealth_warmup_state
+    global _stealth_start_thread, _stealth_warmup_state, _stealth_peer_dead
+    if _stealth_peer_dead:
+        # The watchdog declared the peer dead: do not hand this tunnel out
+        # as warm; fall through and rebuild.
+        _stealth_peer_dead = False
+    else:
+        url = _get_warm_proxy_url()
+        if url:
+            return url
     with _stealth_start_lock:
         thread = _stealth_start_thread
         if thread is None or not thread.is_alive():
@@ -807,6 +1067,11 @@ def _ensure_stealth_started(timeout=None):
     elif timeout > 0:
         _stealth_start_done.wait(timeout)
     return _get_warm_proxy_url()
+
+
+# Public alias for callers that want to join an in-flight warm-up with a
+# bounded wait (e.g. download setup) instead of building a second tunnel.
+ensure_stealth_started = _ensure_stealth_started
 
 
 def _schedule_stealth_rearm(delay: float = 45.0) -> None:
@@ -889,6 +1154,30 @@ def _apply_rate_limit(url: str, rate_limit: Tuple[int, float]) -> None:
         logger.debug(f"[Stealth] Rate limit not applied for {url}: {e}")
 
 
+_curl_sessions = threading.local()
+
+
+def _curl_session_for(proxy_url: str):
+    """Thread-local curl_cffi Session per proxy URL.
+
+    The SOCKS path used to open a brand-new connection (and TLS handshake
+    through the tunnel) on every request; chatty providers pay that per
+    call. Sessions are keyed by proxy URL so a tunnel switch naturally
+    picks a fresh session.
+    """
+    by_url = getattr(_curl_sessions, "by_url", None)
+    if by_url is None:
+        by_url = {}
+        _curl_sessions.by_url = by_url
+    session = by_url.get(proxy_url)
+    if session is None:
+        from curl_cffi import requests as _cffi_requests
+
+        session = _cffi_requests.Session()
+        by_url[proxy_url] = session
+    return session
+
+
 def stealth_http_request(
     method: str,
     url: str,
@@ -939,8 +1228,7 @@ def stealth_http_request(
         proxies = {"http": proxy_url, "https": proxy_url}
         try:
             if proxy_url.lower().startswith("socks"):
-                from curl_cffi import requests as _cffi_requests
-                response = _cffi_requests.request(
+                response = _curl_session_for(proxy_url).request(
                     method,
                     url,
                     headers=headers,
@@ -995,12 +1283,16 @@ __all__ = [
     "NETWORK_ERROR_SIGNATURES",
     "StealthChoice",
     "StealthPoolManager",
+    "ensure_stealth_started",
+    "get_warm_stealth_proxy_url",
+    "invalidate_warp_config",
     "is_network_or_proxy_error",
     "prompt_stealth_fallback",
     "resolve_stealth_proxy_url",
     "get_stealth_warmup_state",
     "get_stealth_fallback_info",
     "get_stealth_status",
+    "stop_stealth_tunnels",
     "stealth_http_request",
     "warmup_stealth_proxy_async",
 ]

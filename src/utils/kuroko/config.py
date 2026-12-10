@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -181,12 +182,22 @@ def get_or_create_warp_config(force_refresh: bool = False, timeout: float = 10.0
 
     conf_path = path_fn()
     if not force_refresh and conf_path.is_file():
+        # Registrations/peer endpoints rot: a profile cached forever used
+        # to be trusted until Cloudflare revoked or rehomed it, at which
+        # point every start failed its live probe. Re-register quarterly.
         try:
-            content = conf_path.read_text(encoding="utf-8")
-            if "[Interface]" in content and "[Peer]" in content:
-                return content
-        except Exception as e:
-            logger.debug(f"[Kuroko] Failed to read cached WARP config: {e}")
+            stale = (time.time() - conf_path.stat().st_mtime) > 90 * 24 * 3600
+        except OSError:
+            stale = False
+        if stale:
+            logger.info("[Kuroko] Cached WARP profile is over 90 days old; re-registering.")
+        else:
+            try:
+                content = conf_path.read_text(encoding="utf-8")
+                if "[Interface]" in content and "[Peer]" in content:
+                    return content
+            except Exception as e:
+                logger.debug(f"[Kuroko] Failed to read cached WARP config: {e}")
 
     gen_fn = generate_warp_config
     if gen_fn is _DEFAULT_GENERATE_WARP and pkg is not None:
@@ -205,6 +216,25 @@ def get_or_create_warp_config(force_refresh: bool = False, timeout: float = 10.0
         logger.warning(f"[Kuroko] Failed to persist WARP config cache: {e}")
 
     return new_config
+
+
+def invalidate_warp_config() -> None:
+    """Delete the cached WARP registration so the next start re-registers.
+
+    Called when a tunnel built from the cached profile fails its live
+    peer probe: the registration (or its peer endpoint) has likely been
+    revoked or rotated by Cloudflare.
+    """
+    try:
+        path_fn = get_cached_warp_config_path
+        pkg = sys.modules.get("utils.kuroko")
+        if path_fn is _DEFAULT_GET_CACHED_PATH and pkg is not None:
+            pkg_path_fn = getattr(pkg, "get_cached_warp_config_path", _DEFAULT_GET_CACHED_PATH)
+            if pkg_path_fn is not _DEFAULT_GET_CACHED_PATH:
+                path_fn = pkg_path_fn
+        path_fn().unlink(missing_ok=True)
+    except Exception as e:
+        logger.debug(f"[Kuroko] Failed to invalidate cached WARP config: {e}")
 
 
 def assemble_kuroko_config(config_text_or_path: str, port: int = 1080, host: str = "127.0.0.1") -> str:
@@ -263,4 +293,5 @@ __all__ = [
     "generate_warp_config",
     "get_cached_warp_config_path",
     "get_or_create_warp_config",
+    "invalidate_warp_config",
 ]

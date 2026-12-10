@@ -240,9 +240,11 @@ def measure_speed(proxy_url: str, timeout: float = 8.0) -> Tuple[bool, int, floa
                         total_bytes += len(chunk)
                 elapsed = max(0.001, time.perf_counter() - t1)
                 speed_mbps = round((total_bytes * 8.0) / (elapsed * 1_000_000.0), 2)
-                if ping_ms == 0:
-                    ping_ms = max(1, int(elapsed * 200))
-                return True, ping_ms, speed_mbps, f"Ping: {ping_ms}ms | Speed: {speed_mbps} Mbps"
+                # Never invent a ping from the download elapsed time: a
+                # fabricated value (identical 1211ms on two endpoints) used
+                # to rank rotation candidates. Unknown stays 0/unknown.
+                ping_label = f"{ping_ms}ms" if ping_ms > 0 else "unknown"
+                return True, ping_ms, speed_mbps, f"Ping: {ping_label} | Speed: {speed_mbps} Mbps"
         except Exception as se:
             logger.debug(f"[Kuroko] cffi speed download failed: {se}")
     except ImportError as e:
@@ -306,7 +308,8 @@ def measure_speed(proxy_url: str, timeout: float = 8.0) -> Tuple[bool, int, floa
             try:
                 bytes_sec = float(s_out.strip())
                 speed_mbps = round((bytes_sec * 8.0) / 1_000_000.0, 2)
-                return True, ping_ms, speed_mbps, f"Ping: {ping_ms}ms | Speed: {speed_mbps} Mbps"
+                ping_label = f"{ping_ms}ms" if ping_ms > 0 else "unknown"
+                return True, ping_ms, speed_mbps, f"Ping: {ping_label} | Speed: {speed_mbps} Mbps"
             except ValueError as ve:
                 logger.debug(f"[Kuroko] Could not parse curl speed_download: {ve}")
         except Exception as se:

@@ -1721,6 +1721,16 @@ class DownloadDepotsTask(QObject):
         from utils.kuroko import resolve_stealth_proxy_url
 
         self._proxy_info_tag = None
+        # Join an in-flight startup warm-up with a bounded wait instead of
+        # racing it: resolve below would otherwise stop/restart the tunnel
+        # the warm-up is still converging.
+        try:
+            if settings.value("enable_stealth_proxy", False, type=bool):
+                from utils.kuroko import ensure_stealth_started
+
+                ensure_stealth_started(timeout=10.0)
+        except Exception as e:
+            logger.debug(f"[DownloadDepotsTask] Stealth warm-up join skipped: {e}")
         proxy_url, manager = resolve_stealth_proxy_url(settings, failover_from=failover_from)
         if manager is not None:
             self._kuroko_manager = manager

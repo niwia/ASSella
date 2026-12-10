@@ -1,5 +1,6 @@
 """Binary discovery, architecture detection, executable permissions, and port allocation for Kuroko."""
 
+import hashlib
 import logging
 import os
 import platform
@@ -18,6 +19,14 @@ logger = logging.getLogger(__name__)
 # Upstream static binary releases for wireproxy (userspace WireGuard to SOCKS5)
 WIREPROXY_RELEASE_VERSION = "v1.1.3"
 WIREPROXY_BASE_URL = f"https://github.com/windtf/wireproxy/releases/download/{WIREPROXY_RELEASE_VERSION}"
+
+# Pinned SHA-256 of the release tarballs above. The binary gets a WireGuard
+# private key in its config on every run; downloading it unverified (the old
+# behaviour) executed whatever the CDN/proxy served that day.
+WIREPROXY_SHA256 = {
+    "wireproxy_linux_amd64.tar.gz": "e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c",
+    "wireproxy_linux_arm64.tar.gz": "370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6",
+}
 
 
 def find_free_port(preferred: int = 1080, host: str = "127.0.0.1") -> int:
@@ -98,6 +107,15 @@ def ensure_wireproxy_binary(progress_callback: Optional[Callable[[str], None]] =
             with urllib.request.urlopen(req, timeout=30.0) as resp, open(tar_path, "wb") as out_f:
                 shutil.copyfileobj(resp, out_f)
 
+            expected_sha = WIREPROXY_SHA256.get(asset_name)
+            if expected_sha:
+                digest = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+                if digest != expected_sha:
+                    raise RuntimeError(
+                        f"wireproxy download checksum mismatch for {asset_name}: "
+                        f"expected {expected_sha}, got {digest}. Refusing to install."
+                    )
+
             with tarfile.open(tar_path, "r:gz") as tar:
                 member = tar.getmember("wireproxy")
                 tar.extract(member, path=tmp_dir)
@@ -136,6 +154,7 @@ def get_kuroko_binary_path(progress_callback: Optional[Callable[[str], None]] = 
 __all__ = [
     "WIREPROXY_BASE_URL",
     "WIREPROXY_RELEASE_VERSION",
+    "WIREPROXY_SHA256",
     "ensure_kuroko_binary",
     "ensure_wireproxy_binary",
     "find_free_port",
