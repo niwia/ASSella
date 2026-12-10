@@ -158,6 +158,16 @@ class MainWindowSystemStatusMixin:
                     self.stealth_status_value.setText(st_label)
                     self.stealth_status_value.setStyleSheet(self._get_status_style("success"))
                     st_tip = f"Stealth proxy active ({st_label}). Click to configure."
+                    verified_age = stealth_status.get("last_verified_age_s")
+                    if verified_age is not None:
+                        if verified_age > 180:
+                            self.stealth_status_value.setStyleSheet(self._get_status_style("warning"))
+                            st_tip += (
+                                f"\nTunnel peer last verified {int(verified_age)}s ago — "
+                                "may be stale; re-verification runs automatically."
+                            )
+                        else:
+                            st_tip += f"\nTunnel peer verified {int(verified_age)}s ago."
                     fb = get_stealth_fallback_info()
                     if fb.get("count"):
                         st_tip += (

@@ -796,6 +796,31 @@ def execute_provider_request(
             _last_direct_check_time = now
             logger.warning(f"[ISPBypass] Direct request to {url} failed: {e}. Initiating automatic DoH fallback...")
 
+    # Tier 1.5: Kuroko stealth tunnel (when enabled and warm). Hubcap was
+    # the one provider that could never use the stealth tunnel; insert the
+    # warm tunnel between Direct and the TLS-bypassing circumvention tiers.
+    try:
+        from utils.kuroko import get_warm_stealth_proxy_url
+
+        _warm_proxy = get_warm_stealth_proxy_url()
+        if _warm_proxy:
+            logger.info(f"[ISPBypass] Attempting request via Stealth tunnel ({_warm_proxy})...")
+            resp = session.request(
+                method, url, headers=headers, params=params,
+                proxies={"http": _warm_proxy, "https": _warm_proxy},
+                timeout=timeout + 5, stream=stream,
+            )
+            connection_status = "Stealth"
+            _check_and_raise_for_status(resp, key=domain)
+            if not stream and is_html_or_blocked_payload(resp):
+                raise requests.exceptions.ConnectionError("Stealth tunnel returned empty or HTML payload.")
+            logger.info(f"[ISPBypass] Stealth request to {url} SUCCESSFUL!")
+            return resp
+    except HubcapRateLimitError:
+        raise
+    except Exception as _st_err:
+        logger.warning(f"[ISPBypass] Stealth tier failed: {_st_err}. Initiating DoH fallback...")
+
     # Tiers 2-4: bypass TLS verification for circumvention proxies
     bypass_kwargs = {"verify": False}
 

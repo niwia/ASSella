@@ -112,6 +112,14 @@ def create_stealth_subtab(dialog) -> QWidget:
     if not hasattr(dialog, "_stealth_task_runner") or dialog._stealth_task_runner is None:
         dialog._stealth_task_runner = TaskRunner(dialog)
 
+    def _download_active() -> bool:
+        """True while a download job owns the task manager (benchmarks would compete)."""
+        mw = getattr(dialog, "main_window", None)
+        if not mw and hasattr(dialog, "parent") and callable(dialog.parent):
+            mw = dialog.parent()
+        tm = getattr(mw, "task_manager", None) if mw else None
+        return bool(tm is not None and getattr(tm, "is_processing", False))
+
     def _trigger_visor_refresh():
         try:
             mw = getattr(dialog, "main_window", None)
@@ -260,6 +268,21 @@ def create_stealth_subtab(dialog) -> QWidget:
         dialog.settings.sync()
         _sync_master_enabled(enabled)
         _trigger_visor_refresh()
+        # Actually start/stop tunnels with the toggle: previously enabling
+        # stealth mid-session left the first requests to fall back direct
+        # while a build kicked off lazily, and disabling left wireproxy
+        # processes running until app exit.
+        try:
+            if enabled:
+                from utils.kuroko import warmup_stealth_proxy_async
+
+                warmup_stealth_proxy_async(on_state_changed=_trigger_visor_refresh)
+            else:
+                from utils.kuroko import stop_stealth_tunnels
+
+                dialog._stealth_task_runner.run(stop_stealth_tunnels)
+        except Exception as e:
+            logger.debug(f"[StealthTab] Tunnel toggle action failed: {e}")
 
     dialog.enable_stealth_proxy_checkbox.toggled.connect(_on_master_toggle)
 
@@ -411,6 +434,13 @@ def create_stealth_subtab(dialog) -> QWidget:
 
     # Generic Unified Test Handler
     def _run_unified_test(mode: str, wg_path: str, custom_url: str, test_btn: QPushButton, ip_lbl: Optional[QLabel] = None):
+        if _download_active():
+            # Benchmarks spawn ephemeral tunnels and burst 5 MB; running one
+            # beside a depot download skews both and can starve chunk workers.
+            _update_test_button_state(
+                test_btn, "error", err_msg="Download in progress — test skipped", ip_lbl=ip_lbl
+            )
+            return
         _update_test_button_state(test_btn, "testing", ip_lbl=ip_lbl)
 
         def _done(result):
@@ -1111,6 +1141,11 @@ def create_stealth_subtab(dialog) -> QWidget:
 
     # Benchmark All Handler
     def _on_benchmark_all():
+        if _download_active():
+            benchmark_summary_lbl.setVisible(True)
+            benchmark_summary_lbl.setText("Download in progress — benchmark skipped to avoid competing for bandwidth.")
+            benchmark_summary_lbl.setStyleSheet("color: #E57373; font-size: 8.5pt; font-weight: bold;")
+            return
         benchmark_all_btn.setEnabled(False)
         benchmark_summary_lbl.setVisible(True)
         benchmark_summary_lbl.setText("Testing candidates sequentially (5 MB burst)...")
