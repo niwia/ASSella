@@ -182,6 +182,50 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(self.events["completed"], 1)
 
+    def test_multi_depot_progress_is_monotonic_and_tracks_byte_metrics(self):
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        pcts = []
+        task.progress_percentage.connect(pcts.append)
+
+        lines = [
+            {"type": "depot_started", "depot_id": 1, "manifest_id": 10, "total_bytes": 1000, "total_compressed_bytes": 500, "total_files": 1},
+            {"type": "depot_started", "depot_id": 2, "manifest_id": 20, "total_bytes": 1000, "total_compressed_bytes": 500, "total_files": 1},
+            {"type": "progress", "depot_id": 1, "completed_bytes": 600, "total_bytes": 1000, "wire_bytes_total": 300, "verified_bytes": 0, "reused_bytes": 0, "planned_wire_bytes": 500},
+            {"type": "progress", "depot_id": 2, "completed_bytes": 100, "total_bytes": 1000, "wire_bytes_total": 350, "verified_bytes": 0, "reused_bytes": 0, "planned_wire_bytes": 500},
+            {"type": "progress", "depot_id": 1, "completed_bytes": 900, "total_bytes": 1000, "wire_bytes_total": 500, "verified_bytes": 0, "reused_bytes": 0, "planned_wire_bytes": 500},
+            {"type": "progress", "depot_id": 2, "completed_bytes": 200, "total_bytes": 1000, "wire_bytes_total": 550, "verified_bytes": 0, "reused_bytes": 0, "planned_wire_bytes": 500},
+            {"type": "depot_finished", "depot_id": 1, "files_completed": 1, "files_skipped": 0, "files_removed": 0, "bytes_downloaded": 1000},
+            {"type": "depot_finished", "depot_id": 2, "files_completed": 1, "files_skipped": 0, "files_removed": 0, "bytes_downloaded": 1000},
+            {"type": "job_finished", "job_id": "j1", "success": True, "wire_bytes": 980, "chunks_fetched": 2, "retries": 0},
+        ]
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in lines) + "\n").encode())
+        self.assertTrue(task._read_events())
+        # Aggregate percentages: 600/2000=30, 700/2000=35, 1000/2000=50, 1100/2000=55.
+        self.assertEqual(pcts, [30, 35, 50, 55])
+        self.assertEqual(task.actual_download_bytes_for_this_job, 980)
+        self.assertEqual(task.actual_uncompressed_bytes_for_this_job, 2000)
+
+    def test_build_argv_aligns_partial_manifests_and_cellid(self):
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        settings = MagicMock()
+        settings.value.return_value = False
+        cmds = [
+            ["dotnet", "DDM.dll", "-app", "480", "-depot", "481", "-manifestfile", "a.manifest", "-cellid", "42"],
+            ["dotnet", "DDM.dll", "-app", "480", "-depot", "482", "-manifest", "777", "-manifestfile", "b.manifest"],
+        ]
+        argv = task._build_argv("omega_factor", {"appid": "480"}, cmds, None, settings)
+        manifests = [argv[i + 1] for i, v in enumerate(argv) if v == "-manifest"]
+        self.assertEqual(manifests, ["0", "777"])
+        self.assertEqual(argv[argv.index("-cellid") + 1], "42")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

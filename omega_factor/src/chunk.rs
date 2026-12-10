@@ -147,16 +147,16 @@ fn decompress(data: &[u8], expected_size: u32) -> Result<Vec<u8>, ChunkError> {
             stream.extend_from_slice(props);
             stream.extend_from_slice(&(expected_size as u64).to_le_bytes());
             stream.extend_from_slice(lzma_data);
-            let mut output = Vec::with_capacity(expected_size as usize);
+            let mut output = BoundedWriter::new(expected_size as usize);
             lzma_rs::lzma_decompress(&mut std::io::Cursor::new(&stream), &mut output)
-                .map_err(|e| ChunkError::Io(std::io::Error::other(e)))?;
-            Ok(output)
+                .map_err(|e| output.size_err(expected_size).unwrap_or_else(|| ChunkError::Io(std::io::Error::other(e))))?;
+            Ok(output.into_vec())
         }
         ChunkCompression::Lzma => {
-            let mut output = Vec::new();
+            let mut output = BoundedWriter::new(expected_size as usize);
             lzma_rs::lzma_decompress(&mut std::io::Cursor::new(data), &mut output)
-                .map_err(|e| ChunkError::Io(std::io::Error::other(e)))?;
-            Ok(output)
+                .map_err(|e| output.size_err(expected_size).unwrap_or_else(|| ChunkError::Io(std::io::Error::other(e))))?;
+            Ok(output.into_vec())
         }
         ChunkCompression::Zip => {
             let cursor = std::io::Cursor::new(data);
@@ -165,14 +165,72 @@ fn decompress(data: &[u8], expected_size: u32) -> Result<Vec<u8>, ChunkError> {
             if archive.is_empty() {
                 return Err(ChunkError::EmptyArchive);
             }
-            let mut file = archive
+            let file = archive
                 .by_index(0)
                 .map_err(|e| ChunkError::Zip(e.to_string()))?;
-            let mut output = Vec::new();
-            file.read_to_end(&mut output)?;
+            let mut output = Vec::with_capacity((expected_size as usize).min(1024 * 1024));
+            let cap = u64::from(expected_size).saturating_add(1);
+            file.take(cap).read_to_end(&mut output)?;
+            if output.len() > expected_size as usize {
+                return Err(ChunkError::SizeMismatch {
+                    expected: expected_size,
+                    actual: u32::try_from(output.len()).unwrap_or(u32::MAX),
+                });
+            }
             Ok(output)
         }
         ChunkCompression::None => Ok(data.to_vec()),
+    }
+}
+
+/// Sink that halts decompression immediately if output exceeds `limit` bytes,
+/// avoiding multi-gigabyte allocations on malformed/corrupt LZMA payloads.
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl BoundedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(1024 * 1024)),
+            limit,
+            overflowed: false,
+        }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        self.buf
+    }
+
+    fn size_err(&self, expected: u32) -> Option<ChunkError> {
+        if self.overflowed {
+            Some(ChunkError::SizeMismatch {
+                expected,
+                actual: expected.saturating_add(1),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl std::io::Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompressed chunk exceeds expected size",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -235,5 +293,20 @@ mod tests {
         assert!(process_chunk(&wire, &wrong, plain.len() as u32, steam_adler32(&plain)).is_err());
         // Wrong expected checksum must fail.
         assert!(process_chunk(&wire, &key, plain.len() as u32, 0xDEADBEEF).is_err());
+    }
+
+    #[test]
+    fn zip_decompress_rejects_oversized_payload_early() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("chunk", opts).unwrap();
+            std::io::Write::write_all(&mut zw, &[0xAB; 4096]).unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+        let err = decompress(&zip_bytes, 128).unwrap_err();
+        assert!(matches!(err, ChunkError::SizeMismatch { expected: 128, .. }));
     }
 }

@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use steamroom::client::{LoggedIn, SteamClient};
-use steamroom::connection::{CmServer, CmServerAddr, Protocol};
 use steamroom::depot::{AppId, DepotId};
 use steamroom::error::{ConnectionError, Error as SteamError};
 use steamroom::transport::Transport;
@@ -435,20 +435,11 @@ impl AnonymousTokenBroker {
 
     async fn connect_inner(&self) -> std::result::Result<SteamClient<LoggedIn>, String> {
         if let Some(proxy_url) = &self.proxy {
-            // BYO-client path: tunnel to a WebSocket CM server, then TLS +
-            // WS handshake inside the tunnel (modern Steam CM is
-            // WebSocket-only), then connect_ws → prepare → login.
-            let servers = CmServer::fetch()
-                .await
-                .map_err(|e| format!("CM server list failed: {e}"))?;
-            let server = servers
-                .iter()
-                .find(|s| s.protocol == Protocol::WebSocket)
-                .ok_or_else(|| "no WebSocket CM servers listed".to_owned())?;
-            let (host, port) = match &server.addr {
-                CmServerAddr::Dns { host, port } => (host.clone(), *port),
-                CmServerAddr::Resolved(addr) => (addr.ip().to_string(), addr.port()),
-            };
+            // BYO-client path: fetch the CM directory over the proxy too
+            // (so no DNS/HTTPS request leaks outside the tunnel), tunnel to
+            // a WebSocket CM server, then TLS + WS handshake inside the tunnel
+            // (modern Steam CM is WebSocket-only) -> connect_ws -> prepare -> login.
+            let (host, port) = fetch_ws_cm_server_via_proxy(proxy_url, self.cell_id).await?;
             let stream = tunnel_connect(proxy_url, &host, port).await?;
             let transport = TunneledWebSocketTransport::connect(stream, &host, port).await?;
             let (client, _rx) = SteamClient::connect_ws(transport)
@@ -491,6 +482,61 @@ impl AnonymousTokenBroker {
             },
         );
     }
+}
+
+#[derive(Deserialize)]
+struct CmListResponse {
+    response: CmListResponseInner,
+}
+
+#[derive(Deserialize)]
+struct CmListResponseInner {
+    #[serde(default)]
+    serverlist: Vec<CmServerEntry>,
+}
+
+#[derive(Deserialize)]
+struct CmServerEntry {
+    endpoint: String,
+    #[serde(default)]
+    r#type: String,
+}
+
+fn parse_ws_cm_list(body: &str) -> std::result::Result<(String, u16), String> {
+    let parsed: CmListResponse =
+        serde_json::from_str(body).map_err(|e| format!("CM directory parse failed: {e}"))?;
+    for entry in parsed.response.serverlist {
+        if entry.r#type == "websockets" {
+            if let Some((host, port_str)) = entry.endpoint.rsplit_once(':') {
+                if let Ok(port) = port_str.parse::<u16>() {
+                    return Ok((host.to_owned(), port));
+                }
+            }
+        }
+    }
+    Err("no WebSocket CM servers listed".to_owned())
+}
+
+async fn fetch_ws_cm_server_via_proxy(
+    proxy_url: &str,
+    cell_id: u32,
+) -> std::result::Result<(String, u16), String> {
+    let client = crate::fetcher::build_client(Some(proxy_url))
+        .map_err(|e| format!("proxied CM directory client failed: {e}"))?;
+    let url =
+        format!("https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cellid={cell_id}");
+    let resp = tokio::time::timeout(Duration::from_secs(15), client.get(&url).send())
+        .await
+        .map_err(|_| "CM server list timed out".to_owned())?
+        .map_err(|e| format!("CM server list failed: {}", e.without_url()))?;
+    if !resp.status().is_success() {
+        return Err(format!("CM server list HTTP {}", resp.status()));
+    }
+    let body = tokio::time::timeout(Duration::from_secs(10), resp.text())
+        .await
+        .map_err(|_| "CM server list body timed out".to_owned())?
+        .map_err(|e| format!("CM server list read failed: {}", e.without_url()))?;
+    parse_ws_cm_list(&body)
 }
 
 impl TokenBroker for AnonymousTokenBroker {
@@ -616,6 +662,23 @@ mod tests {
 
         assert!(parse_proxy_url("https://proxy.local:8443").is_err());
         assert!(parse_proxy_url("ftp://x:21").is_err());
+    }
+
+    #[test]
+    fn parses_ws_cm_list_filtering_protocol() {
+        let body = r#"{
+            "response": {
+                "serverlist": [
+                    {"endpoint": "1.2.3.4:27017", "type": "netfilter"},
+                    {"endpoint": "ext1-iad1.steamserver.net:27019", "type": "websockets"},
+                    {"endpoint": "ext2-iad1.steamserver.net:443", "type": "websockets"}
+                ]
+            }
+        }"#;
+        let parsed = parse_ws_cm_list(body).unwrap();
+        assert_eq!(parsed.0, "ext1-iad1.steamserver.net");
+        assert_eq!(parsed.1, 27019);
+        assert!(parse_ws_cm_list(r#"{"response":{"serverlist":[]}}"#).is_err());
     }
 
     #[tokio::test]

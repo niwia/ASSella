@@ -60,6 +60,7 @@ DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
                            {\"cmd\":\"pause\"|\"resume\"|\"cancel\"}
                            {\"cmd\":\"set_concurrency\",\"value\":N}
                            {\"cmd\":\"set_speed_limit\",\"value\":bytes_per_sec}
+  --ignore-stdin-eof     Do not auto-cancel in --machine mode when stdin closes (EOF)
   --json                 JSON output for list/servers
 
 EXAMPLE:
@@ -88,6 +89,7 @@ struct Cli {
     filelist: Option<PathBuf>,
     cdn_servers: Vec<String>,
     machine: bool,
+    ignore_stdin_eof: bool,
     json: bool,
     branch: Option<String>,
     loginid: Option<String>,
@@ -141,6 +143,7 @@ fn parse_cli() -> Result<Cli, String> {
             "help" | "h" => cli.help = true,
             "version" | "V" => cli.version = true,
             "machine" => cli.machine = true,
+            "ignore-stdin-eof" => cli.ignore_stdin_eof = true,
             "json" => cli.json = true,
             "use-lancache" | "lancache" => cli.use_lancache = true,
             "probe-cdn" => {} // scored EWMA pool probes candidates natively
@@ -298,12 +301,21 @@ fn build_specs(cli: &Cli) -> Result<Vec<DepotSpec>, String> {
         ));
     }
 
+    if !cli.manifests.is_empty() && cli.manifests.len() != depots.len() {
+        return Err(format!(
+            "-manifest count ({}) must match -depot count ({}) (pass 0 to infer from filename/metadata)",
+            cli.manifests.len(),
+            depots.len()
+        ));
+    }
+
     let mut specs = Vec::new();
     for (idx, depot) in depots.iter().enumerate() {
         let gid = cli
             .manifests
             .get(idx)
             .copied()
+            .filter(|&g| g != 0)
             .or_else(|| gid_from_manifest_name(&files[idx]))
             .or_else(|| gid_from_manifest_metadata(&files[idx]));
         let gid = gid.ok_or_else(|| {
@@ -425,7 +437,7 @@ async fn cmd_list(cli: &Cli) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn spawn_stdin_commands(control: Arc<Control>) {
+fn spawn_stdin_commands(control: Arc<Control>, ignore_eof: bool) {
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
@@ -457,11 +469,13 @@ fn spawn_stdin_commands(control: Arc<Control>) {
                 _ => {}
             }
         }
-        // EOF / read error: the embedding app went away (or closed the
-        // pipe). Cancel cleanly so staging + journal stay resumable
-        // instead of orphaning a still-running worker.
-        control.cancel();
-        eprintln!("omega_factor: stdin closed; cancelling job (staging preserved for resume)");
+        if !ignore_eof {
+            // EOF / read error: the embedding app went away (or closed the
+            // pipe). Cancel cleanly so staging + journal stay resumable
+            // instead of orphaning a still-running worker.
+            control.cancel();
+            eprintln!("omega_factor: stdin closed; cancelling job (staging preserved for resume)");
+        }
     });
 }
 
@@ -521,13 +535,13 @@ async fn cmd_download(cli: Cli) -> ExitCode {
     req.servers = servers;
     req.proxy = cli.proxy.clone();
 
-    execute_job(req, cli.machine).await
+    execute_job(req, cli.machine, cli.ignore_stdin_eof).await
 }
 
-async fn execute_job(req: JobRequest, machine: bool) -> ExitCode {
+async fn execute_job(req: JobRequest, machine: bool, ignore_stdin_eof: bool) -> ExitCode {
     let control = Control::new(req.max_concurrency);
     if machine {
-        spawn_stdin_commands(control.clone());
+        spawn_stdin_commands(control.clone(), ignore_stdin_eof);
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<OmegaEvent>(4096);
@@ -677,7 +691,7 @@ async fn cmd_resume(cli: Cli) -> ExitCode {
                 }
                 req.servers = ServerSource::Explicit(list);
             }
-            execute_job(req, cli.machine).await
+            execute_job(req, cli.machine, cli.ignore_stdin_eof).await
         }
         Err(e) => {
             eprintln!("error: {e}");

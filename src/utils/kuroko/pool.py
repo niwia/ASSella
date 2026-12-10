@@ -948,8 +948,8 @@ def _start_stealth_watchdog(token, url: Optional[str] = None) -> None:
 
                 if not get_settings().value("enable_stealth_proxy", False, type=bool):
                     break
-            except Exception:
-                pass
+            except Exception as err:
+                logger.debug(f"[Stealth] Watchdog settings check failed: {err}")
             time.sleep(45.0)
             if _stealth_watchdog_token is not token:
                 break

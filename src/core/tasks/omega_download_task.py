@@ -60,7 +60,8 @@ def _flag_value(cmd, name):
     try:
         idx = cmd.index(name)
         return cmd[idx + 1] if idx + 1 < len(cmd) else None
-    except ValueError:
+    except ValueError as err:
+        logger.debug("[OmegaTask] flag %s lookup failed cleanly: %s", name, err)
         return None
 
 
@@ -101,6 +102,8 @@ class OmegaDownloadTask(QObject):
         self.dest_path = ""
         self.download_dir = ""
         self.total_download_size_for_this_job = 0
+        self.actual_download_bytes_for_this_job = 0
+        self.actual_uncompressed_bytes_for_this_job = 0
 
     @property
     def is_running_flag(self) -> bool:
@@ -140,12 +143,12 @@ class OmegaDownloadTask(QObject):
             try:
                 if proc.stdin:
                     proc.stdin.close()
-            except Exception:
-                pass
+            except OSError as err:
+                logger.debug(f"[OmegaTask] Closing worker stdin on stop failed: {err}")
             try:
                 proc.terminate()
-            except Exception:
-                pass
+            except OSError as err:
+                logger.debug(f"[OmegaTask] Terminating worker on stop failed: {err}")
 
     def toggle_pause(self, pause: bool):
         if self.process is None or self.process.poll() is not None:
@@ -172,8 +175,8 @@ class OmegaDownloadTask(QObject):
         # Surface helper progress (manifest/key preparation narration).
         try:
             helper.progress.connect(self.progress.emit)
-        except Exception:
-            pass
+        except (TypeError, RuntimeError) as err:
+            logger.debug(f"[OmegaTask] Helper progress signal connect skipped: {err}")
 
         binary = find_omega_binary()
         if not binary:
@@ -272,6 +275,8 @@ class OmegaDownloadTask(QObject):
             # Disk-space pre-check (same policy as DownloadDepotsTask.run).
             total_size = sum(depot_sizes)
             self.total_download_size_for_this_job = total_size
+            self.actual_download_bytes_for_this_job = 0
+            self.actual_uncompressed_bytes_for_this_job = 0
             if total_size > 0:
                 try:
                     needed = int(total_size * 1.2)
@@ -344,12 +349,12 @@ class OmegaDownloadTask(QObject):
             self._shutdown_process()
             try:
                 helper._cleanup_stealth_proxy()
-            except Exception:
-                pass
+            except Exception as err:
+                logger.debug(f"[OmegaTask] Stealth proxy cleanup skipped: {err}")
             try:
                 helper._cleanup_temp_files()
-            except Exception:
-                pass
+            except Exception as err:
+                logger.debug(f"[OmegaTask] Temp file cleanup skipped: {err}")
             if not self._terminal_signal_emitted:
                 if self._is_running:
                     logger.error("[OmegaTask] Task ended without reporting a result; emitting error.")
@@ -362,31 +367,41 @@ class OmegaDownloadTask(QObject):
     def _build_argv(self, binary, game_data, commands, proxy_url, settings):
         appid = str(game_data.get("appid", ""))
         argv = [binary, "--machine", "-app", appid]
+        depot_triples = []
         keys_path = None
         max_downloads = None
         filelist = None
+        cellid = None
         validate = False
         use_lancache = False
         for cmd in commands:
             depot = _flag_value(cmd, "-depot")
             manifest = _flag_value(cmd, "-manifest")
             manifestfile = _flag_value(cmd, "-manifestfile")
-            if depot is not None:
-                argv += ["-depot", depot]
-            if manifest is not None:
-                argv += ["-manifest", manifest]
-            if manifestfile is not None:
-                argv += ["-manifestfile", manifestfile]
+            if depot is not None or manifestfile is not None or manifest is not None:
+                depot_triples.append((depot, manifest, manifestfile))
             keys_path = keys_path or _flag_value(cmd, "-depotkeys")
             max_downloads = max_downloads or _flag_value(cmd, "-max-downloads")
             filelist = filelist or _flag_value(cmd, "-filelist")
+            cellid = cellid or _flag_value(cmd, "-cellid")
             if "-validate" in cmd:
                 validate = True
             if "-use-lancache" in cmd:
                 use_lancache = True
+        any_manifest = any(m is not None for _, m, _ in depot_triples)
+        for depot, manifest, manifestfile in depot_triples:
+            if depot is not None:
+                argv += ["-depot", depot]
+            if any_manifest:
+                # Preserve strict positional alignment with -depot (`0` = auto-infer GID).
+                argv += ["-manifest", manifest if manifest is not None else "0"]
+            if manifestfile is not None:
+                argv += ["-manifestfile", manifestfile]
         if keys_path:
             argv += ["-depotkeys", keys_path]
         argv += ["-dir", self.download_dir]
+        if cellid:
+            argv += ["-cellid", str(cellid)]
         if max_downloads:
             argv += ["-max-downloads", max_downloads]
         try:
@@ -394,8 +409,8 @@ class OmegaDownloadTask(QObject):
 
             if _auto_tune.is_auto_enabled(settings, "auto_max_downloads"):
                 argv.append("-auto-downloads")
-        except Exception:
-            pass
+        except Exception as err:
+            logger.debug(f"[OmegaTask] auto_max_downloads check skipped: {err}")
         if validate:
             argv.append("-validate")
         if filelist:
@@ -412,12 +427,9 @@ class OmegaDownloadTask(QObject):
             return
         try:
             for raw in proc.stderr:
-                try:
-                    tail.append(raw.decode("utf-8", errors="replace").rstrip())
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                tail.append(raw.decode("utf-8", errors="replace").rstrip())
+        except (OSError, ValueError) as err:
+            logger.debug(f"[OmegaTask] stderr reader stopped: {err}")
 
     def _shutdown_process(self):
         proc = self.process
@@ -426,23 +438,24 @@ class OmegaDownloadTask(QObject):
         try:
             if proc.stdin:
                 proc.stdin.close()
-        except Exception:
-            pass
+        except OSError as err:
+            logger.debug(f"[OmegaTask] Closing worker stdin failed: {err}")
         if proc.poll() is None:
             try:
                 proc.terminate()
                 proc.wait(timeout=3)
-            except Exception:
+            except (OSError, subprocess.SubprocessError) as err:
+                logger.debug(f"[OmegaTask] Graceful worker terminate failed ({err}); killing")
                 try:
                     proc.kill()
-                except Exception:
-                    pass
+                except OSError as kill_err:
+                    logger.debug(f"[OmegaTask] Worker kill failed: {kill_err}")
         for stream in (proc.stdout, proc.stderr):
             try:
                 if stream:
                     stream.close()
-            except Exception:
-                pass
+            except OSError as err:
+                logger.debug(f"[OmegaTask] Closing worker stream failed: {err}")
         self.process = None
 
     def _read_events(self) -> bool:
@@ -451,6 +464,8 @@ class OmegaDownloadTask(QObject):
         assert proc is not None and proc.stdout is not None
 
         totals: dict = {}          # depot_id -> total_bytes (assembled)
+        completed_by_depot: dict = {}  # depot_id -> latest completed_bytes
+        finished_uncompressed: dict = {}  # depot_id -> bytes_downloaded
         compressed_totals: dict = {}  # depot_id -> total_compressed_bytes
         planned_wire: dict = {}    # depot_id -> latest planned_wire_bytes
         last_pct = -1
@@ -476,21 +491,20 @@ class OmegaDownloadTask(QObject):
         for raw in proc.stdout:
             if not self._is_running:
                 return False
-            try:
-                line = raw.decode("utf-8", errors="replace").strip()
-            except Exception:
-                continue
+            line = raw.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             try:
                 ev = json.loads(line)
-            except Exception:
+            except (json.JSONDecodeError, ValueError) as err:
+                logger.debug(f"[OmegaTask] Ignoring non-JSON worker line: {err}")
                 continue
             etype = ev.get("type", "")
 
             if etype == "depot_started":
                 did = ev.get("depot_id")
                 totals[did] = ev.get("total_bytes", 0) or 0
+                completed_by_depot.setdefault(did, 0)
                 compressed_totals[did] = ev.get("total_compressed_bytes", 0) or 0
                 self.progress.emit(
                     f"--- Starting download for depot {did} "
@@ -500,15 +514,23 @@ class OmegaDownloadTask(QObject):
                 did = ev.get("depot_id")
                 completed = ev.get("completed_bytes", 0) or 0
                 total = ev.get("total_bytes", 0) or totals.get(did, 0)
+                if did is not None:
+                    if total > 0 and not totals.get(did):
+                        totals[did] = total
+                    completed_by_depot[did] = max(completed_by_depot.get(did, 0), completed)
                 planned_wire[did] = ev.get("planned_wire_bytes", 0) or 0
-                if total > 0:
-                    pct = max(0, min(100, int(completed * 100 / total)))
-                    if pct != last_pct:
+                agg_total = sum(totals.values()) or total
+                agg_completed = sum(completed_by_depot.values()) if completed_by_depot else completed
+                if agg_total > 0:
+                    pct = max(0, min(100, int(agg_completed * 100 / agg_total)))
+                    if pct > last_pct:
                         last_pct = pct
                         self.progress_percentage.emit(pct)
                 # Speed from wire bytes only; verify work reported separately.
                 now = time.time()
                 wire = ev.get("wire_bytes_total", 0) or 0
+                if wire > self.actual_download_bytes_for_this_job:
+                    self.actual_download_bytes_for_this_job = wire
                 verified = ev.get("verified_bytes", 0) or 0
                 if now - last_speed_emit >= 0.5:
                     if wire > wire_prev and now > wire_time:
@@ -548,12 +570,24 @@ class OmegaDownloadTask(QObject):
                     f"ERROR: depot {ev.get('depot_id')} failed: {self._last_error_detail}"
                 )
             elif etype == "depot_finished":
+                did = ev.get("depot_id")
+                b_dl = ev.get("bytes_downloaded", 0) or 0
+                if did is not None:
+                    finished_uncompressed[did] = b_dl
                 self.progress.emit(
-                    f"Depot {ev.get('depot_id')} done "
+                    f"Depot {did} done "
                     f"({ev.get('files_completed', 0)} files)"
                 )
             elif etype == "job_finished":
                 flush_flood(force=True)
+                wire_total = ev.get("wire_bytes", 0) or 0
+                if wire_total > self.actual_download_bytes_for_this_job:
+                    self.actual_download_bytes_for_this_job = wire_total
+                uncomp_total = sum(finished_uncompressed.values()) or sum(
+                    completed_by_depot.values()
+                )
+                if uncomp_total > 0:
+                    self.actual_uncompressed_bytes_for_this_job = uncomp_total
                 return bool(ev.get("success"))
             # job_started / file_plan / chunk_completed: counters above only.
 
