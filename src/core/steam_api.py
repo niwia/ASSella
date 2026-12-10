@@ -68,10 +68,17 @@ try:
         steam_conn.TCPConnection._connect = _safe_tcp_connect
     except Exception as tcp_patch_err:
         logger.debug(f"Could not patch TCPConnection._connect: {tcp_patch_err}")
-except ImportError:
+except ImportError as _steam_client_import_error:
+    # Surface the real failure: this fires for a missing dependency of
+    # steam[client] (e.g. eventemitter) exactly as for a missing package,
+    # and the two look identical otherwise. Live PICS needs the supported
+    # runtime (requirements.txt is locked for Python 3.13); an unsupported
+    # interpreter may have steam installed without its client extras.
     SteamClient = None
     logger.warning(
-        "`steam[client]` package not found. Skipping steam.client fetch method."
+        "`steam[client]` unavailable (%s). Skipping steam.client fetch method; "
+        "live Steam PICS is disabled in this environment.",
+        _steam_client_import_error,
     )
 
 
@@ -187,6 +194,13 @@ class _SteamClientWorker(threading.Thread):
                 self.q.task_done()
 
     def execute(self, func_name, *args, timeout=15, **kwargs):
+        if not SteamClient:
+            # No client library in this environment: fail fast and clearly
+            # instead of spawning a worker thread that exits immediately
+            # ("thread is dead") on every call.
+            raise ConnectionError(
+                "steam[client] unavailable; live Steam PICS disabled in this environment"
+            )
         # Wait up to 10s for initial worker thread readiness
         if not self._started_evt.wait(timeout=10):
             raise TimeoutError("SteamClientWorker startup timed out")
@@ -211,7 +225,15 @@ _steam_worker_lock = threading.Lock()
 def get_steam_worker() -> _SteamClientWorker:
     global _steam_worker_instance
     with _steam_worker_lock:
-        if _steam_worker_instance is None or not _steam_worker_instance.is_alive():
+        if _steam_worker_instance is None:
+            _steam_worker_instance = _SteamClientWorker()
+            if SteamClient:
+                _steam_worker_instance.start()
+            # Without a client library there is no thread to (re)spawn:
+            # run() would exit immediately, so keep one inert instance
+            # instead of churning a doomed thread per call. execute()
+            # raises a clear unavailable error for such an instance.
+        elif SteamClient and not _steam_worker_instance.is_alive():
             _steam_worker_instance = _SteamClientWorker()
             _steam_worker_instance.start()
         return _steam_worker_instance
