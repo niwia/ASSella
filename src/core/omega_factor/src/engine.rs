@@ -46,7 +46,7 @@ use crate::journal::{
 use crate::planner::{
     build_cas, chunk_offsets, copy_coalesced_runs, create_symlink, file_matches_sha1,
     file_mtime_ns, load_chunk_idx, load_previous_manifest, metadata_mtime_ns, plan_file_reuse,
-    prune_removed_files, reconcile_executable, remove_stale_symlink, replace_file,
+    probe_file_sha1, prune_removed_files, reconcile_executable, remove_stale_symlink, replace_file,
     sanitize_rel_path, verify_open_file_sha1, Cas, ChunkSource, ReuseRequest, SymlinkOutcome,
 };
 use crate::session::{AnonymousTokenBroker, TokenBroker};
@@ -54,6 +54,42 @@ use crate::session::{AnonymousTokenBroker, TokenBroker};
 const FILE_WINDOW: usize = 32;
 const CHUNK_WINDOW: usize = 48;
 const DEDUP_LRU_CAP: usize = 32;
+/// Minimum file size for per-file Phase events (hashing/planning). Small
+/// files hash/plan in milliseconds; only large files can leave the UI/driver
+/// silent long enough to need a phase heartbeat.
+const PHASE_EVENT_MIN_BYTES: u64 = 32 * 1024 * 1024;
+/// Throttle for mid-file Progress events emitted from the chunk path.
+const PROGRESS_INTERVAL_MS: u64 = 250;
+
+/// Hash-probe outcome: (skipped mtime if the installed file is already
+/// valid, whether the file was hashed, per-chunk positional matches for
+/// the planner when the probe ran but the file differs).
+type ProbeOutcome = std::result::Result<(Option<Option<u128>>, bool, Option<Vec<bool>>), String>;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Atomically claim the right to emit a throttled Progress event: succeeds
+/// for the first caller and then at most once per PROGRESS_INTERVAL_MS
+/// (per depot, via a shared atomic). `now` is injected for testability.
+fn try_claim_progress_slot(last_ms: &AtomicU64, now: u64) -> bool {
+    loop {
+        let prev = last_ms.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < PROGRESS_INTERVAL_MS {
+            return false;
+        }
+        if last_ms
+            .compare_exchange_weak(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
 
 /// One depot to download: a local manifest file plus its hex depot key.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -159,6 +195,14 @@ pub enum OmegaEvent {
         /// compressed total; exact fetch wire is refined by `FilePlan`).
         total_compressed_bytes: u64,
         total_files: u64,
+    },
+    /// Coarse work phase for a large file (hashing / planning), emitted so
+    /// drivers can show liveness during local-disk stages that produce no
+    /// byte progress. Values are free-form strings for forward compatibility.
+    Phase {
+        depot_id: u32,
+        filename: String,
+        phase: String,
     },
     /// Per-file plan known once reuse decisions are made: exact network
     /// bytes this file will fetch. Sum over files = exact depot wire total.
@@ -1200,6 +1244,8 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
     }
 
     let completed_bytes = Arc::new(AtomicU64::new(0));
+    // Shared throttle slot for mid-file Progress events from chunk tasks.
+    let progress_last_ms = Arc::new(AtomicU64::new(0));
     // Phase counters for speed/ETA honesty: whole-file hash verify work,
     // local reuse satisfaction, and planned fetch wire bytes.
     let verified_bytes = Arc::new(AtomicU64::new(0));
@@ -1283,6 +1329,7 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             let journal_skip_files = journal_skip_files.clone();
             let stat_hints = stat_hints.clone();
             let completed_bytes_c = completed_bytes.clone();
+            let progress_last_c = progress_last_ms.clone();
             let verified_c = verified_bytes.clone();
             let reused_c = reused_bytes_total.clone();
             let planned_c = planned_wire_bytes.clone();
@@ -1308,6 +1355,7 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                     cpu_sem,
                     events,
                     completed_bytes: completed_bytes_c,
+                    progress_last_ms: progress_last_c,
                     verified_bytes: verified_c,
                     reused_bytes_total: reused_c,
                     planned_wire_bytes: planned_c,
@@ -1516,6 +1564,7 @@ struct FileTask {
     cpu_sem: Arc<Semaphore>,
     events: mpsc::Sender<OmegaEvent>,
     completed_bytes: Arc<AtomicU64>,
+    progress_last_ms: Arc<AtomicU64>,
     verified_bytes: Arc<AtomicU64>,
     reused_bytes_total: Arc<AtomicU64>,
     planned_wire_bytes: Arc<AtomicU64>,
@@ -1604,47 +1653,79 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
     let expected_size = task.file.size;
     let sha_content = task.file.sha_content;
     let dest_check = task.dest_path.clone();
+    let offsets = chunk_offsets(&task.file);
 
-    let (skipped_mtime, hashed_for_verify): (Option<Option<u128>>, bool) = {
+    // Large files can spend tens of seconds hashing/planning on slow local
+    // disks before any byte progress exists; announce the phase so drivers
+    // can show liveness instead of a frozen bar.
+    if expected_size >= PHASE_EVENT_MIN_BYTES {
+        let _ = task
+            .events
+            .send(OmegaEvent::Phase {
+                depot_id: task.depot_id,
+                filename: task.norm_name.clone(),
+                phase: "hashing".to_owned(),
+            })
+            .await;
+    }
+
+    let (skipped_mtime, hashed_for_verify, dest_positional) = {
         let _cpu = task
             .cpu_sem
             .acquire()
             .await
             .map_err(|_| "cpu pool closed".to_owned())?;
-        tokio::task::spawn_blocking(
-            move || -> std::result::Result<(Option<Option<u128>>, bool), String> {
-                if can_journal_skip {
+        let probe_chunks = task.file.chunks.clone();
+        let probe_offsets = offsets.clone();
+        tokio::task::spawn_blocking(move || -> ProbeOutcome {
+            if can_journal_skip {
+                if let Ok(meta) = std::fs::symlink_metadata(&dest_check) {
+                    if meta.file_type().is_file() && meta.len() == expected_size {
+                        reconcile_executable(&dest_check, flags)
+                            .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
+                        return Ok((Some(file_mtime_ns(&dest_check)), false, None));
+                    }
+                }
+            }
+            if let Some((hint_size, hint_mtime)) = stat_hint {
+                if hint_size == expected_size {
                     if let Ok(meta) = std::fs::symlink_metadata(&dest_check) {
-                        if meta.file_type().is_file() && meta.len() == expected_size {
+                        if meta.file_type().is_file()
+                            && meta.len() == expected_size
+                            && metadata_mtime_ns(&meta) == Some(hint_mtime)
+                        {
                             reconcile_executable(&dest_check, flags)
                                 .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                            return Ok((Some(file_mtime_ns(&dest_check)), false));
+                            return Ok((Some(file_mtime_ns(&dest_check)), false, None));
                         }
                     }
                 }
-                if let Some((hint_size, hint_mtime)) = stat_hint {
-                    if hint_size == expected_size {
-                        if let Ok(meta) = std::fs::symlink_metadata(&dest_check) {
-                            if meta.file_type().is_file()
-                                && meta.len() == expected_size
-                                && metadata_mtime_ns(&meta) == Some(hint_mtime)
-                            {
-                                reconcile_executable(&dest_check, flags)
-                                    .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                                return Ok((Some(file_mtime_ns(&dest_check)), false));
-                            }
-                        }
-                    }
-                }
-                let hashed = sha_content.is_some();
-                if file_matches_sha1(&dest_check, expected_size, sha_content.as_ref()) {
+            }
+            let hashed = sha_content.is_some();
+            // Single-pass probe: one sequential read yields both the
+            // whole-file verdict and per-chunk positional matches, so a
+            // changed-but-reusable file is not re-read by the planner.
+            if let Some(probe) = probe_file_sha1(
+                &dest_check,
+                expected_size,
+                sha_content.as_ref(),
+                &probe_chunks,
+                &probe_offsets,
+            ) {
+                if probe.whole_matches {
                     reconcile_executable(&dest_check, flags)
                         .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                    return Ok((Some(file_mtime_ns(&dest_check)), hashed));
+                    return Ok((Some(file_mtime_ns(&dest_check)), hashed, None));
                 }
-                Ok((None, hashed))
-            },
-        )
+                return Ok((None, hashed, Some(probe.positional)));
+            }
+            if file_matches_sha1(&dest_check, expected_size, sha_content.as_ref()) {
+                reconcile_executable(&dest_check, flags)
+                    .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
+                return Ok((Some(file_mtime_ns(&dest_check)), hashed, None));
+            }
+            Ok((None, hashed, None))
+        })
         .await
         .map_err(|e| format!("verify task panicked: {e}"))??
     };
@@ -1679,7 +1760,17 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         plan: Vec<ChunkSource>,
     }
 
-    let offsets = chunk_offsets(&task.file);
+    if expected_size >= PHASE_EVENT_MIN_BYTES {
+        let _ = task
+            .events
+            .send(OmegaEvent::Phase {
+                depot_id: task.depot_id,
+                filename: task.norm_name.clone(),
+                phase: "planning".to_owned(),
+            })
+            .await;
+    }
+
     let PreparedFilePlan {
         out_file,
         idx_file,
@@ -1697,6 +1788,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         let cas = task.cas.clone();
         let chunks = task.file.chunks.clone();
         let offsets_c = offsets.clone();
+        let dest_pos = dest_positional;
         let non_atomic = task.non_atomic;
 
         tokio::task::spawn_blocking(move || -> std::result::Result<PreparedFilePlan, String> {
@@ -1736,6 +1828,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                 chunks: &chunks,
                 offsets: &offsets_c,
                 in_place_hint: hint.as_ref(),
+                dest_positional_hint: dest_pos.as_deref(),
             });
             copy_coalesced_runs(&reuse.sources, &f, &chunks, &offsets_c, &reuse.plan)
                 .map_err(|e| format!("copy reuse {}: {e}", out_p.display()))?;
@@ -1796,6 +1889,22 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
             reused_bytes,
         })
         .await;
+    // Reused/planned bytes just moved the counters; surface them now
+    // (throttled) instead of waiting for a whole file to finish.
+    if try_claim_progress_slot(&task.progress_last_ms, now_ms()) {
+        let _ = task
+            .events
+            .send(OmegaEvent::Progress {
+                depot_id: task.depot_id,
+                completed_bytes: task.completed_bytes.load(Ordering::Relaxed),
+                total_bytes: task.total_bytes,
+                wire_bytes_total: task.fetcher.wire_bytes(),
+                verified_bytes: task.verified_bytes.load(Ordering::Relaxed),
+                reused_bytes: task.reused_bytes_total.load(Ordering::Relaxed),
+                planned_wire_bytes: task.planned_wire_bytes.load(Ordering::Relaxed),
+            })
+            .await;
+    }
 
     // Fetch, dedup, decrypt, and write missing chunks through a bounded sliding
     // window (`CHUNK_WINDOW`) so even a 30+ GB file keeps flat memory.
@@ -1817,6 +1926,10 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
             let out_file = out_file.clone();
             let idx_file = idx_file.clone();
             let completed_bytes = task.completed_bytes.clone();
+            let progress_last = task.progress_last_ms.clone();
+            let verified_c = task.verified_bytes.clone();
+            let reused_c = task.reused_bytes_total.clone();
+            let planned_c = task.planned_wire_bytes.clone();
             let depot_cancel = task.depot_cancel.clone();
             let total_bytes = task.total_bytes;
 
@@ -1854,8 +1967,21 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                         wire_bytes_total: fetcher.wire_bytes(),
                     })
                     .await;
-                if total_bytes > 0 {
-                    let _ = done;
+                // Mid-file Progress (throttled): previously drivers only
+                // heard from a depot when a whole file finished, so a single
+                // multi-GB file sat at 1% for minutes and then jumped to done.
+                if try_claim_progress_slot(&progress_last, now_ms()) {
+                    let _ = events
+                        .send(OmegaEvent::Progress {
+                            depot_id,
+                            completed_bytes: done,
+                            total_bytes,
+                            wire_bytes_total: fetcher.wire_bytes(),
+                            verified_bytes: verified_c.load(Ordering::Relaxed),
+                            reused_bytes: reused_c.load(Ordering::Relaxed),
+                            planned_wire_bytes: planned_c.load(Ordering::Relaxed),
+                        })
+                        .await;
                 }
                 Ok::<(), String>(())
             });
@@ -1922,4 +2048,23 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
 /// Helper used by tests/callers to build a manifest file list entry.
 pub fn manifest_file(name: &str, size: u64) -> ManifestFile {
     ManifestFile::new(name.replace('/', "\\"), size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_slot_throttles_to_interval() {
+        let last = AtomicU64::new(0);
+        assert!(try_claim_progress_slot(&last, 1_000));
+        assert!(!try_claim_progress_slot(&last, 1_000));
+        assert!(!try_claim_progress_slot(
+            &last,
+            1_000 + PROGRESS_INTERVAL_MS - 1
+        ));
+        assert!(try_claim_progress_slot(&last, 1_000 + PROGRESS_INTERVAL_MS));
+        // Clock going backwards never re-opens the slot spuriously.
+        assert!(!try_claim_progress_slot(&last, 500));
+    }
 }

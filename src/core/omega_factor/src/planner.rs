@@ -175,6 +175,12 @@ pub struct ReuseRequest<'a> {
     /// When `Some`, only verify in-place chunks present in this set (skips
     /// reading gigabytes of zeroed sparse holes on crash/cancel resume).
     pub in_place_hint: Option<&'a HashSet<usize>>,
+    /// Per-chunk positional match results for the destination file from a
+    /// single-pass SHA-1 probe (see `probe_file_sha1`) run just before
+    /// planning. When present it is trusted for step 2 instead of re-reading
+    /// and re-hashing every chunk of the existing file a second time; the
+    /// assembled-file SHA-1 check after staging writes remains authoritative.
+    pub dest_positional_hint: Option<&'a [bool]>,
 }
 
 pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
@@ -188,6 +194,7 @@ pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
         chunks,
         offsets,
         in_place_hint,
+        dest_positional_hint,
     } = *req;
     let cap = chunks
         .iter()
@@ -235,8 +242,14 @@ pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
         }
 
         // 2. Positional match in the currently-installed destination file.
+        // A probe hint (single-pass hash done by the caller) is trusted when
+        // present so unchanged chunks are not re-read/re-hashed here.
         if let Some(ti) = target_src {
-            if chunk_matches(&sources[ti], &mut buf[..size], offset, id) {
+            let positional_match = match dest_positional_hint.and_then(|h| h.get(chunk_idx)) {
+                Some(&hinted) => hinted,
+                None => chunk_matches(&sources[ti], &mut buf[..size], offset, id),
+            };
+            if positional_match {
                 plan.push(ChunkSource::CopyFrom {
                     source: ti,
                     src_offset: offset,
@@ -375,6 +388,104 @@ pub fn file_matches_sha1(path: &Path, expected_size: u64, sha_content: Option<&[
     }
     let actual: [u8; 20] = hasher.finalize().into();
     actual == *expected_sha
+}
+
+/// Result of a single-pass file probe: whole-file digest outcome plus, per
+/// manifest chunk (same order as `chunks`), whether the bytes at that
+/// chunk's offset in the existing file hash to the chunk ID.
+pub struct Sha1Probe {
+    pub whole_matches: bool,
+    pub positional: Vec<bool>,
+}
+
+/// One sequential read feeding both the whole-file SHA-1 and every chunk's
+/// SHA-1, for files whose chunks contiguously cover `[0..sum(sizes))`.
+/// This replaces the old two-pass behaviour (whole-file hash, then
+/// `plan_file_reuse` re-reading the destination chunk-by-chunk), halving
+/// local-disk reads for changed-but-mostly-reusable files on updates.
+///
+/// Returns `None` when the caller should fall back to `file_matches_sha1`
+/// (no expected whole-file SHA, or a non-contiguous chunk layout).
+/// A missing/unreadable/short destination yields an all-`false` positional
+/// vector rather than `None`: it is still a definitive "no reuse" answer
+/// for the chunks that could not be read.
+pub fn probe_file_sha1(
+    path: &Path,
+    expected_size: u64,
+    sha_content: Option<&[u8; 20]>,
+    chunks: &[ManifestChunk],
+    offsets: &[u64],
+) -> Option<Sha1Probe> {
+    let expected_sha = sha_content?;
+    if chunks.len() != offsets.len() {
+        return None;
+    }
+    let mut running = 0u64;
+    for (chunk, &offset) in chunks.iter().zip(offsets.iter()) {
+        if offset != running {
+            return None;
+        }
+        running += u64::from(chunk.uncompressed_size);
+    }
+    let total_planned = running;
+    let mut positional = vec![false; chunks.len()];
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => meta,
+        _ => {
+            return Some(Sha1Probe {
+                whole_matches: false,
+                positional,
+            });
+        }
+    };
+    let file_len = meta.len();
+    let Ok(mut f) = File::open(path) else {
+        return Some(Sha1Probe {
+            whole_matches: false,
+            positional,
+        });
+    };
+
+    let unidentified = [0u8; 20];
+    let mut whole_hasher = Sha1::new();
+    let mut buf = vec![0u8; HASH_READ_BUFFER];
+    let mut read_failed = false;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if read_failed {
+            break;
+        }
+        let mut chunk_hasher = Sha1::new();
+        let mut remaining = u64::from(chunk.uncompressed_size);
+        let mut chunk_ok = true;
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            match f.read(&mut buf[..want]) {
+                Ok(0) | Err(_) => {
+                    chunk_ok = false;
+                    read_failed = true;
+                    break;
+                }
+                Ok(n) => {
+                    whole_hasher.update(&buf[..n]);
+                    chunk_hasher.update(&buf[..n]);
+                    remaining -= n as u64;
+                }
+            }
+        }
+        if chunk_ok && chunk.id.0 != unidentified {
+            positional[idx] = <[u8; 20]>::from(chunk_hasher.finalize()) == chunk.id.0;
+        }
+    }
+
+    let whole_matches = !read_failed
+        && file_len == expected_size
+        && total_planned == expected_size
+        && <[u8; 20]>::from(whole_hasher.finalize()) == *expected_sha;
+    Some(Sha1Probe {
+        whole_matches,
+        positional,
+    })
 }
 
 /// Stream-verify an open output file `[0..file_size)` against `expected_sha`.
@@ -677,6 +788,76 @@ mod tests {
         assert_eq!(esc, SymlinkOutcome::Skipped);
         let abs = create_symlink(root, &link_path, Some("/etc/passwd")).unwrap();
         assert_eq!(abs, SymlinkOutcome::Skipped);
+    }
+
+    fn chunk_for(data: &[u8]) -> ManifestChunk {
+        ManifestChunk::new(
+            ChunkId(<[u8; 20]>::from(Sha1::digest(data))),
+            0,
+            data.len() as u32,
+        )
+    }
+
+    #[test]
+    fn probe_single_pass_whole_and_positional() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        let a = b"aaaa";
+        let b = b"bbbb";
+        let c = b"cccc";
+        // Middle chunk corrupted on disk; whole content apart from that.
+        std::fs::write(&path, b"aaaaxxxxcccc").unwrap();
+        let chunks = vec![chunk_for(a), chunk_for(b), chunk_for(c)];
+        let offsets = vec![0, 4, 8];
+        let whole_sha: [u8; 20] = Sha1::digest(b"aaaabbbbcccc").into();
+        let probe = probe_file_sha1(&path, 12, Some(&whole_sha), &chunks, &offsets).unwrap();
+        assert!(!probe.whole_matches);
+        assert_eq!(probe.positional, vec![true, false, true]);
+
+        // Intact file: whole digest and every chunk match.
+        std::fs::write(&path, b"aaaabbbbcccc").unwrap();
+        let probe = probe_file_sha1(&path, 12, Some(&whole_sha), &chunks, &offsets).unwrap();
+        assert!(probe.whole_matches);
+        assert_eq!(probe.positional, vec![true, true, true]);
+
+        // Non-contiguous layout and missing expected SHA fall back (None).
+        assert!(probe_file_sha1(&path, 12, Some(&whole_sha), &chunks, &[0, 8, 16]).is_none());
+        assert!(probe_file_sha1(&path, 12, None, &chunks, &offsets).is_none());
+        // Missing file: definitive all-false probe, not a fallback.
+        let missing = dir.path().join("missing.bin");
+        let probe = probe_file_sha1(&missing, 12, Some(&whole_sha), &chunks, &offsets).unwrap();
+        assert!(!probe.whole_matches);
+        assert_eq!(probe.positional, vec![false, false, false]);
+    }
+
+    #[test]
+    fn plan_reuse_trusts_positional_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        // On-disk bytes do NOT hash to the chunk IDs; a trusted hint must
+        // still produce CopyFrom (the probe verified these bytes earlier,
+        // and the assembled-file SHA-1 gate remains authoritative).
+        std::fs::write(&dest, b"xxxxxxxx").unwrap();
+        let staging = dir.path().join("f.part");
+        std::fs::write(&staging, b"").unwrap();
+        let out = File::open(&staging).unwrap();
+        let chunks = vec![chunk_for(b"aaaa"), chunk_for(b"bbbb")];
+        let offsets = vec![0, 4];
+        let cas = Cas::new();
+        let plan = plan_file_reuse(&ReuseRequest {
+            out: &out,
+            out_len: 0,
+            dest_path: &dest,
+            output_path: &staging,
+            install_dir: dir.path(),
+            cas: &cas,
+            chunks: &chunks,
+            offsets: &offsets,
+            in_place_hint: None,
+            dest_positional_hint: Some(&[true, false]),
+        });
+        assert!(matches!(plan.plan[0], ChunkSource::CopyFrom { .. }));
+        assert_eq!(plan.plan[1], ChunkSource::Fetch);
     }
 
     #[test]
