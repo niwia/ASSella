@@ -465,6 +465,10 @@ impl Pool {
         let lat = inner.states[idx].ewma_latency_ms;
         if lat > 0.0 {
             Duration::from_millis((lat * 4.0).clamp(4_000.0, 60_000.0) as u64)
+        } else if self.len <= 1 {
+            // Single-host pools (e.g. LanCache) have nowhere to rotate, so
+            // tolerate slower initial links before timing out.
+            Duration::from_secs(30)
         } else {
             Duration::from_secs(15)
         }
@@ -1174,15 +1178,19 @@ mod tests {
     #[tokio::test]
     async fn pool_computes_adaptive_deadline_from_latency_ewma() {
         let control = Control::new(4);
-        let s = Server::parse_explicit("http://s0.example:80").unwrap();
-        let pool = Pool::new(vec![s], control);
+        let s0 = Server::parse_explicit("http://s0.example:80").unwrap();
+        let single = Pool::new(vec![s0.clone()], control.clone());
+        assert_eq!(single.attempt_deadline(0).await, Duration::from_secs(30));
+
+        let s1 = Server::parse_explicit("http://s1.example:80").unwrap();
+        let pool = Pool::new(vec![s0, s1], control);
         assert_eq!(pool.attempt_deadline(0).await, Duration::from_secs(15));
         let idx = match pool.pick(480, &[]).await {
             Pick::Ready { idx } => idx,
             _ => panic!("ready"),
         };
         pool.report_success(idx, 10_000_000.0, 1_500.0).await;
-        assert_eq!(pool.attempt_deadline(0).await, Duration::from_millis(6_000));
-        assert_eq!(pool.hedge_delay(0).await, Duration::from_millis(3_000));
+        assert_eq!(pool.attempt_deadline(idx).await, Duration::from_millis(6_000));
+        assert_eq!(pool.hedge_delay(idx).await, Duration::from_millis(3_000));
     }
 }

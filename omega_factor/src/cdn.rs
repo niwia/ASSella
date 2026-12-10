@@ -8,9 +8,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 
 use crate::error::{OmegaError, Result};
 
@@ -170,7 +172,11 @@ pub fn network_fingerprint() -> String {
 
 fn cache_key(cell_id: u32, proxy: Option<&str>) -> String {
     match proxy {
-        Some(p) => format!("{cell_id}:proxy:{p}"),
+        Some(p) => {
+            let digest = Sha1::digest(p.as_bytes());
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            format!("{cell_id}:proxy:{hex}")
+        }
         None => format!("{cell_id}:{}", network_fingerprint()),
     }
 }
@@ -183,13 +189,15 @@ fn load_cache_file(path: &Path) -> DirCacheFile {
 }
 
 fn save_cache_file(path: &Path, cache: &DirCacheFile) {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let Ok(json) = serde_json::to_string(cache) else {
         return;
     };
-    let tmp = path.with_extension("json.tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(&tmp, path);
     }
@@ -441,5 +449,9 @@ mod tests {
         let entry = loaded.entries.get(&cache_key(0, None)).unwrap();
         assert_eq!(entry.hints["cdn1.example"].ewma_bps, 42_000_000.0);
         assert_eq!(entry.hints["cdn1.example"].ewma_latency_ms, 35.0);
+
+        // Proxy credentials must never appear verbatim in cache keys.
+        let pkey = cache_key(0, Some("socks5h://alice:secret@127.0.0.1:1080"));
+        assert!(!pkey.contains("alice") && !pkey.contains("secret"));
     }
 }

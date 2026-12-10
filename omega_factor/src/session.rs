@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use steamroom::client::{LoggedIn, SteamClient};
 use steamroom::depot::{AppId, DepotId};
+use steamroom::error::{ConnectionError, Error as SteamError};
 use steamroom_client::login::LoginBuilder;
 use tokio::sync::Mutex;
 
@@ -26,7 +27,7 @@ pub trait TokenBroker: Send + Sync {
 
 #[derive(Clone, Debug)]
 struct CachedToken {
-    token_suffix: String,
+    token_suffix: Option<String>,
     expires_at: Option<SystemTime>,
 }
 
@@ -96,7 +97,7 @@ impl TokenBroker for AnonymousTokenBroker {
                 let cache = self.cache.lock().await;
                 if let Some(entry) = cache.get(&cache_key) {
                     if entry.is_valid() {
-                        return Ok(Some(entry.token_suffix.clone()));
+                        return Ok(entry.token_suffix.clone());
                     }
                 }
             }
@@ -107,7 +108,7 @@ impl TokenBroker for AnonymousTokenBroker {
                 let cache = self.cache.lock().await;
                 if let Some(entry) = cache.get(&cache_key) {
                     if entry.is_valid() {
-                        return Ok(Some(entry.token_suffix.clone()));
+                        return Ok(entry.token_suffix.clone());
                     }
                 }
             }
@@ -127,33 +128,67 @@ impl TokenBroker for AnonymousTokenBroker {
 
             let auth = match res {
                 Ok(Ok(tok)) => tok,
+                Ok(Err(SteamError::Connection(ConnectionError::ServiceMethodFailed(_)))) => {
+                    // Steam answered cleanly over a healthy socket (e.g. SteamCache
+                    // hosts or unowned depots don't issue tokens). Cache negative
+                    // briefly and return None instead of reconnecting.
+                    self.cache.lock().await.insert(
+                        cache_key,
+                        CachedToken {
+                            token_suffix: None,
+                            expires_at: Some(SystemTime::now() + Duration::from_secs(180)),
+                        },
+                    );
+                    return Ok(None);
+                }
                 Ok(Err(_)) | Err(_) => {
                     // Drop potentially dead socket and try one fresh reconnect.
                     *client_guard = Some(self.connect_anonymous().await?);
                     let c = client_guard.as_ref().expect("reconnected");
-                    tokio::time::timeout(
+                    match tokio::time::timeout(
                         Duration::from_secs(15),
                         c.get_cdn_auth_token(AppId(app_id), DepotId(depot_id), &host_owned),
                     )
                     .await
-                    .map_err(|_| "CM get_cdn_auth_token timed out".to_owned())?
-                    .map_err(|e| format!("CM get_cdn_auth_token failed: {e}"))?
+                    {
+                        Ok(Ok(tok)) => tok,
+                        Ok(Err(SteamError::Connection(ConnectionError::ServiceMethodFailed(_)))) => {
+                            self.cache.lock().await.insert(
+                                cache_key,
+                                CachedToken {
+                                    token_suffix: None,
+                                    expires_at: Some(SystemTime::now() + Duration::from_secs(180)),
+                                },
+                            );
+                            return Ok(None);
+                        }
+                        Ok(Err(e)) => return Err(format!("CM get_cdn_auth_token failed: {e}")),
+                        Err(_) => return Err("CM get_cdn_auth_token timed out".to_owned()),
+                    }
                 }
             };
 
             let raw_tok = auth.token.unwrap_or_default();
             let suffix = normalize_token_suffix(&raw_tok);
-            if suffix.is_empty() {
-                return Ok(None);
-            }
             let expires_at = auth
                 .expiration_time
                 .map(|ts| SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64));
 
+            if suffix.is_empty() {
+                self.cache.lock().await.insert(
+                    cache_key,
+                    CachedToken {
+                        token_suffix: None,
+                        expires_at: Some(SystemTime::now() + Duration::from_secs(180)),
+                    },
+                );
+                return Ok(None);
+            }
+
             self.cache.lock().await.insert(
                 cache_key,
                 CachedToken {
-                    token_suffix: suffix.clone(),
+                    token_suffix: Some(suffix.clone()),
                     expires_at,
                 },
             );
