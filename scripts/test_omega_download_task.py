@@ -155,6 +155,40 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertIsInstance(found, str)
         self.assertEqual(found, str(fake))
 
+    def test_find_omega_binary_skips_wrong_arch_elf(self):
+        # The x86_64 source tarball ships deps/omega_factor; on aarch64 the
+        # bare-name fallback must not select that x86_64 ELF (Exec format
+        # error) — it should fall through to the DDM fallback instead.
+        from core import download_engine
+
+        def fake_elf(name, e_machine):
+            p = Path(self.tmp) / name
+            header = bytearray(20)
+            header[:4] = b"\x7fELF"
+            header[5] = 1  # little-endian
+            header[18:20] = e_machine.to_bytes(2, "little")
+            p.write_bytes(bytes(header))
+            os.chmod(p, 0o755)
+            return p
+
+        x86_elf = fake_elf("omega_factor", 62)
+        with patch("utils.helpers.resource_path", return_value=x86_elf), \
+             patch("core.download_engine.platform.machine", return_value="aarch64"), \
+             patch("core.download_engine.shutil.which", return_value=None):
+            # Module-relative fallback finds the real x86_64 dev binary too;
+            # the arch guard must skip it as well.
+            self.assertIsNone(download_engine.find_omega_binary())
+        with patch("utils.helpers.resource_path", return_value=x86_elf), \
+             patch("core.download_engine.platform.machine", return_value="x86_64"):
+            self.assertEqual(download_engine.find_omega_binary(), str(x86_elf))
+
+    def test_flag_value_absent_flag_is_quiet(self):
+        self.assertIsNone(omega_mod._flag_value(["-app", "480"], "-cellid"))
+        self.assertIsNone(omega_mod._flag_value(["-app", "480", "-cellid"], "-cellid"))
+        self.assertEqual(
+            omega_mod._flag_value(["-cellid", "141"], "-cellid"), "141"
+        )
+
     def test_success_path_emits_signals(self):
         task = self._start("success")
         task.run(self.game_data, ["481"], self.tmp)

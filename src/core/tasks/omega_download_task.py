@@ -52,12 +52,12 @@ def select_depot_download_task(settings=None):
 
 
 def _flag_value(cmd, name):
-    try:
-        idx = cmd.index(name)
-        return cmd[idx + 1] if idx + 1 < len(cmd) else None
-    except ValueError as err:
-        logger.debug("[OmegaTask] flag %s lookup failed cleanly: %s", name, err)
+    # Membership test first: .index() raised (and DEBUG-logged) on every
+    # absent flag, spamming ~6 lines per depot for optional flags.
+    if name not in cmd:
         return None
+    idx = cmd.index(name)
+    return cmd[idx + 1] if idx + 1 < len(cmd) else None
 
 
 def _fmt_speed(bps: float) -> str:

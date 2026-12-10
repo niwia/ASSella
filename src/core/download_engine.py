@@ -28,6 +28,43 @@ DOWNLOAD_ENGINE_OPTIONS = (
 )
 
 
+# ELF e_machine values for the hosts we ship omega_factor builds for.
+_ELF_MACHINE_BY_HOST = {"x86_64": 62, "amd64": 62, "aarch64": 183, "arm64": 183}
+
+
+def _candidate_arch_ok(path) -> bool:
+    """True unless `path` is an ELF binary built for a different host arch.
+
+    The x86_64 source tarball ships `deps/omega_factor` (x86_64 ELF); on an
+    aarch64 install the bare-name fallback would otherwise select it and die
+    with `Exec format error` instead of falling back to DepotDownloaderMod.
+    Non-ELF candidates (scripts/wrappers) and unreadable files are accepted
+    and left for the OS loader to judge.
+    """
+    expected = _ELF_MACHINE_BY_HOST.get((platform.machine() or "").lower())
+    if expected is None:
+        return True
+    try:
+        with open(path, "rb") as fh:
+            header = fh.read(20)
+    except OSError:
+        return True
+    if len(header) < 20 or header[:4] != b"\x7fELF":
+        return True
+    byte_order = "little" if header[5] == 1 else "big"
+    e_machine = int.from_bytes(header[18:20], byte_order)
+    if e_machine == expected:
+        return True
+    logger.warning(
+        "[DownloadEngine] Skipping omega_factor at %s: ELF machine %s does not "
+        "match host %s (wrong-arch binary, e.g. from the x86_64 source tarball)",
+        path,
+        e_machine,
+        platform.machine(),
+    )
+    return False
+
+
 def find_omega_binary() -> Optional[str]:
     """Locate the omega_factor worker binary (deps/ or PATH)."""
     from utils.helpers import resource_path
@@ -47,11 +84,16 @@ def find_omega_binary() -> Optional[str]:
 
     for cand in candidates:
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            if not _candidate_arch_ok(cand):
+                continue
             # resource_path() returns a Path; callers build argv lists and
             # join them with str flags, so normalize to str here (the
             # 21:49 crash in assella_20261210_214732.log was exactly this).
             return str(cand)
-    return shutil.which("omega_factor")
+    found = shutil.which("omega_factor")
+    if found and _candidate_arch_ok(found):
+        return found
+    return None
 
 
 def normalize_download_engine(raw: Optional[str]) -> str:
