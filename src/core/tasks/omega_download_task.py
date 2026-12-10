@@ -251,7 +251,7 @@ class OmegaDownloadTask(QObject):
 
     def _run_worker(self, argv, stderr_tail: deque) -> bool:
         """Spawn one omega_factor worker invocation and consume its NDJSON events."""
-        self.progress.emit(f"[omega] Starting worker: {' '.join(argv[:2])} …")
+        self.progress.emit(f"[omega] Starting worker: {' '.join(map(str, argv[:2]))} …")
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         self.process = subprocess.Popen(
             argv,

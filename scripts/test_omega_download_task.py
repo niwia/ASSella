@@ -141,6 +141,20 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.game_data = {"appid": "480", "game_name": "Fake"}
         return task
 
+    def test_find_omega_binary_returns_str(self):
+        # Regression (assella_20261210_214732.log): resource_path() returns a
+        # Path; argv joins in the worker spawn path crashed with TypeError
+        # on the first real launch, while tests using str fakes passed.
+        from core import download_engine
+
+        fake = Path(self.tmp) / "omega_factor"
+        fake.write_text("#!/bin/sh\n")
+        os.chmod(fake, 0o755)
+        with patch("utils.helpers.resource_path", return_value=fake):
+            found = download_engine.find_omega_binary()
+        self.assertIsInstance(found, str)
+        self.assertEqual(found, str(fake))
+
     def test_success_path_emits_signals(self):
         task = self._start("success")
         task.run(self.game_data, ["481"], self.tmp)

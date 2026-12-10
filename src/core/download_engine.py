@@ -47,7 +47,10 @@ def find_omega_binary() -> Optional[str]:
 
     for cand in candidates:
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
+            # resource_path() returns a Path; callers build argv lists and
+            # join them with str flags, so normalize to str here (the
+            # 21:49 crash in assella_20261210_214732.log was exactly this).
+            return str(cand)
     return shutil.which("omega_factor")
 
 

@@ -609,7 +609,7 @@ jobs:
           find "${PKG_NAME}" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
           find "${PKG_NAME}" -type f -name "*.pyc" -delete 2>/dev/null || true
           rm -rf "${PKG_NAME}/bin/src/core/omega_factor/target"
-          rm -rf "${PKG_NAME}/bin/src/deps/Goldberg" "${PKG_NAME}/bin/src/deps/Steamless" "${PKG_NAME}/bin/src/deps/SLScheevo" "${PKG_NAME}/bin/src/deps/schema-grabber" "${PKG_NAME}/bin/src/deps/wireproxy" "${PKG_NAME}/bin/src/deps/omega_factor" "${PKG_NAME}/bin/src/deps/omega_factor-aarch64" "${PKG_NAME}/bin/src/data/steam_headers.db"
+          rm -rf "${PKG_NAME}/bin/src/deps/Goldberg" "${PKG_NAME}/bin/src/deps/Steamless" "${PKG_NAME}/bin/src/deps/SLScheevo" "${PKG_NAME}/bin/src/deps/schema-grabber" "${PKG_NAME}/bin/src/deps/wireproxy" "${PKG_NAME}/bin/src/data/steam_headers.db"
           rm -rf "${PKG_NAME}/bin/src/res/jumpscare" "${PKG_NAME}/bin/src/res/intro"
 
           tar -czf "${PKG_NAME}.tar.gz" "${PKG_NAME}"

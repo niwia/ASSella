@@ -498,7 +498,7 @@ class DownloadWorkshopTask(QObject):
                 if cellid:
                     cmd += ["-cellid", str(cellid)]
 
-                self.log(f"  → Running    : {' '.join(cmd)}")
+                self.log(f"  → Running    : {' '.join(map(str, cmd))}")
 
                 try:
                     proc = subprocess.Popen(
