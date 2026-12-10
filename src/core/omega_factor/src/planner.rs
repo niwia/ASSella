@@ -648,7 +648,13 @@ pub fn remove_stale_symlink(path: &Path) -> io::Result<()> {
 #[cfg(unix)]
 pub fn reconcile_executable(path: &Path, flags: DepotFileFlags) -> io::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::symlink_metadata(path)?;
+    // Cosmetic mode fix only: a concurrent depot may have just replaced
+    // this path (or not created it yet); never fail the file over chmod.
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
     if !meta.file_type().is_file() {
         return Ok(false);
     }
@@ -678,21 +684,32 @@ pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if std::fs::symlink_metadata(dst).is_ok() {
-        #[cfg(windows)]
-        {
-            if let Ok(meta) = std::fs::metadata(dst) {
-                let mut perms = meta.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                if perms.readonly() {
-                    perms.set_readonly(false);
-                    let _ = std::fs::set_permissions(dst, perms);
+    #[cfg(unix)]
+    {
+        // rename(2) atomically replaces an existing destination: concurrent
+        // depots committing the same filename (e.g. OS-variant depots with
+        // overlapping file sets) never observe a missing-file window, and a
+        // crash mid-commit leaves either the old or the new file, not none.
+        std::fs::rename(src, dst)
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(dst).is_ok() {
+            #[cfg(windows)]
+            {
+                if let Ok(meta) = std::fs::metadata(dst) {
+                    let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(dst, perms);
+                    }
                 }
             }
+            std::fs::remove_file(dst)?;
         }
-        std::fs::remove_file(dst)?;
+        std::fs::rename(src, dst)
     }
-    std::fs::rename(src, dst)
 }
 
 pub fn metadata_mtime_ns(meta: &std::fs::Metadata) -> Option<u128> {
@@ -858,6 +875,28 @@ mod tests {
         });
         assert!(matches!(plan.plan[0], ChunkSource::CopyFrom { .. }));
         assert_eq!(plan.plan[1], ChunkSource::Fetch);
+    }
+
+    #[test]
+    fn replace_file_overwrites_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("stage.part");
+        let dst = dir.path().join("sub").join("game.bin");
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        std::fs::write(&src, b"new-content").unwrap();
+        replace_file(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new-content");
+        assert!(!src.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_executable_tolerates_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope.bin");
+        let flags = DepotFileFlags::from_bits_retain(0);
+        assert!(!reconcile_executable(&missing, flags).unwrap());
     }
 
     #[test]

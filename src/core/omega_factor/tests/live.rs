@@ -87,6 +87,54 @@ async fn spacewar_fresh_then_verify_downloads_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "live Steam CDN download via -use-lancache source; needs OMEGA_LIVE_MANIFEST/OMEGA_LIVE_KEY"]
+async fn lancache_source_without_lancache_falls_back_to_directory() {
+    // ASSella enables -use-lancache by default; on a machine with no LAN
+    // cache the Lancache source must fall back to the public directory
+    // (DepotDownloaderMod parity) rather than fail at resolve time.
+    let manifest_path = env_path("OMEGA_LIVE_MANIFEST");
+    let key_hex = std::fs::read_to_string(env_path("OMEGA_LIVE_KEY"))
+        .expect("live key file")
+        .trim()
+        .to_owned();
+    let bytes = std::fs::read(&manifest_path).expect("manifest reads");
+    let gid = omega_factor::manifest::DepotManifest::parse(&bytes)
+        .expect("parse")
+        .manifest_id
+        .map(|m| m.0)
+        .expect("manifest metadata carries gid_manifest");
+
+    let out_dir = std::env::temp_dir().join(format!(
+        "omega-live-lancache-{}-{}",
+        std::process::id(),
+        gid
+    ));
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let mut req = JobRequest::new(APP_ID, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: gid,
+        manifest_path: manifest_path.clone(),
+        key_hex,
+    }];
+    req.max_concurrency = 8;
+    req.servers = ServerSource::Lancache;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let report = omega_factor::run_job(req, Control::new(8), tx.clone())
+        .await
+        .expect("lancache-source run completes");
+    drop(tx);
+    let _ = drain.await;
+    assert!(
+        report.success(),
+        "lancache-source download failed: {report:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "live CM login via local SOCKS5 proxy; set OMEGA_TEST_SOCKS_PROXY=socks5://127.0.0.1:<port>"]
 async fn spacewar_anonymous_broker_mints_through_socks5_proxy() {
     use omega_factor::{AnonymousTokenBroker, TokenBroker};

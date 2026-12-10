@@ -42,6 +42,8 @@ def _write_job_spec(
     verify: bool = False,
     saved_unix: int = 1700000000,
     key_for_fp: str = "",
+    job_id: str = "j-test",
+    filelist=None,
 ) -> Path:
     omega_dir = out_dir / ".omega"
     omega_dir.mkdir(parents=True, exist_ok=True)
@@ -62,7 +64,7 @@ def _write_job_spec(
         "schema_version": 1,
         "status": status,
         "saved_unix": saved_unix,
-        "job_id": "j-test",
+        "job_id": job_id,
         "request": {
             "app_id": app_id,
             "depots": depots,
@@ -71,7 +73,7 @@ def _write_job_spec(
             "auto_concurrency": None,
             "verify": verify,
             "non_atomic": False,
-            "filelist": None,
+            "filelist": filelist,
             "servers": {"kind": "directory"},
             "proxy_present": False,
         },
@@ -97,6 +99,7 @@ class TestOmegaResume(unittest.TestCase):
         _write_job_spec(running_dir, app_id=480, status="running", key_for_fp="ab" * 32)
         (running_dir / ".omega" / "journal.log").write_bytes(
             _pack_journal_frame({"kind": "journal_header", "schema_version": 1})
+            + _pack_journal_frame({"kind": "job_started", "job_id": "j-test", "bytes": 1})
             + _pack_journal_frame({"kind": "depot_started", "depot_id": 481, "manifest_id": 999})
             + b"\x10\x00\x00\x00corrupt-tail"  # torn crash tail ignored cleanly
         )
@@ -113,7 +116,8 @@ class TestOmegaResume(unittest.TestCase):
         failed_mid_dir = common / "GameFailedMid"
         _write_job_spec(failed_mid_dir, app_id=620, status="failed", saved_unix=1700000100, key_for_fp="cd" * 32)
         (failed_mid_dir / ".omega" / "journal.log").write_bytes(
-            _pack_journal_frame({"kind": "depot_started", "depot_id": 481, "manifest_id": 999})
+            _pack_journal_frame({"kind": "job_started", "job_id": "j-test", "bytes": 1})
+            + _pack_journal_frame({"kind": "depot_started", "depot_id": 481, "manifest_id": 999})
             + _pack_journal_frame({"kind": "depot_failed", "depot_id": 481, "message": "network"})
         )
 
@@ -217,6 +221,91 @@ class TestOmegaResume(unittest.TestCase):
             [{"depot_id": "482", "manifest_id": "200"}],
         )
 
+    def _write_scoped_journal(self, game_dir: Path, frames):
+        journal = game_dir / ".omega" / "journal.log"
+        journal.write_bytes(b"".join(_pack_journal_frame(f) for f in frames))
+
+    def test_running_all_completed_in_journal_is_not_incomplete(self):
+        # Crash landed after journal compaction (all depots completed +
+        # job_finished) but before job.json was re-saved as "completed":
+        # status is still "running", yet there is nothing to resume.
+        game_dir = Path(self.tmp) / "GameDoneButRunning"
+        _write_job_spec(game_dir, app_id=480, status="running", key_for_fp="ab" * 32)
+        self._write_scoped_journal(game_dir, [
+            {"kind": "job_started", "job_id": "j-test", "bytes": 1},
+            {"kind": "depot_started", "depot_id": 481, "manifest_id": 999},
+            {"kind": "depot_completed", "depot_id": 481, "manifest_id": 999, "bytes": 10},
+            {"kind": "job_finished", "job_id": "j-test"},
+        ])
+        with patch("managers.db_manager.DatabaseManager") as db_cls:
+            db_cls.return_value.get_game_info.return_value = None
+            job = inspect_omega_job(
+                str(game_dir), key_lookup=lambda _a: {"481": "ab" * 32}
+            )
+        self.assertIsNone(job)
+
+    def test_resume_selects_only_incomplete_depots_and_forwards_filelist(self):
+        game_dir = Path(self.tmp) / "SteamLib" / "steamapps" / "common" / "MultiGame"
+        filelist = Path(self.tmp) / "sel.txt"
+        filelist.write_text("# comment\r\nfoo\\bar.txt\r\n\r\n  baz.txt  \n", encoding="utf-8")
+        depots = [
+            {"depot_id": 481, "manifest_id": 111, "manifest_path": "", "key_hex": ""},
+            {"depot_id": 482, "manifest_id": 222, "manifest_path": "", "key_hex": ""},
+        ]
+        _write_job_spec(
+            game_dir, app_id=480, status="running", depots=depots,
+            key_for_fp="ab" * 32, filelist=str(filelist),
+        )
+        self._write_scoped_journal(game_dir, [
+            {"kind": "job_started", "job_id": "j-test", "bytes": 2},
+            {"kind": "depot_started", "depot_id": 481, "manifest_id": 111},
+            {"kind": "depot_completed", "depot_id": 481, "manifest_id": 111, "bytes": 1},
+            {"kind": "depot_started", "depot_id": 482, "manifest_id": 222},
+        ])
+        with patch("managers.db_manager.DatabaseManager") as db_cls:
+            db_cls.return_value.get_game_info.return_value = None
+            job = inspect_omega_job(
+                str(game_dir),
+                key_lookup=lambda _a: {"481": "ab" * 32, "482": "ab" * 32},
+            )
+        self.assertIsNotNone(job)
+        self.assertEqual(job.incomplete_depot_ids, ["482"])
+        self.assertEqual(job.matched_keys, {"482": "ab" * 32})
+        self.assertTrue(job.filelist_available)
+        game_data, selected, _dest = build_resume_game_data(job)
+        self.assertEqual(selected, ["482"])
+        self.assertEqual(set(game_data["manifests"]), {"482"})
+        self.assertEqual(game_data["selected_files_list"], ["foo/bar.txt", "baz.txt"])
+        self.assertNotIn("_resume_filelist_missing", game_data)
+
+    def test_failed_sibling_completed_and_prepare_failed_still_resumable(self):
+        # One depot completed inside the job, the other failed before its
+        # depot_started (prepare): with nothing left open the old logic
+        # skipped the job; the incomplete set must still surface it.
+        game_dir = Path(self.tmp) / "MixedFail"
+        depots = [
+            {"depot_id": 481, "manifest_id": 111, "manifest_path": "", "key_hex": ""},
+            {"depot_id": 482, "manifest_id": 222, "manifest_path": "", "key_hex": ""},
+        ]
+        _write_job_spec(
+            game_dir, app_id=480, status="failed", depots=depots, key_for_fp="ab" * 32
+        )
+        self._write_scoped_journal(game_dir, [
+            {"kind": "job_started", "job_id": "j-test", "bytes": 2},
+            {"kind": "depot_failed", "depot_id": 482, "message": "cannot read manifest"},
+            {"kind": "depot_started", "depot_id": 481, "manifest_id": 111},
+            {"kind": "depot_completed", "depot_id": 481, "manifest_id": 111, "bytes": 1},
+            {"kind": "job_failed", "job_id": "j-test"},
+        ])
+        with patch("managers.db_manager.DatabaseManager") as db_cls:
+            db_cls.return_value.get_game_info.return_value = None
+            job = inspect_omega_job(
+                str(game_dir),
+                key_lookup=lambda _a: {"481": "ab" * 32, "482": "ab" * 32},
+            )
+        self.assertIsNotNone(job)
+        self.assertEqual(job.incomplete_depot_ids, ["482"])
+
     def test_prepare_downloads_restores_resume_manifest_path(self):
         from PyQt6.QtCore import QSettings
         from core.tasks.download_depots_task import DownloadDepotsTask
@@ -232,6 +321,7 @@ class TestOmegaResume(unittest.TestCase):
             "manifests": {"481": "999"},
             "depots": {"481": {"size": "1000", "key": "ab" * 32}},
             "_resume_manifest_paths": {"481": str(saved_mf)},
+            "selected_files_list": ["foo/bar.txt", "baz.txt"],
         }
         s = QSettings(os.path.join(self.tmp, "resume.ini"), QSettings.Format.IniFormat)
         ddm = DownloadDepotsTask()
@@ -245,6 +335,13 @@ class TestOmegaResume(unittest.TestCase):
         mf_flag = cmds[0][cmds[0].index("-manifestfile") + 1]
         self.assertTrue(Path(mf_flag).is_file())
         self.assertEqual(Path(mf_flag).read_bytes(), b"valid-manifest-bytes")
+        # Selective filelist forwarded from the resume payload reaches argv.
+        self.assertIn("-filelist", cmds[0])
+        fl_flag = cmds[0][cmds[0].index("-filelist") + 1]
+        self.assertEqual(
+            Path(fl_flag).read_text(encoding="utf-8").splitlines(),
+            ["foo/bar.txt", "baz.txt"],
+        )
 
     def test_job_queue_dispatches_resume_omega_job(self):
         from PyQt6.QtCore import QObject
@@ -285,6 +382,81 @@ class TestOmegaResume(unittest.TestCase):
 
         gevent.sleep(0.02)
         self.assertEqual(hits, [7])
+
+        # wait_event must be visible to count_listeners while pending:
+        # steam-py's CMClient only parses a message body when a listener
+        # exists for that event, so an invisible waiter breaks login live
+        # (ChannelEncryptResult body stayed None -> AttributeError).
+        waited = []
+        waiter = gevent.spawn(lambda: waited.append(client.wait_event("wait_evt", timeout=5)))
+        gevent.sleep(0.05)
+        self.assertEqual(client.count_listeners("wait_evt"), 1)
+        client.emit("wait_evt", 42)
+        waiter.join(timeout=5)
+        self.assertEqual(waited, [(42,)])
+        self.assertEqual(client.count_listeners("wait_evt"), 0)
+
+        # Timeout cleans the pending listener up again.
+        self.assertIsNone(client.wait_event("never", timeout=0.1))
+        self.assertEqual(client.count_listeners("never"), 0)
+
+    def test_raw_pics_fallback_parses_response_and_reexecutes(self):
+        # Arch's python-steam proto lacks supports_package_tokens, so the
+        # stock get_product_info raises AttributeError before sending.
+        # _raw_pics_get_product_info must round-trip via send_job/wait_event,
+        # and _execute_pics_product_info must retry through it.
+        import vdf as vdf_mod
+        from core import steam_api
+
+        if not steam_api.SteamClient:
+            self.skipTest("steam[client] unavailable in this environment")
+
+        class _FakeApp:
+            appid = 480
+            buffer = vdf_mod.dumps(
+                {"appinfo": {"common": {"name": "Spacewar"}}}
+            ).encode("utf-8") + b"\x00"
+            missing_token = False
+            change_number = 7
+            sha = b"\x01\x02"
+            size = 99
+
+        class _FakeBody:
+            apps = [_FakeApp()]
+            packages = []
+            response_pending = False
+
+        class _FakeMsg:
+            body = _FakeBody()
+
+        class _FakeClient:
+            def send_job(self, message):
+                return "job_1"
+
+            def wait_event(self, job_id, timeout=None, raises=False):
+                return (_FakeMsg(),)
+
+        data = steam_api._raw_pics_get_product_info(_FakeClient(), [480])
+        self.assertEqual(data["apps"][480]["common"]["name"], "Spacewar")
+        self.assertEqual(data["apps"][480]["_change_number"], 7)
+
+        class _FakeWorker:
+            client = object()
+            calls = []
+
+            def execute(self, func_name, **kwargs):
+                self.calls.append(func_name)
+                if func_name == "get_product_info":
+                    raise AttributeError(
+                        'Protocol message CMsgClientPICSProductInfoRequest has '
+                        'no "supports_package_tokens" field.'
+                    )
+                return {"apps": {480: {"common": {"name": "Spacewar"}}}}
+
+        worker = _FakeWorker()
+        result = steam_api._execute_pics_product_info(worker, [480], timeout=5)
+        self.assertEqual(worker.calls, ["get_product_info", "_assella_raw_pics"])
+        self.assertEqual(result["apps"][480]["common"]["name"], "Spacewar")
 
     def test_build_appimage_workflow_bundles_both_omega_arches_in_tarball(self):
         import yaml

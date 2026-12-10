@@ -965,6 +965,94 @@ def get_app_depots(app_id: str, access_token: str = None, force_refresh: bool = 
     return {}
 
 
+def _raw_pics_get_product_info(client, apps):
+    """Minimal ClientPICSProductInfoRequest round-trip on a live client.
+
+    Used only when the installed steam-py build cannot run its own
+    ``get_product_info`` (its ``CMsgClientPICSProductInfoRequest`` lacks
+    the ``supports_package_tokens`` field that helper unconditionally
+    sets, raising AttributeError before anything is sent — observed with
+    Arch's python-steam on Python 3.14). Returns the same
+    ``{"apps": …, "packages": …}`` shape as ``get_product_info``.
+    """
+    from steam.core.msg import MsgProto
+    from steam.enums.emsg import EMsg
+
+    import vdf
+
+    if not apps:
+        return {"apps": {}, "packages": {}}
+
+    message = MsgProto(EMsg.ClientPICSProductInfoRequest)
+    for app in apps:
+        app_info = message.body.apps.add()
+        if isinstance(app, dict):
+            app_info.appid = int(app.get("appid", 0))
+            if app.get("access_token") is not None:
+                app_info.access_token = app["access_token"]
+        else:
+            app_info.appid = int(app)
+    message.body.meta_data_only = False
+    message.body.num_prev_failed = 0
+
+    job_id = client.send_job(message)
+    data = {"apps": {}, "packages": {}}
+    while True:
+        chunk = client.wait_event(job_id, timeout=15, raises=True)[0].body
+        for app in chunk.apps:
+            if app.buffer:
+                data["apps"][app.appid] = vdf.loads(
+                    app.buffer[:-1].decode("utf-8", "replace")
+                )["appinfo"]
+            else:
+                data["apps"][app.appid] = {}
+            data["apps"][app.appid]["_missing_token"] = app.missing_token
+            data["apps"][app.appid]["_change_number"] = app.change_number
+            data["apps"][app.appid]["_sha"] = app.sha.hex() if app.sha else ""
+            data["apps"][app.appid]["_size"] = app.size
+        for pkg in chunk.packages:
+            if pkg.buffer:
+                data["packages"][pkg.packageid] = vdf.binary_loads(
+                    pkg.buffer[4:]
+                ).get(str(pkg.packageid), {})
+            else:
+                data["packages"][pkg.packageid] = {}
+            data["packages"][pkg.packageid]["_missing_token"] = pkg.missing_token
+            data["packages"][pkg.packageid]["_change_number"] = pkg.change_number
+            data["packages"][pkg.packageid]["_sha"] = pkg.sha.hex() if pkg.sha else ""
+            data["packages"][pkg.packageid]["_size"] = pkg.size
+        if not chunk.response_pending:
+            break
+    return data
+
+
+def _execute_pics_product_info(worker, request_list, timeout):
+    """Run get_product_info on the worker, with the raw fallback above."""
+    try:
+        return worker.execute(
+            "get_product_info",
+            apps=request_list,
+            timeout=timeout,
+            auto_access_tokens=False,
+        )
+    except AttributeError as err:
+        if "supports_package_tokens" not in str(err):
+            raise
+        logger.debug(
+            "[SteamAPI] get_product_info unavailable in this steam build "
+            "(%s); falling back to raw PICS request",
+            err,
+        )
+    if SteamClient is None or not hasattr(SteamClient, "_assella_raw_pics"):
+        def _raw_method(self, apps=None):
+            return _raw_pics_get_product_info(self, apps or [])
+
+        SteamClient._assella_raw_pics = _raw_method
+    return worker.execute(
+        "_assella_raw_pics", apps=request_list, timeout=max(timeout, 20)
+    )
+
+
 def _fetch_with_steam_client(app_id, access_token=None):
     if not SteamClient:
         return {}
@@ -992,7 +1080,7 @@ def _fetch_with_steam_client(app_id, access_token=None):
             request_list = [int_app_id]
 
         worker = get_steam_worker()
-        result = worker.execute("get_product_info", apps=request_list, timeout=12, auto_access_tokens=False)
+        result = _execute_pics_product_info(worker, request_list, timeout=12)
         # Only write the debug dump when DEBUG logging is explicitly enabled
         if logger.isEnabledFor(logging.DEBUG):
             debug_dump_path = os.path.join(
@@ -1333,7 +1421,7 @@ def batched_get_product_info(
         for attempt in range(max_batch_retries):
             try:
                 worker = get_steam_worker()
-                result = worker.execute("get_product_info", apps=request_list, timeout=request_timeout, auto_access_tokens=False)
+                result = _execute_pics_product_info(worker, request_list, timeout=request_timeout)
 
                 # Process results
                 if result and isinstance(result, dict):

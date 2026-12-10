@@ -396,25 +396,25 @@ async fn resolve_servers(
                         .to_owned(),
                 ));
             }
-            let ip = crate::cdn::lancache_detect().ok_or_else(|| {
-                OmegaError::Config(
-                    "LAN cache requested but lancache.steamcontent.com did not resolve \
-                     to a private/LAN address"
-                        .to_owned(),
-                )
-            })?;
-            (
-                vec![Server {
-                    host: ip.to_string(),
-                    vhost: "lancache.steamcontent.com".to_owned(),
-                    port: 80,
-                    https: false,
-                    weighted_load: 0.0,
-                    allowed_app_ids: Vec::new(),
-                    kind: "lancache".to_owned(),
-                }],
-                HashMap::new(),
-            )
+            // Opportunistic, matching DepotDownloaderMod: -use-lancache is
+            // enabled by default in ASSella, so a machine without a LAN
+            // cache must fall back to the public directory instead of
+            // failing every download at resolve time.
+            match crate::cdn::lancache_detect() {
+                Some(ip) => (
+                    vec![Server {
+                        host: ip.to_string(),
+                        vhost: "lancache.steamcontent.com".to_owned(),
+                        port: 80,
+                        https: false,
+                        weighted_load: 0.0,
+                        allowed_app_ids: Vec::new(),
+                        kind: "lancache".to_owned(),
+                    }],
+                    HashMap::new(),
+                ),
+                None => fetch_directory_cached(client, 0, proxy, dir_cache_path).await?,
+            }
         }
         ServerSource::Directory { cell_id } => {
             fetch_directory_cached(client, *cell_id, proxy, dir_cache_path).await?

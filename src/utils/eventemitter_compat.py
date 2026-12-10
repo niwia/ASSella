@@ -124,17 +124,22 @@ def _build_eventemitter_class(gevent_mod, async_result_cls, gevent_timeout_cls):
             timeout: Optional[float] = None,
             raises: bool = False,
         ):
+            # Register as a real once-listener, not a side table: steam-py
+            # gates message parsing on count_listeners(emsg) (e.g. CMClient
+            # only parses ChannelEncryptResult when a waiter exists), so a
+            # waiter invisible to count_listeners leaves msg.body unparsed
+            # and breaks the login handshake live.
             ar = async_result_cls()
-            waiter_map = self._waiter_map()
-            waiter_map[event].append(ar)
+
+            def _cb(*cb_args):
+                if not ar.ready():
+                    ar.set(cb_args)
+
+            self.once(event, _cb)
             try:
                 return ar.get(timeout=timeout)
             except gevent_timeout_cls:
-                waiters = waiter_map.get(event)
-                if waiters and ar in waiters:
-                    waiters.remove(ar)
-                    if not waiters:
-                        waiter_map.pop(event, None)
+                self.remove_listener(event, _cb)
                 if raises:
                     raise
                 return None

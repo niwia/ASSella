@@ -154,6 +154,7 @@ class OmegaDownloadTask(QObject):
         # read by the heartbeat thread; plain scalars are atomic enough
         # under the GIL for this display-only purpose).
         self._is_paused = False
+        self._paused_label_emitted = False
         self._last_event_at = 0.0
         self._phase_detail = ""
         self._wire_ema_bps = 0.0
@@ -214,6 +215,11 @@ class OmegaDownloadTask(QObject):
             self._is_paused = bool(pause)
             if pause:
                 self.speed_update.emit("Paused | waiting to resume...")
+                # Heartbeat must not re-emit the identical paused label
+                # every tick; it checks/sets this flag instead.
+                self._paused_label_emitted = True
+            else:
+                self._paused_label_emitted = False
             self.progress.emit(
                 "Download paused (omega)." if pause else "Download resumed (omega)."
             )
@@ -322,8 +328,13 @@ class OmegaDownloadTask(QObject):
             wire = self.actual_download_bytes_for_this_job
             ema = self._wire_ema_bps
             if self._is_paused:
+                if self._paused_label_emitted:
+                    prev_wire = wire
+                    prev_t = now
+                    continue
                 text = "Paused | waiting to resume..."
             else:
+                self._paused_label_emitted = False
                 if wire > prev_wire and now > prev_t:
                     inst = (wire - prev_wire) / max(now - prev_t, 0.001)
                     ema = inst if ema == 0 else ema * 0.65 + inst * 0.35
@@ -340,6 +351,8 @@ class OmegaDownloadTask(QObject):
             if now - self._last_event_at >= 2.0 or self._is_paused:
                 try:
                     self.speed_update.emit(text)
+                    if self._is_paused:
+                        self._paused_label_emitted = True
                 except (RuntimeError, TypeError) as err:
                     logger.debug(f"[OmegaTask] Heartbeat update stopped: {err}")
                     break
@@ -352,6 +365,7 @@ class OmegaDownloadTask(QObject):
         self.dest_path = dest_path
         self._terminal_signal_emitted = False
         self._is_paused = False
+        self._paused_label_emitted = False
         self._highest_pct_emitted = -1
         helper = DownloadDepotsTask()
         self._helper = helper
@@ -842,14 +856,14 @@ class OmegaDownloadTask(QObject):
                 did = ev.get("depot_id")
                 fname = str(ev.get("filename", "") or "")
                 active_phases.pop((did, fname), None)
-                refresh_phase_detail()
+                refresh_phase_detail(f"downloading depot {did}" if did is not None else None)
                 flush_skipped()
                 self.progress.emit(f"Completed: {fname}")
             elif etype == "file_skipped":
                 did = ev.get("depot_id")
                 fname = str(ev.get("filename", "") or "")
                 active_phases.pop((did, fname), None)
-                refresh_phase_detail()
+                refresh_phase_detail(f"downloading depot {did}" if did is not None else None)
                 skipped_count += 1
                 skipped_last = fname
                 flush_skipped()

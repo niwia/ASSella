@@ -686,6 +686,25 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertEqual(phase_on_small_complete, ["hashing big.pck"])
         self.assertEqual(task._phase_detail, "downloading big.pck")
 
+    def test_phase_clears_to_depot_text_after_owning_file_skips(self):
+        # A large file that hashes clean is skipped (no file_plan): its
+        # hashing phase must not linger as the heartbeat text afterwards.
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        lines = [
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 0, "total_files": 1},
+            {"type": "phase", "depot_id": 481, "filename": "big.pck", "phase": "hashing"},
+            {"type": "file_skipped", "depot_id": 481, "filename": "big.pck"},
+            {"type": "job_finished", "job_id": "j1", "success": True, "wire_bytes": 0, "chunks_fetched": 0, "retries": 0},
+        ]
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in lines) + "\n").encode())
+        self.assertTrue(task._read_events())
+        self.assertEqual(task._phase_detail, "downloading depot 481")
+
     def test_pause_sets_state_and_heartbeat_respects_paused(self):
         import io
         from unittest.mock import MagicMock
@@ -712,14 +731,16 @@ class TestOmegaDownloadTask(unittest.TestCase):
         stop = threading.Event()
         hb = threading.Thread(target=task._heartbeat_loop, args=(stop,), daemon=True)
         hb.start()
+        # Pause dedup: toggle_pause already emitted the label once; the
+        # heartbeat must not re-emit the identical text every tick.
         deadline = time.time() + 1.5
-        while time.time() < deadline and len(speeds) < 2:
+        while time.time() < deadline:
             self.app.processEvents()
             time.sleep(0.05)
         stop.set()
         hb.join(timeout=2.0)
         self.app.processEvents()
-        self.assertTrue(all(s == "Paused | waiting to resume..." for s in speeds), speeds)
+        self.assertEqual(speeds, ["Paused | waiting to resume..."], speeds)
 
         task.toggle_pause(False)
         self.assertFalse(task._is_paused)

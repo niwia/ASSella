@@ -788,11 +788,19 @@ class MainWindow(
                 f"(AppID {job.app_id}, depot(s): {depots_str}).\n\n"
                 "Would you like to resume it now?"
             )
-            informative = (
+            informative_parts = [
                 "Some decryption keys are missing from cache; ASSella will attempt recovery from Hubcap."
                 if job.missing_key_depots
                 else f"Destination: {job.output_dir}"
-            )
+            ]
+            if getattr(job, "filelist", None) and not getattr(
+                job, "filelist_available", False
+            ):
+                informative_parts.append(
+                    "The original selective file list is no longer available; "
+                    "resuming will download the full depot(s)."
+                )
+            informative = "\n\n".join(informative_parts)
         else:
             lines = [
                 f"- {j.game_name} (AppID {j.app_id}, {len(j.incomplete_depot_ids)} depot(s))"
