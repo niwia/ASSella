@@ -174,6 +174,9 @@ pub struct ReuseRequest<'a> {
     pub cas: &'a Cas,
     pub chunks: &'a [ManifestChunk],
     pub offsets: &'a [u64],
+    /// When `Some`, only verify in-place chunks present in this set (skips
+    /// reading gigabytes of zeroed sparse holes on crash/cancel resume).
+    pub in_place_hint: Option<&'a HashSet<usize>>,
 }
 
 pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
@@ -186,6 +189,7 @@ pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
         cas,
         chunks,
         offsets,
+        in_place_hint,
     } = *req;
     let cap = chunks
         .iter()
@@ -212,7 +216,7 @@ pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
         None
     };
 
-    for (chunk_meta, &offset) in chunks.iter().zip(offsets.iter()) {
+    for (chunk_idx, (chunk_meta, &offset)) in chunks.iter().zip(offsets.iter()).enumerate() {
         let size = chunk_meta.uncompressed_size as usize;
         if size == 0 || size > cap || chunk_meta.id.0 == unidentified {
             plan.push(ChunkSource::Fetch);
@@ -222,7 +226,12 @@ pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
         let end = offset.saturating_add(size as u64);
 
         // 1. Already valid at its offset in the output/staging file (resume or in-place).
-        if end <= out_len && chunk_matches(out, &mut buf[..size], offset, id) {
+        //    When a sparse `.idx` hint is present, only hash chunks actually written.
+        let check_in_place = match in_place_hint {
+            Some(hint) => hint.contains(&chunk_idx),
+            None => true,
+        };
+        if check_in_place && end <= out_len && chunk_matches(out, &mut buf[..size], offset, id) {
             plan.push(ChunkSource::InPlace);
             continue;
         }
@@ -445,21 +454,83 @@ pub fn pwrite_all(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     compile_error!("pwrite_all requires unix or windows");
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum SymlinkOutcome {
+    Created,
+    Unchanged,
+    Skipped,
+}
+
 #[cfg(unix)]
-pub fn create_symlink(path: &Path, target: Option<&str>) -> io::Result<bool> {
-    let Some(target) = target else {
-        return Ok(false);
+pub fn create_symlink(
+    install_dir: &Path,
+    path: &Path,
+    target: Option<&str>,
+) -> io::Result<SymlinkOutcome> {
+    let Some(raw_target) = target else {
+        return Ok(SymlinkOutcome::Skipped);
     };
-    if std::fs::symlink_metadata(path).is_ok() {
-        std::fs::remove_file(path)?;
+    let norm_target = raw_target.replace('\\', "/");
+    if norm_target.is_empty() || norm_target.starts_with('/') {
+        return Ok(SymlinkOutcome::Skipped);
     }
-    std::os::unix::fs::symlink(target, path)?;
-    Ok(true)
+    // Keep symlink targets lexically contained within `install_dir`.
+    if let Some(parent) = path.parent() {
+        let mut depth = parent
+            .strip_prefix(install_dir)
+            .map(|rel| rel.components().count() as isize)
+            .unwrap_or(0);
+        for comp in Path::new(&norm_target).components() {
+            match comp {
+                Component::ParentDir => depth -= 1,
+                Component::Normal(_) => depth += 1,
+                Component::CurDir => {}
+                Component::RootDir | Component::Prefix(_) => return Ok(SymlinkOutcome::Skipped),
+            }
+            if depth < 0 {
+                return Ok(SymlinkOutcome::Skipped);
+            }
+        }
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            if let Ok(cur) = std::fs::read_link(path) {
+                if cur.to_string_lossy() == norm_target {
+                    return Ok(SymlinkOutcome::Unchanged);
+                }
+            }
+            std::fs::remove_file(path)?;
+        } else if meta.is_dir() {
+            std::fs::remove_dir_all(path)?;
+        } else {
+            std::fs::remove_file(path)?;
+        }
+    }
+    std::os::unix::fs::symlink(&norm_target, path)?;
+    Ok(SymlinkOutcome::Created)
 }
 
 #[cfg(not(unix))]
-pub fn create_symlink(_path: &Path, _target: Option<&str>) -> io::Result<bool> {
-    Ok(false)
+pub fn create_symlink(
+    _install_dir: &Path,
+    _path: &Path,
+    _target: Option<&str>,
+) -> io::Result<SymlinkOutcome> {
+    Ok(SymlinkOutcome::Skipped)
+}
+
+/// Read a staging `.idx` sidecar containing 4-byte LE `u32` chunk indices
+/// written to `.part` before crash/cancel. Truncates nothing; ignores trailing
+/// partial bytes cleanly.
+pub fn load_chunk_idx(idx_path: &Path) -> Option<HashSet<usize>> {
+    let bytes = std::fs::read(idx_path).ok()?;
+    let mut set = HashSet::with_capacity(bytes.len() / 4);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let idx = u32::from_le_bytes(*chunk) as usize;
+        set.insert(idx);
+    }
+    Some(set)
 }
 
 pub fn remove_stale_symlink(path: &Path) -> io::Result<()> {

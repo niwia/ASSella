@@ -86,25 +86,42 @@ impl Server {
 
 /// Fetch usable servers from Steam's public directory for `cell_id`
 /// (0 = let Steam pick by caller geolocation), sorted by weighted load.
+/// Retries up to 3 times on transient network / 5xx errors.
 pub async fn fetch_directory(client: &reqwest::Client, cell_id: u32) -> Result<Vec<Server>> {
     let url = format!("{DIRECTORY_URL}?cell_id={cell_id}");
-    let resp = client
-        .get(&url)
-        .header(reqwest::header::USER_AGENT, "omega_factor/0.1.0")
-        .send()
-        .await
-        .map_err(|e| OmegaError::Cdn(format!("directory request failed: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(OmegaError::Cdn(format!(
-            "directory returned HTTP {}",
-            resp.status()
-        )));
+    let mut last_err = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250 * (1 << attempt))).await;
+        }
+        let resp = match client
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, "omega_factor/0.1.0")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(OmegaError::Cdn(format!("directory request failed: {e}")));
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err = OmegaError::Cdn(format!("directory returned HTTP {status}"));
+            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                last_err = Some(err);
+                continue;
+            }
+            return Err(err);
+        }
+        let value: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| OmegaError::Cdn(format!("directory JSON decode failed: {e}")))?;
+        return parse_directory_json(&value);
     }
-    let value: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| OmegaError::Cdn(format!("directory JSON decode failed: {e}")))?;
-    parse_directory_json(&value)
+    Err(last_err.unwrap_or_else(|| OmegaError::Cdn("directory request failed".to_owned())))
 }
 
 /// Parse a directory JSON payload into usable servers.

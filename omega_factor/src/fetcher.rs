@@ -287,9 +287,12 @@ impl Pool {
         self.len == 0
     }
 
-    fn per_host_cap(&self, eligible_n: usize) -> usize {
+    fn per_host_cap(&self, _eligible_n: usize) -> usize {
         let global = self.control.limit().max(1);
-        (global.div_ceil(eligible_n.max(1)) + 2).max(4)
+        // Allow fast local edge hosts to carry most of the concurrency (up to
+        // 75% of global, min 8) instead of spreading small bursts across 20+
+        // distant hosts with separate TLS handshakes.
+        ((global * 3).div_ceil(4)).max(8)
     }
 
     /// Pick the best available server for `depot_id` (excluding any servers
@@ -315,13 +318,20 @@ impl Pool {
         let start = inner.cursor;
         inner.cursor = (inner.cursor + 1) % n;
 
-        // Pass 1: score non-excluded eligible ready servers; fallback to
-        // excluded-but-ready servers if every non-excluded server is benched.
+        // Concentrate initial probing on the top 4 lowest-weighted-load hosts
+        // (by directory order) before spilling to higher-load / distant edges.
+        let top_probe_limit = n.min(4);
+        let top_measured = inner
+            .states
+            .iter()
+            .take(top_probe_limit)
+            .filter(|s| s.samples > 0 && !s.auth_depots.contains(&depot_id))
+            .count();
+
         let mut best_non_excl: Option<(usize, f64)> = None;
         let mut best_any: Option<(usize, f64)> = None;
         let mut earliest_wait: Option<Instant> = None;
 
-        // Every 64 picks, give an untried server (if any) a chance to sample.
         let best_known_bps = inner
             .states
             .iter()
@@ -346,16 +356,21 @@ impl Pool {
                 continue;
             }
 
-            // Score: measured EWMA throughput (or optimistic prior for untried
-            // hosts discounted by directory weighted_load), spread by in_flight
-            // and recent failure count.
+            // Score:
+            // - Measured servers use their real EWMA throughput.
+            // - Untried top-4 servers get an optimistic prior so the best local
+            //   edges are sampled without interrupting already-proven hosts.
+            // - Untried servers outside top-4 get a conservative prior so we
+            //   only spill to distant regions when top hosts are busy or down.
             let base_bps = if st.samples > 0 && st.ewma_bps > 0.0 {
                 st.ewma_bps
-            } else {
-                let load_penalty = 1.0 + (st.server.weighted_load.max(0.0) as f64) * 0.05;
+            } else if idx < top_probe_limit || top_measured == 0 {
+                let load_penalty = 1.0 + (idx as f64) * 0.25;
                 best_known_bps / load_penalty
+            } else {
+                best_known_bps * 0.15 / (1.0 + (idx as f64) * 0.1)
             };
-            let denom = (1.0 + st.in_flight as f64) * (1.0 + st.failures as f64 * 2.0);
+            let denom = (1.0 + st.in_flight as f64 * 0.5) * (1.0 + st.failures as f64 * 2.0);
             let score = base_bps / denom;
 
             if best_any.is_none_or(|(_, s)| score > s) {
@@ -446,7 +461,7 @@ pub struct ServerStats {
 pub fn build_client(proxy: Option<&str>) -> Result<reqwest::Client, OmegaError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(60))
         .tcp_keepalive(Duration::from_secs(60))
         .pool_max_idle_per_host(16)
