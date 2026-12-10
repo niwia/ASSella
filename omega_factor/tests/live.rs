@@ -38,8 +38,8 @@ async fn spacewar_fresh_then_verify_downloads_nothing() {
     assert!(!manifest.is_empty(), "manifest has files");
     let _ = key;
     let gid = {
-        // Re-parse at the steamroom level just for the GID.
-        let parsed = steamroom::depot::manifest::DepotManifest::parse(&bytes).expect("parse");
+        // Re-parse at the omega manifest level just for the GID.
+        let parsed = omega_factor::manifest::DepotManifest::parse(&bytes).expect("parse");
         parsed
             .manifest_id
             .map(|m| m.0)

@@ -1,0 +1,239 @@
+//! Depot chunk processing: AES-256 decrypt (ECB IV + CBC payload) then
+//! decompress (Valve zstd / Valve LZMA / raw LZMA / PKZip / stored),
+//! verifying uncompressed size and Steam's zero-seeded Adler-32.
+//! Omega-owned port of the format semantics (see SPIKE.md).
+
+use std::io::Read;
+
+use aes::cipher::block_padding::Pkcs7;
+use aes::cipher::BlockModeDecrypt;
+use aes::cipher::KeyIvInit;
+use aes::Aes256;
+
+use crate::types::DepotKey;
+
+/// Steam's non-standard Adler-32 (zero seed: a=0, b=0 initial).
+pub fn steam_adler32(data: &[u8]) -> u32 {
+    const MOD: u64 = 65521;
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    // Blockwise accumulation bounds u64 growth between reductions.
+    for block in data.chunks(5552) {
+        for &byte in block {
+            a += byte as u64;
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
+    }
+    ((b as u32) << 16) | (a as u32)
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ChunkCompression {
+    VZstd,
+    VZlzma,
+    Lzma,
+    Zip,
+    None,
+}
+
+impl ChunkCompression {
+    pub fn detect(data: &[u8]) -> Self {
+        if data.len() < 2 {
+            return Self::None;
+        }
+        match &data[..2] {
+            [0x56, 0x53] => Self::VZstd,  // "VS" (VSZa header)
+            [0x56, 0x5A] => Self::VZlzma, // "VZ" (VZa header)
+            [0x5D, _] => Self::Lzma,
+            [0x50, 0x4B] => Self::Zip, // "PK"
+            _ => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChunkError {
+    #[error("chunk data too short")]
+    TooShort,
+    #[error("size mismatch: expected {expected}, got {actual}")]
+    SizeMismatch { expected: u32, actual: u32 },
+    #[error("checksum mismatch: expected {expected:#010x}, got {actual:#010x}")]
+    ChecksumMismatch { expected: u32, actual: u32 },
+    #[error("empty archive")]
+    EmptyArchive,
+    #[error("crypto: {0}")]
+    Crypto(String),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("zip: {0}")]
+    Zip(String),
+}
+
+/// Decrypt and decompress a raw depot chunk, verifying size + checksum.
+/// Wire format: `ECB(IV, 16 bytes) || CBC(compressed_payload)`.
+pub fn process_chunk(
+    data: &[u8],
+    depot_key: &DepotKey,
+    expected_size: u32,
+    expected_checksum: u32,
+) -> Result<Vec<u8>, ChunkError> {
+    if data.len() < 32 {
+        return Err(ChunkError::TooShort);
+    }
+    let iv = decrypt_ecb_block(&data[..16], &depot_key.0)?;
+    let decrypted = decrypt_cbc(&data[16..], &depot_key.0, &iv)?;
+    let decompressed = decompress(&decrypted, expected_size)?;
+    if decompressed.len() != expected_size as usize {
+        return Err(ChunkError::SizeMismatch {
+            expected: expected_size,
+            actual: decompressed.len() as u32,
+        });
+    }
+    let checksum = steam_adler32(&decompressed);
+    if checksum != expected_checksum {
+        return Err(ChunkError::ChecksumMismatch {
+            expected: expected_checksum,
+            actual: checksum,
+        });
+    }
+    Ok(decompressed)
+}
+
+fn decrypt_ecb_block(block: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, ChunkError> {
+    // Single-block CBC decryption with a zero IV is exactly ECB decryption.
+    let cipher = cbc::Decryptor::<Aes256>::new_from_slices(key, &[0u8; 16])
+        .map_err(|_| ChunkError::Crypto("invalid key length".into()))?;
+    cipher
+        .decrypt_padded_vec::<aes::cipher::block_padding::NoPadding>(block)
+        .map_err(|_| ChunkError::Crypto("ecb decrypt failed".into()))
+}
+
+fn decrypt_cbc(data: &[u8], key: &[u8; 32], iv: &[u8]) -> Result<Vec<u8>, ChunkError> {
+    let cipher = cbc::Decryptor::<Aes256>::new_from_slices(key, iv)
+        .map_err(|_| ChunkError::Crypto("invalid key/iv length".into()))?;
+    cipher
+        .decrypt_padded_vec::<Pkcs7>(data)
+        .map_err(|_| ChunkError::Crypto("cbc decrypt/padding failed".into()))
+}
+
+fn decompress(data: &[u8], expected_size: u32) -> Result<Vec<u8>, ChunkError> {
+    match ChunkCompression::detect(data) {
+        ChunkCompression::VZstd => {
+            // "VSZa"(4) + CRC32(4) + zstd_data(N) + CRC32(4) + orig_size(8) + "zsv"(3)
+            const HEADER: usize = 8;
+            const FOOTER: usize = 4 + 8 + 3;
+            if data.len() < HEADER + FOOTER {
+                return Err(ChunkError::TooShort);
+            }
+            let compressed = &data[HEADER..data.len() - FOOTER];
+            let output = zstd::bulk::decompress(compressed, expected_size as usize)
+                .map_err(|e| ChunkError::Io(std::io::Error::other(e)))?;
+            Ok(output)
+        }
+        ChunkCompression::VZlzma => {
+            // "VZa"(3) + CRC32(4) + LZMA_props(5) + LZMA_data(N) + CRC32(4) + orig_size(4) + "zv"(2)
+            const HEADER: usize = 3 + 4;
+            const PROPS: usize = 5;
+            const FOOTER: usize = 4 + 4 + 2;
+            if data.len() < HEADER + PROPS + FOOTER {
+                return Err(ChunkError::TooShort);
+            }
+            let props = &data[HEADER..HEADER + PROPS];
+            let lzma_data = &data[HEADER + PROPS..data.len() - FOOTER];
+            // Standard LZMA stream: props(5) + uncompressed_size(8 LE) + data
+            let mut stream = Vec::with_capacity(13 + lzma_data.len());
+            stream.extend_from_slice(props);
+            stream.extend_from_slice(&(expected_size as u64).to_le_bytes());
+            stream.extend_from_slice(lzma_data);
+            let mut output = Vec::with_capacity(expected_size as usize);
+            lzma_rs::lzma_decompress(&mut std::io::Cursor::new(&stream), &mut output)
+                .map_err(|e| ChunkError::Io(std::io::Error::other(e)))?;
+            Ok(output)
+        }
+        ChunkCompression::Lzma => {
+            let mut output = Vec::new();
+            lzma_rs::lzma_decompress(&mut std::io::Cursor::new(data), &mut output)
+                .map_err(|e| ChunkError::Io(std::io::Error::other(e)))?;
+            Ok(output)
+        }
+        ChunkCompression::Zip => {
+            let cursor = std::io::Cursor::new(data);
+            let mut archive =
+                zip::ZipArchive::new(cursor).map_err(|e| ChunkError::Zip(e.to_string()))?;
+            if archive.is_empty() {
+                return Err(ChunkError::EmptyArchive);
+            }
+            let mut file = archive
+                .by_index(0)
+                .map_err(|e| ChunkError::Zip(e.to_string()))?;
+            let mut output = Vec::new();
+            file.read_to_end(&mut output)?;
+            Ok(output)
+        }
+        ChunkCompression::None => Ok(data.to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::BlockModeEncrypt;
+
+    #[test]
+    fn steam_adler32_known_values() {
+        assert_eq!(steam_adler32(b"hello"), 0x0627_0214);
+        assert_eq!(steam_adler32(b""), 0);
+        assert_eq!(steam_adler32(b"test chunk data!"), {
+            // naive zero-seed reference
+            let mut a: u32 = 0;
+            let mut b: u32 = 0;
+            for &byte in b"test chunk data!" {
+                a = (a + byte as u32) % 65521;
+                b = (b + a) % 65521;
+            }
+            (b << 16) | a
+        });
+    }
+
+    fn encrypt_wire(key: &[u8; 32], frame: &[u8]) -> Vec<u8> {
+        let iv = [9u8; 16];
+        let enc_iv = cbc::Encryptor::<Aes256>::new_from_slices(key, &[0u8; 16])
+            .unwrap()
+            .encrypt_padded_vec::<aes::cipher::block_padding::NoPadding>(&iv);
+        let enc_body = cbc::Encryptor::<Aes256>::new_from_slices(key, &iv)
+            .unwrap()
+            .encrypt_padded_vec::<Pkcs7>(frame);
+        let mut wire = enc_iv;
+        wire.extend_from_slice(&enc_body);
+        wire
+    }
+
+    fn vzstd_frame(plaintext: &[u8]) -> Vec<u8> {
+        let compressed = zstd::bulk::compress(plaintext, 3).unwrap();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"VSZa");
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&compressed);
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&(plaintext.len() as u64).to_le_bytes());
+        frame.extend_from_slice(b"zsv");
+        frame
+    }
+
+    #[test]
+    fn vzstd_roundtrip_and_checksum_verify() {
+        let key = DepotKey([0x42; 32]);
+        let plain: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        let wire = encrypt_wire(&key.0, &vzstd_frame(&plain));
+        let out = process_chunk(&wire, &key, plain.len() as u32, steam_adler32(&plain)).unwrap();
+        assert_eq!(out, plain);
+
+        // Wrong key must fail (checksum or crypto).
+        let wrong = DepotKey([0x43; 32]);
+        assert!(process_chunk(&wire, &wrong, plain.len() as u32, steam_adler32(&plain)).is_err());
+        // Wrong expected checksum must fail.
+        assert!(process_chunk(&wire, &key, plain.len() as u32, 0xDEADBEEF).is_err());
+    }
+}

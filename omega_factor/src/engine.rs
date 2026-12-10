@@ -23,13 +23,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
-use steamroom::depot::chunk::{self, ChunkError};
-use steamroom::depot::manifest::{DepotManifest, ManifestChunk, ManifestFile};
-use steamroom::depot::{ChunkId, DepotId, DepotKey, ManifestId};
-use steamroom::enums::DepotFileFlags;
-use steamroom::util::checksum::Sha1Hash;
-use steamroom_client::depot_config::DepotConfig;
-use steamroom_client::download::FileFilter;
+use sha1::{Digest, Sha1};
+
+use crate::chunk::{self, ChunkError};
+use crate::depot_config::DepotConfig;
+use crate::filter::FileFilter;
+use crate::manifest::{DepotManifest, ManifestChunk, ManifestFile};
+use crate::types::{ChunkId, DepotFileFlags, DepotId, DepotKey, ManifestId};
 use tokio::sync::{mpsc, Mutex, OnceCell, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -352,7 +352,7 @@ async fn resolve_servers(
                         .to_owned(),
                 ));
             }
-            let ip = steamroom::cdn::lancache::detect().ok_or_else(|| {
+            let ip = crate::cdn::lancache_detect().ok_or_else(|| {
                 OmegaError::Config(
                     "LAN cache requested but lancache.steamcontent.com did not resolve \
                      to a private/LAN address"
@@ -673,7 +673,7 @@ async fn fetch_decrypt_verify(
         let key_clone = depot_key.clone();
         let expected_size = chunk_meta.uncompressed_size;
         let expected_checksum = chunk_meta.checksum;
-        let expected_id = chunk_meta.id.clone();
+        let expected_id = chunk_meta.id;
 
         let processed =
             tokio::task::spawn_blocking(move || -> std::result::Result<Bytes, (bool, String)> {
@@ -695,7 +695,7 @@ async fn fetch_decrypt_verify(
                     }
                 };
                 if expected_id != ChunkId([0u8; 20]) {
-                    let actual = Sha1Hash::compute(&plain).0;
+                    let actual: [u8; 20] = Sha1::digest(&plain).into();
                     if actual != expected_id.0 {
                         return Err((true, format!("chunk SHA-1 mismatch for {expected_id}")));
                     }

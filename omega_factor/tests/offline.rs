@@ -12,8 +12,29 @@ use aes::cipher::BlockModeEncrypt;
 use aes::Aes256;
 use cbc::cipher::block_padding::{NoPadding, Pkcs7};
 use cbc::cipher::KeyIvInit;
-use steamroom::depot::ChunkId;
-use steamroom::util::checksum::{Crc32, Sha1Hash, SteamAdler32};
+use omega_factor::types::ChunkId;
+use sha1::{Digest, Sha1};
+
+// Local shims so fixture-building code below reads unchanged while using
+// omega-owned checksums.
+struct Crc32(u32);
+impl Crc32 {
+    fn compute(data: &[u8]) -> Self {
+        Self(omega_factor::journal::crc32_ieee(data))
+    }
+}
+struct Sha1Hash([u8; 20]);
+impl Sha1Hash {
+    fn compute(data: &[u8]) -> Self {
+        Self(Sha1::digest(data).into())
+    }
+}
+struct SteamAdler32(u32);
+impl SteamAdler32 {
+    fn compute(data: &[u8]) -> Self {
+        Self(omega_factor::chunk::steam_adler32(data))
+    }
+}
 use tokio::sync::mpsc;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -144,12 +165,7 @@ fn build_fixture() -> (Vec<u8>, Vec<(ChunkId, Vec<u8>)>, Vec<(String, Vec<u8>)>)
         let mut out = Vec::new();
         for part in parts {
             let (id, wire) = make_wire_chunk(part);
-            out.push((
-                id.clone(),
-                SteamAdler32::compute(part).0,
-                part.len() as u32,
-                offset,
-            ));
+            out.push((id, SteamAdler32::compute(part).0, part.len() as u32, offset));
             offset += part.len() as u64;
             wires.push((id, wire));
         }
@@ -381,12 +397,12 @@ async fn deduplicates_repeated_chunks_across_files() {
         TestFile {
             name: "copy_a.bin".into(),
             content: shared_chunk.clone(),
-            chunks: vec![(id.clone(), adler, shared_chunk.len() as u32, 0)],
+            chunks: vec![(id, adler, shared_chunk.len() as u32, 0)],
         },
         TestFile {
             name: "copy_b.bin".into(),
             content: shared_chunk.clone(),
-            chunks: vec![(id.clone(), adler, shared_chunk.len() as u32, 0)],
+            chunks: vec![(id, adler, shared_chunk.len() as u32, 0)],
         },
     ];
     let manifest_bytes = serialize_manifest(&files);
@@ -557,12 +573,7 @@ async fn wrong_key_fails_fast_without_retry_storm() {
     let files = vec![TestFile {
         name: "secret.bin".into(),
         content: data.clone(),
-        chunks: vec![(
-            id.clone(),
-            SteamAdler32::compute(&data).0,
-            data.len() as u32,
-            0,
-        )],
+        chunks: vec![(id, SteamAdler32::compute(&data).0, data.len() as u32, 0)],
     }];
     let manifest_bytes = serialize_manifest(&files);
     let _ = wires;
@@ -622,7 +633,7 @@ async fn delta_update_reuses_old_chunks_and_prunes_removed_files() {
             name: "keep.bin".into(),
             content: shared.clone(),
             chunks: vec![(
-                c_shared_id.clone(),
+                c_shared_id,
                 SteamAdler32::compute(&shared).0,
                 shared.len() as u32,
                 0,
@@ -632,7 +643,7 @@ async fn delta_update_reuses_old_chunks_and_prunes_removed_files() {
             name: "obsolete.txt".into(),
             content: stale.clone(),
             chunks: vec![(
-                c_stale_id.clone(),
+                c_stale_id,
                 SteamAdler32::compute(&stale).0,
                 stale.len() as u32,
                 0,
@@ -648,7 +659,7 @@ async fn delta_update_reuses_old_chunks_and_prunes_removed_files() {
             name: "moved\\keep.bin".into(),
             content: shared.clone(),
             chunks: vec![(
-                c_shared_id.clone(),
+                c_shared_id,
                 SteamAdler32::compute(&shared).0,
                 shared.len() as u32,
                 0,
@@ -658,7 +669,7 @@ async fn delta_update_reuses_old_chunks_and_prunes_removed_files() {
             name: "fresh.txt".into(),
             content: added.clone(),
             chunks: vec![(
-                c_added_id.clone(),
+                c_added_id,
                 SteamAdler32::compute(&added).0,
                 added.len() as u32,
                 0,
@@ -674,10 +685,7 @@ async fn delta_update_reuses_old_chunks_and_prunes_removed_files() {
     let srv1 = MockServer::start().await;
     mount_chunks(
         &srv1,
-        &[
-            (c_shared_id.clone(), c_shared_wire),
-            (c_stale_id, c_stale_wire),
-        ],
+        &[(c_shared_id, c_shared_wire), (c_stale_id, c_stale_wire)],
     )
     .await;
     let m1_path = dir.path().join(format!("{DEPOT_ID}_111.manifest"));
@@ -746,12 +754,12 @@ async fn deduplicates_chunks_across_concurrent_depots() {
     let d1_files = vec![TestFile {
         name: "d1.bin".into(),
         content: shared_chunk.clone(),
-        chunks: vec![(id.clone(), adler, shared_chunk.len() as u32, 0)],
+        chunks: vec![(id, adler, shared_chunk.len() as u32, 0)],
     }];
     let d2_files = vec![TestFile {
         name: "d2.bin".into(),
         content: shared_chunk.clone(),
-        chunks: vec![(id.clone(), adler, shared_chunk.len() as u32, 0)],
+        chunks: vec![(id, adler, shared_chunk.len() as u32, 0)],
     }];
     let m1 = serialize_manifest(&d1_files);
     let m2 = serialize_manifest(&d2_files);
@@ -941,7 +949,7 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
             name: "moved.bin".into(),
             content: moved_bytes.clone(),
             chunks: vec![(
-                c_moved_id.clone(),
+                c_moved_id,
                 SteamAdler32::compute(&moved_bytes).0,
                 moved_bytes.len() as u32,
                 0,
@@ -951,7 +959,7 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
             name: "gone.txt".into(),
             content: gone_bytes.clone(),
             chunks: vec![(
-                c_gone_id.clone(),
+                c_gone_id,
                 SteamAdler32::compute(&gone_bytes).0,
                 gone_bytes.len() as u32,
                 0,
@@ -962,7 +970,7 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
         name: "b_keep.bin".into(),
         content: b_keep_bytes.clone(),
         chunks: vec![(
-            c_b_keep_id.clone(),
+            c_b_keep_id,
             SteamAdler32::compute(&b_keep_bytes).0,
             b_keep_bytes.len() as u32,
             0,
@@ -974,7 +982,7 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
         name: "new_a.bin".into(),
         content: new_a_bytes.clone(),
         chunks: vec![(
-            c_new_a_id.clone(),
+            c_new_a_id,
             SteamAdler32::compute(&new_a_bytes).0,
             new_a_bytes.len() as u32,
             0,
@@ -985,7 +993,7 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
             name: "b_keep.bin".into(),
             content: b_keep_bytes.clone(),
             chunks: vec![(
-                c_b_keep_id.clone(),
+                c_b_keep_id,
                 SteamAdler32::compute(&b_keep_bytes).0,
                 b_keep_bytes.len() as u32,
                 0,
@@ -995,7 +1003,7 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
             name: "moved.bin".into(),
             content: moved_bytes.clone(),
             chunks: vec![(
-                c_moved_id.clone(),
+                c_moved_id,
                 SteamAdler32::compute(&moved_bytes).0,
                 moved_bytes.len() as u32,
                 0,
@@ -1005,7 +1013,7 @@ async fn multi_depot_prune_preserves_files_moved_to_sibling_depot() {
 
     let server = MockServer::start().await;
     for (did, id, wire) in [
-        (731, c_moved_id.clone(), c_moved_wire.clone()),
+        (731, c_moved_id, c_moved_wire.clone()),
         (731, c_gone_id, c_gone_wire),
         (731, c_new_a_id, c_new_a_wire),
         (732, c_b_keep_id, c_b_keep_wire),
@@ -1102,7 +1110,7 @@ async fn end_game_hedging_routes_around_slow_straggler() {
         name: "tail.bin".into(),
         content: payload.clone(),
         chunks: vec![(
-            id.clone(),
+            id,
             SteamAdler32::compute(&payload).0,
             payload.len() as u32,
             0,
@@ -1250,7 +1258,7 @@ fn hedge_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         name: "tail.bin".into(),
         content: payload.clone(),
         chunks: vec![(
-            id.clone(),
+            id,
             SteamAdler32::compute(&payload).0,
             payload.len() as u32,
             0,
@@ -1325,10 +1333,10 @@ async fn hedge_loser_completing_does_not_block_primary() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hedging_fires_above_two_concurrent_fetches() {
+    use omega_factor::types::{ChunkId, DepotId};
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
-    use steamroom::depot::{ChunkId, DepotId};
 
     // Slow first server (4s to headers) + instant second server, limit 8:
     // with the old `active_count() <= 2` gate, hedging could never fire

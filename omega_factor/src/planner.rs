@@ -6,12 +6,10 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use crate::depot_config::DepotConfig;
+use crate::manifest::{DepotManifest, ManifestChunk, ManifestFile};
+use crate::types::{ChunkId, DepotFileFlags, DepotId, DepotKey, ManifestId};
 use sha1::{Digest, Sha1};
-use steamroom::depot::manifest::{DepotManifest, ManifestChunk, ManifestFile};
-use steamroom::depot::{ChunkId, DepotId, DepotKey, ManifestId};
-use steamroom::enums::DepotFileFlags;
-use steamroom::util::checksum::Sha1Hash;
-use steamroom_client::depot_config::DepotConfig;
 
 use crate::error::{OmegaError, Result};
 
@@ -349,7 +347,7 @@ fn open_source(
 }
 
 fn chunk_matches(f: &File, buf: &mut [u8], off: u64, id: &[u8; 20]) -> bool {
-    pread_exact(f, buf, off).is_ok() && Sha1Hash::compute(buf).0 == *id
+    pread_exact(f, buf, off).is_ok() && <[u8; 20]>::from(Sha1::digest(buf)) == *id
 }
 
 /// True only when `path` is a regular file with exact size + SHA-1 match.

@@ -224,7 +224,7 @@ fn gid_from_manifest_name(path: &std::path::Path) -> Option<u64> {
 /// arbitrarily-named files don't follow `<depot>_<gid>.manifest`).
 fn gid_from_manifest_metadata(path: &std::path::Path) -> Option<u64> {
     let bytes = std::fs::read(path).ok()?;
-    steamroom::depot::manifest::DepotManifest::parse(&bytes)
+    omega_factor::manifest::DepotManifest::parse(&bytes)
         .ok()
         .and_then(|m| m.manifest_id.map(|id| id.0))
 }

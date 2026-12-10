@@ -7,19 +7,25 @@
 //! append-only CRC journal, and typed progress events. The `omega_factor`
 //! binary is a thin stdio worker over this library (see README.md).
 //!
-//! Foundation note: manifest parsing and chunk decryption/decompression come
-//! from `steamroom` (spike-verified — see SPIKE.md); everything operational
-//! (server discovery, scored pool, fetcher, scheduler, chunk dedup,
-//! planner, journal, CLI/machine protocol) is omega_factor's own layer.
+//! Manifest parsing, chunk decryption/decompression, install state, and
+//! filtering are omega-owned (`manifest`, `chunk`, `depot_config`,
+//! `filter` modules). The one remaining steamroom dependency is the CM
+//! session layer (anonymous login + CDN token minting in `session.rs`),
+//! isolated behind the `TokenBroker` trait.
 
 pub mod cdn;
+pub mod chunk;
+pub mod depot_config;
 pub mod engine;
 pub mod error;
 pub mod fetcher;
+pub mod filter;
 pub mod jobspec;
 pub mod journal;
+pub mod manifest;
 pub mod planner;
 pub mod session;
+pub mod types;
 
 pub use engine::{
     list_manifest, parse_depot_key, run_job, DepotReport, DepotSpec, FileInfo, JobReport,

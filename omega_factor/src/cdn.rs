@@ -16,6 +16,24 @@ use sha1::{Digest, Sha1};
 
 use crate::error::{OmegaError, Result};
 
+/// Detect a LAN cache: `lancache.steamcontent.com` resolving to a
+/// private/loopback/link-local address.
+pub fn lancache_detect() -> Option<std::net::IpAddr> {
+    use std::net::ToSocketAddrs;
+    let addrs = "lancache.steamcontent.com:80".to_socket_addrs().ok()?;
+    for addr in addrs {
+        let ip = addr.ip();
+        let local = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback(),
+        };
+        if local {
+            return Some(ip);
+        }
+    }
+    None
+}
+
 const DIRECTORY_URL: &str =
     "https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/";
 const DIR_CACHE_TTL_SECS: u64 = 600;

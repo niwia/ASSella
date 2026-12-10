@@ -1,0 +1,527 @@
+//! Depot manifest parsing (protobuf wire format, sections) and filename
+//! decryption — omega-owned implementation of the stable Valve manifest
+//! format (`content_manifest.proto`, SteamDatabase/Protobufs).
+//!
+//! Layout: sequence of `[u32 magic LE][u32 section_len LE][protobuf]`
+//! sections, terminated by the EndOfManifest magic. Payload sections are
+//! `ContentManifestPayload`, metadata sections `ContentManifestMetadata`.
+//! V4 manifests use the legacy magics with the same protobuf payloads.
+
+use aes::cipher::block_padding::Pkcs7;
+use aes::cipher::BlockModeDecrypt;
+use aes::cipher::KeyIvInit;
+use aes::Aes256;
+use base64::Engine;
+use serde::Serialize;
+
+use crate::types::{ChunkId, DepotId, DepotKey, ManifestId};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DepotManifest {
+    pub depot_id: Option<DepotId>,
+    pub manifest_id: Option<ManifestId>,
+    pub creation_time: Option<u32>,
+    pub filenames_encrypted: bool,
+    pub total_uncompressed_size: Option<u64>,
+    pub total_compressed_size: Option<u64>,
+    pub files: Vec<ManifestFile>,
+}
+
+impl DepotManifest {
+    pub fn new(files: Vec<ManifestFile>) -> Self {
+        Self {
+            depot_id: None,
+            manifest_id: None,
+            creation_time: None,
+            filenames_encrypted: false,
+            total_uncompressed_size: None,
+            total_compressed_size: None,
+            files,
+        }
+    }
+
+    pub fn parse(data: &[u8]) -> Result<Self, ManifestError> {
+        let mut payload: Option<Vec<ManifestFile>> = None;
+        let mut metadata: Option<RawMetadata> = None;
+        let mut pos = 0usize;
+
+        while pos + 4 <= data.len() {
+            let magic = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            let kind = match magic {
+                0x1B81_B817 | 0x71F6_17D0 => SectionKind::Payload, // V5 | V4
+                0x1F4D_B10B | 0x1F48_12BE => SectionKind::Metadata, // V5 | V4
+                0x1B81_B813 => SectionKind::Signature,
+                0xD64B_F064 => break, // EndOfManifest
+                _ => {
+                    // Unknown section: skip via its length prefix, mirroring
+                    // SteamKit's tolerant reader.
+                    if pos + 4 > data.len() {
+                        break;
+                    }
+                    let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+                    pos += 4 + len;
+                    continue;
+                }
+            };
+            if pos + 4 > data.len() {
+                break;
+            }
+            let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + len > data.len() {
+                break;
+            }
+            let section = &data[pos..pos + len];
+            pos += len;
+            match kind {
+                SectionKind::Payload => {
+                    if payload.is_none() {
+                        if let Ok(files) = parse_payload(section) {
+                            payload = Some(files);
+                        }
+                    }
+                }
+                SectionKind::Metadata => {
+                    if metadata.is_none() {
+                        if let Ok(m) = parse_metadata(section) {
+                            metadata = Some(m);
+                        }
+                    }
+                }
+                SectionKind::Signature => {}
+            }
+        }
+
+        let files = payload.ok_or(ManifestError::MissingSection)?;
+        let meta = metadata.unwrap_or_default();
+        Ok(Self {
+            depot_id: meta.depot_id.map(DepotId),
+            manifest_id: meta.gid_manifest.map(ManifestId),
+            creation_time: meta.creation_time,
+            filenames_encrypted: meta.filenames_encrypted.unwrap_or(false),
+            total_uncompressed_size: meta.cb_disk_original,
+            total_compressed_size: meta.cb_disk_compressed,
+            files,
+        })
+    }
+
+    /// Decrypt base64-encoded encrypted filenames with the depot key.
+    pub fn decrypt_filenames(&mut self, key: &DepotKey) -> Result<(), ManifestError> {
+        if !self.filenames_encrypted {
+            return Ok(());
+        }
+        for file in &mut self.files {
+            if file.filename.is_empty() {
+                continue;
+            }
+            let clean: String = file
+                .filename
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&clean)
+                .map_err(|e| ManifestError::Base64(e.to_string()))?;
+            if decoded.len() < 32 {
+                return Err(ManifestError::Decrypt("name too short".into()));
+            }
+            let iv = decrypt_ecb_block(&decoded[..16], &key.0)?;
+            let decrypted = decrypt_cbc_pkcs7(&decoded[16..], &key.0, &iv)?;
+            let name = decrypted.split(|&b| b == 0).next().unwrap_or(&decrypted);
+            file.filename =
+                String::from_utf8(name.to_vec()).map_err(|_| ManifestError::InvalidFilename)?;
+        }
+        self.filenames_encrypted = false;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SectionKind {
+    Payload,
+    Metadata,
+    Signature,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestError {
+    #[error("manifest missing payload section")]
+    MissingSection,
+    #[error("invalid manifest magic {0:#010x}")]
+    InvalidMagic(u32),
+    #[error("malformed protobuf: {0}")]
+    Malformed(String),
+    #[error("filename decryption failed: {0}")]
+    Decrypt(String),
+    #[error("invalid utf8 in decrypted filename")]
+    InvalidFilename,
+    #[error("base64: {0}")]
+    Base64(String),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ManifestFile {
+    /// Original filename (Windows-style `\` separators as stored).
+    pub filename: String,
+    pub size: u64,
+    pub flags: u32,
+    pub sha_content: Option<[u8; 20]>,
+    pub chunks: Vec<ManifestChunk>,
+    pub link_target: Option<String>,
+}
+
+impl ManifestFile {
+    pub fn new(filename: String, size: u64) -> Self {
+        Self {
+            filename,
+            size,
+            flags: 0,
+            sha_content: None,
+            chunks: Vec::new(),
+            link_target: None,
+        }
+    }
+
+    pub fn normalized_path(&self) -> String {
+        self.filename.replace('\\', "/")
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ManifestChunk {
+    pub id: ChunkId,
+    pub checksum: u32,
+    pub offset: Option<u64>,
+    pub compressed_size: Option<u32>,
+    pub uncompressed_size: u32,
+}
+
+impl ManifestChunk {
+    pub fn new(id: ChunkId, checksum: u32, uncompressed_size: u32) -> Self {
+        Self {
+            id,
+            checksum,
+            offset: None,
+            compressed_size: None,
+            uncompressed_size,
+        }
+    }
+}
+
+// --- protobuf wire reader ---------------------------------------------------
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    fn varint(&mut self) -> Result<u64, ManifestError> {
+        let mut value: u64 = 0;
+        let mut shift = 0u32;
+        loop {
+            let byte = *self
+                .buf
+                .get(self.pos)
+                .ok_or_else(|| ManifestError::Malformed("eof in varint".into()))?;
+            self.pos += 1;
+            value |= ((byte & 0x7F) as u64) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return Err(ManifestError::Malformed("varint too long".into()));
+            }
+        }
+    }
+    fn bytes(&mut self) -> Result<&'a [u8], ManifestError> {
+        let len = self.varint()? as usize;
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|&e| e <= self.buf.len())
+            .ok_or_else(|| ManifestError::Malformed("length out of bounds".into()))?;
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+    fn fixed32(&mut self) -> Result<u32, ManifestError> {
+        let end = self.pos + 4;
+        if end > self.buf.len() {
+            return Err(ManifestError::Malformed("eof in fixed32".into()));
+        }
+        let v = u32::from_le_bytes(self.buf[self.pos..end].try_into().unwrap());
+        self.pos = end;
+        Ok(v)
+    }
+    fn skip(&mut self, wire: u32) -> Result<(), ManifestError> {
+        match wire {
+            0 => {
+                self.varint()?;
+            }
+            1 => {
+                if self.pos + 8 > self.buf.len() {
+                    return Err(ManifestError::Malformed("eof in fixed64".into()));
+                }
+                self.pos += 8;
+            }
+            2 => {
+                self.bytes()?;
+            }
+            5 => {
+                self.fixed32()?;
+            }
+            _ => return Err(ManifestError::Malformed(format!("bad wire type {wire}"))),
+        }
+        Ok(())
+    }
+    fn tag(&mut self) -> Result<(u32, u32), ManifestError> {
+        let v = self.varint()?;
+        Ok(((v >> 3) as u32, (v & 7) as u32))
+    }
+    fn at_end(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+}
+
+#[derive(Default)]
+struct RawMetadata {
+    depot_id: Option<u32>,
+    gid_manifest: Option<u64>,
+    creation_time: Option<u32>,
+    filenames_encrypted: Option<bool>,
+    cb_disk_original: Option<u64>,
+    cb_disk_compressed: Option<u64>,
+}
+
+fn parse_metadata(buf: &[u8]) -> Result<RawMetadata, ManifestError> {
+    let mut r = Reader::new(buf);
+    let mut meta = RawMetadata::default();
+    while !r.at_end() {
+        let (field, wire) = r.tag()?;
+        match (field, wire) {
+            (1, 0) => meta.depot_id = Some(r.varint()? as u32),
+            (2, 0) => meta.gid_manifest = Some(r.varint()?),
+            (3, 0) => meta.creation_time = Some(r.varint()? as u32),
+            (4, 0) => meta.filenames_encrypted = Some(r.varint()? != 0),
+            (5, 0) => meta.cb_disk_original = Some(r.varint()?),
+            (6, 0) => meta.cb_disk_compressed = Some(r.varint()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    Ok(meta)
+}
+
+fn parse_payload(buf: &[u8]) -> Result<Vec<ManifestFile>, ManifestError> {
+    let mut r = Reader::new(buf);
+    let mut files = Vec::new();
+    while !r.at_end() {
+        let (field, wire) = r.tag()?;
+        if field == 1 && wire == 2 {
+            let mapping = r.bytes()?;
+            files.push(parse_file_mapping(mapping)?);
+        } else {
+            r.skip(wire)?;
+        }
+    }
+    Ok(files)
+}
+
+fn parse_file_mapping(buf: &[u8]) -> Result<ManifestFile, ManifestError> {
+    let mut r = Reader::new(buf);
+    let mut file = ManifestFile::new(String::new(), 0);
+    while !r.at_end() {
+        let (field, wire) = r.tag()?;
+        match (field, wire) {
+            (1, 2) => {
+                file.filename = String::from_utf8_lossy(r.bytes()?).into_owned();
+            }
+            (2, 0) => file.size = r.varint()?,
+            (3, 0) => file.flags = r.varint()? as u32,
+            (5, 2) => {
+                let b = r.bytes()?;
+                if b.len() == 20 {
+                    let mut arr = [0u8; 20];
+                    arr.copy_from_slice(b);
+                    file.sha_content = Some(arr);
+                }
+            }
+            (6, 2) => {
+                let chunk_bytes = r.bytes()?;
+                file.chunks.push(parse_chunk(chunk_bytes)?);
+            }
+            (7, 2) => {
+                file.link_target = Some(String::from_utf8_lossy(r.bytes()?).into_owned());
+            }
+            _ => r.skip(wire)?,
+        }
+    }
+    // Chunks in the protobuf may not be in offset order; the pipeline
+    // assembles sequentially, so normalize here (SteamKit behavior).
+    file.chunks.sort_by_key(|c| c.offset.unwrap_or(0));
+    Ok(file)
+}
+
+fn parse_chunk(buf: &[u8]) -> Result<ManifestChunk, ManifestError> {
+    let mut r = Reader::new(buf);
+    let mut chunk = ManifestChunk::new(ChunkId([0u8; 20]), 0, 0);
+    while !r.at_end() {
+        let (field, wire) = r.tag()?;
+        match (field, wire) {
+            (1, 2) => {
+                let b = r.bytes()?;
+                if b.len() == 20 {
+                    let mut arr = [0u8; 20];
+                    arr.copy_from_slice(b);
+                    chunk.id = ChunkId(arr);
+                }
+            }
+            (2, 5) => chunk.checksum = r.fixed32()?,
+            (2, 0) => chunk.checksum = r.varint()? as u32,
+            (3, 0) => chunk.offset = Some(r.varint()?),
+            (4, 0) => chunk.uncompressed_size = r.varint()? as u32,
+            (5, 0) => chunk.compressed_size = Some(r.varint()? as u32),
+            _ => r.skip(wire)?,
+        }
+    }
+    Ok(chunk)
+}
+
+// --- AES helpers (single-block ECB via CBC with zero IV is exact for one
+// block; the chunk container only ever ECB-decrypts the 16-byte IV) -------
+
+fn decrypt_ecb_block(block: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, ManifestError> {
+    if block.len() != 16 {
+        return Err(ManifestError::Decrypt("iv block must be 16 bytes".into()));
+    }
+    let cipher = cbc::Decryptor::<Aes256>::new_from_slices(key, &[0u8; 16])
+        .map_err(|_| ManifestError::Decrypt("invalid key length".into()))?;
+    cipher
+        .decrypt_padded_vec::<aes::cipher::block_padding::NoPadding>(block)
+        .map_err(|_| ManifestError::Decrypt("ecb decrypt failed".into()))
+}
+
+fn decrypt_cbc_pkcs7(data: &[u8], key: &[u8; 32], iv: &[u8]) -> Result<Vec<u8>, ManifestError> {
+    let cipher = cbc::Decryptor::<Aes256>::new_from_slices(key, iv)
+        .map_err(|_| ManifestError::Decrypt("invalid key/iv length".into()))?;
+    cipher
+        .decrypt_padded_vec::<Pkcs7>(data)
+        .map_err(|_| ManifestError::Decrypt("cbc decrypt/padding failed".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            if v < 0x80 {
+                out.push(v as u8);
+                break;
+            }
+            out.push((v as u8 & 0x7F) | 0x80);
+            v >>= 7;
+        }
+    }
+    fn tag(out: &mut Vec<u8>, field: u32, wire: u32) {
+        varint(out, ((field << 3) | wire) as u64);
+    }
+    fn len_field(out: &mut Vec<u8>, field: u32, payload: &[u8]) {
+        tag(out, field, 2);
+        varint(out, payload.len() as u64);
+        out.extend_from_slice(payload);
+    }
+    fn varint_field(out: &mut Vec<u8>, field: u32, v: u64) {
+        tag(out, field, 0);
+        varint(out, v);
+    }
+    fn fixed32_field(out: &mut Vec<u8>, field: u32, v: u32) {
+        tag(out, field, 5);
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn synthetic_manifest() -> Vec<u8> {
+        let mut chunk = Vec::new();
+        len_field(&mut chunk, 1, &[7u8; 20]);
+        fixed32_field(&mut chunk, 2, 0x1122_3344);
+        varint_field(&mut chunk, 3, 0);
+        varint_field(&mut chunk, 4, 100);
+        varint_field(&mut chunk, 5, 42);
+        let mut mapping = Vec::new();
+        len_field(&mut mapping, 1, b"bin\\game.exe");
+        varint_field(&mut mapping, 2, 100);
+        varint_field(&mut mapping, 3, 0x20);
+        len_field(&mut mapping, 5, &[9u8; 20]);
+        len_field(&mut mapping, 6, &chunk);
+        let mut payload = Vec::new();
+        len_field(&mut payload, 1, &mapping);
+        let mut metadata = Vec::new();
+        varint_field(&mut metadata, 1, 481);
+        varint_field(&mut metadata, 2, 3183503801510301321);
+        varint_field(&mut metadata, 5, 100);
+        varint_field(&mut metadata, 6, 42);
+        let mut out = Vec::new();
+        for (magic, section) in [(0x1B81_B817u32, &payload), (0x1F4D_B10Bu32, &metadata)] {
+            out.extend_from_slice(&magic.to_le_bytes());
+            out.extend_from_slice(&(section.len() as u32).to_le_bytes());
+            out.extend_from_slice(section);
+        }
+        out.extend_from_slice(&0xD64B_F064u32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn parses_synthetic_manifest() {
+        let m = DepotManifest::parse(&synthetic_manifest()).unwrap();
+        assert_eq!(m.depot_id.map(|d| d.0), Some(481));
+        assert_eq!(m.manifest_id.map(|d| d.0), Some(3183503801510301321));
+        assert_eq!(m.total_uncompressed_size, Some(100));
+        assert_eq!(m.files.len(), 1);
+        let f = &m.files[0];
+        assert_eq!(f.normalized_path(), "bin/game.exe");
+        assert_eq!(f.flags, 0x20);
+        assert_eq!(f.sha_content, Some([9u8; 20]));
+        assert_eq!(f.chunks.len(), 1);
+        assert_eq!(f.chunks[0].id, ChunkId([7u8; 20]));
+        assert_eq!(f.chunks[0].checksum, 0x1122_3344);
+        assert_eq!(f.chunks[0].compressed_size, Some(42));
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(DepotManifest::parse(b"not a manifest at all").is_err());
+        assert!(DepotManifest::parse(&[]).is_err());
+    }
+
+    #[test]
+    fn decrypts_encrypted_filenames() {
+        use aes::cipher::{BlockModeEncrypt, KeyIvInit};
+        use base64::Engine as _;
+        let key_arr = [0x5Au8; 32];
+        let key = DepotKey(key_arr);
+        // Encrypt "dir\\file.txt" the way Steam does: ECB(IV)||CBC(name+pad).
+        let iv = [3u8; 16];
+        let mut plain = b"dir\\file.txt".to_vec();
+        plain.push(0);
+        let enc_iv = cbc::Encryptor::<Aes256>::new_from_slices(&key_arr, &[0u8; 16])
+            .unwrap()
+            .encrypt_padded_vec::<aes::cipher::block_padding::NoPadding>(&iv);
+        let enc_name = cbc::Encryptor::<Aes256>::new_from_slices(&key_arr, &iv)
+            .unwrap()
+            .encrypt_padded_vec::<Pkcs7>(&plain);
+        let mut blob = enc_iv;
+        blob.extend_from_slice(&enc_name);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
+
+        let mut m = DepotManifest::new(vec![ManifestFile::new(encoded, 0)]);
+        m.filenames_encrypted = true;
+        m.decrypt_filenames(&key).unwrap();
+        assert_eq!(m.files[0].filename, "dir\\file.txt");
+        assert!(!m.filenames_encrypted);
+    }
+}

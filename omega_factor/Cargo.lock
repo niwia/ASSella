@@ -1449,10 +1449,13 @@ name = "omega_factor"
 version = "0.1.0"
 dependencies = [
  "aes 0.9.4",
+ "base64 0.22.1",
  "bytes",
  "cbc 0.2.1",
  "cipher 0.5.2",
  "futures-util",
+ "lzma-rs",
+ "regex",
  "reqwest",
  "rustls",
  "serde",
@@ -1465,6 +1468,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "wiremock",
+ "zip",
  "zstd",
 ]
 

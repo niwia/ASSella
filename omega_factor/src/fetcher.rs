@@ -17,10 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::types::{ChunkId, DepotId};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use steamroom::depot::{ChunkId, DepotId};
-use steamroom_client::download::{BoxError, ChunkFetcher};
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -198,10 +197,6 @@ impl Control {
             }
         }
     }
-}
-
-fn box_io(msg: &str) -> BoxError {
-    std::io::Error::other(msg.to_owned()).into()
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,14 +1118,6 @@ impl SmartFetcher {
             }
         }
         Err(FetchError::Transient(last_message))
-    }
-}
-
-impl ChunkFetcher for SmartFetcher {
-    async fn fetch_chunk(&self, depot_id: DepotId, chunk_id: &ChunkId) -> Result<Bytes, BoxError> {
-        self.fetch_chunk_ex(depot_id, chunk_id)
-            .await
-            .map_err(|e| box_io(&e.to_string()))
     }
 }
 

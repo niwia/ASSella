@@ -10,9 +10,22 @@ repository = "https://github.com/niwia/ASSella"
 # only once boundaries stabilize; see SPIKE.md for the foundation evaluation.
 
 [dependencies]
-# Protocol/manifest/chunk-processing foundation (spike-verified, see SPIKE.md).
+# Steam CM session only (anonymous login + CDN token minting), isolated
+# behind the TokenBroker trait in session.rs. Manifest parsing, chunk
+# crypto/decompression, install state, and filtering are omega-owned
+# (src/manifest.rs, src/chunk.rs, src/depot_config.rs, src/filter.rs).
 steamroom = { version = "0.3", features = ["serde"] }
+# Session only: LoginBuilder for the anonymous CM token broker (session.rs).
 steamroom-client = { version = "0.3", features = ["serde"] }
+
+aes = "0.9"
+cbc = "0.2"
+cipher = "0.5"
+base64 = "0.22"
+zstd = "0.13"
+lzma-rs = "0.3"
+zip = { version = "8", default-features = false, features = ["deflate"] }
+regex = "1"
 
 bytes = "1"
 tokio = { version = "1", features = ["full"] }
@@ -34,6 +47,7 @@ aes = "0.9"
 cbc = "0.2"
 cipher = "0.5"
 zstd = "0.13"
+sha1 = "0.10"
 
 [profile.release]
 opt-level = 3
