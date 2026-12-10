@@ -509,5 +509,63 @@ class TestOmegaResume(unittest.TestCase):
         self.assertFalse(spec_path.exists())
 
 
+    def test_plugin_marker_cleanup_removes_omega_dir(self):
+        from utils.plugin_games import _remove_accela_markers
+
+        game_dir = Path(self.tmp) / "OwnedGame"
+        (game_dir / ".omega").mkdir(parents=True)
+        (game_dir / ".omega" / "job.json").write_text('{"status": "running"}')
+        (game_dir / ".DepotDownloader").mkdir()
+        (game_dir / "game.exe").write_bytes(b"keep-me")
+        removed = _remove_accela_markers(str(game_dir))
+        self.assertFalse((game_dir / ".omega").exists())
+        self.assertFalse((game_dir / ".DepotDownloader").exists())
+        self.assertTrue((game_dir / "game.exe").exists())
+        self.assertTrue(any(str(p).endswith(".omega") for p in removed), removed)
+
+    def test_startup_prompt_defers_while_processing_then_retries(self):
+        from PyQt6.QtWidgets import QApplication
+        from core.omega_resume import IncompleteOmegaJob
+        from ui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        game_dir = Path(self.tmp) / "SteamLib" / "steamapps" / "common" / "BusyGame"
+        spec_path = _write_job_spec(game_dir, app_id=480, status="running", key_for_fp="ab" * 32)
+        job = IncompleteOmegaJob(
+            app_id="480", game_name="Spacewar", output_dir=str(game_dir),
+            dest_path=str(Path(self.tmp) / "SteamLib"), install_dir_name="BusyGame",
+            is_standalone=False, status="running", saved_unix=1700000000,
+            verify=False,
+            depots=[{"depot_id": 481, "manifest_id": 999, "manifest_path": "", "key_hex": ""}],
+            incomplete_depot_ids=["481"],
+            key_fingerprints={"481": key_fingerprint("ab" * 32)},
+            matched_keys={"481": "ab" * 32}, missing_key_depots=[], proxy_present=False,
+        )
+        mw = MagicMock()
+        mw.isVisible.return_value = True
+        mw.task_manager.is_processing = True
+        mw.job_queue = MagicMock()
+
+        with patch("ui.main_window.QTimer.singleShot") as shot, \
+             patch("ui.dialogs.themed_message_box.ThemedMessageBox.choices") as choices:
+            MainWindow._on_incomplete_omega_jobs_found(mw, [job])
+            choices.assert_not_called()
+            self.assertEqual(mw._pending_omega_jobs, [job])
+            shot.assert_called_once()
+            # Still busy -> re-arms; idle -> prompt actually shows.
+            MainWindow._retry_pending_omega_prompt(mw)
+            self.assertEqual(shot.call_count, 2)
+            mw.task_manager.is_processing = False
+            # mw is a MagicMock "self": bind the real handler explicitly so
+            # the retry's self._on... call dispatches to the class method.
+            mw._on_incomplete_omega_jobs_found = (
+                lambda jobs: MainWindow._on_incomplete_omega_jobs_found(mw, jobs)
+            )
+            with patch("ui.dialogs.themed_message_box.ThemedMessageBox.choices", return_value="discard") as choices2:
+                MainWindow._retry_pending_omega_prompt(mw)
+            choices2.assert_called_once()
+        self.assertFalse(spec_path.exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

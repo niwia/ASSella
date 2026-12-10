@@ -421,12 +421,18 @@ class FileSelectionDialog(QDialog):
                         chunks = int(parts[1])
                         flags = parts[3]
                         name = parts[4]
-                        # Directory if flag is 40/64 or size/chunks are 0
-                        is_dir = (flags in ("40", "64") or (size == 0 and chunks == 0))
+                        # Flags are decimal bitflags (DIRECTORY=0x40,
+                        # SYMLINK=0x200). The old test also classed 0-byte
+                        # files and symlinks as folders.
+                        try:
+                            flags_int = int(flags)
+                        except ValueError:
+                            flags_int = 0
                         self.all_files.append({
                             "size": size,
                             "name": name,
-                            "is_dir": is_dir
+                            "is_dir": bool(flags_int & 0x40),
+                            "is_symlink": bool(flags_int & 0x200),
                         })
                     except ValueError:
                         pass
@@ -745,6 +751,19 @@ class FileSelectionDialog(QDialog):
             cid = get_download_cell_id(get_settings())
             if cid > 0:
                 cmd.extend(["-cellid", str(cid)])
+            # Parity with OmegaDownloadTask: opportunistic LAN cache
+            # (omega falls back to the public directory when none is
+            # detected) and ASSella auto-tune AIMD when enabled.
+            _fs_settings = get_settings()
+            if _fs_settings.value("use_lancache", True, type=bool):
+                cmd.append("-use-lancache")
+            try:
+                from utils import auto_tune as _auto_tune
+
+                if _auto_tune.is_auto_enabled(_fs_settings, "auto_max_downloads"):
+                    cmd.append("-auto-downloads")
+            except Exception as _at_err:
+                logger.debug(f"[FileSelection] auto-downloads check skipped: {_at_err}")
         else:
             from utils.helpers import get_dotnet_path, resource_path
             dotnet_path = get_dotnet_path()

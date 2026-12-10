@@ -16,6 +16,7 @@ import logging
 import os
 import subprocess
 import threading
+from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
@@ -66,6 +67,57 @@ class _DumpThread(QThread):
                 and os.path.isfile(manifest_file)
                 and os.path.getsize(manifest_file) > 0
             )
+            if (
+                omega_bin
+                and not using_omega
+                and dump is not None
+                and getattr(dump, "temp_dir", None)
+                and os.path.isdir(dump.temp_dir)
+                and getattr(dump, "manifest_file", None)
+                and getattr(dump, "keys_path", None)
+                and os.path.isfile(dump.keys_path)
+            ):
+                # No local manifest file on a real prepared dump: generate
+                # one via the configured provider (at0-m/Steam CDN) instead
+                # of falling straight back to the dotnet DDM listing path.
+                # prepare_manifest_dump normally does this already; this
+                # covers a file that vanished between prepare and run.
+                # Gated on a real 64-hex key in the keys file so hermetic
+                # fakes never trigger provider/network machinery.
+                try:
+                    import re as _re
+
+                    keys_text = Path(dump.keys_path).read_text(
+                        encoding="utf-8", errors="ignore"
+                    )
+                    m = _re.search(
+                        rf"{int(dump.depot_id)};([0-9a-fA-F]{{64}})", keys_text
+                    )
+                    depot_key = m.group(1) if m else None
+                    if not depot_key:
+                        raise ValueError("no usable depot key in dump keys file")
+                    from core.manifest_provider import generate_single_manifest
+
+                    raw_manifest, gen_err = generate_single_manifest(
+                        str(dump.depot_id),
+                        str(dump.manifest_id),
+                        depot_key=depot_key,
+                    )
+                    if raw_manifest:
+                        manifest_file = os.path.join(
+                            dump.temp_dir,
+                            f"{dump.depot_id}_{dump.manifest_id}.manifest",
+                        )
+                        Path(manifest_file).write_bytes(raw_manifest)
+                        using_omega = os.path.isfile(manifest_file)
+                    else:
+                        logger.debug(
+                            f"[DumpRunner] Provider manifest generation unavailable ({gen_err}); falling back to DepotDownloader listing"
+                        )
+                except Exception as gen_exc:
+                    logger.debug(
+                        f"[DumpRunner] Provider manifest generation failed: {gen_exc}"
+                    )
             if using_omega:
                 cmd = [
                     omega_bin,

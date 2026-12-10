@@ -1218,7 +1218,7 @@ def _remove_accela_markers(install_path: Optional[str]) -> List[str]:
     removed: List[str] = []
     if not install_path or not os.path.isdir(install_path):
         return removed
-    for marker_name in (".assella", ".ASSELLA", ".ACCELA", ".accela", ".DepotDownloader", ".depotdownloader"):
+    for marker_name in (".assella", ".ASSELLA", ".ACCELA", ".accela", ".DepotDownloader", ".depotdownloader", ".omega"):
         m_path = os.path.join(install_path, marker_name)
         if not os.path.exists(m_path):
             continue

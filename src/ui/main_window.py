@@ -763,11 +763,26 @@ class MainWindow(
         except Exception as e:
             logger.debug(f"[MainWindow] Startup omega resume scan skipped: {e}")
 
+    def _retry_pending_omega_prompt(self) -> None:
+        """Re-offer deferred resume jobs once the current job goes idle."""
+        jobs = getattr(self, "_pending_omega_jobs", None)
+        if not jobs:
+            return
+        if self.task_manager and self.task_manager.is_processing:
+            QTimer.singleShot(5000, self._retry_pending_omega_prompt)
+            return
+        self._pending_omega_jobs = None
+        self._on_incomplete_omega_jobs_found(jobs)
+
     def _on_incomplete_omega_jobs_found(self, jobs) -> None:
         """Offer to resume interrupted omega_factor downloads discovered at startup."""
         if not jobs or not self.isVisible():
             return
         if self.task_manager and self.task_manager.is_processing:
+            # A download/update is already running: defer the prompt
+            # instead of dropping it for the whole session.
+            self._pending_omega_jobs = list(jobs)
+            QTimer.singleShot(5000, self._retry_pending_omega_prompt)
             return
         if not self.job_queue:
             return

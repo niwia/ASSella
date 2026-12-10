@@ -160,7 +160,8 @@ def _journal_state_for_job(
             continue
         try:
             did_int = int(did)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as err:
+            logger.debug(f"[OmegaResume] Ignoring malformed depot_id in journal: {err}")
             continue
         if kind == "depot_started":
             saw_started = True
@@ -169,8 +170,8 @@ def _journal_state_for_job(
             if mid is not None:
                 try:
                     open_depots[did_int] = int(mid)
-                except (TypeError, ValueError):
-                    pass
+                except (TypeError, ValueError) as err:
+                    logger.debug(f"[OmegaResume] Ignoring malformed manifest_id in journal: {err}")
         elif kind == "depot_completed":
             open_depots.pop(did_int, None)
             completed.add(did_int)
@@ -180,8 +181,8 @@ def _journal_state_for_job(
     for did_str in spec_depot_ids:
         try:
             spec_ints.append(int(did_str))
-        except (TypeError, ValueError):
-            continue
+        except (TypeError, ValueError) as err:
+            logger.debug(f"[OmegaResume] Ignoring malformed spec depot_id {did_str!r}: {err}")
 
     if open_depots:
         incomplete = [str(d) for d in spec_ints if d in open_depots]

@@ -660,6 +660,7 @@ class GameManagerUninstallMixin:
                         ".DepotDownloader",
                         ".accela",
                         ".ACCELA",
+                        ".omega",
                     ):
                         m_path = os.path.join(install_path, m_name)
                         if os.path.exists(m_path):

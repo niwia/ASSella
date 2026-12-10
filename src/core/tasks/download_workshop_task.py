@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 import time
 import logging
 import requests
@@ -117,7 +118,27 @@ class DownloadWorkshopTask(QObject):
         self._is_running = False
         proc = self.process
         if proc and proc.poll() is None:
-            self._terminate_process_tree(proc)
+            if getattr(self, "_omega_machine", False) and proc.stdin is not None:
+                # omega_factor honours a cooperative cancel on stdin and
+                # flushes its journal/resume state; SIGTERM would race it.
+                # Escalate to the tree terminate only after a grace window.
+                try:
+                    proc.stdin.write('{"cmd": "cancel"}\n')
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                except (OSError, ValueError) as err:
+                    logger.debug(f"[WorkshopDownload] Cooperative cancel failed: {err}")
+                    self._terminate_process_tree(proc)
+                else:
+                    def _escalate(p=proc):
+                        if p.poll() is None:
+                            self._terminate_process_tree(p)
+
+                    timer = threading.Timer(3.0, _escalate)
+                    timer.daemon = True
+                    timer.start()
+            else:
+                self._terminate_process_tree(proc)
         manager, self._kuroko_manager = self._kuroko_manager, None
         if manager is not None:
             try:
@@ -497,12 +518,16 @@ class DownloadWorkshopTask(QObject):
                     cmd.extend(["-proxy", str(proxy_url)])
                 if cellid:
                     cmd += ["-cellid", str(cellid)]
+                if omega_bin and _auto_on:
+                    cmd.append("-auto-downloads")
 
                 self.log(f"  → Running    : {' '.join(map(str, cmd))}")
 
                 try:
+                    self._omega_machine = bool(omega_bin)
                     proc = subprocess.Popen(
                         cmd,
+                        stdin=subprocess.PIPE if omega_bin else None,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         text=True,
@@ -517,7 +542,16 @@ class DownloadWorkshopTask(QObject):
                     omega_failed = False
                     for line in proc.stdout:
                         if not self._is_running:
-                            proc.terminate()
+                            if omega_bin and proc.stdin is not None and proc.poll() is None:
+                                try:
+                                    proc.stdin.write('{"cmd": "cancel"}\n')
+                                    proc.stdin.flush()
+                                    proc.stdin.close()
+                                except (OSError, ValueError) as cancel_err:
+                                    logger.debug(f"[WorkshopDownload] Cooperative cancel failed: {cancel_err}")
+                                    proc.terminate()
+                            else:
+                                proc.terminate()
                             break
                         line_str = line.rstrip()
                         if omega_bin and line_str.startswith("{"):
@@ -537,6 +571,11 @@ class DownloadWorkshopTask(QObject):
                                         self.progress_percentage.emit(total_percent)
                                 elif etype == "file_completed":
                                     self.log(f"    Completed: {ev.get('filename', '')}")
+                                elif etype == "chunk_failed":
+                                    self._ws_flood += 1
+                                    self._ws_flood_last_line = str(ev.get("message", ""))
+                                    if self._ws_flood_last == 0.0:
+                                        self._ws_flood_last = time.time()
                                 elif etype == "depot_failed":
                                     omega_failed = True
                                     self.log(f"    [Error] {ev.get('message', '')}")

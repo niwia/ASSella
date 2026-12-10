@@ -207,6 +207,90 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertIn("481", argv)
         self.assertIn(self.manifest_file, argv)
 
+    def test_partial_skipped_depots_fail_job_despite_successful_download(self):
+        # Audit bug: one selected depot fails manifest prep while another
+        # downloads fine. DDM errors after the valid depots so ASSella never
+        # finalizes a partial install; omega must do the same instead of
+        # emitting completed().
+        task = self._start("success")
+
+        def fake_prepare_partial(_self, game_data, selected, dest_path, proxy_url=None, require_dotnet=True):
+            _self.download_dir = self.out_dir
+            _self.temp_file_list = None
+            _self.temp_file_lists = []
+            cmd = [
+                "dotnet", "DepotDownloader.dll",
+                "-app", "480", "-depot", "481", "-manifest", "999",
+                "-manifestfile", self.manifest_file,
+                "-depotkeys", self.keys_file,
+                "-max-downloads", "8",
+                "-dir", self.out_dir,
+            ]
+            return [cmd], ["482"], [1000]
+
+        with patch.object(DownloadDepotsTask, "_prepare_downloads", fake_prepare_partial):
+            task.run(self.game_data, ["481", "482"], self.tmp)
+        self.assertEqual(self.events["completed"], 0)
+        self.assertEqual(len(self.events["error"]), 1)
+        kind, msg, _ = self.events["error"][0]
+        self.assertIs(kind, RuntimeError)
+        self.assertIn("Download incomplete", msg)
+        self.assertIn("482", msg)
+
+    def test_stop_sends_cooperative_cancel_without_immediate_terminate(self):
+        from unittest.mock import MagicMock
+
+        class _FakeStdin:
+            def __init__(self):
+                self.data = bytearray()
+                self.closed = False
+
+            def write(self, b):
+                self.data += b
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        task = OmegaDownloadTask()
+        proc = MagicMock()
+        proc.poll.return_value = None
+        proc.stdin = _FakeStdin()
+        task.process = proc
+        task.stop()
+        self.assertFalse(task._is_running)
+        self.assertIn(b'"cmd": "cancel"', bytes(proc.stdin.data))
+        self.assertTrue(proc.stdin.closed)
+        proc.terminate.assert_not_called()
+
+    def test_auto_tune_learns_from_wire_throughput(self):
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        task.actual_download_bytes_for_this_job = 10_000_000
+        task._first_wire_at = 1000.0
+        task._last_wire_at = 1002.0
+        task._auto_used_n = 6
+        settings = MagicMock()
+        with patch("utils.auto_tune.is_auto_enabled", return_value=True), \
+             patch("utils.auto_tune.should_learn", return_value=True), \
+             patch("utils.auto_tune.get_cap", return_value=8), \
+             patch("utils.auto_tune.format_speed", return_value="4.8 MB/s"), \
+             patch("utils.auto_tune.record_result", return_value=8) as rec:
+            task._learn_auto_tune(settings, retries=2)
+        rec.assert_called_once()
+        args, kwargs = rec.call_args
+        self.assertEqual(args[0], settings)
+        self.assertEqual(args[1], "auto_tune_best")
+        self.assertEqual(args[2], 6)
+        self.assertEqual(args[3], 5_000_000.0)
+        self.assertEqual(args[4], 8)
+        self.assertEqual(args[5], 2)
+        self.assertEqual(kwargs.get("dest_path"), self.out_dir)
+
     def test_failure_path_emits_error(self):
         task = self._start("fail")
         task.run(self.game_data, ["481"], self.tmp)

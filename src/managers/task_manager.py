@@ -2514,7 +2514,20 @@ class TaskManager(
                 self.zip_task.stop()
             except Exception as e:
                 logger.debug(f"Error stopping zip_task on cancel: {e}")
-        self._kill_download_process()
+        if (
+            self.download_task is not None
+            and self.download_task.__class__.__name__ == "OmegaDownloadTask"
+        ):
+            # omega_factor honours the cooperative cancel command and its
+            # task thread escalates terminate->kill itself; an immediate
+            # SIGKILL here would cut off the journal/status flush. Give it
+            # a grace window, then backstop with the hard kill (no-op if
+            # the worker already exited cleanly).
+            grace = threading.Timer(3.0, self._kill_download_process)
+            grace.daemon = True
+            grace.start()
+        else:
+            self._kill_download_process()
 
         if self.achievement_task:
             self.achievement_task.stop()

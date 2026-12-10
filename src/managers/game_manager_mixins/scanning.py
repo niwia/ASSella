@@ -1127,7 +1127,13 @@ class GameManagerScanningMixin:
                         f"ACF SizeOnDisk not available, calculating size manually for {game_name}"
                     )
                     try:
-                        for dirpath, _dirnames, filenames in os.walk(game_path):
+                        for dirpath, dirnames, filenames in os.walk(game_path):
+                            # Marker/state trees are not game content:
+                            # .omega/staging holds partial-download copies.
+                            dirnames[:] = [
+                                d for d in dirnames
+                                if d not in (".omega", ".DepotDownloader")
+                            ]
                             if self._scan_cancelled:
                                 return None
                             for filename in filenames:

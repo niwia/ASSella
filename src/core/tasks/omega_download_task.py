@@ -159,6 +159,10 @@ class OmegaDownloadTask(QObject):
         self._phase_detail = ""
         self._wire_ema_bps = 0.0
         self._highest_pct_emitted = -1
+        self._first_wire_at = 0.0
+        self._last_wire_at = 0.0
+        self._last_retries = 0
+        self._auto_used_n = 0
 
     @property
     def is_running_flag(self) -> bool:
@@ -200,10 +204,11 @@ class OmegaDownloadTask(QObject):
                     proc.stdin.close()
             except OSError as err:
                 logger.debug(f"[OmegaTask] Closing worker stdin on stop failed: {err}")
-            try:
-                proc.terminate()
-            except OSError as err:
-                logger.debug(f"[OmegaTask] Terminating worker on stop failed: {err}")
+            # Cooperative first: do NOT SIGTERM here. The worker thread's
+            # _shutdown_process() escalates terminate -> wait -> kill once
+            # stdout closes, and TaskManager arms a grace timer as backstop.
+            # An immediate terminate() races the cancel command and loses
+            # the journal/status flush (DDM needed the kill; omega doesn't).
 
     def toggle_pause(self, pause: bool):
         if self.process is None or self.process.poll() is not None:
@@ -367,6 +372,10 @@ class OmegaDownloadTask(QObject):
         self._is_paused = False
         self._paused_label_emitted = False
         self._highest_pct_emitted = -1
+        self._first_wire_at = 0.0
+        self._last_wire_at = 0.0
+        self._last_retries = 0
+        self._auto_used_n = 0
         helper = DownloadDepotsTask()
         self._helper = helper
         # Surface helper progress (manifest/key preparation narration).
@@ -504,6 +513,22 @@ class OmegaDownloadTask(QObject):
                 self._emit_error((RuntimeError, full_detail, None))
                 return
 
+            if skipped_depots:
+                # Never finalise a partial install (DDM parity): TaskManager
+                # writes the ACF / marks up_to_date only on completed(), so
+                # a depot that failed manifest prep must fail the job here
+                # even though the valid depots downloaded fine.
+                err_msg = (
+                    f"Download incomplete: {len(skipped_depots)} depot(s) were skipped due to "
+                    f"missing or invalid manifests: {', '.join(skipped_depots)}"
+                )
+                logger.error(f"[OmegaTask] {err_msg}")
+                self.progress.emit(f"ERROR: {err_msg}")
+                self._emit_error((RuntimeError, err_msg, None))
+                return
+
+            self._learn_auto_tune(settings, retries=getattr(self, "_last_retries", 0))
+
             # Match DownloadDepotsTask success side-effects ASSella relies on.
             try:
                 helper.game_data = game_data
@@ -547,6 +572,43 @@ class OmegaDownloadTask(QObject):
             if val:
                 return val
         return None
+
+    def _learn_auto_tune(self, settings, retries=0):
+        """Feed real wire throughput into ASSella's shared auto-tune table.
+
+        Mirrors DownloadDepotsTask: only download-phase wire bytes count
+        (first->last wire movement, excluding hashing/planning/validate
+        time), and small samples hold N instead of training.
+        """
+        try:
+            from utils import auto_tune as _auto_tune
+
+            if not _auto_tune.is_auto_enabled(settings, "auto_max_downloads"):
+                return
+            wire = self.actual_download_bytes_for_this_job
+            start = getattr(self, "_first_wire_at", 0.0) or 0.0
+            end = getattr(self, "_last_wire_at", 0.0) or 0.0
+            secs = max(end - start, 0.0)
+            if not wire or not _auto_tune.should_learn(wire, secs):
+                return
+            cap = _auto_tune.get_cap(settings, "max_downloads", 8)
+            used_n = getattr(self, "_auto_used_n", 0) or cap
+            speed_bps = wire / secs
+            next_n = _auto_tune.record_result(
+                settings,
+                "auto_tune_best",
+                used_n,
+                float(speed_bps),
+                cap,
+                int(retries or 0),
+                dest_path=self.download_dir,
+            )
+            self.progress.emit(
+                f"Auto-tune: @ {_auto_tune.format_speed(speed_bps)} "
+                f"with {used_n} chunks → next: {next_n} (cap {cap})."
+            )
+        except Exception as err:
+            logger.debug(f"[OmegaTask] Auto-tune learn skipped: {err}")
 
     def _build_resume_argv(self, binary, keys_path, proxy_url):
         argv = [binary, "resume", "--machine", "-dir", self.download_dir]
@@ -596,6 +658,10 @@ class OmegaDownloadTask(QObject):
             argv += ["-cellid", str(cellid)]
         if max_downloads:
             argv += ["-max-downloads", max_downloads]
+            try:
+                self._auto_used_n = int(max_downloads)
+            except (TypeError, ValueError):
+                self._auto_used_n = 0
         try:
             from utils import auto_tune as _auto_tune
 
@@ -746,6 +812,10 @@ class OmegaDownloadTask(QObject):
             now = time.time()
             if wire > self.actual_download_bytes_for_this_job:
                 self.actual_download_bytes_for_this_job = wire
+            if wire > 0:
+                if not self._first_wire_at:
+                    self._first_wire_at = now
+                self._last_wire_at = now
             if now - last_speed_emit < 0.5:
                 return
             if wire > wire_prev and now > wire_time:
@@ -892,6 +962,7 @@ class OmegaDownloadTask(QObject):
             elif etype == "job_finished":
                 flush_flood(force=True)
                 flush_skipped(force=True)
+                self._last_retries = ev.get("retries", 0) or 0
                 wire_total = ev.get("wire_bytes", 0) or 0
                 if wire_total > self.actual_download_bytes_for_this_job:
                     self.actual_download_bytes_for_this_job = wire_total

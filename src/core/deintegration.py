@@ -315,9 +315,9 @@ def wipe_sls_only(game_data: dict) -> WipeOutcome:
             logger.error(f"Error restoring Goldberg backups for {appid}: {gb_err}")
             errors.append(f"Goldberg restore: {gb_err}")
 
-    # 5. Remove .DepotDownloader, .assella and legacy marker folders (leave game files intact)
+    # 5. Remove .DepotDownloader, .assella, .omega and legacy marker folders (leave game files intact)
     if install_path and os.path.isdir(install_path):
-        for marker_name in (".assella", ".ASSELLA", ".DepotDownloader", ".ACCELA", ".accela"):
+        for marker_name in (".assella", ".ASSELLA", ".DepotDownloader", ".ACCELA", ".accela", ".omega"):
             marker_path = os.path.join(install_path, marker_name)
             if os.path.exists(marker_path):
                 try:
