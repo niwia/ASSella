@@ -49,7 +49,7 @@ DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
   -use-lancache          Route via detected LAN cache (ignored when -proxy is set)
   -cdn-server <addr>     Explicit CDN server http(s)://host[:port] (repeatable; overrides discovery)
   -proxy <url>           SOCKS5/HTTP proxy for CDN + directory traffic (use socks5h:// for remote DNS)
-  -validate              Verify every chunk on disk even when up to date
+  -validate              Verify every chunk/file by SHA-1 on disk (bypasses journal size/mtime fast-skip)
   -filelist <path>       Only download files listed (supports `regex:` prefixes)
   -manifest-only         List manifest files instead of downloading (DDM format, or --json)
   --machine              NDJSON events on stdout; JSON commands on stdin:

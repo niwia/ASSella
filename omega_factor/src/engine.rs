@@ -34,16 +34,21 @@ use tokio::sync::{mpsc, Mutex, OnceCell, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::cdn::Server;
+use crate::cdn::{
+    default_dir_cache_path, fetch_directory_cached, save_host_hints, HostHint, Server,
+};
 use crate::error::{OmegaError, Result};
 use crate::fetcher::{build_client, spawn_aimd_controller, Control, FetchError, SmartFetcher};
-use crate::journal::{incomplete_completed_files, replay, JournalWriter, Record};
+use crate::journal::{
+    compact_journal, file_stat_hints, incomplete_completed_files, replay, JournalWriter, Record,
+};
 use crate::planner::{
     build_cas, chunk_offsets, copy_coalesced_runs, create_symlink, file_matches_sha1,
-    load_chunk_idx, load_previous_manifest, plan_file_reuse, prune_removed_files,
-    reconcile_executable, remove_stale_symlink, replace_file, sanitize_rel_path,
-    verify_open_file_sha1, Cas, ChunkSource, ReuseRequest, SymlinkOutcome,
+    file_mtime_ns, load_chunk_idx, load_previous_manifest, metadata_mtime_ns, plan_file_reuse,
+    prune_removed_files, reconcile_executable, remove_stale_symlink, replace_file,
+    sanitize_rel_path, verify_open_file_sha1, Cas, ChunkSource, ReuseRequest, SymlinkOutcome,
 };
+use crate::session::{AnonymousTokenBroker, TokenBroker};
 
 const FILE_WINDOW: usize = 32;
 const CHUNK_WINDOW: usize = 48;
@@ -68,7 +73,7 @@ pub enum ServerSource {
     Lancache,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct JobRequest {
     pub app_id: u32,
     pub depots: Vec<DepotSpec>,
@@ -85,6 +90,30 @@ pub struct JobRequest {
     pub filelist: Option<PathBuf>,
     pub servers: ServerSource,
     pub proxy: Option<String>,
+    /// Optional path for the directory + EWMA hint cache (None disables caching).
+    pub dir_cache_path: Option<PathBuf>,
+    /// Optional CDN auth-token broker for `401/403` fallback. When `None`,
+    /// `ServerSource::Directory` without `-proxy` lazily uses an anonymous CM
+    /// session only if a host returns `401/403`.
+    pub token_broker: Option<Arc<dyn TokenBroker>>,
+    /// Allow lazy anonymous CM session fallback on `401/403` when using
+    /// `ServerSource::Directory` without `-proxy`.
+    pub allow_anonymous_session: bool,
+}
+
+impl std::fmt::Debug for JobRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobRequest")
+            .field("app_id", &self.app_id)
+            .field("depots", &self.depots)
+            .field("output_dir", &self.output_dir)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("verify", &self.verify)
+            .field("non_atomic", &self.non_atomic)
+            .field("servers", &self.servers)
+            .field("proxy", &self.proxy)
+            .finish()
+    }
 }
 
 impl JobRequest {
@@ -100,6 +129,9 @@ impl JobRequest {
             filelist: None,
             servers: ServerSource::Directory { cell_id: 0 },
             proxy: None,
+            dir_cache_path: default_dir_cache_path(),
+            token_broker: None,
+            allow_anonymous_session: true,
         }
     }
 }
@@ -278,12 +310,13 @@ async fn resolve_servers(
     client: &reqwest::Client,
     source: &ServerSource,
     app_id: u32,
-    has_proxy: bool,
-) -> Result<Vec<Server>> {
-    let servers = match source {
-        ServerSource::Explicit(list) => list.clone(),
+    proxy: Option<&str>,
+    dir_cache_path: Option<&std::path::Path>,
+) -> Result<(Vec<Server>, HashMap<String, HostHint>)> {
+    let (servers, hints) = match source {
+        ServerSource::Explicit(list) => (list.clone(), HashMap::new()),
         ServerSource::Lancache => {
-            if has_proxy {
+            if proxy.is_some() {
                 return Err(OmegaError::Config(
                     "cannot use -use-lancache together with -proxy (local DNS probe would bypass proxy)"
                         .to_owned(),
@@ -296,18 +329,21 @@ async fn resolve_servers(
                         .to_owned(),
                 )
             })?;
-            vec![Server {
-                host: ip.to_string(),
-                vhost: "lancache.steamcontent.com".to_owned(),
-                port: 80,
-                https: false,
-                weighted_load: 0.0,
-                allowed_app_ids: Vec::new(),
-                kind: "lancache".to_owned(),
-            }]
+            (
+                vec![Server {
+                    host: ip.to_string(),
+                    vhost: "lancache.steamcontent.com".to_owned(),
+                    port: 80,
+                    https: false,
+                    weighted_load: 0.0,
+                    allowed_app_ids: Vec::new(),
+                    kind: "lancache".to_owned(),
+                }],
+                HashMap::new(),
+            )
         }
         ServerSource::Directory { cell_id } => {
-            crate::cdn::fetch_directory(client, *cell_id).await?
+            fetch_directory_cached(client, *cell_id, proxy, dir_cache_path).await?
         }
     };
     let servers: Vec<Server> = servers
@@ -317,7 +353,7 @@ async fn resolve_servers(
     if servers.is_empty() {
         return Err(OmegaError::NoServers);
     }
-    Ok(servers)
+    Ok((servers, hints))
 }
 
 fn validate_server_source(source: &ServerSource, has_proxy: bool) -> Result<()> {
@@ -334,6 +370,9 @@ struct LazyFetcher {
     app_id: u32,
     source: ServerSource,
     proxy: Option<String>,
+    dir_cache_path: Option<PathBuf>,
+    token_broker: Option<Arc<dyn TokenBroker>>,
+    allow_anonymous_session: bool,
     control: Arc<Control>,
     auto_concurrency: Option<(usize, usize)>,
     inner: OnceCell<Arc<SmartFetcher>>,
@@ -343,18 +382,18 @@ struct LazyFetcher {
 
 impl LazyFetcher {
     fn new(
-        app_id: u32,
-        source: ServerSource,
-        proxy: Option<String>,
+        req: &JobRequest,
         control: Arc<Control>,
-        auto_concurrency: Option<(usize, usize)>,
     ) -> Self {
         Self {
-            app_id,
-            source,
-            proxy,
+            app_id: req.app_id,
+            source: req.servers.clone(),
+            proxy: req.proxy.clone(),
+            dir_cache_path: req.dir_cache_path.clone(),
+            token_broker: req.token_broker.clone(),
+            allow_anonymous_session: req.allow_anonymous_session,
             control,
-            auto_concurrency,
+            auto_concurrency: req.auto_concurrency,
             inner: OnceCell::new(),
             aimd_stop: CancellationToken::new(),
             aimd_handle: std::sync::Mutex::new(None),
@@ -366,14 +405,37 @@ impl LazyFetcher {
             .get_or_try_init(|| async {
                 let http = build_client(self.proxy.as_deref())
                     .map_err(|e| FetchError::Transient(e.to_string()))?;
-                let servers = resolve_servers(&http, &self.source, self.app_id, self.proxy.is_some())
-                    .await
-                    .map_err(|e| FetchError::Transient(e.to_string()))?;
-                let sf = Arc::new(SmartFetcher::new(
+                let (servers, hints) = resolve_servers(
+                    &http,
+                    &self.source,
+                    self.app_id,
+                    self.proxy.as_deref(),
+                    self.dir_cache_path.as_deref(),
+                )
+                .await
+                .map_err(|e| FetchError::Transient(e.to_string()))?;
+
+                let broker: Option<Arc<dyn TokenBroker>> = if let Some(ref b) = self.token_broker {
+                    Some(b.clone())
+                } else if self.allow_anonymous_session && self.proxy.is_none() {
+                    if let ServerSource::Directory { cell_id } = self.source {
+                        Some(Arc::new(AnonymousTokenBroker::new(cell_id, None)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let allow_hedging = self.proxy.is_none();
+                let sf = Arc::new(SmartFetcher::new_configured(
                     http,
                     servers,
                     self.app_id,
                     self.control.clone(),
+                    hints,
+                    broker,
+                    allow_hedging,
                 ));
                 if let Some((min_n, max_n)) = self.auto_concurrency {
                     let h = spawn_aimd_controller(
@@ -410,6 +472,15 @@ impl LazyFetcher {
         if let Some(h) = h {
             let _ = h.await;
         }
+        if let (Some(sf), ServerSource::Directory { cell_id }) = (self.inner.get(), &self.source) {
+            let hints = sf.export_hints().await;
+            save_host_hints(
+                self.dir_cache_path.as_deref(),
+                *cell_id,
+                self.proxy.as_deref(),
+                hints,
+            );
+        }
     }
 }
 
@@ -427,11 +498,9 @@ struct ChunkCacheKey {
 type SharedChunkCell = Arc<OnceCell<std::result::Result<Bytes, String>>>;
 
 struct DedupState {
-    inflight: HashMap<(u32, ChunkCacheKey), SharedChunkCell>,
+    inflight: HashMap<ChunkCacheKey, (u32, SharedChunkCell)>,
     recent_order: VecDeque<ChunkCacheKey>,
     recent_map: HashMap<ChunkCacheKey, Bytes>,
-    /// Remaining occurrences across all depots in this job; only chunks with
-    /// remaining uses > 0 are retained in `recent_map` (unique chunks use 0 RAM).
     remaining_uses: HashMap<ChunkCacheKey, u32>,
 }
 
@@ -472,7 +541,7 @@ impl ChunkDedupCache {
             checksum: chunk_meta.checksum,
         };
 
-        let cell: SharedChunkCell = {
+        let (leader_depot, cell): (u32, SharedChunkCell) = {
             let mut st = self.state.lock().map_err(|_| "dedup lock poisoned".to_owned())?;
             if let Some(cached) = st.recent_map.get(&key).cloned() {
                 if let Some(rem) = st.remaining_uses.get_mut(&key) {
@@ -484,10 +553,11 @@ impl ChunkDedupCache {
                 }
                 return Ok(cached);
             }
-            st.inflight
-                .entry((depot_id, key))
-                .or_insert_with(|| Arc::new(OnceCell::new()))
-                .clone()
+            let entry = st
+                .inflight
+                .entry(key)
+                .or_insert_with(|| (depot_id, Arc::new(OnceCell::new())));
+            (entry.0, entry.1.clone())
         };
 
         let res = cell
@@ -500,14 +570,13 @@ impl ChunkDedupCache {
 
         {
             if let Ok(mut st) = self.state.lock() {
-                if let Some(cur) = st.inflight.get(&(depot_id, key)) {
+                if let Some((_, cur)) = st.inflight.get(&key) {
                     if Arc::ptr_eq(cur, &cell) {
-                        st.inflight.remove(&(depot_id, key));
+                        st.inflight.remove(&key);
                     }
                 }
                 if let Ok(ref bytes) = res {
                     let rem = st.remaining_uses.get(&key).copied().unwrap_or(0);
-                    // Only retain if this chunk appears > 1 time in the job.
                     if rem > 1 && !st.recent_map.contains_key(&key) {
                         st.remaining_uses.insert(key, rem - 1);
                         if st.recent_order.len() >= DEDUP_LRU_CAP {
@@ -522,6 +591,13 @@ impl ChunkDedupCache {
                     }
                 }
             }
+        }
+
+        // Cross-depot error isolation: if another depot failed (e.g. its own
+        // wrong key or 403), retry independently with this depot's key.
+        if res.is_err() && leader_depot != depot_id {
+            return fetch_decrypt_verify(depot_id, depot_key, chunk_meta, fetcher, cpu_sem, events)
+                .await;
         }
 
         res
@@ -646,13 +722,7 @@ pub async fn run_job(
         })
         .await;
 
-    let fetcher = Arc::new(LazyFetcher::new(
-        req.app_id,
-        req.servers.clone(),
-        req.proxy.clone(),
-        control.clone(),
-        req.auto_concurrency,
-    ));
+    let fetcher = Arc::new(LazyFetcher::new(&req, control.clone()));
 
     let journal_path = req.output_dir.join(".omega").join("journal.log");
     let prior_records = replay(&journal_path).map(|(r, _)| r).unwrap_or_default();
@@ -786,6 +856,15 @@ pub async fn run_job(
     // Drop entries with count == 1 so unique chunks occupy zero cache entries.
     chunk_counts.retain(|_, count| *count > 1);
 
+    let mut keep_files: HashSet<PathBuf> = HashSet::new();
+    for prep in &prepared {
+        for f in &prep.manifest.files {
+            if let Ok(rel) = sanitize_rel_path(&f.filename) {
+                keep_files.insert(rel);
+            }
+        }
+    }
+
     let config_lock = Arc::new(Mutex::new(()));
     let dedup = Arc::new(ChunkDedupCache::new(chunk_counts));
     let cpu_threads = std::thread::available_parallelism()
@@ -794,7 +873,7 @@ pub async fn run_job(
     let cpu_sem = Arc::new(Semaphore::new(cpu_threads));
     let prior_records = Arc::new(prior_records);
 
-    let mut set: JoinSet<DepotReport> = JoinSet::new();
+    let mut set: JoinSet<DepotRunResult> = JoinSet::new();
     for prep in prepared {
         let ctx = DepotCtx {
             spec: prep.spec,
@@ -818,9 +897,20 @@ pub async fn run_job(
     }
 
     let mut reports: Vec<DepotReport> = early_reports;
+    let mut old_manifests: Vec<(u32, DepotManifest)> = Vec::new();
+    let mut compacted_records: Vec<Record> = vec![Record::job_started(&job_id, req.depots.len())];
+
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok(report) => reports.push(report),
+            Ok(res) => {
+                if res.report.ok {
+                    if let Some(old) = res.old_manifest {
+                        old_manifests.push((res.report.depot_id, old));
+                    }
+                    compacted_records.extend(res.records);
+                }
+                reports.push(res.report);
+            }
             Err(e) => reports.push(DepotReport {
                 depot_id: 0,
                 manifest_id: 0,
@@ -831,6 +921,37 @@ pub async fn run_job(
                 files_removed: 0,
                 bytes_downloaded: 0,
             }),
+        }
+    }
+
+    // Prune stale files across all succeeded depots against the union of all
+    // depots' target file sets so cross-depot file moves never delete live files.
+    if !old_manifests.is_empty() {
+        let removed = prune_removed_files(&req.output_dir, &old_manifests, &keep_files);
+        for (depot_id, name) in removed {
+            if let Some(r) = reports.iter_mut().find(|r| r.depot_id == depot_id) {
+                r.files_removed += 1;
+            }
+            let _ = events
+                .send(OmegaEvent::FileRemoved {
+                    depot_id,
+                    filename: name,
+                })
+                .await;
+        }
+    }
+
+    for r in &reports {
+        if r.ok {
+            let _ = events
+                .send(OmegaEvent::DepotFinished {
+                    depot_id: r.depot_id,
+                    files_completed: r.files_completed,
+                    files_skipped: r.files_skipped,
+                    files_removed: r.files_removed,
+                    bytes_downloaded: r.bytes_downloaded,
+                })
+                .await;
         }
     }
     reports.sort_by_key(|r| r.depot_id);
@@ -844,9 +965,13 @@ pub async fn run_job(
         chunks_fetched: fetcher.fetched_chunks(),
         retries: fetcher.retries(),
     };
-    {
+    if report.success() {
+        compacted_records.push(Record::job_finished(&job_id, true));
+        drop(journal);
+        let _ = compact_journal(&journal_path, &compacted_records);
+    } else {
         let mut j = journal.lock().await;
-        let _ = j.write_record(&Record::job_finished(&job_id, report.success()));
+        let _ = j.write_record(&Record::job_finished(&job_id, false));
         let _ = j.sync();
     }
     let _ = events
@@ -880,8 +1005,14 @@ struct DepotCtx {
     non_atomic: bool,
 }
 
+struct DepotRunResult {
+    report: DepotReport,
+    old_manifest: Option<DepotManifest>,
+    records: Vec<Record>,
+}
+
 impl DepotCtx {
-    async fn fail(&self, message: String) -> DepotReport {
+    async fn fail(&self, message: String) -> DepotRunResult {
         {
             let mut j = self.journal.lock().await;
             let _ = j.write_record(&Record::depot_failed(self.spec.depot_id, &message));
@@ -894,25 +1025,37 @@ impl DepotCtx {
                 message: message.clone(),
             })
             .await;
-        DepotReport {
-            depot_id: self.spec.depot_id,
-            manifest_id: self.spec.manifest_id,
-            ok: false,
-            message,
-            files_completed: 0,
-            files_skipped: 0,
-            files_removed: 0,
-            bytes_downloaded: 0,
+        DepotRunResult {
+            report: DepotReport {
+                depot_id: self.spec.depot_id,
+                manifest_id: self.spec.manifest_id,
+                ok: false,
+                message,
+                files_completed: 0,
+                files_skipped: 0,
+                files_removed: 0,
+                bytes_downloaded: 0,
+            },
+            old_manifest: None,
+            records: Vec::new(),
         }
     }
 }
 
 enum FileOutcome {
-    Completed { name: String, bytes: u64 },
-    Skipped { name: String, bytes: u64 },
+    Completed {
+        name: String,
+        bytes: u64,
+        mtime_ns: Option<u128>,
+    },
+    Skipped {
+        name: String,
+        bytes: u64,
+        mtime_ns: Option<u128>,
+    },
 }
 
-async fn run_depot(ctx: DepotCtx) -> DepotReport {
+async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
     let depot_id = DepotId(ctx.spec.depot_id);
     let manifest_id = ManifestId(ctx.spec.manifest_id);
     let key = ctx.key.clone();
@@ -982,6 +1125,19 @@ async fn run_depot(ctx: DepotCtx) -> DepotReport {
             ctx.spec.manifest_id,
         ))
     };
+    let stat_hints: Arc<HashMap<String, (u64, u128)>> = if ctx.verify {
+        Arc::new(HashMap::new())
+    } else {
+        Arc::new(file_stat_hints(
+            &ctx.prior_records,
+            ctx.spec.depot_id,
+            ctx.spec.manifest_id,
+        ))
+    };
+    let mut depot_records: Vec<Record> = vec![Record::depot_started(
+        ctx.spec.depot_id,
+        ctx.spec.manifest_id,
+    )];
 
     let staging_dir = ctx
         .output_dir
@@ -1071,6 +1227,7 @@ async fn run_depot(ctx: DepotCtx) -> DepotReport {
             let cpu_sem = ctx.cpu_sem.clone();
             let events = ctx.events.clone();
             let journal_skip_files = journal_skip_files.clone();
+            let stat_hints = stat_hints.clone();
             let completed_bytes_c = completed_bytes.clone();
             let depot_cancel_c = depot_cancel.clone();
             let depot_id_u32 = ctx.spec.depot_id;
@@ -1096,6 +1253,7 @@ async fn run_depot(ctx: DepotCtx) -> DepotReport {
                     completed_bytes: completed_bytes_c,
                     total_bytes,
                     journal_skip_files,
+                    stat_hints,
                     verify,
                     non_atomic,
                 })
@@ -1105,17 +1263,25 @@ async fn run_depot(ctx: DepotCtx) -> DepotReport {
 
         if let Some(joined) = active.next().await {
             match joined {
-                Ok(Ok(FileOutcome::Completed { name, bytes })) => {
+                Ok(Ok(FileOutcome::Completed {
+                    name,
+                    bytes,
+                    mtime_ns,
+                })) => {
                     files_completed += 1;
                     bytes_downloaded += bytes;
+                    let rec = Record::file_completed(
+                        ctx.spec.depot_id,
+                        ctx.spec.manifest_id,
+                        &name,
+                        bytes,
+                        mtime_ns,
+                    );
                     {
                         let mut j = ctx.journal.lock().await;
-                        let _ = j.write_record(&Record::file_completed(
-                            ctx.spec.depot_id,
-                            ctx.spec.manifest_id,
-                            &name,
-                        ));
+                        let _ = j.write_record(&rec);
                     }
+                    depot_records.push(rec);
                     let _ = ctx
                         .events
                         .send(OmegaEvent::FileCompleted {
@@ -1124,9 +1290,20 @@ async fn run_depot(ctx: DepotCtx) -> DepotReport {
                         })
                         .await;
                 }
-                Ok(Ok(FileOutcome::Skipped { name, bytes })) => {
+                Ok(Ok(FileOutcome::Skipped {
+                    name,
+                    bytes,
+                    mtime_ns,
+                })) => {
                     files_skipped += 1;
                     bytes_downloaded += bytes;
+                    depot_records.push(Record::file_completed(
+                        ctx.spec.depot_id,
+                        ctx.spec.manifest_id,
+                        &name,
+                        bytes,
+                        mtime_ns,
+                    ));
                     let _ = ctx
                         .events
                         .send(OmegaEvent::FileSkipped {
@@ -1191,23 +1368,8 @@ async fn run_depot(ctx: DepotCtx) -> DepotReport {
         let _ = std::fs::remove_dir_all(&*staging_dir);
     }
 
-    // Prune stale files from old manifest.
-    let mut files_removed = 0u64;
-    if let Some(old) = &old_manifest {
-        let removed = prune_removed_files(&ctx.output_dir, old, &manifest);
-        files_removed = removed.len() as u64;
-        for name in removed {
-            let _ = ctx
-                .events
-                .send(OmegaEvent::FileRemoved {
-                    depot_id: ctx.spec.depot_id,
-                    filename: name,
-                })
-                .await;
-        }
-    }
-
-    // Final progress 100% + journal + DepotConfig update.
+    // Final progress 100% + journal + DepotConfig update (pruning + DepotFinished
+    // are finalized at job level across the union of all depots' files).
     let _ = ctx
         .events
         .send(OmegaEvent::Progress {
@@ -1217,15 +1379,17 @@ async fn run_depot(ctx: DepotCtx) -> DepotReport {
             wire_bytes_total: ctx.fetcher.wire_bytes(),
         })
         .await;
+    let depot_done_rec = Record::depot_completed(
+        ctx.spec.depot_id,
+        ctx.spec.manifest_id,
+        bytes_downloaded,
+    );
     {
         let mut j = ctx.journal.lock().await;
-        let _ = j.write_record(&Record::depot_completed(
-            ctx.spec.depot_id,
-            ctx.spec.manifest_id,
-            bytes_downloaded,
-        ));
+        let _ = j.write_record(&depot_done_rec);
         let _ = j.sync();
     }
+    depot_records.push(depot_done_rec);
     {
         let _guard = ctx.config_lock.lock().await;
         let _ = DepotConfig::save_manifest_decompressed(
@@ -1238,26 +1402,20 @@ async fn run_depot(ctx: DepotCtx) -> DepotReport {
         cfg.set_installed(depot_id, manifest_id, &key);
         let _ = cfg.save(&ctx.output_dir);
     }
-    let _ = ctx
-        .events
-        .send(OmegaEvent::DepotFinished {
+
+    DepotRunResult {
+        report: DepotReport {
             depot_id: ctx.spec.depot_id,
+            manifest_id: ctx.spec.manifest_id,
+            ok: true,
+            message: String::new(),
             files_completed,
             files_skipped,
-            files_removed,
+            files_removed: 0,
             bytes_downloaded,
-        })
-        .await;
-
-    DepotReport {
-        depot_id: ctx.spec.depot_id,
-        manifest_id: ctx.spec.manifest_id,
-        ok: true,
-        message: String::new(),
-        files_completed,
-        files_skipped,
-        files_removed,
-        bytes_downloaded,
+        },
+        old_manifest,
+        records: depot_records,
     }
 }
 
@@ -1279,6 +1437,7 @@ struct FileTask {
     completed_bytes: Arc<AtomicU64>,
     total_bytes: u64,
     journal_skip_files: Arc<HashSet<String>>,
+    stat_hints: Arc<HashMap<String, (u64, u128)>>,
     verify: bool,
     non_atomic: bool,
 }
@@ -1302,89 +1461,113 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
             SymlinkOutcome::Created => FileOutcome::Completed {
                 name: task.norm_name,
                 bytes: 0,
+                mtime_ns: None,
             },
             SymlinkOutcome::Unchanged | SymlinkOutcome::Skipped => FileOutcome::Skipped {
                 name: task.norm_name,
                 bytes: 0,
+                mtime_ns: None,
             },
         });
     }
 
     if task.file.size == 0 && task.file.chunks.is_empty() {
         let dest = task.dest_path.clone();
-        let verify = task.verify;
-        let already_empty = tokio::task::spawn_blocking(move || -> std::result::Result<bool, String> {
-            if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-                if meta.file_type().is_file() && meta.len() == 0 {
-                    reconcile_executable(&dest, flags)
-                        .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
-                    if verify {
-                        return Ok(true);
+        let (already_empty, mtime_ns) =
+            tokio::task::spawn_blocking(move || -> std::result::Result<(bool, Option<u128>), String> {
+                if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                    if meta.file_type().is_file() && meta.len() == 0 {
+                        reconcile_executable(&dest, flags)
+                            .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
+                        return Ok((true, file_mtime_ns(&dest)));
                     }
-                    return Ok(true);
                 }
-            }
-            remove_stale_symlink(&dest).map_err(|e| format!("unlink {}: {e}", dest.display()))?;
-            std::fs::write(&dest, []).map_err(|e| format!("write {}: {e}", dest.display()))?;
-            reconcile_executable(&dest, flags)
-                .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
-            Ok(false)
-        })
-        .await
-        .map_err(|e| format!("empty file task panicked: {e}"))??;
+                remove_stale_symlink(&dest)
+                    .map_err(|e| format!("unlink {}: {e}", dest.display()))?;
+                std::fs::write(&dest, [])
+                    .map_err(|e| format!("write {}: {e}", dest.display()))?;
+                reconcile_executable(&dest, flags)
+                    .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
+                Ok((false, file_mtime_ns(&dest)))
+            })
+            .await
+            .map_err(|e| format!("empty file task panicked: {e}"))??;
 
         return Ok(if already_empty {
             FileOutcome::Skipped {
                 name: task.norm_name,
                 bytes: 0,
+                mtime_ns,
             }
         } else {
             FileOutcome::Completed {
                 name: task.norm_name,
                 bytes: 0,
+                mtime_ns,
             }
         });
     }
 
-    // Fast-skip via interrupted journal (when !verify) OR whole-file SHA-1 match.
+    // Fast-skip via interrupted journal OR completed (size, mtime_ns) hint
+    // when `!verify`, falling back to streaming whole-file SHA-1 check.
     let can_journal_skip = !task.verify && task.journal_skip_files.contains(&task.norm_name);
+    let stat_hint = if !task.verify {
+        task.stat_hints.get(&task.norm_name).copied()
+    } else {
+        None
+    };
     let expected_size = task.file.size;
     let sha_content = task.file.sha_content;
     let dest_check = task.dest_path.clone();
 
-    let skipped_unchanged = {
+    let skipped_mtime: Option<Option<u128>> = {
         let _cpu = task
             .cpu_sem
             .acquire()
             .await
             .map_err(|_| "cpu pool closed".to_owned())?;
-        tokio::task::spawn_blocking(move || -> std::result::Result<bool, String> {
+        tokio::task::spawn_blocking(move || -> std::result::Result<Option<Option<u128>>, String> {
             if can_journal_skip {
                 if let Ok(meta) = std::fs::symlink_metadata(&dest_check) {
                     if meta.file_type().is_file() && meta.len() == expected_size {
                         reconcile_executable(&dest_check, flags)
                             .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                        return Ok(true);
+                        return Ok(Some(file_mtime_ns(&dest_check)));
+                    }
+                }
+            }
+            if let Some((hint_size, hint_mtime)) = stat_hint {
+                if hint_size == expected_size {
+                    if let Ok(meta) = std::fs::symlink_metadata(&dest_check) {
+                        if meta.file_type().is_file()
+                            && meta.len() == expected_size
+                            && metadata_mtime_ns(&meta) == Some(hint_mtime)
+                        {
+                            reconcile_executable(&dest_check, flags)
+                                .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
+                            return Ok(Some(file_mtime_ns(&dest_check)));
+                        }
                     }
                 }
             }
             if file_matches_sha1(&dest_check, expected_size, sha_content.as_ref()) {
                 reconcile_executable(&dest_check, flags)
                     .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                return Ok(true);
+                return Ok(Some(file_mtime_ns(&dest_check)));
             }
-            Ok(false)
+            Ok(None)
         })
         .await
         .map_err(|e| format!("verify task panicked: {e}"))??
     };
 
-    if skipped_unchanged {
+    if let Some(mtime_ns) = skipped_mtime {
         task.completed_bytes
             .fetch_add(expected_size, Ordering::Relaxed);
         return Ok(FileOutcome::Skipped {
             name: task.norm_name,
             bytes: expected_size,
+            mtime_ns,
         });
     }
 
@@ -1584,7 +1767,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
     let non_atomic = task.non_atomic;
     let name_for_err = task.norm_name.clone();
 
-    tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+    let mtime_ns = tokio::task::spawn_blocking(move || -> std::result::Result<Option<u128>, String> {
         if let Some(expected_sha) = sha_content.as_ref() {
             let ok = verify_open_file_sha1(&out_file, expected_size, expected_sha)
                 .map_err(|e| format!("verify {name_for_err}: {e}"))?;
@@ -1607,7 +1790,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         }
         reconcile_executable(&dest_p, flags)
             .map_err(|e| format!("chmod {name_for_err}: {e}"))?;
-        Ok(())
+        Ok(file_mtime_ns(&dest_p))
     })
     .await
     .map_err(|e| format!("commit task panicked: {e}"))??;
@@ -1615,6 +1798,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
     Ok(FileOutcome::Completed {
         name: task.norm_name,
         bytes: expected_size,
+        mtime_ns,
     })
 }
 

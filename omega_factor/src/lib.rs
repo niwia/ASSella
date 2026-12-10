@@ -18,6 +18,7 @@ pub mod error;
 pub mod fetcher;
 pub mod journal;
 pub mod planner;
+pub mod session;
 
 pub use engine::{
     list_manifest, parse_depot_key, run_job, DepotReport, DepotSpec, FileInfo, JobReport,
@@ -25,5 +26,6 @@ pub use engine::{
 };
 pub use error::{OmegaError, Result};
 pub use fetcher::{spawn_aimd_controller, Control, FetchError};
+pub use session::{AnonymousTokenBroker, TokenBroker};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

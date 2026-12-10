@@ -1,4 +1,4 @@
-//! Steam CDN server discovery.
+//! Steam CDN server discovery with TTL + network-fingerprinted directory cache.
 //!
 //! Primary source is Steam's public WebAPI directory
 //! (`IContentServerDirectoryService/GetServersForSteamPipe`), which needs no
@@ -6,15 +6,21 @@
 //! geolocation when `cell_id=0`. Explicit server lists (LAN caches, tests)
 //! bypass discovery entirely.
 
-use serde::Serialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::{OmegaError, Result};
 
 const DIRECTORY_URL: &str =
     "https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/";
+const DIR_CACHE_TTL_SECS: u64 = 600;
+const DIR_STALE_FALLBACK_SECS: u64 = 86_400;
 
 /// One usable Steam content/cache server.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Server {
     /// DNS name (or IP for explicit/LAN-cache servers) used for the URL.
     pub host: String,
@@ -37,7 +43,7 @@ impl Server {
 
     /// Chunk URL in SteamKit's shape: `/depot/{depot}/chunk/{chunk_hex}`.
     /// `token_suffix` is a CDN auth token path suffix when one has been
-    /// minted by a session layer (empty in tokenless mod mode).
+    /// minted by a session layer (empty in tokenless mode).
     pub fn chunk_url(&self, depot_id: u32, chunk_hex: &str, token_suffix: &str) -> String {
         let scheme = if self.https { "https" } else { "http" };
         format!(
@@ -81,6 +87,181 @@ impl Server {
             allowed_app_ids: Vec::new(),
             kind: "explicit".to_owned(),
         })
+    }
+}
+
+/// Persisted per-host EWMA measurements seeded into subsequent jobs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HostHint {
+    pub ewma_bps: f64,
+    pub ewma_latency_ms: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DirCacheEntry {
+    fetched_at: u64,
+    servers: Vec<Server>,
+    #[serde(default)]
+    hints: HashMap<String, HostHint>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DirCacheFile {
+    entries: HashMap<String, DirCacheEntry>,
+}
+
+pub fn default_dir_cache_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        let p = PathBuf::from(xdg);
+        if !p.as_os_str().is_empty() {
+            return Some(p.join("omega_factor").join("dir_cache.json"));
+        }
+    }
+    std::env::var_os("HOME").map(|h| {
+        PathBuf::from(h)
+            .join(".cache")
+            .join("omega_factor")
+            .join("dir_cache.json")
+    })
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Lightweight local network fingerprint so switching networks (e.g., Wi-Fi vs
+/// VPN/hotspot) never reuses stale geolocation CDN edges.
+pub fn network_fingerprint() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(route) = std::fs::read_to_string("/proc/net/route") {
+            for line in route.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 3 && cols[1] == "00000000" {
+                    let iface = cols[0];
+                    let gw = cols[2];
+                    let kind = if iface.starts_with("wl") {
+                        "wifi"
+                    } else if iface.starts_with("en") || iface.starts_with("eth") {
+                        "eth"
+                    } else if iface.starts_with("wg") || iface.starts_with("tun") {
+                        "vpn"
+                    } else {
+                        iface
+                    };
+                    let mac_tail = std::fs::read_to_string(format!("/sys/class/net/{iface}/address"))
+                        .ok()
+                        .map(|s| s.trim().chars().rev().take(5).collect::<String>())
+                        .unwrap_or_default();
+                    return format!("{kind}:{gw}:{mac_tail}");
+                }
+            }
+        }
+        "linux:default".to_owned()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "default".to_owned()
+    }
+}
+
+fn cache_key(cell_id: u32, proxy: Option<&str>) -> String {
+    match proxy {
+        Some(p) => format!("{cell_id}:proxy:{p}"),
+        None => format!("{cell_id}:{}", network_fingerprint()),
+    }
+}
+
+fn load_cache_file(path: &Path) -> DirCacheFile {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_cache_file(path: &Path, cache: &DirCacheFile) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(json) = serde_json::to_string(cache) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Fetch servers using the directory cache (10-min TTL + stale-if-error),
+/// returning both the server list and any persisted per-host EWMA hints.
+pub async fn fetch_directory_cached(
+    client: &reqwest::Client,
+    cell_id: u32,
+    proxy: Option<&str>,
+    cache_path: Option<&Path>,
+) -> Result<(Vec<Server>, HashMap<String, HostHint>)> {
+    let key = cache_key(cell_id, proxy);
+    let now = now_secs();
+    let existing_entry = cache_path.and_then(|p| load_cache_file(p).entries.remove(&key));
+
+    if let Some(ref entry) = existing_entry {
+        if !entry.servers.is_empty() && now.saturating_sub(entry.fetched_at) < DIR_CACHE_TTL_SECS {
+            return Ok((entry.servers.clone(), entry.hints.clone()));
+        }
+    }
+
+    match fetch_directory(client, cell_id).await {
+        Ok(servers) => {
+            let hints = existing_entry
+                .as_ref()
+                .map(|e| e.hints.clone())
+                .unwrap_or_default();
+            if let Some(p) = cache_path {
+                let mut file = load_cache_file(p);
+                file.entries.insert(
+                    key,
+                    DirCacheEntry {
+                        fetched_at: now,
+                        servers: servers.clone(),
+                        hints: hints.clone(),
+                    },
+                );
+                save_cache_file(p, &file);
+            }
+            Ok((servers, hints))
+        }
+        Err(err) => {
+            if let Some(entry) = existing_entry {
+                if !entry.servers.is_empty()
+                    && now.saturating_sub(entry.fetched_at) < DIR_STALE_FALLBACK_SECS
+                {
+                    return Ok((entry.servers, entry.hints));
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Persist updated per-host EWMA throughput/latency hints for the current network.
+pub fn save_host_hints(
+    cache_path: Option<&Path>,
+    cell_id: u32,
+    proxy: Option<&str>,
+    hints: HashMap<String, HostHint>,
+) {
+    let Some(path) = cache_path else { return };
+    if hints.is_empty() {
+        return;
+    }
+    let key = cache_key(cell_id, proxy);
+    let mut file = load_cache_file(path);
+    if let Some(entry) = file.entries.get_mut(&key) {
+        entry.hints = hints;
+        save_cache_file(path, &file);
     }
 }
 
@@ -162,8 +343,6 @@ fn server_from_json(v: &serde_json::Value) -> Option<Server> {
         .filter(|s| !s.is_empty())
         .unwrap_or(host)
         .to_owned();
-    // https_support: "mandatory" must use TLS; be liberal about spellings
-    // across API generations ("prefer"/"preferred").
     let https_support = v
         .get("https_support")
         .and_then(|s| s.as_str())
@@ -230,5 +409,37 @@ mod tests {
             s.chunk_url(731, "00ab", ""),
             "https://cache.example:443/depot/731/chunk/00ab"
         );
+    }
+
+    #[test]
+    fn host_hints_persist_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dir_cache.json");
+        let key = cache_key(0, None);
+        let mut cf = DirCacheFile::default();
+        cf.entries.insert(
+            key,
+            DirCacheEntry {
+                fetched_at: now_secs(),
+                servers: vec![Server::parse_explicit("http://cdn1.example:80").unwrap()],
+                hints: HashMap::new(),
+            },
+        );
+        save_cache_file(&path, &cf);
+
+        let mut hints = HashMap::new();
+        hints.insert(
+            "cdn1.example".to_owned(),
+            HostHint {
+                ewma_bps: 42_000_000.0,
+                ewma_latency_ms: 35.0,
+            },
+        );
+        save_host_hints(Some(&path), 0, None, hints);
+
+        let loaded = load_cache_file(&path);
+        let entry = loaded.entries.get(&cache_key(0, None)).unwrap();
+        assert_eq!(entry.hints["cdn1.example"].ewma_bps, 42_000_000.0);
+        assert_eq!(entry.hints["cdn1.example"].ewma_latency_ms, 35.0);
     }
 }

@@ -590,48 +590,57 @@ pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     std::fs::rename(src, dst)
 }
 
-/// Remove files present in `old` that are absent in `new` (except files owned
-/// by other depots in the same job, or paths failing sanitization), then prune
-/// empty parent directories bottom-up.
+pub fn metadata_mtime_ns(meta: &std::fs::Metadata) -> Option<u128> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+}
+
+pub fn file_mtime_ns(path: &Path) -> Option<u128> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    metadata_mtime_ns(&meta)
+}
+
+/// Remove files present in `old_manifests` (`(depot_id, old_manifest)`) that
+/// are absent from `keep_files` (the union of all depots' new manifests in the
+/// job), then prune empty parent directories bottom-up.
 pub fn prune_removed_files(
     install_dir: &Path,
-    old: &DepotManifest,
-    new: &DepotManifest,
-) -> Vec<String> {
-    let new_files: HashSet<PathBuf> = new
-        .files
-        .iter()
-        .filter_map(|f| sanitize_rel_path(&f.filename).ok())
-        .collect();
-
+    old_manifests: &[(u32, DepotManifest)],
+    keep_files: &HashSet<PathBuf>,
+) -> Vec<(u32, String)> {
     let mut removed = Vec::new();
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
 
-    for f in &old.files {
-        let Ok(rel) = sanitize_rel_path(&f.filename) else {
-            continue;
-        };
-        if new_files.contains(&rel) {
-            continue;
-        }
-        let abs = install_dir.join(&rel);
-        if let Ok(meta) = std::fs::symlink_metadata(&abs) {
-            let ok = if meta.is_dir() {
-                std::fs::remove_dir(&abs).is_ok()
-            } else {
-                std::fs::remove_file(&abs).is_ok()
+    for (depot_id, old) in old_manifests {
+        for f in &old.files {
+            let Ok(rel) = sanitize_rel_path(&f.filename) else {
+                continue;
             };
-            if ok {
-                removed.push(rel.to_string_lossy().replace('\\', "/"));
+            if keep_files.contains(&rel) || !seen_paths.insert(rel.clone()) {
+                continue;
             }
-        }
-        let mut cur = rel.parent();
-        while let Some(d) = cur {
-            if d.as_os_str().is_empty() {
-                break;
+            let abs = install_dir.join(&rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+                let ok = if meta.is_dir() {
+                    std::fs::remove_dir(&abs).is_ok()
+                } else {
+                    std::fs::remove_file(&abs).is_ok()
+                };
+                if ok {
+                    removed.push((*depot_id, rel.to_string_lossy().replace('\\', "/")));
+                }
             }
-            candidate_dirs.push(install_dir.join(d));
-            cur = d.parent();
+            let mut cur = rel.parent();
+            while let Some(d) = cur {
+                if d.as_os_str().is_empty() {
+                    break;
+                }
+                candidate_dirs.push(install_dir.join(d));
+                cur = d.parent();
+            }
         }
     }
 
@@ -642,4 +651,57 @@ pub fn prune_removed_files(
     }
 
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_normalize_skip_unchanged_and_contain() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sub = root.join("bin");
+        std::fs::create_dir_all(&sub).unwrap();
+        let link_path = sub.join("libfoo.so");
+
+        // Backslash target normalized + created.
+        let r1 = create_symlink(root, &link_path, Some("sub\\libfoo.so.1")).unwrap();
+        assert_eq!(r1, SymlinkOutcome::Created);
+        assert_eq!(
+            std::fs::read_link(&link_path).unwrap().to_str().unwrap(),
+            "sub/libfoo.so.1"
+        );
+
+        // Second pass skips unchanged symlink.
+        let r2 = create_symlink(root, &link_path, Some("sub/libfoo.so.1")).unwrap();
+        assert_eq!(r2, SymlinkOutcome::Unchanged);
+
+        // Escaping install_dir via .. or absolute target is refused.
+        let esc = create_symlink(root, &link_path, Some("../../etc/passwd")).unwrap();
+        assert_eq!(esc, SymlinkOutcome::Skipped);
+        let abs = create_symlink(root, &link_path, Some("/etc/passwd")).unwrap();
+        assert_eq!(abs, SymlinkOutcome::Skipped);
+    }
+
+    #[test]
+    fn prune_respects_union_keep_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("shared.dll"), b"keep").unwrap();
+        std::fs::write(root.join("stale.txt"), b"bye").unwrap();
+
+        let old_a = DepotManifest::new(vec![
+            ManifestFile::new("shared.dll".into(), 4),
+            ManifestFile::new("stale.txt".into(), 3),
+        ]);
+        let mut keep = HashSet::new();
+        keep.insert(PathBuf::from("shared.dll"));
+
+        let removed = prune_removed_files(root, &[(10, old_a)], &keep);
+        assert_eq!(removed, vec![(10, "stale.txt".to_owned())]);
+        assert!(root.join("shared.dll").exists());
+        assert!(!root.join("stale.txt").exists());
+    }
 }

@@ -1,18 +1,18 @@
 //! Smart CDN chunk fetcher: replaces DepotDownloader's blind retry loop.
 //!
 //! Responsibilities:
-//! - A dynamically resizable global concurrency gate (`Control::set_limit`),
-//!   which doubles as cooperative pause (acquire blocks while paused) — no
-//!   SIGSTOP-the-process hacks needed by callers.
-//! - A token-bucket speed limiter (`Control::throttle`) applied while streaming.
-//! - A scored server pool: weighted-load order from the directory, initial
-//!   sampling of untried hosts, EWMA throughput scoring (`ewma_bps / ((1 +
-//!   in_flight) * (1 + failures))`), exponential cooldown + `Retry-After`, and
-//!   per-`(server, depot_id)` auth-required tracking.
-//! - Structured failure taxonomy: `Cancelled`, `AuthRequired` (all hosts
-//!   401/403 for this depot), `NotFound` (all hosts 404), and `Transient`.
+//! - Dynamically resizable global concurrency gate (`Control::set_limit`) +
+//!   cooperative pause (`Control::set_paused`) — no SIGSTOP hacks.
+//! - Token-bucket speed limiter (`Control::throttle`) applied while streaming.
+//! - Scored server pool: weighted-load order, top-4 probing, EWMA throughput &
+//!   latency tracking, persisted host hints, adaptive per-attempt deadlines,
+//!   exponential cooldown + `Retry-After`, and per-`(server, depot)` auth marks.
+//! - Optional `TokenBroker`: on `401/403`, lazily mints a `(depot, host)` CDN
+//!   token and retries the host once before rotating away.
+//! - End-game hedging: when <= 2 fetches remain in flight (and no proxy is set),
+//!   duplicates a straggler chunk onto a second host after 2× latency EWMA.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,8 +24,9 @@ use steamroom_client::download::{BoxError, ChunkFetcher};
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::cdn::Server;
+use crate::cdn::{HostHint, Server};
 use crate::error::OmegaError;
+use crate::session::TokenBroker;
 
 // ---------------------------------------------------------------------------
 // Control: pause / cancel / live limits shared with the embedding caller.
@@ -176,8 +177,6 @@ impl Control {
                 let now = Instant::now();
                 let elapsed = now.duration_since(b.last).as_secs_f64();
                 b.last = now;
-                // Allow a 0.25s micro-burst (minimum 64 KiB) so small chunks
-                // don't stall, while keeping average throughput accurate.
                 let max_burst = (rate as f64 * 0.25).max(65_536.0);
                 b.tokens = (b.tokens + elapsed * rate as f64).min(max_burst);
                 if b.tokens >= remaining {
@@ -190,7 +189,6 @@ impl Control {
                 }
                 remaining
             };
-            // Sleep in <= 0.5s slices so speed-limit changes / cancel wake promptly.
             let sleep = Duration::from_secs_f64((wait_bytes / rate as f64).clamp(0.001, 0.5));
             tokio::select! {
                 biased;
@@ -223,7 +221,7 @@ pub enum FetchError {
 }
 
 // ---------------------------------------------------------------------------
-// Server pool with EWMA throughput scoring, cooldown, and per-depot auth marks
+// Server pool with EWMA throughput + latency scoring, cooldown, and per-depot auth
 // ---------------------------------------------------------------------------
 
 struct ServerState {
@@ -232,6 +230,7 @@ struct ServerState {
     cooldown_until: Option<Instant>,
     in_flight: usize,
     ewma_bps: f64,
+    ewma_latency_ms: f64,
     samples: u64,
     auth_depots: HashSet<u32>,
 }
@@ -256,19 +255,33 @@ enum Pick {
 
 impl Pool {
     pub fn new(servers: Vec<Server>, control: Arc<Control>) -> Self {
+        Self::new_with_hints(servers, control, &HashMap::new())
+    }
+
+    pub fn new_with_hints(
+        servers: Vec<Server>,
+        control: Arc<Control>,
+        hints: &HashMap<String, HostHint>,
+    ) -> Self {
         let len = servers.len();
         Self {
             inner: Mutex::new(PoolInner {
                 states: servers
                     .into_iter()
-                    .map(|server| ServerState {
-                        server,
-                        failures: 0,
-                        cooldown_until: None,
-                        in_flight: 0,
-                        ewma_bps: 0.0,
-                        samples: 0,
-                        auth_depots: HashSet::new(),
+                    .map(|server| {
+                        let hint = hints.get(&server.host);
+                        let ewma_bps = hint.map(|h| h.ewma_bps).unwrap_or(0.0);
+                        let ewma_latency_ms = hint.map(|h| h.ewma_latency_ms).unwrap_or(0.0);
+                        ServerState {
+                            server,
+                            failures: 0,
+                            cooldown_until: None,
+                            in_flight: 0,
+                            ewma_bps,
+                            ewma_latency_ms,
+                            samples: if ewma_bps > 0.0 { 1 } else { 0 },
+                            auth_depots: HashSet::new(),
+                        }
                     })
                     .collect(),
                 cursor: 0,
@@ -287,16 +300,38 @@ impl Pool {
         self.len == 0
     }
 
+    pub async fn eligible_count(&self, depot_id: u32) -> usize {
+        self.inner
+            .lock()
+            .await
+            .states
+            .iter()
+            .filter(|st| !st.auth_depots.contains(&depot_id))
+            .count()
+    }
+
+    pub async fn export_hints(&self) -> HashMap<String, HostHint> {
+        let inner = self.inner.lock().await;
+        let mut out = HashMap::new();
+        for st in &inner.states {
+            if st.samples > 0 && st.ewma_bps > 0.0 {
+                out.insert(
+                    st.server.host.clone(),
+                    HostHint {
+                        ewma_bps: st.ewma_bps,
+                        ewma_latency_ms: st.ewma_latency_ms,
+                    },
+                );
+            }
+        }
+        out
+    }
+
     fn per_host_cap(&self, _eligible_n: usize) -> usize {
         let global = self.control.limit().max(1);
-        // Allow fast local edge hosts to carry most of the concurrency (up to
-        // 75% of global, min 8) instead of spreading small bursts across 20+
-        // distant hosts with separate TLS handshakes.
         ((global * 3).div_ceil(4)).max(8)
     }
 
-    /// Pick the best available server for `depot_id` (excluding any servers
-    /// in `exclude_indices` when alternatives exist for a retry).
     async fn pick(&self, depot_id: u32, exclude: &[usize]) -> Pick {
         let mut inner = self.inner.lock().await;
         let n = inner.states.len();
@@ -318,8 +353,6 @@ impl Pool {
         let start = inner.cursor;
         inner.cursor = (inner.cursor + 1) % n;
 
-        // Concentrate initial probing on the top 4 lowest-weighted-load hosts
-        // (by directory order) before spilling to higher-load / distant edges.
         let top_probe_limit = n.min(4);
         let top_measured = inner
             .states
@@ -356,12 +389,6 @@ impl Pool {
                 continue;
             }
 
-            // Score:
-            // - Measured servers use their real EWMA throughput.
-            // - Untried top-4 servers get an optimistic prior so the best local
-            //   edges are sampled without interrupting already-proven hosts.
-            // - Untried servers outside top-4 get a conservative prior so we
-            //   only spill to distant regions when top hosts are busy or down.
             let base_bps = if st.samples > 0 && st.ewma_bps > 0.0 {
                 st.ewma_bps
             } else if idx < top_probe_limit || top_measured == 0 {
@@ -390,10 +417,42 @@ impl Pool {
             Some(until) => Pick::Wait {
                 duration: until.saturating_duration_since(now),
             },
-            // All eligible hosts are currently at `per_host_cap`; wait briefly.
             None => Pick::Wait {
                 duration: Duration::from_millis(25),
             },
+        }
+    }
+
+    /// Pick a second distinct host for end-game hedging without failing if none
+    /// is immediately ready.
+    async fn pick_hedge_peer(&self, depot_id: u32, primary_idx: usize) -> Option<usize> {
+        let mut inner = self.inner.lock().await;
+        let n = inner.states.len();
+        let now = Instant::now();
+        let cap = self.per_host_cap(n);
+        let mut best: Option<(usize, f64)> = None;
+        for (idx, st) in inner.states.iter().enumerate() {
+            if idx == primary_idx || st.auth_depots.contains(&depot_id) {
+                continue;
+            }
+            if st.cooldown_until.is_some_and(|u| u > now) || st.in_flight >= cap {
+                continue;
+            }
+            let base = if st.samples > 0 && st.ewma_bps > 0.0 {
+                st.ewma_bps
+            } else {
+                5_000_000.0 / (1.0 + idx as f64 * 0.25)
+            };
+            let score = base / ((1.0 + st.in_flight as f64 * 0.5) * (1.0 + st.failures as f64 * 2.0));
+            if best.is_none_or(|(_, s)| score > s) {
+                best = Some((idx, score));
+            }
+        }
+        if let Some((idx, _)) = best {
+            inner.states[idx].in_flight += 1;
+            Some(idx)
+        } else {
+            None
         }
     }
 
@@ -401,18 +460,51 @@ impl Pool {
         self.inner.lock().await.states[idx].server.clone()
     }
 
-    async fn report_success(&self, idx: usize, bps: f64) {
+    async fn attempt_deadline(&self, idx: usize) -> Duration {
+        let inner = self.inner.lock().await;
+        let lat = inner.states[idx].ewma_latency_ms;
+        if lat > 0.0 {
+            Duration::from_millis((lat * 4.0).clamp(4_000.0, 60_000.0) as u64)
+        } else {
+            Duration::from_secs(15)
+        }
+    }
+
+    async fn hedge_delay(&self, idx: usize) -> Duration {
+        let inner = self.inner.lock().await;
+        let lat = inner.states[idx].ewma_latency_ms;
+        if lat > 0.0 {
+            Duration::from_millis((lat * 2.0).clamp(1_000.0, 10_000.0) as u64)
+        } else {
+            Duration::from_millis(1_500)
+        }
+    }
+
+    async fn release_neutral(&self, idx: usize) {
+        let mut inner = self.inner.lock().await;
+        let st = &mut inner.states[idx];
+        st.in_flight = st.in_flight.saturating_sub(1);
+    }
+
+    async fn report_success(&self, idx: usize, bps: f64, latency_ms: f64) {
         let mut inner = self.inner.lock().await;
         let st = &mut inner.states[idx];
         st.in_flight = st.in_flight.saturating_sub(1);
         st.failures = 0;
         st.cooldown_until = None;
+        st.samples += 1;
         if bps > 0.0 {
-            st.samples += 1;
             st.ewma_bps = if st.ewma_bps == 0.0 {
                 bps
             } else {
                 st.ewma_bps * 0.8 + bps * 0.2
+            };
+        }
+        if latency_ms > 0.0 {
+            st.ewma_latency_ms = if st.ewma_latency_ms == 0.0 {
+                latency_ms
+            } else {
+                st.ewma_latency_ms * 0.8 + latency_ms * 0.2
             };
         }
     }
@@ -447,6 +539,7 @@ pub struct ServerStats {
     pub failures: u32,
     pub in_flight: usize,
     pub ewma_bps: u64,
+    pub ewma_latency_ms: u64,
     pub auth_depots: Vec<u32>,
     pub cooldown_secs: f64,
 }
@@ -477,11 +570,15 @@ pub fn build_client(proxy: Option<&str>) -> Result<reqwest::Client, OmegaError> 
 }
 
 // ---------------------------------------------------------------------------
-// SmartFetcher: scored pool + structured failure handling
+// SmartFetcher: scored pool + adaptive timeouts + token broker + hedging
 // ---------------------------------------------------------------------------
 
 enum AttemptOutcome {
-    Success(Bytes, f64),
+    Success {
+        bytes: Bytes,
+        bps: f64,
+        latency_ms: f64,
+    },
     Retryable {
         message: String,
         retry_after: Option<Duration>,
@@ -495,6 +592,10 @@ pub struct SmartFetcher {
     client: reqwest::Client,
     pool: Arc<Pool>,
     control: Arc<Control>,
+    app_id: u32,
+    allow_hedging: bool,
+    token_broker: Option<Arc<dyn TokenBroker>>,
+    tokens: Mutex<HashMap<(u32, String), String>>,
     wire_bytes: Arc<AtomicU64>,
     fetched_chunks: Arc<AtomicU64>,
     retries: Arc<AtomicU64>,
@@ -507,14 +608,30 @@ impl SmartFetcher {
         app_id: u32,
         control: Arc<Control>,
     ) -> Self {
+        Self::new_configured(client, servers, app_id, control, HashMap::new(), None, true)
+    }
+
+    pub fn new_configured(
+        client: reqwest::Client,
+        servers: Vec<Server>,
+        app_id: u32,
+        control: Arc<Control>,
+        hints: HashMap<String, HostHint>,
+        token_broker: Option<Arc<dyn TokenBroker>>,
+        allow_hedging: bool,
+    ) -> Self {
         let servers: Vec<Server> = servers
             .into_iter()
             .filter(|s| s.serves_app(app_id))
             .collect();
         Self {
             client,
-            pool: Arc::new(Pool::new(servers, control.clone())),
+            pool: Arc::new(Pool::new_with_hints(servers, control.clone(), &hints)),
             control,
+            app_id,
+            allow_hedging,
+            token_broker,
+            tokens: Mutex::new(HashMap::new()),
             wire_bytes: Arc::new(AtomicU64::new(0)),
             fetched_chunks: Arc::new(AtomicU64::new(0)),
             retries: Arc::new(AtomicU64::new(0)),
@@ -537,6 +654,10 @@ impl SmartFetcher {
         self.retries.load(Ordering::Relaxed)
     }
 
+    pub async fn export_hints(&self) -> HashMap<String, HostHint> {
+        self.pool.export_hints().await
+    }
+
     pub async fn server_stats(&self) -> Vec<ServerStats> {
         let inner = self.pool.inner.lock().await;
         let now = Instant::now();
@@ -548,6 +669,7 @@ impl SmartFetcher {
                 failures: st.failures,
                 in_flight: st.in_flight,
                 ewma_bps: st.ewma_bps as u64,
+                ewma_latency_ms: st.ewma_latency_ms as u64,
                 auth_depots: st.auth_depots.iter().copied().collect(),
                 cooldown_secs: st
                     .cooldown_until
@@ -557,31 +679,50 @@ impl SmartFetcher {
             .collect()
     }
 
+    async fn cached_token(&self, depot_id: u32, host: &str) -> String {
+        self.tokens
+            .lock()
+            .await
+            .get(&(depot_id, host.to_owned()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     async fn attempt(
         &self,
         server: &Server,
         depot_id: DepotId,
         chunk_id: &ChunkId,
+        token_suffix: &str,
+        deadline: Duration,
     ) -> AttemptOutcome {
         let started = Instant::now();
-        let url = server.chunk_url(depot_id.0, &chunk_id.to_string(), "");
+        let url = server.chunk_url(depot_id.0, &chunk_id.to_string(), token_suffix);
         let mut req = self.client.get(&url);
         if server.vhost != server.host {
             req = req.header(reqwest::header::HOST, &server.vhost);
         }
+
         let resp = tokio::select! {
             biased;
             _ = self.control.cancel.cancelled() => return AttemptOutcome::Cancelled,
-            r = req.send() => match r {
-                Ok(r) => r,
-                Err(e) => return AttemptOutcome::Retryable {
+            r = tokio::time::timeout(deadline, req.send()) => match r {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => return AttemptOutcome::Retryable {
                     message: format!("transport error from {}: {e}", server.host),
+                    retry_after: None,
+                    auth_required: false,
+                    not_found: false,
+                },
+                Err(_) => return AttemptOutcome::Retryable {
+                    message: format!("header deadline ({:.1}s) expired on {}", deadline.as_secs_f64(), server.host),
                     retry_after: None,
                     auth_required: false,
                     not_found: false,
                 },
             }
         };
+
         let status = resp.status();
         if !status.is_success() {
             let retry_after = resp
@@ -600,14 +741,37 @@ impl SmartFetcher {
                 not_found,
             };
         }
+
         let cap = resp.content_length().unwrap_or(0).min(4 * 1024 * 1024) as usize;
         let mut body: Vec<u8> = Vec::with_capacity(cap);
         let mut stream = resp.bytes_stream();
         loop {
+            let remaining_deadline = deadline.saturating_sub(started.elapsed());
+            if remaining_deadline.is_zero() && self.control.speed_limit() == 0 {
+                return AttemptOutcome::Retryable {
+                    message: format!("body deadline expired on {}", server.host),
+                    retry_after: None,
+                    auth_required: false,
+                    not_found: false,
+                };
+            }
+            let piece_timeout = if self.control.speed_limit() == 0 {
+                remaining_deadline
+            } else {
+                Duration::from_secs(60)
+            };
             let piece = tokio::select! {
                 biased;
                 _ = self.control.cancel.cancelled() => return AttemptOutcome::Cancelled,
-                p = stream.next() => p,
+                p = tokio::time::timeout(piece_timeout, stream.next()) => match p {
+                    Ok(item) => item,
+                    Err(_) => return AttemptOutcome::Retryable {
+                        message: format!("stream stalled on {}", server.host),
+                        retry_after: None,
+                        auth_required: false,
+                        not_found: false,
+                    },
+                }
             };
             match piece {
                 Some(Ok(bytes)) => {
@@ -635,13 +799,73 @@ impl SmartFetcher {
                 None => break,
             }
         }
-        let elapsed = started.elapsed().as_secs_f64().max(0.001);
-        let bps = body.len() as f64 / elapsed;
-        AttemptOutcome::Success(Bytes::from(body), bps)
+
+        let elapsed = started.elapsed();
+        let latency_ms = elapsed.as_secs_f64() * 1000.0;
+        let bps = body.len() as f64 / elapsed.as_secs_f64().max(0.001);
+        AttemptOutcome::Success {
+            bytes: Bytes::from(body),
+            bps,
+            latency_ms,
+        }
     }
 
-    /// Fetch raw encrypted chunk bytes using the scored pool and global
-    /// concurrency gate (`Control::acquire`).
+    async fn attempt_with_optional_hedge(
+        &self,
+        idx1: usize,
+        depot_id: DepotId,
+        chunk_id: &ChunkId,
+    ) -> (usize, AttemptOutcome) {
+        let server1 = self.pool.server(idx1).await;
+        let tok1 = self.cached_token(depot_id.0, &server1.vhost).await;
+        let deadline1 = self.pool.attempt_deadline(idx1).await;
+
+        let can_hedge = self.allow_hedging
+            && self.control.speed_limit() == 0
+            && self.control.active_count() <= 2
+            && self.pool.eligible_count(depot_id.0).await >= 2;
+
+        if !can_hedge {
+            let outcome = self
+                .attempt(&server1, depot_id, chunk_id, &tok1, deadline1)
+                .await;
+            return (idx1, outcome);
+        }
+
+        let hedge_delay = self.pool.hedge_delay(idx1).await;
+        let fut1 = self.attempt(&server1, depot_id, chunk_id, &tok1, deadline1);
+        tokio::pin!(fut1);
+
+        tokio::select! {
+            biased;
+            res1 = &mut fut1 => return (idx1, res1),
+            _ = tokio::time::sleep(hedge_delay) => {}
+        }
+
+        let Some(idx2) = self.pool.pick_hedge_peer(depot_id.0, idx1).await else {
+            return (idx1, fut1.await);
+        };
+
+        let server2 = self.pool.server(idx2).await;
+        let tok2 = self.cached_token(depot_id.0, &server2.vhost).await;
+        let deadline2 = self.pool.attempt_deadline(idx2).await;
+        let fut2 = self.attempt(&server2, depot_id, chunk_id, &tok2, deadline2);
+        tokio::pin!(fut2);
+
+        tokio::select! {
+            res1 = &mut fut1 => {
+                self.pool.release_neutral(idx2).await;
+                (idx1, res1)
+            }
+            res2 = &mut fut2 => {
+                self.pool.release_neutral(idx1).await;
+                (idx2, res2)
+            }
+        }
+    }
+
+    /// Fetch raw encrypted chunk bytes using the scored pool, adaptive timeouts,
+    /// lazy token minting on 401/403, and end-game hedging.
     pub async fn fetch_chunk_ex(
         &self,
         depot_id: DepotId,
@@ -650,10 +874,9 @@ impl SmartFetcher {
         let _permit = self.control.acquire().await?;
 
         let pool_len = self.pool.len().max(1);
-        // Try at least 3 attempts on single-server pools (e.g., LanCache or
-        // explicit mirror) for transient errors, up to 16 rotations on large pools.
         let max_attempts = (pool_len * 2).clamp(3, 16);
         let mut tried: Vec<usize> = Vec::new();
+        let mut minted_for_host: HashSet<String> = HashSet::new();
         let mut not_found_servers: HashSet<usize> = HashSet::new();
         let mut last_message = String::from("no CDN servers to try");
 
@@ -665,9 +888,7 @@ impl SmartFetcher {
                 match self.pool.pick(depot_id.0, &tried).await {
                     Pick::AllAuthRequired => {
                         return Err(FetchError::AuthRequired(format!(
-                            "all CDN servers require an auth token for depot {} \
-                             (tokenless mode exhausted; a session layer that mints \
-                             CDN tokens is not enabled)",
+                            "all CDN servers require an auth token for depot {}",
                             depot_id.0
                         )));
                     }
@@ -688,18 +909,26 @@ impl SmartFetcher {
             if !tried.contains(&idx) {
                 tried.push(idx);
             }
-            let server = self.pool.server(idx).await;
-            match self.attempt(&server, depot_id, chunk_id).await {
-                AttemptOutcome::Success(bytes, bps) => {
+
+            let (used_idx, outcome) = self
+                .attempt_with_optional_hedge(idx, depot_id, chunk_id)
+                .await;
+
+            match outcome {
+                AttemptOutcome::Success {
+                    bytes,
+                    bps,
+                    latency_ms,
+                } => {
                     self.wire_bytes
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     self.fetched_chunks.fetch_add(1, Ordering::Relaxed);
-                    self.pool.report_success(idx, bps).await;
+                    self.pool.report_success(used_idx, bps, latency_ms).await;
                     return Ok(bytes);
                 }
                 AttemptOutcome::Cancelled => {
                     self.pool
-                        .report_failure(idx, depot_id.0, Some(Duration::from_secs(1)), false)
+                        .report_failure(used_idx, depot_id.0, Some(Duration::from_secs(1)), false)
                         .await;
                     return Err(FetchError::Cancelled);
                 }
@@ -710,11 +939,77 @@ impl SmartFetcher {
                     not_found,
                 } => {
                     last_message = message;
+                    if auth_required {
+                        if let Some(ref broker) = self.token_broker {
+                            let server = self.pool.server(used_idx).await;
+                            if !minted_for_host.contains(&server.vhost) {
+                                minted_for_host.insert(server.vhost.clone());
+                                if let Ok(Some(suffix)) =
+                                    broker.get_token(self.app_id, depot_id.0, &server.vhost).await
+                                {
+                                    if !suffix.is_empty() {
+                                        self.tokens
+                                            .lock()
+                                            .await
+                                            .insert((depot_id.0, server.vhost.clone()), suffix.clone());
+                                        // Retry the same host immediately once with the fresh token.
+                                        self.retries.fetch_add(1, Ordering::Relaxed);
+                                        let dl = self.pool.attempt_deadline(used_idx).await;
+                                        match self
+                                            .attempt(&server, depot_id, chunk_id, &suffix, dl)
+                                            .await
+                                        {
+                                            AttemptOutcome::Success {
+                                                bytes,
+                                                bps,
+                                                latency_ms,
+                                            } => {
+                                                self.wire_bytes
+                                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                                                self.fetched_chunks.fetch_add(1, Ordering::Relaxed);
+                                                self.pool
+                                                    .report_success(used_idx, bps, latency_ms)
+                                                    .await;
+                                                return Ok(bytes);
+                                            }
+                                            AttemptOutcome::Cancelled => {
+                                                self.pool
+                                                    .report_failure(
+                                                        used_idx,
+                                                        depot_id.0,
+                                                        Some(Duration::from_secs(1)),
+                                                        false,
+                                                    )
+                                                    .await;
+                                                return Err(FetchError::Cancelled);
+                                            }
+                                            AttemptOutcome::Retryable {
+                                                message: m2,
+                                                retry_after: ra2,
+                                                auth_required: auth2,
+                                                not_found: nf2,
+                                            } => {
+                                                last_message = m2;
+                                                if nf2 {
+                                                    not_found_servers.insert(used_idx);
+                                                }
+                                                self.pool
+                                                    .report_failure(used_idx, depot_id.0, ra2, auth2)
+                                                    .await;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if not_found {
-                        not_found_servers.insert(idx);
+                        not_found_servers.insert(used_idx);
                     }
                     self.pool
-                        .report_failure(idx, depot_id.0, retry_after, auth_required)
+                        .report_failure(used_idx, depot_id.0, retry_after, auth_required)
                         .await;
                     if not_found && not_found_servers.len() >= pool_len {
                         return Err(FetchError::NotFound(format!(
@@ -746,9 +1041,6 @@ impl ChunkFetcher for SmartFetcher {
 // Live AIMD concurrency controller (optional)
 // ---------------------------------------------------------------------------
 
-/// Spawns a lightweight background loop that adjusts `control.set_limit` using
-/// AIMD based on measured wire throughput and retry rate. Stops automatically
-/// when `stop` is cancelled.
 pub fn spawn_aimd_controller(
     fetcher: Arc<SmartFetcher>,
     control: Arc<Control>,
@@ -790,7 +1082,6 @@ pub fn spawn_aimd_controller(
             prev_bytes = cur_bytes;
             prev_retries = cur_retries;
 
-            // Ignore idle intervals (< 256 KiB moved).
             if d_bytes < 256 * 1024 && d_retries == 0 {
                 continue;
             }
@@ -798,7 +1089,6 @@ pub fn spawn_aimd_controller(
             let cur_n = control.limit();
 
             let next_n = if d_retries >= 4 {
-                // Error spike: multiplicative backoff.
                 ((cur_n as f64 * 0.75).floor() as usize).clamp(min_n, max_n)
             } else if let Some(prev) = prev_bps {
                 if cur_bps >= prev * 1.03 && d_retries == 0 {
@@ -806,7 +1096,6 @@ pub fn spawn_aimd_controller(
                 } else if cur_bps < prev * 0.85 {
                     ((cur_n as f64 * 0.85).floor() as usize).clamp(min_n, max_n)
                 } else if d_retries == 0 && cur_n < max_n {
-                    // Gently probe upward on stable zero-error intervals.
                     (cur_n + 1).min(max_n)
                 } else {
                     cur_n
@@ -833,7 +1122,6 @@ mod tests {
     #[tokio::test]
     async fn throttle_honors_slow_limit_across_large_piece() {
         let control = Control::new(4);
-        // 50 KB/s limit, 100 KB piece => should take ~1.5-2.0s (not 0.5s!).
         control.set_speed_limit(50_000);
         let t0 = Instant::now();
         control.throttle(100_000).await.unwrap();
@@ -851,7 +1139,6 @@ mod tests {
         let s_fast = Server::parse_explicit("http://fast.example:80").unwrap();
         let pool = Pool::new(vec![s_slow, s_fast], control);
 
-        // First two picks sample both untried servers.
         let p0 = match pool.pick(480, &[]).await {
             Pick::Ready { idx } => idx,
             _ => panic!("expected ready"),
@@ -861,10 +1148,9 @@ mod tests {
             _ => panic!("expected ready"),
         };
         assert_ne!(p0, p1);
-        pool.report_success(p0, 500_000.0).await; // 0.5 MB/s
-        pool.report_success(p1, 50_000_000.0).await; // 50 MB/s
+        pool.report_success(p0, 500_000.0, 200.0).await;
+        pool.report_success(p1, 50_000_000.0, 20.0).await;
 
-        // Next pick with 0 in_flight should pick the fast server (`p1`).
         let best = match pool.pick(480, &[]).await {
             Pick::Ready { idx } => idx,
             _ => panic!("expected ready"),
@@ -879,13 +1165,24 @@ mod tests {
         let s1 = Server::parse_explicit("http://s1.example:80").unwrap();
         let pool = Pool::new(vec![s0, s1], control);
 
-        // Ban s0 for depot 100 only.
         pool.report_failure(0, 100, None, true).await;
-        // Ban s1 for depot 100 -> depot 100 should now see AllAuthRequired.
         pool.report_failure(1, 100, None, true).await;
         assert!(matches!(pool.pick(100, &[]).await, Pick::AllAuthRequired));
-
-        // Depot 200 must still be able to use both servers!
         assert!(matches!(pool.pick(200, &[]).await, Pick::Ready { .. }));
+    }
+
+    #[tokio::test]
+    async fn pool_computes_adaptive_deadline_from_latency_ewma() {
+        let control = Control::new(4);
+        let s = Server::parse_explicit("http://s0.example:80").unwrap();
+        let pool = Pool::new(vec![s], control);
+        assert_eq!(pool.attempt_deadline(0).await, Duration::from_secs(15));
+        let idx = match pool.pick(480, &[]).await {
+            Pick::Ready { idx } => idx,
+            _ => panic!("ready"),
+        };
+        pool.report_success(idx, 10_000_000.0, 1_500.0).await;
+        assert_eq!(pool.attempt_deadline(0).await, Duration::from_millis(6_000));
+        assert_eq!(pool.hedge_delay(0).await, Duration::from_millis(3_000));
     }
 }

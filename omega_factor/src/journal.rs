@@ -1,18 +1,16 @@
 //! Append-only, CRC-framed binary journal.
 //!
 //! Design decisions (see SPIKE.md):
-//! - Pure Rust, no SQLite/redb: a chunk/event journal is sequential,
-//!   single-writer, append-only — a framed log is the natural fit and keeps
-//!   the musl/static story free of extra C dependencies.
+//! - Pure Rust, no SQLite/redb: single-writer append-only log keeps static
+//!   musl builds free of C dependencies.
 //! - Frame format: `[u32 payload_len LE][u32 crc32_ieee(payload)][payload]`
 //!   where payload is the JSON encoding of a [`Record`].
-//! - Crash safety: writes are buffered and synced in batches; on replay a
-//!   torn/corrupt trailing frame (short read or CRC mismatch) terminates the
-//!   replay instead of failing it — everything before it is trustworthy.
-//! - Compaction is a job-boundary concern: callers may snapshot/rewrite the
-//!   journal between jobs; v1 simply appends per job into per-job files when
-//!   the worker is invoked per job.
+//! - Crash safety: torn/corrupt trailing frames stop replay cleanly.
+//! - Compaction: on clean job completion (`report.success()`), the log is
+//!   rewritten atomically keeping only the latest active install records so it
+//!   never grows unboundedly while preserving `(size, mtime_ns)` rerun hints.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
@@ -35,6 +33,8 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ns: Option<u128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
@@ -47,6 +47,7 @@ impl Record {
             manifest_id: None,
             name: None,
             bytes: None,
+            mtime_ns: None,
             message: None,
         }
     }
@@ -62,11 +63,19 @@ impl Record {
         r.manifest_id = Some(manifest_id);
         r
     }
-    pub fn file_completed(depot_id: u32, manifest_id: u64, name: &str) -> Self {
+    pub fn file_completed(
+        depot_id: u32,
+        manifest_id: u64,
+        name: &str,
+        bytes: u64,
+        mtime_ns: Option<u128>,
+    ) -> Self {
         let mut r = Self::new("file_completed");
         r.depot_id = Some(depot_id);
         r.manifest_id = Some(manifest_id);
         r.name = Some(name.to_owned());
+        r.bytes = Some(bytes);
+        r.mtime_ns = mtime_ns;
         r
     }
     pub fn depot_completed(depot_id: u32, manifest_id: u64, bytes: u64) -> Self {
@@ -93,9 +102,7 @@ impl Record {
     }
 }
 
-/// IEEE CRC-32 (reflected, polynomial 0xEDB88320), table-free bitwise
-/// implementation — journal payloads are small and this avoids any extra
-/// dependency. Verified against the standard "123456789" vector in tests.
+/// IEEE CRC-32 (reflected, polynomial 0xEDB88320).
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
@@ -109,7 +116,7 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
 }
 
 /// Append-only journal writer. Records are buffered; call [`Self::sync`]
-/// to flush + fsync (callers batch this, e.g. every N records).
+/// to flush + fsync.
 pub struct JournalWriter {
     inner: BufWriter<File>,
     since_sync: usize,
@@ -155,8 +162,6 @@ impl JournalWriter {
 }
 
 /// Replay a journal file, stopping at the first incomplete/corrupt frame.
-/// Returns the valid records and the byte length of the valid prefix
-/// (callers may truncate a torn tail to that length before appending).
 pub fn replay(path: &Path) -> io::Result<(Vec<Record>, u64)> {
     let mut data = Vec::new();
     match File::open(path) {
@@ -172,11 +177,11 @@ pub fn replay(path: &Path) -> io::Result<(Vec<Record>, u64)> {
         let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
         let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
         if len == 0 || pos + 8 + len > data.len() {
-            break; // torn tail
+            break;
         }
         let payload = &data[pos + 8..pos + 8 + len];
         if crc32_ieee(payload) != crc {
-            break; // corrupt frame: stop, distrust everything after
+            break;
         }
         match serde_json::from_slice::<Record>(payload) {
             Ok(rec) => records.push(rec),
@@ -187,25 +192,29 @@ pub fn replay(path: &Path) -> io::Result<(Vec<Record>, u64)> {
     Ok((records, pos as u64))
 }
 
-/// Extract files already completed in an *incomplete* prior run for
-/// `(depot_id, manifest_id)`. If the most recent `depot_started` for that
-/// depot has a matching `depot_completed` (or different `manifest_id`), returns
-/// an empty set so a completed/different run doesn't skip verification.
+/// Extract files completed during incomplete prior runs for `(depot_id, manifest_id)`.
+/// Accumulates across consecutive interrupted attempts for the same `manifest_id`
+/// (e.g., run-1 + run-2 before run-3), clearing only when a `depot_completed` or
+/// a different `manifest_id` is encountered.
 pub fn incomplete_completed_files(
     records: &[Record],
     depot_id: u32,
     manifest_id: u64,
-) -> std::collections::HashSet<String> {
+) -> HashSet<String> {
     let mut active = false;
-    let mut files = std::collections::HashSet::new();
+    let mut files = HashSet::new();
     for rec in records {
         if rec.depot_id != Some(depot_id) {
             continue;
         }
         match rec.kind.as_str() {
             "depot_started" => {
-                files.clear();
-                active = rec.manifest_id == Some(manifest_id);
+                if rec.manifest_id == Some(manifest_id) {
+                    active = true;
+                } else {
+                    files.clear();
+                    active = false;
+                }
             }
             "file_completed" if active => {
                 if rec.manifest_id.is_none() || rec.manifest_id == Some(manifest_id) {
@@ -214,7 +223,7 @@ pub fn incomplete_completed_files(
                     }
                 }
             }
-            "depot_completed" if rec.manifest_id == Some(manifest_id) => {
+            "depot_completed" => {
                 files.clear();
                 active = false;
             }
@@ -222,6 +231,56 @@ pub fn incomplete_completed_files(
         }
     }
     files
+}
+
+/// Extract `(size, mtime_ns)` for files recorded as completed for
+/// `(depot_id, manifest_id)` in the latest installed/in-progress run so non-`-validate`
+/// reruns can skip full-file SHA-1 reads when both size and mtime match.
+pub fn file_stat_hints(
+    records: &[Record],
+    depot_id: u32,
+    manifest_id: u64,
+) -> HashMap<String, (u64, u128)> {
+    let mut active_manifest: Option<u64> = None;
+    let mut hints = HashMap::new();
+    for rec in records {
+        if rec.depot_id != Some(depot_id) {
+            continue;
+        }
+        match rec.kind.as_str() {
+            "depot_started" => {
+                if active_manifest != rec.manifest_id {
+                    hints.clear();
+                    active_manifest = rec.manifest_id;
+                }
+            }
+            "file_completed" if active_manifest == Some(manifest_id) => {
+                if let (Some(name), Some(bytes), Some(mtime)) =
+                    (&rec.name, rec.bytes, rec.mtime_ns)
+                {
+                    hints.insert(name.clone(), (bytes, mtime));
+                }
+            }
+            _ => {}
+        }
+    }
+    hints
+}
+
+/// Compact the journal atomically on a clean job finish, keeping only the
+/// latest active state per depot (so file size stays bounded to O(current files)
+/// while preserving `(size, mtime_ns)` rerun hints).
+pub fn compact_journal(path: &Path, active_records: &[Record]) -> io::Result<()> {
+    let tmp = path.with_extension("log.tmp");
+    {
+        let mut w = JournalWriter::create(&tmp)?;
+        w.set_sync_every(usize::MAX);
+        for rec in active_records {
+            w.write_record(rec)?;
+        }
+        w.sync()?;
+    }
+    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]
@@ -243,16 +302,21 @@ mod tests {
             w.write_record(&Record::job_started("job-1", 2)).unwrap();
             w.write_record(&Record::depot_started(481, 3183503801510301321))
                 .unwrap();
-            w.write_record(&Record::file_completed(481, 3183503801510301321, "a.txt"))
-                .unwrap();
+            w.write_record(&Record::file_completed(
+                481,
+                3183503801510301321,
+                "a.txt",
+                123,
+                Some(999),
+            ))
+            .unwrap();
             w.sync().unwrap();
         }
         let (records, valid_len) = replay(&path).unwrap();
         assert_eq!(records.len(), 3);
         assert_eq!(records[1].depot_id, Some(481));
-        assert_eq!(records[2].name.as_deref(), Some("a.txt"));
+        assert_eq!(records[2].mtime_ns, Some(999));
 
-        // Append a torn frame (truncated payload): replay must stop cleanly.
         {
             let mut f = OpenOptions::new().append(true).open(&path).unwrap();
             f.write_all(&100u32.to_le_bytes()).unwrap();
@@ -262,6 +326,23 @@ mod tests {
         let (records2, valid_len2) = replay(&path).unwrap();
         assert_eq!(records2.len(), 3);
         assert_eq!(valid_len2, valid_len);
+    }
+
+    #[test]
+    fn multi_resume_accumulates_same_manifest() {
+        let records = vec![
+            Record::depot_started(481, 100),
+            Record::file_completed(481, 100, "a.bin", 10, Some(1)),
+            Record::depot_started(481, 100),
+            Record::file_completed(481, 100, "b.bin", 20, Some(2)),
+        ];
+        let skip = incomplete_completed_files(&records, 481, 100);
+        assert!(skip.contains("a.bin"));
+        assert!(skip.contains("b.bin"));
+
+        let hints = file_stat_hints(&records, 481, 100);
+        assert_eq!(hints.get("a.bin"), Some(&(10, 1)));
+        assert_eq!(hints.get("b.bin"), Some(&(20, 2)));
     }
 
     #[test]

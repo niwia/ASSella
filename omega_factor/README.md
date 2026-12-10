@@ -6,23 +6,31 @@ download core of DepotDownloaderMod, built library-first in Rust.
 It takes caller-supplied depot manifests + hex depot keys (the
 DepotDownloaderMod contract) and downloads depots from Steam's CDN with:
 
-- **Scored CDN pool** — public directory discovery (with `cell_id`),
-  per-server cooldowns with exponential backoff and `Retry-After`
-  handling, per-host in-flight caps, and EWMA throughput scoring.
-  401/403 marks a host auth-required per `(server, depot)` and rotates
-  away instead of failing the depot or poisoning sibling depots.
+- **Scored CDN pool & adaptive timeouts** — network-fingerprinted
+  directory cache (10-min TTL + stale-if-error), persisted host EWMA
+  throughput & latency hints, adaptive per-attempt deadlines, exponential
+  cooldown with `Retry-After`, and per-`(server, depot)` auth marks.
+- **Lazy CDN auth token broker** — when `401/403` hits (and `-proxy` is
+  not set), lazily opens one anonymous CM session via `steamroom`, mints
+  and caches a `(depot, host)` CDN token, and retries that host once
+  before rotating away.
+- **End-game hedging** — when `<= 2` fetches remain in flight (and no
+  proxy is configured), duplicates a straggler chunk to a second host
+  after `2×` latency EWMA and cancels the loser.
 - **Global dedup & bounded pipelining** — omega_factor's own scheduler
-  pipelines up to 32 files per depot, shares one job-global chunk
-  deduplication cache (in-flight coalescing + bounded plaintext LRU),
-  coalesces disk reuse copies, and runs crypto/verify on a bounded CPU
-  pool.
+  pipelines up to 32 files per depot (48-chunk sliding window per file),
+  shares one job-global chunk deduplication cache (cross-depot in-flight
+  coalescing with error isolation + count-gated plaintext LRU), coalesces
+  disk reuse copies, and runs crypto/verify on a bounded CPU pool.
 - **Live control & AIMD** — cooperative pause/resume, cancellation, a
   dynamically resizable global concurrency gate (with optional `-auto-downloads`
   AIMD controller), and a token-bucket speed limit, all without killing
   or freezing the process.
 - **Append-only CRC-framed journal** (`.omega/journal.log`) —
-  pure-Rust, crash-safe file/depot/job records; torn tails replay cleanly
-  and incomplete runs fast-skip verified files on resume.
+  pure-Rust, crash-safe file/depot/job records with compaction on clean
+  job finish. Reruns without `-validate` fast-skip files matching
+  journaled `(size, mtime_ns)`; pass `-validate` to force full SHA-1
+  re-verification of every file on disk.
 - **Multi-depot jobs** — depots run concurrently sharing one fetcher,
   one pool, one dedup cache, and isolated `.omega/staging/{depot}` dirs.
 - **Delta reuse** — previous installs (`.DepotDownloader/depot.json` +
