@@ -444,9 +444,13 @@ impl LazyFetcher {
 
                 let broker: Option<Arc<dyn TokenBroker>> = if let Some(ref b) = self.token_broker {
                     Some(b.clone())
-                } else if self.allow_anonymous_session && self.proxy.is_none() {
+                } else if self.allow_anonymous_session {
                     if let ServerSource::Directory { cell_id } = self.source {
-                        Some(Arc::new(AnonymousTokenBroker::new(cell_id, None)))
+                        // CM session goes through the same proxy as CDN
+                        // traffic when one is configured (socks5/http).
+                        Some(Arc::new(
+                            AnonymousTokenBroker::new(cell_id, None).with_proxy(self.proxy.clone()),
+                        ))
                     } else {
                         None
                     }

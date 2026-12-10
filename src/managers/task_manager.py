@@ -1424,9 +1424,34 @@ class TaskManager(
 
                 self.download_task = NativeSteamDownloadTask()
         else:
-            from core.tasks.download_depots_task import DownloadDepotsTask
+            self.download_task = None
+            try:
+                if self.settings.value("use_omega_factor", False, type=bool):
+                    from core.tasks.omega_download_task import (
+                        OmegaDownloadTask,
+                        find_omega_binary,
+                    )
 
-            self.download_task = DownloadDepotsTask()
+                    if find_omega_binary():
+                        self.download_task = OmegaDownloadTask()
+                        logger.info(
+                            "[TaskManager] Using omega_factor engine (use_omega_factor on)"
+                        )
+                    else:
+                        logger.warning(
+                            "[TaskManager] use_omega_factor is on but no omega_factor "
+                            "binary found; falling back to DepotDownloaderMod"
+                        )
+            except Exception as _omega_e:
+                logger.warning(
+                    f"[TaskManager] omega_factor selection failed ({_omega_e}); "
+                    "falling back to DepotDownloaderMod"
+                )
+                self.download_task = None
+            if self.download_task is None:
+                from core.tasks.download_depots_task import DownloadDepotsTask
+
+                self.download_task = DownloadDepotsTask()
         self.download_task.progress.connect(logger.info)
         self.download_task.progress_percentage.connect(
             self.main_window.progress_bar.setValue,

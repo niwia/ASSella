@@ -87,6 +87,36 @@ async fn spacewar_fresh_then_verify_downloads_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "live CM login via local SOCKS5 proxy; set OMEGA_TEST_SOCKS_PROXY=socks5://127.0.0.1:<port>"]
+async fn spacewar_anonymous_broker_mints_through_socks5_proxy() {
+    use omega_factor::{AnonymousTokenBroker, TokenBroker};
+    let proxy = std::env::var("OMEGA_TEST_SOCKS_PROXY")
+        .expect("set OMEGA_TEST_SOCKS_PROXY (e.g. a local socks5 relay)");
+    let http = omega_factor::fetcher::build_client(None).expect("client builds");
+    let servers = omega_factor::cdn::fetch_directory(&http, 0)
+        .await
+        .expect("directory fetches");
+    let broker = AnonymousTokenBroker::new(0, None).with_proxy(Some(proxy));
+    let mut ok_calls = 0usize;
+    for s in servers.iter().take(4) {
+        for &(app, depot) in &[(480u32, 481u32), (730, 2347770)] {
+            let res = broker.get_token(app, depot, &s.vhost).await;
+            println!(
+                "proxied probe app={app} depot={depot} vhost={} -> {res:?}",
+                s.vhost
+            );
+            if res.is_ok() {
+                ok_calls += 1;
+            }
+        }
+    }
+    assert!(
+        ok_calls > 0,
+        "expected at least one Ok token response through the SOCKS5 tunnel"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "live Steam CM anonymous login + GetCDNAuthToken"]
 async fn spacewar_anonymous_token_broker_mints_real_token() {
     use omega_factor::{AnonymousTokenBroker, TokenBroker};

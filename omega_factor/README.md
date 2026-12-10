@@ -10,10 +10,11 @@ DepotDownloaderMod contract) and downloads depots from Steam's CDN with:
   directory cache (10-min TTL + stale-if-error), persisted host EWMA
   throughput & latency hints, adaptive per-attempt deadlines, exponential
   cooldown with `Retry-After`, and per-`(server, depot)` auth marks.
-- **Lazy CDN auth token broker** — when `401/403` hits (and `-proxy` is
-  not set), lazily opens one anonymous CM session via `steamroom`, mints
-  and caches a `(depot, host)` CDN token, and retries that host once
-  before rotating away.
+- **Lazy CDN auth token broker** — when `401/403` hits, lazily opens one
+  anonymous CM session via `steamroom`, mints and caches a `(depot, host)`
+  CDN token, and retries that host once before rotating away. With
+  `-proxy` set, the CM connection is tunneled through the same proxy
+  (SOCKS5/HTTP CONNECT → TLS → WebSocket; verified live).
 - **End-game hedging** — a chunk slower than `2×` its host's latency
   EWMA is duplicated onto a second host (max 2 concurrent hedges, no
   proxy), loser cancelled; wire bytes count received bytes honestly,

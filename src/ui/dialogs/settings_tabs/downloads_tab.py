@@ -102,6 +102,16 @@ def create_downloads_tab(dialog) -> QWidget:
     )
     dl_layout.addWidget(dialog.use_lancache_checkbox)
 
+    # omega_factor engine (experimental; needs scripts/build-omega.sh binary)
+    dialog.use_omega_checkbox = create_checkbox_setting(
+        "Use omega_factor Engine (Experimental):",
+        "use_omega_factor",
+        False,
+        dialog,
+        "Replace DepotDownloaderMod with the Rust omega_factor engine for ASSella-mode downloads. Requires the omega_factor binary (build with scripts/build-omega.sh into src/deps/ or put it on PATH); falls back to DepotDownloaderMod when missing. Better pause/resume, honest wire-speed reporting, and crash-safe resume state.",
+    )
+    dl_layout.addWidget(dialog.use_omega_checkbox)
+
     dl_layout.addSpacing(8)
 
     # Default download behavior (only meaningful with AT0-M on; otherwise ASSella).

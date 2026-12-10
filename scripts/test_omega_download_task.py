@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Integration tests for OmegaDownloadTask against a fake omega_factor binary.
+
+The fake worker speaks the real --machine NDJSON/stdin-control protocol:
+scenarios are selected via FAKE_OMEGA_SCENARIO (success | fail | pause).
+Input resolution (DownloadDepotsTask._prepare_downloads) is stubbed to
+fabricated DDM-style argv, which is exactly the seam the omega task parses.
+"""
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from core.tasks.download_depots_task import DownloadDepotsTask
+import core.tasks.omega_download_task as omega_mod
+from core.tasks.omega_download_task import OmegaDownloadTask
+
+FAKE_WORKER = r'''
+import json, os, sys, time
+outdir = os.environ["FAKE_OMEGA_DIR"]
+scenario = os.environ.get("FAKE_OMEGA_SCENARIO", "success")
+with open(os.path.join(outdir, "argv.json"), "w") as f:
+    json.dump(sys.argv, f)
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+emit({"type":"job_started","job_id":"fake-1","depots":1})
+emit({"type":"depot_started","depot_id":481,"manifest_id":999,"total_bytes":1000,
+      "total_compressed_bytes":500,"total_files":1})
+emit({"type":"file_plan","depot_id":481,"filename":"a.bin","fetch_chunks":1,
+      "fetch_wire_bytes":500,"reused_bytes":0})
+if scenario == "pause":
+    open(os.path.join(outdir, "ready"), "w").close()
+    cmds = open(os.path.join(outdir, "commands.log"), "w")
+    for line in sys.stdin:
+        cmds.write(line); cmds.flush()
+        if '"resume"' in line:
+            break
+    cmds.close()
+emit({"type":"chunk_completed","depot_id":481,"bytes":1000,"wire_bytes_total":500})
+emit({"type":"progress","depot_id":481,"completed_bytes":1000,"total_bytes":1000,
+      "wire_bytes_total":500,"verified_bytes":0,"reused_bytes":0,"planned_wire_bytes":500})
+if scenario == "fail":
+    emit({"type":"depot_failed","depot_id":481,"message":"synthetic depot failure"})
+    emit({"type":"job_finished","job_id":"fake-1","success":False,
+          "wire_bytes":0,"chunks_fetched":0,"retries":0})
+else:
+    emit({"type":"depot_finished","depot_id":481,"files_completed":1,
+          "files_skipped":0,"files_removed":0,"bytes_downloaded":1000})
+    emit({"type":"job_finished","job_id":"fake-1","success":True,
+          "wire_bytes":500,"chunks_fetched":1,"retries":0})
+'''
+
+
+class TestOmegaDownloadTask(unittest.TestCase):
+    def setUp(self):
+        # Worker-thread signal emission needs an event loop to deliver
+        # queued connections to the test's slot lambdas.
+        from PyQt6.QtWidgets import QApplication
+
+        self.app = QApplication.instance() or QApplication([])
+        self.tmp = tempfile.mkdtemp(prefix="omega-task-test-")
+        self.fake_dir = os.path.join(self.tmp, "fake")
+        os.makedirs(self.fake_dir)
+        self.fake_bin = os.path.join(self.tmp, "omega_factor_fake")
+        Path(self.fake_bin).write_text("#!/usr/bin/env python3\n" + FAKE_WORKER)
+        os.chmod(self.fake_bin, os.stat(self.fake_bin).st_mode | stat.S_IEXEC)
+        self.manifest_file = os.path.join(self.tmp, "481_999.manifest")
+        Path(self.manifest_file).write_bytes(b"fake-manifest")
+        self.keys_file = os.path.join(self.tmp, "keys.txt")
+        Path(self.keys_file).write_text("481;" + "ab" * 32 + "\n")
+        self.out_dir = os.path.join(self.tmp, "game")
+        os.makedirs(self.out_dir)
+        self._patchers = []
+
+    def tearDown(self):
+        for p in self._patchers:
+            p.stop()
+
+    def _start(self, scenario):
+        os.environ["FAKE_OMEGA_DIR"] = self.fake_dir
+        os.environ["FAKE_OMEGA_SCENARIO"] = scenario
+
+        def fake_prepare(_self, game_data, selected, dest_path, proxy_url=None):
+            _self.download_dir = self.out_dir
+            _self.temp_file_list = None
+            _self.temp_file_lists = []
+            cmd = [
+                "dotnet", "DepotDownloader.dll",
+                "-app", "480", "-depot", "481", "-manifest", "999",
+                "-manifestfile", self.manifest_file,
+                "-depotkeys", self.keys_file,
+                "-max-downloads", "8",
+                "-dir", self.out_dir,
+            ]
+            return [cmd], [], [1000]
+
+        for patcher in (
+            patch.object(DownloadDepotsTask, "_prepare_downloads", fake_prepare),
+            patch.object(DownloadDepotsTask, "_setup_stealth_proxy", return_value=None),
+            patch.object(DownloadDepotsTask, "_cleanup_stealth_proxy", return_value=None),
+            patch.object(DownloadDepotsTask, "_cleanup_temp_files", return_value=None),
+            patch.object(
+                DownloadDepotsTask, "_copy_manifests_to_steam_depotcache", return_value=None
+            ),
+            patch.object(omega_mod, "find_omega_binary", return_value=self.fake_bin),
+        ):
+            patcher.start()
+            self._patchers.append(patcher)
+
+        task = OmegaDownloadTask()
+        self.events = {"progress": [], "pct": [], "speed": [], "completed": 0, "error": []}
+        task.progress.connect(lambda m: self.events["progress"].append(m))
+        task.progress_percentage.connect(lambda v: self.events["pct"].append(v))
+        task.speed_update.connect(lambda s: self.events["speed"].append(s))
+        task.completed.connect(lambda: self.events.__setitem__("completed", self.events["completed"] + 1))
+        task.error.connect(lambda e: self.events["error"].append(e))
+        self.game_data = {"appid": "480", "game_name": "Fake"}
+        return task
+
+    def test_success_path_emits_signals(self):
+        task = self._start("success")
+        task.run(self.game_data, ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 1)
+        self.assertEqual(self.events["error"], [])
+        self.assertIn(100, self.events["pct"])
+        self.assertTrue(
+            any("/s" in s for s in self.events["speed"]),
+            f"expected a wire-speed update, got {self.events['speed']}",
+        )
+        argv = json.loads(Path(self.fake_dir, "argv.json").read_text())
+        self.assertIn("--machine", argv)
+        self.assertIn("481", argv)
+        self.assertIn(self.manifest_file, argv)
+
+    def test_failure_path_emits_error(self):
+        task = self._start("fail")
+        task.run(self.game_data, ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 0)
+        self.assertEqual(len(self.events["error"]), 1)
+        kind, msg, _ = self.events["error"][0]
+        self.assertIs(kind, RuntimeError)
+        self.assertIn("synthetic depot failure", msg)
+
+    def test_pause_resume_via_stdin_commands(self):
+        task = self._start("pause")
+        thread = threading.Thread(
+            target=lambda: task.run(self.game_data, ["481"], self.tmp), daemon=True
+        )
+        thread.start()
+        ready = Path(self.fake_dir, "ready")
+        deadline = time.time() + 10
+        while not ready.exists() and time.time() < deadline:
+            self.app.processEvents()
+            time.sleep(0.05)
+        self.assertTrue(ready.exists(), "fake worker never became ready")
+        task.toggle_pause(True)
+        cmds_path = Path(self.fake_dir, "commands.log")
+        deadline = time.time() + 10
+        seen = ""
+        while time.time() < deadline:
+            self.app.processEvents()
+            if cmds_path.exists():
+                seen = cmds_path.read_text()
+                if "pause" in seen:
+                    break
+            time.sleep(0.05)
+        self.assertIn('"pause"', seen)
+        task.toggle_pause(False)
+        thread.join(timeout=10)
+        self.app.processEvents()
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.events["completed"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

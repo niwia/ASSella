@@ -33,6 +33,9 @@ tokio-util = "0.7"
 futures-util = "0.3"
 
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "socks", "stream"] }
+tokio-rustls = "0.26"
+tokio-tungstenite = "0.29"
+rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 serde = { version = "1", features = ["derive"] }

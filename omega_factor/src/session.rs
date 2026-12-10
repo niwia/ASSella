@@ -1,21 +1,29 @@
 //! Optional Steam CM session layer for CDN auth-token minting.
 //!
 //! Tokenless CDN servers do not hit this module at all. When a server returns
-//! `401`/`403`, [`SmartFetcher`] consults a [`TokenBroker`] (if enabled and not
-//! disabled by `-proxy` stealth rules) to lazily open one anonymous CM
-//! session, mint a `(depot, host)` CDN token, cache it until near expiry, and
-//! retry the host once.
+//! `401`/`403`, [`SmartFetcher`] consults a [`TokenBroker`] to lazily open one
+//! anonymous CM session, mint a `(depot, host)` CDN token, cache it until near
+//! expiry, and retry the host once. When a proxy is configured, the CM
+//! connection itself is tunneled through it (SOCKS5 / HTTP CONNECT, then
+//! TLS + WebSocket inside the tunnel — modern Steam CM is WebSocket-only).
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
 use steamroom::client::{LoggedIn, SteamClient};
+use steamroom::connection::{CmServer, CmServerAddr, Protocol};
 use steamroom::depot::{AppId, DepotId};
 use steamroom::error::{ConnectionError, Error as SteamError};
-use steamroom_client::login::LoginBuilder;
+use steamroom::transport::Transport;
+use steamroom_client::login::{LoginBuilder, PreparedLoginBuilder};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+use tokio_tungstenite::tungstenite::Message;
 
 pub type TokenFuture<'a> =
     Pin<Box<dyn Future<Output = std::result::Result<Option<String>, String>> + Send + 'a>>;
@@ -53,6 +61,339 @@ pub fn normalize_token_suffix(raw: &str) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Proxy tunneling for CM connections (SOCKS5 + HTTP CONNECT)
+//
+// steamroom's transports connect directly; to route the CM session through
+// a proxy (e.g. ASSella's local stealth SOCKS endpoint) we establish a
+// tunnel to the CM server first, then drive steamroom's BYO-client path
+// (connect → encrypt → prepare → PreparedLoginBuilder) over a custom
+// Transport wrapping the tunneled TcpStream.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct ProxyAddr {
+    socks: bool,
+    host: String,
+    port: u16,
+    user: Option<String>,
+    pass: Option<String>,
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_proxy_url(url: &str) -> Result<ProxyAddr, String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("proxy URL missing scheme: {url}"))?;
+    let (socks, default_port) = match scheme {
+        "socks5" | "socks5h" => (true, 1080u16),
+        "http" => (false, 8080u16),
+        "https" => return Err("https:// proxies are not supported for CM tunneling".into()),
+        other => return Err(format!("unsupported proxy scheme '{other}'")),
+    };
+    let (userinfo, hostport) = match rest.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, rest),
+    };
+    let (user, pass) = match userinfo {
+        Some(u) => match u.split_once(':') {
+            Some((usr, pwd)) => (Some(percent_decode(usr)), Some(percent_decode(pwd))),
+            None => (Some(percent_decode(u)), None),
+        },
+        None => (None, None),
+    };
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        // IPv6 literal [::1]:1080
+        let (h, p) = stripped
+            .split_once("]:")
+            .ok_or_else(|| format!("bad proxy host: {hostport}"))?;
+        (
+            h.to_owned(),
+            p.parse::<u16>()
+                .map_err(|_| format!("bad proxy port: {hostport}"))?,
+        )
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_owned(),
+                p.parse::<u16>()
+                    .map_err(|_| format!("bad proxy port: {hostport}"))?,
+            ),
+            None => (hostport.to_owned(), default_port),
+        }
+    };
+    if host.is_empty() {
+        return Err("empty proxy host".into());
+    }
+    Ok(ProxyAddr {
+        socks,
+        host,
+        port,
+        user,
+        pass,
+    })
+}
+
+/// Open a TCP tunnel through `proxy_url` to `target_host:target_port`.
+/// SOCKS5 always uses the domain-name address form (proxy resolves DNS,
+/// matching `socks5h://` semantics). HTTP uses CONNECT.
+pub async fn tunnel_connect(
+    proxy_url: &str,
+    target_host: &str,
+    target_port: u16,
+) -> Result<TcpStream, String> {
+    let proxy = parse_proxy_url(proxy_url)?;
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(10),
+        TcpStream::connect((proxy.host.as_str(), proxy.port)),
+    )
+    .await
+    .map_err(|_| format!("proxy connect timed out: {}", proxy.host))?
+    .map_err(|e| format!("proxy connect failed: {e}"))?;
+
+    if proxy.socks {
+        socks5_connect(&mut stream, &proxy, target_host, target_port).await?;
+    } else {
+        http_connect(&mut stream, &proxy, target_host, target_port).await?;
+    }
+    Ok(stream)
+}
+
+async fn socks5_connect(
+    stream: &mut TcpStream,
+    proxy: &ProxyAddr,
+    target_host: &str,
+    target_port: u16,
+) -> Result<(), String> {
+    let methods: &[u8] = if proxy.user.is_some() {
+        &[5, 2, 0, 2]
+    } else {
+        &[5, 1, 0]
+    };
+    stream
+        .write_all(methods)
+        .await
+        .map_err(|e| format!("socks5 greeting: {e}"))?;
+    let mut resp = [0u8; 2];
+    stream
+        .read_exact(&mut resp)
+        .await
+        .map_err(|e| format!("socks5 greeting reply: {e}"))?;
+    if resp[0] != 5 {
+        return Err("socks5: bad greeting version".into());
+    }
+    match resp[1] {
+        0 => {}
+        2 => {
+            let user = proxy.user.as_deref().unwrap_or("");
+            let pass = proxy.pass.as_deref().unwrap_or("");
+            let mut auth = vec![1u8, user.len() as u8];
+            auth.extend_from_slice(user.as_bytes());
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass.as_bytes());
+            stream
+                .write_all(&auth)
+                .await
+                .map_err(|e| format!("socks5 auth: {e}"))?;
+            let mut arep = [0u8; 2];
+            stream
+                .read_exact(&mut arep)
+                .await
+                .map_err(|e| format!("socks5 auth reply: {e}"))?;
+            if arep[1] != 0 {
+                return Err("socks5: authentication failed".into());
+            }
+        }
+        other => return Err(format!("socks5: unsupported auth method {other}")),
+    }
+    let host_bytes = target_host.as_bytes();
+    if host_bytes.len() > 255 {
+        return Err("socks5: target hostname too long".into());
+    }
+    let mut req = vec![5u8, 1, 0, 3, host_bytes.len() as u8];
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| format!("socks5 connect: {e}"))?;
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .await
+        .map_err(|e| format!("socks5 connect reply: {e}"))?;
+    if head[1] != 0 {
+        return Err(format!("socks5: connect rejected (code {})", head[1]));
+    }
+    let addr_len = match head[3] {
+        1 => 4,
+        3 => {
+            let mut l = [0u8; 1];
+            stream
+                .read_exact(&mut l)
+                .await
+                .map_err(|e| format!("socks5 reply addr: {e}"))?;
+            l[0] as usize
+        }
+        4 => 16,
+        other => return Err(format!("socks5: bad reply addr type {other}")),
+    };
+    let mut rest = vec![0u8; addr_len + 2];
+    stream
+        .read_exact(&mut rest)
+        .await
+        .map_err(|e| format!("socks5 reply addr: {e}"))?;
+    Ok(())
+}
+
+async fn http_connect(
+    stream: &mut TcpStream,
+    proxy: &ProxyAddr,
+    target_host: &str,
+    target_port: u16,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    let authority = format!("{target_host}:{target_port}");
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(user) = &proxy.user {
+        let creds = format!("{}:{}", user, proxy.pass.as_deref().unwrap_or(""));
+        req.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            base64::engine::general_purpose::STANDARD.encode(creds)
+        ));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("http CONNECT: {e}"))?;
+    // Read header block byte-wise until CRLFCRLF (bounded).
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        if buf.len() >= 8192 {
+            return Err("http CONNECT: response too large".into());
+        }
+        stream
+            .read_exact(&mut byte)
+            .await
+            .map_err(|e| format!("http CONNECT reply: {e}"))?;
+        buf.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let first = head.lines().next().unwrap_or("");
+    if !first.contains(" 200") {
+        return Err(format!("http CONNECT rejected: {first}"));
+    }
+    Ok(())
+}
+
+/// steamroom `Transport` over a WebSocket established *inside* a proxy
+/// tunnel: proxy CONNECT to the CM host, then TLS, then the WS handshake
+/// (`/cmsocket/`). Modern Steam CM is WebSocket-only (the CM list today
+/// contains no raw-TCP entries), so this mirrors steamroom's own
+/// WebSocketTransport semantics over our tunneled stream.
+type TunneledWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<Box<TcpStream>>>;
+
+struct TunneledWebSocketTransport {
+    sink: Mutex<futures_util::stream::SplitSink<TunneledWsStream, Message>>,
+    stream: Mutex<futures_util::stream::SplitStream<TunneledWsStream>>,
+}
+
+impl TunneledWebSocketTransport {
+    async fn connect(stream: TcpStream, host: &str, port: u16) -> Result<Self, String> {
+        #[allow(deprecated)] // ring provider, as elsewhere in this crate
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_native_certs::load_native_certs().certs {
+            let _ = roots.add(cert);
+        }
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|e| format!("bad CM server name {host}: {e}"))?;
+        let tls = connector
+            .connect(server_name, Box::new(stream))
+            .await
+            .map_err(|e| format!("TLS to CM server {host}:{port} failed: {e}"))?;
+        let url = format!("wss://{host}:{port}/cmsocket/");
+        let (ws, _resp) = tokio_tungstenite::client_async(&url, tls)
+            .await
+            .map_err(|e| format!("WebSocket handshake with {url} failed: {e}"))?;
+        let (sink, stream) = ws.split();
+        Ok(Self {
+            sink: Mutex::new(sink),
+            stream: Mutex::new(stream),
+        })
+    }
+}
+
+impl Transport for TunneledWebSocketTransport {
+    fn send(
+        &self,
+        payload: &[u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), SteamError>> + Send + '_>> {
+        let msg = Message::Binary(payload.to_vec().into());
+        Box::pin(async move {
+            self.sink.lock().await.send(msg).await.map_err(|e| {
+                SteamError::from(ConnectionError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    e,
+                )))
+            })?;
+            Ok(())
+        })
+    }
+
+    fn recv(&self) -> Pin<Box<dyn Future<Output = Result<Bytes, SteamError>> + Send + '_>> {
+        Box::pin(async move {
+            loop {
+                let msg = self
+                    .stream
+                    .lock()
+                    .await
+                    .next()
+                    .await
+                    .ok_or_else(|| SteamError::from(ConnectionError::Disconnected))?
+                    .map_err(|e| {
+                        SteamError::from(ConnectionError::Io(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            e,
+                        )))
+                    })?;
+                match msg {
+                    Message::Binary(data) => return Ok(Bytes::from(data.to_vec())),
+                    Message::Close(_) => {
+                        return Err(SteamError::from(ConnectionError::Disconnected))
+                    }
+                    _ => continue, // skip ping/pong/text
+                }
+            }
+        })
+    }
+}
+
 /// Lazy, single-flight anonymous CM token broker backed by `steamroom`.
 ///
 /// Serializes CM RPC calls under a single `Mutex` because `steamroom`'s
@@ -61,6 +402,9 @@ pub fn normalize_token_suffix(raw: &str) -> String {
 pub struct AnonymousTokenBroker {
     cell_id: u32,
     login_id: Option<u32>,
+    /// Optional proxy URL (socks5/http) for the CM connection itself.
+    /// `https://` proxies are unsupported (direct CM tunnel only).
+    proxy: Option<String>,
     client: Mutex<Option<SteamClient<LoggedIn>>>,
     cache: Mutex<HashMap<(u32, String), CachedToken>>,
 }
@@ -70,21 +414,68 @@ impl AnonymousTokenBroker {
         Self {
             cell_id,
             login_id,
+            proxy: None,
             client: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
         }
     }
 
+    pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
+        self.proxy = proxy;
+        self
+    }
+
     async fn connect_anonymous(&self) -> std::result::Result<SteamClient<LoggedIn>, String> {
+        // Bounded: callers hold the single-flight client lock across this
+        // call, so an unbounded login stall would wedge every token waiter.
+        tokio::time::timeout(Duration::from_secs(30), self.connect_inner())
+            .await
+            .map_err(|_| "anonymous CM login timed out".to_owned())?
+    }
+
+    async fn connect_inner(&self) -> std::result::Result<SteamClient<LoggedIn>, String> {
+        if let Some(proxy_url) = &self.proxy {
+            // BYO-client path: tunnel to a WebSocket CM server, then TLS +
+            // WS handshake inside the tunnel (modern Steam CM is
+            // WebSocket-only), then connect_ws → prepare → login.
+            let servers = CmServer::fetch()
+                .await
+                .map_err(|e| format!("CM server list failed: {e}"))?;
+            let server = servers
+                .iter()
+                .find(|s| s.protocol == Protocol::WebSocket)
+                .ok_or_else(|| "no WebSocket CM servers listed".to_owned())?;
+            let (host, port) = match &server.addr {
+                CmServerAddr::Dns { host, port } => (host.clone(), *port),
+                CmServerAddr::Resolved(addr) => (addr.ip().to_string(), addr.port()),
+            };
+            let stream = tunnel_connect(proxy_url, &host, port).await?;
+            let transport = TunneledWebSocketTransport::connect(stream, &host, port).await?;
+            let (client, _rx) = SteamClient::connect_ws(transport)
+                .await
+                .map_err(|e| format!("CM connect_ws (tunneled) failed: {e}"))?;
+            let client = client
+                .prepare()
+                .await
+                .map_err(|e| format!("CM prepare failed: {e}"))?;
+            let mut builder = PreparedLoginBuilder::new(client).cell_id(self.cell_id);
+            if let Some(lid) = self.login_id {
+                builder = builder.login_id(lid);
+            }
+            return builder
+                .anonymous()
+                .login()
+                .await
+                .map_err(|e| format!("anonymous CM login (tunneled) failed: {e}"));
+        }
         let mut builder = LoginBuilder::new().cell_id(self.cell_id);
         if let Some(lid) = self.login_id {
             builder = builder.login_id(lid);
         }
-        // Bounded: callers hold the single-flight client lock across this
-        // call, so an unbounded login stall would wedge every token waiter.
-        tokio::time::timeout(Duration::from_secs(30), builder.anonymous().login())
+        builder
+            .anonymous()
+            .login()
             .await
-            .map_err(|_| "anonymous CM login timed out".to_owned())?
             .map_err(|e| format!("anonymous CM login failed: {e}"))
     }
 
@@ -209,5 +600,91 @@ mod tests {
         assert_eq!(normalize_token_suffix("?__token__=abc"), "?__token__=abc");
         assert_eq!(normalize_token_suffix("__token__=abc"), "?__token__=abc");
         assert_eq!(normalize_token_suffix("  "), "");
+    }
+
+    #[test]
+    fn parses_proxy_urls() {
+        let p = parse_proxy_url("socks5://user:p%40ss@127.0.0.1:1080").unwrap();
+        assert!(p.socks);
+        assert_eq!(p.user.as_deref(), Some("user"));
+        assert_eq!(p.pass.as_deref(), Some("p@ss"));
+        assert_eq!(p.port, 1080);
+
+        let p = parse_proxy_url("http://proxy.local").unwrap();
+        assert!(!p.socks);
+        assert_eq!(p.port, 8080);
+
+        assert!(parse_proxy_url("https://proxy.local:8443").is_err());
+        assert!(parse_proxy_url("ftp://x:21").is_err());
+    }
+
+    #[tokio::test]
+    async fn socks5_tunnel_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 2];
+            sock.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], 5);
+            let mut methods = vec![0u8; head[1] as usize];
+            sock.read_exact(&mut methods).await.unwrap();
+            sock.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 4];
+            sock.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, &[5, 1, 0, 3]);
+            let mut lenb = [0u8; 1];
+            sock.read_exact(&mut lenb).await.unwrap();
+            let mut rest = vec![0u8; lenb[0] as usize + 2];
+            sock.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest[..lenb[0] as usize], b"example.com");
+            assert_eq!(&rest[lenb[0] as usize..], &[0x69, 0x89]); // 27017 BE
+            sock.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+                .await
+                .unwrap();
+            let mut ping = [0u8; 4];
+            sock.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+        });
+        let proxy = format!("socks5://127.0.0.1:{port}");
+        let mut stream = tunnel_connect(&proxy, "example.com", 27017)
+            .await
+            .expect("socks5 tunnel establishes");
+        stream.write_all(b"ping").await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_tunnel_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut byte).await.unwrap();
+                buf.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&buf);
+            assert!(
+                text.starts_with("CONNECT example.com:27017 HTTP/1.1"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Proxy-Authorization: Basic "),
+                "expected auth header: {text}"
+            );
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let proxy = format!("http://user:pass@127.0.0.1:{port}");
+        let _stream = tunnel_connect(&proxy, "example.com", 27017)
+            .await
+            .expect("http CONNECT tunnel establishes");
+        server.await.unwrap();
     }
 }
