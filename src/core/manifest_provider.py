@@ -16,6 +16,7 @@ the ``auto`` value, which no UI writes.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import shutil
@@ -29,6 +30,110 @@ from core.providers import Capability, CapabilityNotSupported, ManifestProvider
 from core.providers import registry
 
 logger = logging.getLogger(__name__)
+
+
+def _redact_text(text, proxy_url=None) -> str:
+    """Credential-safe rendering of transport errors for logs/returns."""
+    try:
+        from utils.kuroko.redact import redact_proxy_text
+
+        return redact_proxy_text(text, proxy_url=proxy_url)
+    except Exception:
+        return str(text)
+
+
+def _normalize_route(proxy_url=None, require_proxy: bool = False, what: str = "request"):
+    """Normalize+validate an explicit proxy route (see utils.kuroko.redact).
+
+    Raises RuntimeError/ValueError with credential-safe messages; facade
+    functions convert to their own error shape. Runs first in every facade
+    entry point — before cache reads, provider selection or any network
+    access — so blank/whitespace/malformed routes refuse PRE-network.
+    """
+    from utils.kuroko.redact import normalize_proxy_route
+
+    return normalize_proxy_route(proxy_url, require_proxy=require_proxy, what=what)
+
+
+def _proxy_refusal(what: str) -> str:
+    """Actionable fail-closed message for require_proxy without a proxy_url."""
+    return (
+        f"Refusing unproxied {what}: require_proxy is set but no explicit "
+        "proxy_url was supplied. Supply the job's proxy_url or disable "
+        "require_proxy; no direct network access was attempted."
+    )
+
+
+def _provider_proxy_support(provider, call_name: str) -> set:
+    """Which of {proxy_url, require_proxy} ``provider.call_name`` accepts."""
+    accepted = set()
+    method = getattr(provider, call_name, None)
+    if method is None:
+        return accepted
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return accepted
+    for name in ("proxy_url", "require_proxy"):
+        if name in params:
+            accepted.add(name)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        accepted.update({"proxy_url", "require_proxy"})
+    return accepted
+
+
+def _call_provider(provider, call_name, args, kwargs, *, proxy_url=None, require_proxy=False):
+    """Invoke one provider method, honoring a request-scoped proxy route.
+
+    Routing rules (no global env/socket state is ever touched):
+
+    * Neither ``proxy_url`` nor ``require_proxy``: legacy call, unchanged.
+    * The Vapor adapter is proxy-capable through its engine (``core.at0m``
+      owns every MRC/CDN request), so under a proxy route it is called
+      directly there with ``allow_hubcap_fallback=False`` — the facade keeps
+      owning any Hubcap fallback decision.
+    * A provider method that accepts ``proxy_url``/``require_proxy`` kwargs
+      receives exactly the ones it declares.
+    * Any other provider under an explicit proxy route is refused *before*
+      any network call with :class:`CapabilityNotSupported`: its transport
+      (Hubcap ISP-bypass tiers, Ryuu/LuaTools warm-tunnel helper) would
+      otherwise go direct or through a different tunnel than this job's.
+    """
+    wants_proxy = bool(proxy_url) or require_proxy
+    if not wants_proxy:
+        return getattr(provider, call_name)(*args, **kwargs)
+
+    provider_id = str(getattr(getattr(provider, "meta", None), "id", "") or "")
+    if provider_id == "vapor" and call_name == "generate_manifest":
+        from core import at0m
+
+        depot_key = kwargs.get("depot_key")
+        if depot_key is None and len(args) >= 3:
+            depot_key = args[2]
+        return at0m.generate_single_manifest(
+            args[0],
+            args[1],
+            depot_key=depot_key,
+            force_fallback=False,
+            allow_hubcap_fallback=False,
+            proxy_url=proxy_url,
+            require_proxy=require_proxy,
+        )
+
+    accepted = _provider_proxy_support(provider, call_name)
+    if accepted:
+        call_kwargs = dict(kwargs)
+        if "proxy_url" in accepted:
+            call_kwargs["proxy_url"] = proxy_url
+        if "require_proxy" in accepted:
+            call_kwargs["require_proxy"] = require_proxy
+        return getattr(provider, call_name)(*args, **call_kwargs)
+
+    raise CapabilityNotSupported(
+        f"provider '{provider_id or '?'}' cannot honor an explicit per-request "
+        f"proxy for {call_name}; refusing unproxied network access. Use a "
+        "proxy-capable provider (Vapor/at0-m MRC+CDN) or disable require_proxy."
+    )
 
 _BUNDLE_ORDER = ("hubcap", "ryuu", "luatools")
 _MANIFEST_ORDER = ("vapor", "hubcap", "ryuu", "luatools")
@@ -268,12 +373,17 @@ def _first(
     call_name: str,
     *args,
     allow_provider: Optional[Callable[[ManifestProvider], bool]] = None,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
     **kwargs,
 ):
     """Call ``call_name`` on the first capable provider, falling back on error.
 
     Returns the provider result; raises :class:`CapabilityNotSupported` when no
     provider can do it, and re-raises the last provider error otherwise.
+    ``proxy_url``/``require_proxy`` are request-scoped routing forwarded via
+    :func:`_call_provider`; providers that cannot honor them are skipped
+    before any network access under an explicit proxy route.
     """
     candidates = _ordered(capability, order)
     if not candidates:
@@ -286,15 +396,20 @@ def _first(
                 "[Providers] %s skipped by fallback policy", provider.meta.id
             )
             continue
-        method = getattr(provider, call_name)
         try:
-            result = method(*args, **kwargs)
+            result = _call_provider(
+                provider, call_name, args, kwargs,
+                proxy_url=proxy_url, require_proxy=require_proxy,
+            )
         except CapabilityNotSupported as e:
             last_error = e
             logger.debug("[Providers] %s cannot do %s", provider.meta.id, capability.value)
             continue
         except Exception as e:
-            logger.warning("[Providers] %s.%s failed: %s", provider.meta.id, call_name, e)
+            logger.warning(
+                "[Providers] %s.%s failed: %s",
+                provider.meta.id, call_name, _redact_text(e, proxy_url),
+            )
             last_error = e
             continue
 
@@ -425,13 +540,28 @@ def download_manifest(
     branch: str = "public",
     force_update: bool = True,
     provider_id: Optional[str] = None,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Download one bundle through the selected provider, or a forced adapter.
 
     ``provider_id`` is the consented-retry seam: it pins one provider for this
     call without consulting (or changing) the saved selection. The bundle and
     its provenance are always written here, so there is one acquisition path.
+
+    ``proxy_url``/``require_proxy`` are request-scoped (see
+    :func:`_call_provider`): providers that cannot honor the explicit route
+    are refused before any network access. A usable cached bundle is served
+    locally with no network when ``force_update`` is off, which is safe
+    under ``require_proxy``; with ``force_update`` on and no proxy-capable
+    bundle provider the call fails closed with an actionable error.
+    Defaults preserve the legacy route exactly.
     """
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "manifest bundle download")
+    except Exception as e:
+        return None, _redact_text(e)
     branch = branch or "public"
     explicit = normalize_provider_id(provider_id) if provider_id else active_provider_id()
     if explicit and explicit != "auto":
@@ -449,22 +579,33 @@ def download_manifest(
         return None, "No manifest provider is configured."
 
     target = get_manifest_zip_path(app_id, branch)
+
+    if require_proxy and not force_update and target.is_file() and target.stat().st_size > 0:
+        # Local cache only — no network needed, safe under a valid route.
+        return str(target), None
+
     last_error: Optional[str] = None
     for provider in candidates:
         try:
-            path, err = provider.download_bundle(
-                app_id, branch=branch, dest_path=target, force_update=force_update
+            path, err = _call_provider(
+                provider, "download_bundle",
+                (app_id,), {"branch": branch, "dest_path": target, "force_update": force_update},
+                proxy_url=proxy_url, require_proxy=require_proxy,
             )
-        except CapabilityNotSupported:
+        except CapabilityNotSupported as e:
             logger.debug("[Providers] %s cannot download bundles", provider.meta.id)
+            last_error = _redact_text(e, proxy_url)
             continue
         except Exception as e:
-            logger.warning("[Providers] %s bundle download failed: %s", provider.meta.id, e)
-            last_error = str(e)
+            logger.warning(
+                "[Providers] %s bundle download failed: %s",
+                provider.meta.id, _redact_text(e, proxy_url),
+            )
+            last_error = _redact_text(e, proxy_url)
             continue
 
         if not path or err:
-            last_error = err or last_error
+            last_error = _redact_text(err, proxy_url) if err else last_error
             continue
 
         if Path(path) != target:
@@ -494,12 +635,23 @@ def download_lua(
     branch: str = "public",
     provider_id: Optional[str] = None,
     use_cache: bool = True,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Fetch the raw .lua script for ``app_id`` through the selected provider.
 
-    Reuses ``cached_luas/{app_id}.lua`` on public branch when ``use_cache=True``,
-    otherwise asks the selected provider supporting ``Capability.LUA_SCRIPT``.
+    Reuses ``cached_luas/{app_id}.lua`` on public branch when ``use_cache=True``
+    (a local read, safe under a *valid* ``require_proxy`` route), otherwise
+    asks the selected provider supporting ``Capability.LUA_SCRIPT`` with the
+    request-scoped ``proxy_url``/``require_proxy`` route (see
+    :func:`_call_provider`). The route is normalized+validated first.
     """
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "Lua script download")
+    except Exception as e:
+        return None, _redact_text(e)
+
     from utils.helpers import get_base_path
 
     app_id_str = str(app_id).strip()
@@ -531,13 +683,17 @@ def download_lua(
     last_error: Optional[str] = None
     for provider in candidates:
         try:
-            lua_text, err = provider.download_lua(app_id_str, branch=branch)
+            lua_text, err = _call_provider(
+                provider, "download_lua", (app_id_str,), {"branch": branch},
+                proxy_url=proxy_url, require_proxy=require_proxy,
+            )
         except CapabilityNotSupported as e:
-            logger.debug("[Providers] %s cannot download Lua: %s", provider.meta.id, e)
+            logger.debug("[Providers] %s cannot download Lua: %s", provider.meta.id, _redact_text(e, proxy_url))
+            last_error = _redact_text(e, proxy_url)
             continue
         except Exception as e:
-            logger.warning("[Providers] %s.download_lua failed: %s", provider.meta.id, e)
-            last_error = str(e)
+            logger.warning("[Providers] %s.download_lua failed: %s", provider.meta.id, _redact_text(e, proxy_url))
+            last_error = _redact_text(e, proxy_url)
             continue
 
         if lua_text and not err:
@@ -548,7 +704,7 @@ def download_lua(
                 except OSError as e:
                     logger.debug("[Providers] Could not cache Lua for %s: %s", app_id_str, e)
             return lua_text, None
-        last_error = err or last_error
+        last_error = _redact_text(err, proxy_url) if err else last_error
 
     return None, last_error or "Lua download failed."
 
@@ -558,7 +714,23 @@ def generate_single_manifest(
     manifest_id,
     depot_key: Optional[Any] = None,
     force_hubcap: bool = False,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
 ) -> Tuple[Optional[bytes], Optional[str]]:
+    """Generate one depot manifest through the provider order.
+
+    ``proxy_url``/``require_proxy`` are request-scoped: Vapor/at0-m (the
+    primary path) honors them for every MRC/CDN request; a Hubcap fallback
+    that cannot honor the explicit route is refused before any network
+    access (and before any consent prompt) with an actionable error.
+    Defaults preserve the legacy route exactly.
+    """
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "single-manifest generation")
+    except Exception as e:
+        return None, _redact_text(e)
+
     if not force_hubcap:
         try:
             from core.at0m import get_manifest_provider
@@ -576,6 +748,19 @@ def generate_single_manifest(
     )
 
     def _allow(provider: ManifestProvider) -> bool:
+        # Under an explicit proxy route, never even offer a Hubcap fallback
+        # whose transport cannot honor it — refuse before prompting/network.
+        if (
+            (proxy_url or require_proxy)
+            and provider.meta.id == "hubcap"
+            and "proxy_url" not in _provider_proxy_support(provider, "generate_manifest")
+        ):
+            denied_reason.append(
+                "Hubcap cannot honor the explicit per-request proxy; refusing "
+                "unproxied network access. Use the Vapor/at0-m MRC+CDN path "
+                "with proxy_url, or disable require_proxy."
+            )
+            return False
         # Explicit Hubcap calls (force_hubcap / provider_id="hubcap") are a
         # direct user choice and must not prompt again.
         if force_hubcap or provider.meta.id != "hubcap":
@@ -601,11 +786,17 @@ def generate_single_manifest(
             manifest_id,
             depot_key=depot_key,
             allow_provider=_allow,
+            proxy_url=proxy_url,
+            require_proxy=require_proxy,
         )
-    except CapabilityNotSupported:
+    except CapabilityNotSupported as e:
+        # Under an explicit proxy route the actionable refusal is the useful
+        # error; otherwise keep the legacy summary.
+        if proxy_url or require_proxy:
+            return None, _redact_text(e, proxy_url)
         return None, "No provider can generate a single manifest."
     except Exception as e:
-        return None, str(e)
+        return None, _redact_text(e, proxy_url)
     if result is None and denied_reason:
         return None, denied_reason[0]
     return result if result is not None else (None, "Manifest generation failed.")
@@ -615,11 +806,16 @@ def generate_manifests_batch(
     items: List[Tuple[Any, Any, Optional[Any]]],
     max_workers: int = 4,
     force_hubcap: bool = False,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
 ) -> Tuple[Dict[str, bytes], List[Tuple[str, str]]]:
     """Generate multiple single depot manifests concurrently via the controller.
 
     ``items`` is a list of ``(depot_id, manifest_id, depot_key)`` tuples.
     Returns ``(manifest_bytes_by_depot_id, failed[(depot_id, error)])``.
+    ``proxy_url``/``require_proxy`` are forwarded request-scoped to every
+    per-depot generation (the same explicit route for the whole batch).
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -627,18 +823,32 @@ def generate_manifests_batch(
     if not normalized:
         return {}, []
 
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "single-manifest generation")
+    except Exception as e:
+        msg = _redact_text(e)
+        return {}, [(did, msg) for did, _mid, _key in normalized]
+
+    # Only hand proxy kwargs down when a route was requested, keeping the
+    # default-path call shape identical for internal collaborators/doubles.
+    _proxy_kw = (
+        {"proxy_url": proxy_url, "require_proxy": require_proxy}
+        if (proxy_url or require_proxy)
+        else {}
+    )
+
     succeeded: Dict[str, bytes] = {}
     failed: List[Tuple[str, str]] = []
 
     if len(normalized) == 1 or max_workers <= 1:
         for did, mid, key in normalized:
             raw_bytes, err = generate_single_manifest(
-                did, mid, depot_key=key, force_hubcap=force_hubcap
+                did, mid, depot_key=key, force_hubcap=force_hubcap, **_proxy_kw
             )
             if raw_bytes:
                 succeeded[did] = raw_bytes
             else:
-                failed.append((did, err or "unknown error"))
+                failed.append((did, _redact_text(err, proxy_url) if err else "unknown error"))
         return succeeded, failed
 
     workers = max(1, min(max_workers, len(normalized)))
@@ -650,6 +860,7 @@ def generate_manifests_batch(
                 mid,
                 depot_key=key,
                 force_hubcap=force_hubcap,
+                **_proxy_kw,
             ): did
             for did, mid, key in normalized
         }
@@ -658,7 +869,7 @@ def generate_manifests_batch(
             try:
                 raw_bytes, err = fut.result()
             except Exception as e:
-                raw_bytes, err = None, str(e)
+                raw_bytes, err = None, _redact_text(e, proxy_url)
             if raw_bytes:
                 succeeded[did] = raw_bytes
             else:
@@ -672,6 +883,9 @@ def fetch_workshop_manifest(
     api_key: Optional[str] = None,
     dest_dir: Optional[Any] = None,
     force_hubcap: bool = False,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Resolve and fetch a Steam Workshop item manifest through the controller.
 
@@ -681,6 +895,13 @@ def fetch_workshop_manifest(
        Wudrm/ManifestDeX race -> Steam CDN).
     3. Otherwise delegates to the first provider supporting ``Capability.WORKSHOP``
        (e.g. Hubcap ``/generate/workshopmanifest/{wid}``).
+
+    ``proxy_url``/``require_proxy`` route *every* step request-scoped: the
+    WebAPI resolution POST, the single-manifest generation, and any provider
+    fallback. Under ``require_proxy`` without a ``proxy_url`` this returns
+    before any network access; providers that cannot honor the explicit
+    route are refused rather than attempted unproxied. Defaults preserve
+    the legacy direct WebAPI POST exactly.
     """
     import requests
     from utils.helpers import get_base_path
@@ -692,6 +913,11 @@ def fetch_workshop_manifest(
 
     wid_str = str(published_file_id).strip()
     logger.info("[Workshop] Requesting manifest for Workshop Item %s...", wid_str)
+
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "Workshop manifest lookup")
+    except Exception as e:
+        return None, _redact_text(e)
 
     workshop_keys_file = Paths.workshop_keys()
     known_keys: Dict[str, str] = {}
@@ -707,11 +933,27 @@ def fetch_workshop_manifest(
     details_title = ""
     try:
         details_url = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
-        r_details = requests.post(
-            details_url,
-            data={"itemcount": 1, "publishedfileids[0]": wid_str},
-            timeout=8,
-        )
+        if proxy_url:
+            # Request-scoped hard route: explicit proxy or sanitized raise,
+            # never a direct retry (see utils.kuroko.pool.stealth_http_request).
+            from utils.kuroko import stealth_http_request
+
+            r_details = stealth_http_request(
+                "POST",
+                details_url,
+                data={"itemcount": 1, "publishedfileids[0]": wid_str},
+                timeout=8,
+                proxy_url=proxy_url,
+                require_proxy=require_proxy,
+            )
+        elif require_proxy:
+            raise RuntimeError(_proxy_refusal("Workshop manifest lookup"))
+        else:
+            r_details = requests.post(
+                details_url,
+                data={"itemcount": 1, "publishedfileids[0]": wid_str},
+                timeout=8,
+            )
         if r_details.status_code == 200:
             details_list = r_details.json().get("response", {}).get("publishedfiledetails", [])
             if details_list:
@@ -745,6 +987,11 @@ def fetch_workshop_manifest(
                         hcontent,
                         depot_key=depot_key,
                         force_hubcap=force_hubcap,
+                        **(
+                            {"proxy_url": proxy_url, "require_proxy": require_proxy}
+                            if (proxy_url or require_proxy)
+                            else {}
+                        ),
                     )
                     if raw_bytes and not err:
                         from utils.steam_manifest import save_manifest_with_sidecar
@@ -762,7 +1009,7 @@ def fetch_workshop_manifest(
                             "title": details_title,
                         }, None
     except Exception as e:
-        logger.warning("[Workshop] Primary Steam WebAPI/CDN resolution failed (%s); checking Workshop providers.", e)
+        logger.warning("[Workshop] Primary Steam WebAPI/CDN resolution failed (%s); checking Workshop providers.", _redact_text(e, proxy_url))
 
     ws_providers = providers_with(Capability.WORKSHOP)
     if not ws_providers:
@@ -770,6 +1017,17 @@ def fetch_workshop_manifest(
 
     last_error: Optional[str] = None
     for provider in ws_providers:
+        if (
+            (proxy_url or require_proxy)
+            and provider.meta.id == "hubcap"
+            and "proxy_url" not in _provider_proxy_support(provider, "fetch_workshop_manifest")
+        ):
+            last_error = (
+                "Hubcap cannot honor the explicit per-request proxy for Workshop "
+                "manifests; refusing unproxied network access. Use the "
+                "Vapor/at0-m path with proxy_url, or disable require_proxy."
+            )
+            continue
         if provider.meta.id == "hubcap" and not force_hubcap and external_provider_is_primary():
             if not api_key and not has_hubcap_api_key():
                 last_error = "Hubcap workshop fallback is unavailable because no Hubcap API key is configured."
@@ -782,19 +1040,22 @@ def fetch_workshop_manifest(
                 continue
 
         try:
-            res, err = provider.fetch_workshop_manifest(
-                wid_str, api_key=api_key, dest_dir=dest_dir
+            res, err = _call_provider(
+                provider, "fetch_workshop_manifest", (wid_str,),
+                {"api_key": api_key, "dest_dir": dest_dir},
+                proxy_url=proxy_url, require_proxy=require_proxy,
             )
             if res and not err:
                 if details_title and not res.get("title"):
                     res["title"] = details_title
                 return res, None
-            last_error = err or last_error
+            last_error = _redact_text(err, proxy_url) if err else last_error
         except CapabilityNotSupported as e:
-            logger.debug("[Workshop] %s cannot fetch workshop manifests: %s", provider.meta.id, e)
+            logger.debug("[Workshop] %s cannot fetch workshop manifests: %s", provider.meta.id, _redact_text(e, proxy_url))
+            last_error = _redact_text(e, proxy_url)
             continue
         except Exception as e:
-            last_error = str(e)
+            last_error = _redact_text(e, proxy_url)
 
     return None, last_error or "Workshop manifest download failed."
 
@@ -826,13 +1087,29 @@ def _contents_from_cache(app_id, branch: str = "public") -> Dict[str, Any]:
     }
 
 
-def get_manifest_contents(app_id, branch: str = "public") -> Dict[str, Any]:
+def get_manifest_contents(
+    app_id, branch: str = "public", *, proxy_url: Optional[str] = None, require_proxy: bool = False
+) -> Dict[str, Any]:
+    """Bundle contents, optionally over a request-scoped proxy route.
+
+    Under ``require_proxy`` a provider that cannot honor the route is
+    skipped before any network access and the local cached-ZIP derivation
+    (:func:`_contents_from_cache`, no network) answers instead. An invalid
+    route itself refuses before any branch/cache use.
+    """
     try:
-        result = _first(Capability.CONTENTS, _BUNDLE_ORDER, "get_contents", app_id, branch=branch) or {}
+        proxy_url = _normalize_route(proxy_url, require_proxy, "manifest contents lookup")
+    except Exception as e:
+        return {"error": _redact_text(e)}
+    try:
+        result = _first(
+            Capability.CONTENTS, _BUNDLE_ORDER, "get_contents", app_id, branch=branch,
+            proxy_url=proxy_url, require_proxy=require_proxy,
+        ) or {}
     except CapabilityNotSupported:
         result = {}
     except Exception as e:
-        result = {"error": str(e)}
+        result = {"error": _redact_text(e, proxy_url)}
 
     if not result or "error" in result:
         derived = _contents_from_cache(app_id, branch)
@@ -841,16 +1118,37 @@ def get_manifest_contents(app_id, branch: str = "public") -> Dict[str, Any]:
     return result
 
 
-def fetch_depot_keys_index(etag: Optional[str] = None) -> Dict[str, Any]:
+def fetch_depot_keys_index(
+    etag: Optional[str] = None, *, proxy_url: Optional[str] = None, require_proxy: bool = False
+) -> Dict[str, Any]:
     try:
-        return _first(Capability.DEPOT_KEY_INDEX, _BUNDLE_ORDER, "get_depot_key_index", etag=etag) or {}
-    except CapabilityNotSupported:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "depot-key index fetch")
+    except Exception as e:
+        return {"ok": False, "error": _redact_text(e)}
+    try:
+        return _first(
+            Capability.DEPOT_KEY_INDEX, _BUNDLE_ORDER, "get_depot_key_index", etag=etag,
+            proxy_url=proxy_url, require_proxy=require_proxy,
+        ) or {}
+    except CapabilityNotSupported as e:
+        if proxy_url or require_proxy:
+            return {"ok": False, "error": _redact_text(e, proxy_url)}
         return {"ok": False, "error": "No provider exposes a depot-key index."}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": _redact_text(e, proxy_url)}
 
 
-def get_hubcap_depot_keys(force: bool = False, allow_network: bool = False) -> Dict[str, Any]:
+def get_hubcap_depot_keys(
+    force: bool = False,
+    allow_network: bool = False,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
+) -> Dict[str, Any]:
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "depot-key index fetch")
+    except Exception as e:
+        return {"error": _redact_text(e)}
     try:
         return _first(
             Capability.DEPOT_KEY_INDEX,
@@ -858,17 +1156,32 @@ def get_hubcap_depot_keys(force: bool = False, allow_network: bool = False) -> D
             "get_hubcap_depot_keys",
             force=force,
             allow_network=allow_network,
+            proxy_url=proxy_url,
+            require_proxy=require_proxy,
         ) or {}
-    except CapabilityNotSupported:
+    except CapabilityNotSupported as e:
+        if proxy_url or require_proxy:
+            return {"error": _redact_text(e, proxy_url)}
         return {"error": "No provider exposes a depot-key index."}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _redact_text(e, proxy_url)}
 
 
-def get_manifest_status(app_id) -> Dict[str, Any]:
+def get_manifest_status(
+    app_id, *, proxy_url: Optional[str] = None, require_proxy: bool = False
+) -> Dict[str, Any]:
     try:
-        return _first(Capability.CONTENTS, _BUNDLE_ORDER, "get_manifest_status", app_id) or {}
-    except CapabilityNotSupported:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "manifest status lookup")
+    except Exception as e:
+        return {"status": "unknown", "error": _redact_text(e)}
+    try:
+        return _first(
+            Capability.CONTENTS, _BUNDLE_ORDER, "get_manifest_status", app_id,
+            proxy_url=proxy_url, require_proxy=require_proxy,
+        ) or {}
+    except CapabilityNotSupported as e:
+        if proxy_url or require_proxy:
+            return {"status": "unknown", "error": _redact_text(e, proxy_url)}
         return {"status": "unknown"}
     except Exception:
         return {"status": "unknown"}

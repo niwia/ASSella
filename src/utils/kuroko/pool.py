@@ -21,6 +21,7 @@ from .scoring import (
     is_endpoint_in_cooldown as _default_is_in_cooldown,
     mark_endpoint_cooldown as _default_mark_cooldown,
 )
+from .redact import normalize_proxy_route, redact_proxy_text, redact_proxy_url
 from .tunnel import Kuroko as _default_Kuroko
 
 logger = logging.getLogger(__name__)
@@ -96,7 +97,7 @@ def _invalidate_warp_config_quietly() -> None:
         )
         fn()
     except Exception as e:
-        logger.debug(f"[Kuroko] WARP config invalidation skipped: {e}")
+        logger.debug(f"[Kuroko] WARP config invalidation skipped: {redact_proxy_text(e)}")
 
 
 def _normalize_proxy_url(url: str) -> str:
@@ -250,7 +251,16 @@ class StealthPoolManager:
             )
         else:
             res = (False, "", 0, 0.0, f"Unknown candidate type: '{c_type}'")
-        return res
+        # Returned messages surface in statuses/UI; a transport error string
+        # may echo the full custom proxy URL (credentials included).
+        ok, exit_label, ping, speed, msg = res
+        return (
+            ok,
+            exit_label,
+            ping,
+            speed,
+            redact_proxy_text(msg, proxy_url=candidate.get("url") or None),
+        )
 
     @classmethod
     def benchmark_candidate(
@@ -293,7 +303,9 @@ class StealthPoolManager:
                     else:
                         progress_callback(c_id, ok, exit_label, ping, speed, msg)
                 except Exception as cb_err:
-                    logger.debug(f"[Kuroko] Benchmark progress callback error: {cb_err}")
+                    logger.debug(
+                        f"[Kuroko] Benchmark progress callback error: {redact_proxy_text(cb_err)}"
+                    )
 
         # Sort: healthy first, then highest speed, then lowest ping
         results.sort(
@@ -426,7 +438,7 @@ class StealthPoolManager:
                     raise RuntimeError("Custom proxy mode is enabled, but no proxy URL was specified.")
                 if not _probe_with_retry(kuroko_cls.probe_alive, custom_url):
                     raise RuntimeError(
-                        f"Custom proxy at '{custom_url}' failed live connectivity probe."
+                        f"Custom proxy at '{redact_proxy_url(custom_url)}' failed live connectivity probe."
                     )
                 return custom_url, None, "custom"
 
@@ -497,14 +509,17 @@ class StealthPoolManager:
                     return c_url, None, c_id
 
             except Exception as e:
-                logger.warning(f"[Kuroko] Failed initializing candidate '{c_id}': {e}")
+                logger.warning(
+                    f"[Kuroko] Failed initializing candidate '{c_id}': {redact_proxy_text(e)}"
+                )
                 mark_cd_fn(c_id)
                 manager.stop()
-                last_error = str(e)
+                last_error = redact_proxy_text(e)
                 continue
 
         raise RuntimeError(
-            f"All stealth pool candidates failed live connectivity verification. Last error: {last_error}"
+            "All stealth pool candidates failed live connectivity verification. "
+            f"Last error: {redact_proxy_text(last_error)}"
         )
 
 
@@ -604,7 +619,7 @@ def prompt_stealth_fallback(
 
             from ui.dialogs.themed_message_box import ThemedMessageBox
 
-            clean_err = (error_message or "").strip()
+            clean_err = redact_proxy_text((error_message or "").strip())
             if not clean_err:
                 clean_err = "The stealth proxy endpoint is unavailable or disconnected."
 
@@ -718,21 +733,25 @@ def get_stealth_fallback_info() -> Dict[str, Any]:
 def get_stealth_status() -> Dict[str, Any]:
     """Snapshot for the status visor: state, last error and remaining backoff."""
     now = time.time()
+    fallbacks = dict(_stealth_fallbacks)
+    fallbacks["last_error"] = redact_proxy_text(fallbacks.get("last_error") or "")
     return {
         "state": get_stealth_warmup_state(),
         "warm_proxy": bool(_get_warm_proxy_url()),
-        "last_error": _stealth_last_error,
+        "last_error": redact_proxy_text(_stealth_last_error),
         "failures": _stealth_failures,
         "backoff_remaining": max(0.0, _stealth_backoff_until - now),
-        "fallbacks": dict(_stealth_fallbacks),
+        "fallbacks": fallbacks,
         "last_verified_age_s": (now - _stealth_last_verified) if _stealth_last_verified else None,
         "peer_dead": _stealth_peer_dead,
     }
 
 
 def _safe_url(url: str) -> str:
-    """Strip query/fragment: signed download URLs carry tokens that must not be logged."""
-    return url.split("?", 1)[0].split("#", 1)[0]
+    """Strip query/fragment and proxy userinfo: signed download URLs and
+    credentialed proxy URLs must not reach logs or status dicts."""
+    raw = url.split("?", 1)[0].split("#", 1)[0]
+    return redact_proxy_url(raw)
 
 
 def _note_direct_fallback(url: str, reason: str, proxy_failure: bool = True) -> None:
@@ -743,6 +762,7 @@ def _note_direct_fallback(url: str, reason: str, proxy_failure: bool = True) -> 
     """
     global _stealth_failures, _stealth_backoff_until, _stealth_last_error
     safe = _safe_url(url)
+    reason = redact_proxy_text(reason)
     now = time.time()
     _stealth_fallbacks["count"] += 1
     _stealth_fallbacks["last_time"] = now
@@ -910,7 +930,10 @@ def _probe_with_retry(
             if _call_probe(probe_fn, proxy_url, attempt_timeout):
                 return True
         except Exception as e:
-            logger.debug(f"[Stealth] Probe attempt {attempt} failed: {e}")
+            logger.debug(
+                f"[Stealth] Probe attempt {attempt} failed: "
+                f"{redact_proxy_text(e, proxy_url=proxy_url)}"
+            )
         if attempt < attempts:
             time.sleep(delay)
     return False
@@ -961,7 +984,7 @@ def _start_stealth_watchdog(token, url: Optional[str] = None) -> None:
                 if not get_settings().value("enable_stealth_proxy", False, type=bool):
                     break
             except Exception as err:
-                logger.debug(f"[Stealth] Watchdog settings check failed: {err}")
+                logger.debug(f"[Stealth] Watchdog settings check failed: {redact_proxy_text(err)}")
             time.sleep(45.0)
             if _stealth_watchdog_token is not token:
                 break
@@ -973,7 +996,10 @@ def _start_stealth_watchdog(token, url: Optional[str] = None) -> None:
 
                 alive = _call_probe(_KurokoCls.probe_alive, current_url, 3.5)
             except Exception as e:
-                logger.debug(f"[Stealth] Watchdog probe failed: {e}")
+                logger.debug(
+                    f"[Stealth] Watchdog probe failed: "
+                    f"{redact_proxy_text(e, proxy_url=current_url)}"
+                )
                 alive = False
             if alive:
                 failures = 0
@@ -1036,14 +1062,14 @@ def _start_stealth_worker() -> None:
             _stealth_warmup_state = "ready"
             _stealth_backoff_until = 0.0
             _stealth_last_error = ""
-            logger.info(f"[Stealth] Pre-warmed stealth proxy at {url}")
+            logger.info(f"[Stealth] Pre-warmed stealth proxy at {redact_proxy_url(url)}")
         else:
             _stealth_warmup_state = "offline"
             _stealth_last_error = "no stealth endpoint available"
     except Exception as e:
         _stealth_warmup_state = "offline"
-        _stealth_last_error = str(e)
-        logger.info(f"[Stealth] Pre-warm skipped or failed: {e}")
+        _stealth_last_error = redact_proxy_text(e)
+        logger.info(f"[Stealth] Pre-warm skipped or failed: {redact_proxy_text(e)}")
     finally:
         _stealth_start_done.set()
 
@@ -1163,30 +1189,80 @@ def _apply_rate_limit(url: str, rate_limit: Tuple[int, float]) -> None:
 
         _enforce_rate_limit(host, max_requests=int(max_requests), per_seconds=float(per_seconds))
     except Exception as e:
-        logger.debug(f"[Stealth] Rate limit not applied for {url}: {e}")
+        logger.debug(
+            f"[Stealth] Rate limit not applied for {_safe_url(url)}: {redact_proxy_text(e)}"
+        )
 
 
 _curl_sessions = threading.local()
 
 
-def _curl_session_for(proxy_url: str):
-    """Thread-local curl_cffi Session per proxy URL.
+def _close_curl_session(session) -> None:
+    """Bounded best-effort close of a cached curl_cffi session."""
+    try:
+        close = getattr(session, "close", None)
+        if callable(close):
+            close()
+    except Exception as e:
+        logger.debug(f"[Stealth] Could not close replaced curl session: {redact_proxy_text(e)}")
+
+
+def _curl_session_for(proxy_url: str, explicit: bool = False):
+    """Thread-local curl_cffi Session per (proxy URL, routing policy).
 
     The SOCKS path used to open a brand-new connection (and TLS handshake
     through the tunnel) on every request; chatty providers pay that per
     call. Sessions are keyed by proxy URL so a tunnel switch naturally
     picks a fresh session.
+
+    Cache separation by routing policy is a security invariant: a legacy
+    (warm-tunnel) caller may cache a *plain* session under a URL (only
+    possible on curl_cffi builds without ``CurlOpt``), and an explicit
+    caller for the same URL must never reuse it — the plain session would
+    honor the environment's no_proxy and silently bypass the requested
+    proxy. Entries therefore carry ``(session, protected)`` metadata keyed
+    by ``(proxy_url, explicit)``; an explicit lookup only ever returns an
+    entry from the explicit bucket that was constructed with
+    ``CurlOpt.NOPROXY=""``, evicting (and closing) anything else. When
+    this curl_cffi build cannot apply that option, an explicit route
+    fails closed with a credential-safe RuntimeError. Legacy
+    (non-explicit) lookups keep the plain fallback and their own bucket.
     """
     by_url = getattr(_curl_sessions, "by_url", None)
     if by_url is None:
         by_url = {}
         _curl_sessions.by_url = by_url
-    session = by_url.get(proxy_url)
-    if session is None:
-        from curl_cffi import requests as _cffi_requests
+    key = (proxy_url, bool(explicit))
+    entry = by_url.get(key)
+    if entry is not None:
+        session, protected = entry if isinstance(entry, tuple) else (entry, False)
+        if explicit and not protected:
+            by_url.pop(key, None)
+            _close_curl_session(session)
+        else:
+            return session
 
+    from curl_cffi import requests as _cffi_requests
+
+    protected = False
+    try:
+        from curl_cffi import CurlOpt
+
+        # Explicit-proxy sessions must never honor the environment's
+        # no_proxy: libcurl would otherwise silently bypass the proxy
+        # for matching hosts (e.g. loopback). Empty NOPROXY disables
+        # the bypass list for every request on this session.
+        session = _cffi_requests.Session(curl_options={CurlOpt.NOPROXY: ""})
+        protected = True
+    except Exception:
+        if explicit:
+            raise RuntimeError(
+                "curl_cffi cannot disable NO_PROXY bypass for the explicit "
+                "proxy (no CurlOpt/curl_options support); refusing plain "
+                "curl_cffi session for this requested route."
+            ) from None
         session = _cffi_requests.Session()
-        by_url[proxy_url] = session
+    by_url[key] = (session, protected)
     return session
 
 
@@ -1196,10 +1272,14 @@ def stealth_http_request(
     *,
     headers: Optional[dict] = None,
     params: Optional[dict] = None,
+    data: Any = None,
+    json: Any = None,
     stream: bool = False,
     timeout: int = 30,
     session=None,
     rate_limit: Optional[Tuple[int, float]] = None,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
 ):
     """Execute an HTTP request through the active Stealth proxy when enabled.
 
@@ -1207,44 +1287,68 @@ def stealth_http_request(
     is enforced per host against the shared limiter, so a provider that declares
     one is actually paced.
 
-    When the proxy is unreachable the request still goes out direct, but the
-    downgrade is counted (see :func:`get_stealth_fallback_info`) rather than only
-    logged.
+    Legacy behaviour (no ``proxy_url``, ``require_proxy`` unset): resolve the
+    warm tunnel from settings; when the proxy is unreachable the request still
+    goes out direct, but the downgrade is counted (see
+    :func:`get_stealth_fallback_info`) rather than only logged.
+
+    Request-scoped routing (new kwargs): an explicit ``proxy_url`` is a hard
+    route for *this* call only — it is passed straight to the HTTP client (no
+    env/global/socket state, so concurrent jobs cannot leak into each other),
+    a transport failure raises a credential-redacted error and the request is
+    NEVER retried direct. ``require_proxy=True`` additionally refuses to run
+    at all without an explicit ``proxy_url``, failing before any network
+    access. Callers on the Omega/stealth path pass both; default callers are
+    unchanged.
     """
     import requests as _requests
 
+    # Normalize+validate the explicit route FIRST (before settings, cache or
+    # any network access): blank/whitespace/malformed routes refuse here —
+    # a whitespace-only proxy must never silently degrade to direct.
+    explicit_proxy = normalize_proxy_route(
+        proxy_url, require_proxy=require_proxy, what="HTTP request"
+    )
+
     proxy_enabled = False
     in_backoff = False
-    proxy_url = None
-    try:
-        from utils.settings import get_settings
-        s = get_settings()
-        if s.value("enable_stealth_proxy", False, type=bool):
-            proxy_enabled = True
-            if time.time() < _stealth_backoff_until:
-                in_backoff = True
-            else:
-                proxy_url = _get_warm_proxy_url()
-                if not proxy_url:
-                    # Kick off (or join) exactly one background build and keep
-                    # the request moving; a tunnel takes seconds to come up and
-                    # stalling here used to time the request out anyway.
-                    proxy_url = _ensure_stealth_started(timeout=0.0)
-    except Exception as e:
-        logger.debug(f"[Stealth] Could not resolve stealth proxy: {e}")
+    resolved_proxy = explicit_proxy
+    if explicit_proxy:
+        proxy_enabled = True
+    else:
+        try:
+            from utils.settings import get_settings
+            s = get_settings()
+            if s.value("enable_stealth_proxy", False, type=bool):
+                proxy_enabled = True
+                if time.time() < _stealth_backoff_until:
+                    in_backoff = True
+                else:
+                    resolved_proxy = _get_warm_proxy_url()
+                    if not resolved_proxy:
+                        # Kick off (or join) exactly one background build and keep
+                        # the request moving; a tunnel takes seconds to come up and
+                        # stalling here used to time the request out anyway.
+                        resolved_proxy = _ensure_stealth_started(timeout=0.0)
+        except Exception as e:
+            logger.debug(f"[Stealth] Could not resolve stealth proxy: {redact_proxy_text(e)}")
 
     if rate_limit:
         _apply_rate_limit(url, rate_limit)
 
-    if proxy_url:
-        proxies = {"http": proxy_url, "https": proxy_url}
+    if resolved_proxy:
+        proxies = {"http": resolved_proxy, "https": resolved_proxy}
         try:
-            if proxy_url.lower().startswith("socks"):
-                response = _curl_session_for(proxy_url).request(
+            if resolved_proxy.lower().startswith("socks"):
+                response = _curl_session_for(
+                    resolved_proxy, explicit=explicit_proxy is not None
+                ).request(
                     method,
                     url,
                     headers=headers,
                     params=params,
+                    data=data,
+                    json=json,
                     proxies=proxies,
                     stream=stream,
                     timeout=timeout,
@@ -1256,23 +1360,40 @@ def stealth_http_request(
                     url,
                     headers=headers,
                     params=params,
+                    data=data,
+                    json=json,
                     proxies=proxies,
                     stream=stream,
                     timeout=timeout,
                 )
-            _note_proxy_success()
+            if not explicit_proxy:
+                _note_proxy_success()
             return response
         except Exception as proxy_err:
+            if explicit_proxy or require_proxy:
+                # Hard route: never fall back direct, and never let the
+                # transport's error text (which quotes the proxy URL, often
+                # with credentials) escape unredacted — including via the
+                # exception chain, hence ``from None``.
+                safe_msg = redact_proxy_text(proxy_err, proxy_url=resolved_proxy)
+                wrapped: Exception
+                try:
+                    wrapped = type(proxy_err)(safe_msg)  # type: ignore[call-arg]
+                except Exception:
+                    wrapped = RuntimeError(safe_msg)
+                raise wrapped from None
             # Only transport-shaped errors mean the tunnel is unhealthy; a
             # provider-side failure must not deepen the bypass window.
             _note_direct_fallback(
                 url,
-                str(proxy_err),
+                redact_proxy_text(proxy_err, proxy_url=resolved_proxy),
                 proxy_failure=is_network_or_proxy_error(str(proxy_err)),
             )
     elif proxy_enabled:
         # Cold start or an armed backoff: the request goes direct, and that is
         # counted so the visor cannot claim the tunnel is carrying traffic.
+        # (Unreachable on the explicit/required route: those always have a
+        # resolved proxy or have already raised.)
         reason = (
             "stealth backoff after a proxy failure"
             if in_backoff
@@ -1286,6 +1407,8 @@ def stealth_http_request(
         url,
         headers=headers,
         params=params,
+        data=data,
+        json=json,
         stream=stream,
         timeout=timeout,
     )
@@ -1304,6 +1427,9 @@ __all__ = [
     "get_stealth_warmup_state",
     "get_stealth_fallback_info",
     "get_stealth_status",
+    "normalize_proxy_route",
+    "redact_proxy_text",
+    "redact_proxy_url",
     "stop_stealth_tunnels",
     "stealth_http_request",
     "warmup_stealth_proxy_async",

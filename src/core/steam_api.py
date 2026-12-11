@@ -16,6 +16,55 @@ from managers.db_manager import DatabaseManager
 
 logger = logging.getLogger(__name__)
 
+
+def _redact(text, proxy_url=None) -> str:
+    """Credential-safe rendering of transport errors for logs/returns."""
+    try:
+        from utils.kuroko.redact import redact_proxy_text
+
+        return redact_proxy_text(text, proxy_url=proxy_url)
+    except Exception:
+        return str(text)
+
+
+def _proxies_for(proxy_url):
+    """Per-request ``proxies=`` mapping, or None for the legacy direct path."""
+    clean = str(proxy_url).strip() if proxy_url else ""
+    return {"http": clean, "https": clean} if clean else None
+
+
+def _normalize_route(proxy_url=None, require_proxy: bool = False, what: str = "request"):
+    """Normalize+validate an explicit proxy route (see utils.kuroko.redact).
+
+    Raises RuntimeError/ValueError with credential-safe messages; callers
+    convert to their own failure shape. Runs before any branch, cache use
+    or network access so blank/whitespace/malformed routes can never
+    degrade to a silent direct connection.
+    """
+    from utils.kuroko.redact import normalize_proxy_route
+
+    return normalize_proxy_route(proxy_url, require_proxy=require_proxy, what=what)
+
+
+def _proxy_kwargs(proxy_url=None, require_proxy: bool = False) -> dict:
+    """Proxy kwargs for internal calls, empty unless a route was requested.
+
+    Keeps default-path call shapes identical (internal collaborators and
+    their test doubles never see kwargs they did not need before).
+    """
+    if proxy_url or require_proxy:
+        return {"proxy_url": proxy_url, "require_proxy": require_proxy}
+    return {}
+
+
+def _proxy_refusal(what: str) -> str:
+    """Actionable fail-closed message for require_proxy without a proxy_url."""
+    return (
+        f"Refusing unproxied {what}: require_proxy is set but no explicit "
+        "proxy_url was supplied. Supply the job's proxy_url or disable "
+        "require_proxy; no direct network access was attempted."
+    )
+
 try:
     import gevent.timeout
     GeventTimeout = gevent.timeout.Timeout
@@ -313,7 +362,7 @@ def _steamcmd_note_failure(err: object) -> None:
         _STEAMCMD_DOWN_UNTIL = time.time() + STEAMCMD_BREAKER_SECONDS
         _STEAMCMD_FAILURE_STREAK = 0
         logger.warning(
-            f"SteamCMD API is unreachable ({err}); pausing requests for "
+            f"SteamCMD API is unreachable ({_redact(err)}); pausing requests for "
             f"{STEAMCMD_BREAKER_SECONDS // 60} min so checks are not held up by connect timeouts."
         )
 
@@ -327,22 +376,45 @@ def _steamcmd_note_success() -> None:
 
 import concurrent.futures
 
-def fetch_steamcmd_info(app_id: str, include_header: bool = True) -> dict:
+def fetch_steamcmd_info(
+    app_id: str,
+    include_header: bool = True,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
+) -> dict:
     """
     Fetch app metadata directly from SteamCMD REST API (https://api.steamcmd.net/v1/info/:id).
     Fast, stateless HTTP request with no socket or gevent overhead.
     Returns standard app info dict or {} on failure.
+
+    ``proxy_url`` routes this call (and only this call) through that proxy;
+    with ``require_proxy=True`` and no ``proxy_url`` the call fails closed
+    before any network access and returns {} — it never goes direct.
+    Defaults preserve the legacy route exactly. This HTTP API is the
+    proxy-capable fallback used instead of live Steam CM/PICS, whose shared
+    anonymous client cannot be routed per-request safely.
     """
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "SteamCMD metadata request")
+    except Exception as e:
+        logger.warning(f"SteamCMD info for AppID {app_id}: {_redact(e)}")
+        return {}
+    # Circuit-breaker isolation: an explicit route neither reads nor writes
+    # the shared legacy breaker, so failures against one bad proxy can
+    # never disable unrelated healthy proxies or the direct path.
+    explicit_route = proxy_url is not None
     appid_str = str(app_id)
     url = f"https://api.steamcmd.net/v1/info/{appid_str}"
     max_retries = 2
-    if _steamcmd_breaker_open():
+    if not explicit_route and _steamcmd_breaker_open():
         logger.debug(f"SteamCMD API paused after connection failures; skipping AppID {appid_str}")
         return {}
     for attempt in range(max_retries):
         try:
-            res = requests.get(url, timeout=5)
-            _steamcmd_note_success()
+            res = requests.get(url, timeout=5, proxies=_proxies_for(proxy_url))
+            if not explicit_route:
+                _steamcmd_note_success()
             if res.status_code == 200:
                 payload = res.json()
                 if payload.get("status") == "success":
@@ -420,9 +492,11 @@ def fetch_steamcmd_info(app_id: str, include_header: bool = True) -> dict:
             else:
                 logger.debug(f"SteamCMD API returned HTTP {res.status_code} for AppID {appid_str} (attempt {attempt+1}/{max_retries})")
         except Exception as e:
-            if isinstance(e, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+            if not explicit_route and isinstance(
+                e, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)
+            ):
                 _steamcmd_note_failure(e)
-            logger.debug(f"SteamCMD API request attempt {attempt+1}/{max_retries} failed for AppID {appid_str}: {e}")
+            logger.debug(f"SteamCMD API request attempt {attempt+1}/{max_retries} failed for AppID {appid_str}: {_redact(e, proxy_url)}")
 
         if attempt < max_retries - 1:
             time.sleep(0.3)
@@ -435,13 +509,23 @@ def batched_fetch_steamcmd_info(
     max_workers: int = 50,
     on_progress: Optional[Callable[[int, int], None]] = None,
     include_header: bool = True,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
 ) -> Dict[str, dict]:
     """
     Fetch app info for multiple AppIDs concurrently using SteamCMD REST API.
     Calls on_progress(completed, total) as each request finishes for real-time UI counters.
     Returns Dict[appid_str, app_info_dict].
     Benchmarked optimal: 50 workers / 3s timeout → ~30 apps/s, max latency ~1.5s.
+    ``proxy_url``/``require_proxy`` are forwarded request-scoped to every
+    per-app fetch; under ``require_proxy`` without a proxy no request runs.
     """
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "SteamCMD metadata request")
+    except Exception as e:
+        logger.warning(f"[SteamAPI] {_redact(e)}")
+        return {}
     if not app_ids:
         return {}
 
@@ -451,7 +535,10 @@ def batched_fetch_steamcmd_info(
     lock = threading.Lock()
 
     def _worker(appid_str):
-        return appid_str, fetch_steamcmd_info(appid_str, include_header=include_header)
+        return appid_str, fetch_steamcmd_info(
+            appid_str, include_header=include_header,
+            **_proxy_kwargs(proxy_url, require_proxy),
+        )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, total)) as executor:
         futures = [executor.submit(_worker, str(aid)) for aid in app_ids]
@@ -468,7 +555,7 @@ def batched_fetch_steamcmd_info(
                         except Exception:
                             pass
             except Exception as e:
-                logger.debug(f"Error in batched SteamCMD worker: {e}")
+                logger.debug(f"Error in batched SteamCMD worker: {_redact(e, proxy_url)}")
 
     logger.info(f"SteamCMD REST API fetched info for {len(results)}/{total} AppIDs")
     return results
@@ -478,21 +565,34 @@ class _StoreUnreachable(Exception):
     """The Store could not be asked (offline, proxy, 5xx, rate limit): no verdict."""
 
 
-def _store_release_state(appid: str) -> Tuple[Optional[str], str]:
+def _store_release_state(
+    appid: str,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
+) -> Tuple[Optional[str], str]:
     """(state, name) from the Store: "prerelease" if coming soon, "released" if out,
     None if the Store answered but does not know the app.
 
     Raises _StoreUnreachable when the Store could not be asked at all, so callers
-    never mistake "offline" for "not on Steam".
+    never mistake "offline" for "not on Steam". Under ``require_proxy``
+    without a ``proxy_url`` the Store is not asked at all (unreachable, not
+    "unknown app").
     """
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "Store release-state request")
+    except Exception as e:
+        raise _StoreUnreachable(_redact(e)) from None
+    if require_proxy and not proxy_url:
+        raise _StoreUnreachable(_proxy_refusal("Store release-state request"))
     try:
         resp = requests.get(
             f"https://store.steampowered.com/api/appdetails?appids={appid}",
             timeout=5,
             headers={"User-Agent": "Mozilla/5.0"},
+            proxies=_proxies_for(proxy_url),
         )
     except Exception as e:
-        raise _StoreUnreachable(str(e)) from e
+        raise _StoreUnreachable(_redact(e, proxy_url)) from None
     if resp.status_code != 200:
         raise _StoreUnreachable(f"HTTP {resp.status_code}")
     try:
@@ -507,17 +607,35 @@ def _store_release_state(appid: str) -> Tuple[Optional[str], str]:
     return state, str(data.get("name") or "")
 
 
-def resolve_dlc_release_states(dlc_ids, store_limit: int = 25) -> Dict[str, Tuple[str, str]]:
+def resolve_dlc_release_states(
+    dlc_ids,
+    store_limit: int = 25,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
+) -> Dict[str, Tuple[str, str]]:
     """Verify release state for DLC app ids: ``{id: (state, source)}``.
 
     PICS (via steamcmd info) first; for apps PICS cannot return, the Store's
     coming_soon flag; otherwise "unpublished" (listed by the game but not on
     Steam). Blocking network calls: run off the UI thread.
+    ``proxy_url``/``require_proxy`` route both lookups request-scoped; under
+    ``require_proxy`` without a proxy nothing is asked and ``{}`` returns.
     """
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "DLC release-state lookup")
+    except Exception as e:
+        logger.warning(f"[SteamAPI] {_redact(e)}")
+        return {}
     ids = [str(d) for d in dlc_ids if str(d).isdigit()]
     if not ids:
         return {}
-    results = batched_fetch_steamcmd_info(ids, include_header=False) or {}
+    if require_proxy and not proxy_url:
+        logger.warning(f"[SteamAPI] {_proxy_refusal('DLC release-state lookup')}")
+        return {}
+    results = batched_fetch_steamcmd_info(
+        ids, include_header=False, **_proxy_kwargs(proxy_url, require_proxy)
+    ) or {}
     # PICS only counts as having answered if it returned at least one app; an
     # empty result is "unreachable", not "none of these exist".
     pics_answered = any((v or {}).get("name") for v in results.values())
@@ -532,7 +650,7 @@ def resolve_dlc_release_states(dlc_ids, store_limit: int = 25) -> Dict[str, Tupl
             continue  # left unverified; checked again next time (keeps the Store API happy)
         store_calls += 1
         try:
-            state, _ = _store_release_state(did)
+            state, _ = _store_release_state(did, **_proxy_kwargs(proxy_url, require_proxy))
         except _StoreUnreachable:
             if pics_answered:
                 out[did] = ("unpublished", "none")  # PICS is up and does not have it
@@ -542,16 +660,32 @@ def resolve_dlc_release_states(dlc_ids, store_limit: int = 25) -> Dict[str, Tupl
     return out
 
 
-def expand_dlc_depots(app_info: dict, max_workers: int = 50) -> dict:
+def expand_dlc_depots(
+    app_info: dict,
+    max_workers: int = 50,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
+) -> dict:
     """
     Enriches and expands DLC depots for the given app_info:
     1. For apps using `hasdepotsindlc: 1`, fetches child DLC AppIDs and merges their depots into `app_info["depots"]`.
     2. For apps with inline DLC depots (having `dlcappid`), resolves DLC names and labels them as `[DLC <dlcappid>] <DLC Name>`.
+
+    ``proxy_url``/``require_proxy`` route the child lookups request-scoped;
+    under ``require_proxy`` without a proxy the app is returned unexpanded
+    (and not marked expanded) without any network access.
     """
     if not app_info or not isinstance(app_info, dict):
         return app_info
 
     if app_info.get("dlcs_expanded"):
+        return app_info
+
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "DLC depot expansion")
+    except Exception as e:
+        logger.warning(f"[SteamAPI] {_redact(e)} Returning app info unexpanded.")
         return app_info
 
     has_depots_in_dlc = app_info.get("hasdepotsindlc") in (1, "1", True)
@@ -578,12 +712,22 @@ def expand_dlc_depots(app_info: dict, max_workers: int = 50) -> dict:
         app_info["dlcs_expanded"] = True
         return app_info
 
+    if require_proxy and not proxy_url:
+        logger.warning(
+            f"[SteamAPI] {_proxy_refusal('DLC depot expansion')} "
+            f"(App {app_info.get('appid') or app_info.get('name')}); returning unexpanded."
+        )
+        return app_info
+
     logger.info(
         f"[SteamAPI] App {app_info.get('appid') or app_info.get('name')}: "
         f"Resolving {len(dlc_ids)} child DLC(s) for depot enrichment..."
     )
 
-    dlc_results = batched_fetch_steamcmd_info(list(dlc_ids), max_workers=max_workers, include_header=False)
+    dlc_results = batched_fetch_steamcmd_info(
+        list(dlc_ids), max_workers=max_workers, include_header=False,
+        **_proxy_kwargs(proxy_url, require_proxy),
+    )
 
     # PICS is authoritative for release state. Steam lists upcoming DLC in
     # listofdlc before publishing it, and PICS returns nothing for those apps;
@@ -596,7 +740,9 @@ def expand_dlc_depots(app_info: dict, max_workers: int = 50) -> dict:
             entry["release_src"] = "pics"
             continue
         try:
-            store_state, store_name = _store_release_state(did)
+            store_state, store_name = _store_release_state(
+                did, **_proxy_kwargs(proxy_url, require_proxy)
+            )
         except _StoreUnreachable:
             if pics_ok:
                 entry["releasestate"] = "unpublished"   # PICS answered, just not for this app
@@ -731,23 +877,38 @@ def expand_dlc_depots(app_info: dict, max_workers: int = 50) -> dict:
 _PLACEHOLDER_DEPOT_NAME_RE = re.compile(r"^(?:\[.*?\]\s*)?(?:Depot|DLC)\s+\d+$", re.IGNORECASE)
 
 
-def _store_child_appids(app_id: str) -> List[str]:
+def _store_child_appids(
+    app_id: str,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
+) -> List[str]:
     """Child app ids the Store lists for a base app (its ``dlc`` array).
 
     This is a superset of SteamCMD/PICS ``listofdlc``: soundtrack albums and
     other music apps linked with ``musicalbumforappid`` appear here but not
     in ``listofdlc``, so their depots (e.g. a soundtrack's) are invisible to
-    :func:`expand_dlc_depots`. Returns [] when the Store cannot be asked.
+    :func:`expand_dlc_depots`. Returns [] when the Store cannot be asked —
+    including under ``require_proxy`` without a proxy, where it is not
+    asked at all.
     """
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "Store child lookup")
+    except Exception as e:
+        logger.debug(f"[SteamAPI] {_redact(e)}")
+        return []
+    if require_proxy and not proxy_url:
+        logger.debug(f"[SteamAPI] {_proxy_refusal('Store child lookup')}")
+        return []
     appid_str = str(app_id)
     try:
         resp = requests.get(
             f"https://store.steampowered.com/api/appdetails?appids={appid_str}",
             timeout=5,
             headers={"User-Agent": "Mozilla/5.0"},
+            proxies=_proxies_for(proxy_url),
         )
     except Exception as e:
-        logger.debug(f"[SteamAPI] Store child lookup for App {appid_str} failed: {e}")
+        logger.debug(f"[SteamAPI] Store child lookup for App {appid_str} failed: {_redact(e, proxy_url)}")
         return []
     if resp.status_code != 200:
         logger.debug(f"[SteamAPI] Store child lookup for App {appid_str}: HTTP {resp.status_code}")
@@ -782,6 +943,8 @@ def resolve_unresolved_depot_names(
     save_to_db: bool = True,
     _store_children=None,
     _child_info_fetcher=None,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
 ) -> Dict[str, dict]:
     """Name depots that are still generic placeholders ("Depot <n>").
 
@@ -805,18 +968,29 @@ def resolve_unresolved_depot_names(
     ``_store_children`` / ``_child_info_fetcher`` are dependency-injection
     seams for tests; production defaults use the Store and SteamCMD.
     """
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "depot name resolution")
+    except Exception as e:
+        logger.warning(f"[SteamAPI] {_redact(e)}")
+        return {}
     appid_str = str(app_id or "")
     wanted = {str(d) for d in (depot_ids or []) if str(d).isdigit()}
     if not appid_str.isdigit() or not wanted:
         return {}
 
-    fetch_children = _store_children or _store_child_appids
+    # Production defaults capture the request-scoped proxy route; injected
+    # test seams keep their single-argument contract untouched.
+    fetch_children = _store_children or (
+        lambda aid: _store_child_appids(aid, **_proxy_kwargs(proxy_url, require_proxy))
+    )
     child_ids = [c for c in (fetch_children(appid_str) or []) if str(c).isdigit() and str(c) != appid_str]
     if not child_ids:
         return {}
 
     fetch_info = _child_info_fetcher or (
-        lambda ids: batched_fetch_steamcmd_info(ids, include_header=False)
+        lambda ids: batched_fetch_steamcmd_info(
+            ids, include_header=False, **_proxy_kwargs(proxy_url, require_proxy)
+        )
     )
     child_infos = fetch_info(child_ids) or {}
 
@@ -867,7 +1041,31 @@ def resolve_unresolved_depot_names(
     return records
 
 
-def get_depot_info_from_api(app_id, access_token=None, force_refresh=False):
+def get_depot_info_from_api(
+    app_id,
+    access_token=None,
+    force_refresh=False,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
+):
+    """App/depot metadata: DB cache, then live Steam PICS / SteamCMD / Web API.
+
+    Proxy routing: the shared anonymous Steam CM (PICS) client cannot be
+    routed per-request safely (one global client, concurrent jobs), so under
+    an explicit ``proxy_url`` it is skipped entirely and the proxy-capable
+    SteamCMD HTTP API (plus the Store Web API) is used instead. The local DB
+    cache is served without network under a *valid* routing mode. The
+    route is normalized+validated first: with ``require_proxy=True`` and
+    no (or a blank/malformed) ``proxy_url`` the call fails closed before
+    the cache is even consulted (never a direct request). Defaults
+    preserve the legacy route exactly.
+    """
+    # Normalize+validate the explicit route FIRST, before the DB branch:
+    # a required-but-blank or malformed route refuses here (RuntimeError /
+    # ValueError, credential-safe messages) and never reaches any tier.
+    proxy_url = _normalize_route(proxy_url, require_proxy, "Steam depot metadata lookup")
+
     # 1. Try to get complete info from DB first (unless force_refresh is requested)
     db = DatabaseManager()
     db_data = db.get_app_info(app_id) if not force_refresh else None
@@ -890,7 +1088,9 @@ def get_depot_info_from_api(app_id, access_token=None, force_refresh=False):
 
     if db_data and db_data.get("depots") and has_valid_name and has_manifest_gids:
         if db_data.get("hasdepotsindlc") and not db_data.get("dlcs_expanded"):
-            db_data = expand_dlc_depots(db_data)
+            db_data = expand_dlc_depots(
+                db_data, **_proxy_kwargs(proxy_url, require_proxy)
+            )
             db.upsert_app_info(app_id, db_data)
         logger.info(f"Loaded AppID {app_id} from database.")
         return db_data
@@ -900,13 +1100,31 @@ def get_depot_info_from_api(app_id, access_token=None, force_refresh=False):
             f"Cached data for AppID {app_id} has generic/missing name. Forcing API refresh."
         )
 
+    if require_proxy and not proxy_url:
+        # Unreachable: _normalize_route above already refused this shape
+        # before the DB branch. Kept as a defensive fail-closed guard.
+        raise RuntimeError(
+            _proxy_refusal(f"Steam depot metadata lookup for AppID {app_id}")
+        )
+
     # 2. Fetch remote app info according to update_check_api_provider setting
     from utils.settings import get_settings
     settings = get_settings()
     update_provider = settings.value("update_check_api_provider", "auto", type=str)
 
     final_data = None
-    if update_provider == "steamcmd":
+    if proxy_url:
+        # Explicit per-request route: live CM/PICS is skipped (shared client,
+        # unproxyable per-request) in favour of the SteamCMD HTTP API.
+        logger.debug(
+            f"Fetching app info for AppID {app_id} using SteamCMD REST API via explicit proxy..."
+        )
+        steamcmd_data = fetch_steamcmd_info(
+            app_id, proxy_url=proxy_url, require_proxy=require_proxy
+        )
+        if steamcmd_data and steamcmd_data.get("depots"):
+            final_data = steamcmd_data
+    elif update_provider == "steamcmd":
         # SteamCMD primary
         logger.debug(f"Fetching app info for AppID {app_id} using SteamCMD REST API...")
         steamcmd_data = fetch_steamcmd_info(app_id)
@@ -919,7 +1137,7 @@ def get_depot_info_from_api(app_id, access_token=None, force_refresh=False):
                 if steam_client_data and steam_client_data.get("depots"):
                     final_data = steam_client_data
             except Exception as e:
-                logger.debug(f"PICS fallback error for AppID {app_id}: {e}")
+                logger.debug(f"PICS fallback error for AppID {app_id}: {_redact(e, proxy_url)}")
     else:
         # "auto" or "steampics": live Steam PICS primary
         if SteamClient:
@@ -929,7 +1147,7 @@ def get_depot_info_from_api(app_id, access_token=None, force_refresh=False):
                 if steam_client_data and steam_client_data.get("depots"):
                     final_data = steam_client_data
             except Exception as e:
-                logger.debug(f"PICS fetch error for AppID {app_id}: {e}")
+                logger.debug(f"PICS fetch error for AppID {app_id}: {_redact(e, proxy_url)}")
 
         # Smooth and silent fallback to SteamCMD
         if not final_data:
@@ -938,7 +1156,9 @@ def get_depot_info_from_api(app_id, access_token=None, force_refresh=False):
             if steamcmd_data and steamcmd_data.get("depots"):
                 final_data = steamcmd_data
 
-    web_api_data = _fetch_with_web_api(app_id)
+    web_api_data = _fetch_with_web_api(
+        app_id, **_proxy_kwargs(proxy_url, require_proxy)
+    )
     if not final_data:
         logger.warning(
             f"Steam PICS and SteamCMD failed for AppID {app_id}. Falling back to public Web API."
@@ -956,15 +1176,28 @@ def get_depot_info_from_api(app_id, access_token=None, force_refresh=False):
         final_data["name"] = web_api_data["name"]
 
     if final_data:
-        final_data = expand_dlc_depots(final_data)
+        final_data = expand_dlc_depots(
+            final_data, **_proxy_kwargs(proxy_url, require_proxy)
+        )
         db.upsert_app_info(app_id, final_data)
 
     return final_data
 
 
-def get_app_depots(app_id: str, access_token: str = None, force_refresh: bool = False) -> dict:
-    """Fetch all depots for an app from Steam PICS / API."""
-    data = get_depot_info_from_api(app_id, access_token=access_token, force_refresh=force_refresh)
+def get_app_depots(
+    app_id: str,
+    access_token: str = None,
+    force_refresh: bool = False,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
+) -> dict:
+    """Fetch all depots for an app from Steam PICS / API (see get_depot_info_from_api)."""
+    proxy_url = _normalize_route(proxy_url, require_proxy, "Steam depot metadata lookup")
+    data = get_depot_info_from_api(
+        app_id, access_token=access_token, force_refresh=force_refresh,
+        **_proxy_kwargs(proxy_url, require_proxy),
+    )
     if isinstance(data, dict):
         return data.get("depots", {})
     return {}
@@ -1058,7 +1291,26 @@ def _execute_pics_product_info(worker, request_list, timeout):
     )
 
 
-def _fetch_with_steam_client(app_id, access_token=None):
+def _fetch_with_steam_client(
+    app_id, access_token=None, *, proxy_url: Optional[str] = None, require_proxy: bool = False
+):
+    """Live CM/PICS fetch on the shared anonymous client.
+
+    The shared client connection cannot be routed per-request, so under an
+    explicit proxy route this refuses (returns {}) instead of querying CM
+    outside the job's proxy — callers use the SteamCMD HTTP path instead.
+    """
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "live Steam CM/PICS lookup")
+    except Exception as e:
+        logger.warning(f"[SteamAPI] {_redact(e)} Live PICS skipped.")
+        return {}
+    if proxy_url or require_proxy:
+        logger.warning(
+            f"[SteamAPI] {_proxy_refusal('live Steam CM/PICS lookup')} "
+            "Live PICS skipped; use the proxy-capable SteamCMD HTTP API."
+        )
+        return {}
     if not SteamClient:
         return {}
     try:
@@ -1286,16 +1538,25 @@ def _fetch_with_steam_client(app_id, access_token=None):
     return {}
 
 
-def find_branch_for_buildid(appid: str, buildid: str) -> Optional[str]:
+def find_branch_for_buildid(
+    appid: str,
+    buildid: str,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
+) -> Optional[str]:
     """
     Looks up live Steam PICS branch metadata for an appid and identifies which branch
     corresponds to the given buildid.
     Returns branch name (e.g. 'testingbranch', 'public') or None if not found/matched.
+    ``proxy_url``/``require_proxy`` are forwarded to :func:`get_app_branches`.
     """
     if not appid or not buildid:
         return None
     try:
-        branches = get_app_branches(str(appid))
+        branches = get_app_branches(
+            str(appid), **_proxy_kwargs(proxy_url, require_proxy)
+        )
         if isinstance(branches, dict):
             for b_name, b_info in branches.items():
                 if isinstance(b_info, dict) and str(b_info.get("buildid")) == str(buildid):
@@ -1306,16 +1567,28 @@ def find_branch_for_buildid(appid: str, buildid: str) -> Optional[str]:
     return None
 
 
-def _fetch_with_web_api(app_id):
+def _fetch_with_web_api(
+    app_id, proxy_url: Optional[str] = None, require_proxy: bool = False
+):
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "Store Web API lookup")
+    except Exception as e:
+        logger.warning(f"[SteamAPI] {_redact(e)}")
+        return {}
+    if require_proxy and not proxy_url:
+        logger.warning(f"[SteamAPI] {_proxy_refusal('Store Web API lookup')}")
+        return {}
     url = "https://store.steampowered.com/api/appdetails"
     params = {"appids": app_id}
     try:
-        response = requests.get(url, params=params, timeout=15)
+        response = requests.get(
+            url, params=params, timeout=15, proxies=_proxies_for(proxy_url)
+        )
         response.raise_for_status()
         data = response.json()
         return _parse_web_api_response(app_id, data)
     except requests.exceptions.RequestException as e:
-        logger.error(f"Web API request failed for AppID {app_id}: {e}")
+        logger.error(f"Web API request failed for AppID {app_id}: {_redact(e, proxy_url)}")
     return {}
 
 
@@ -1359,7 +1632,27 @@ def batched_get_product_info(
     is_cancelled=None,
     request_timeout=25,
     on_progress=None,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
 ):
+    """Batched live CM/PICS lookup on the shared client.
+
+    The shared client cannot be routed per-request, so under an explicit
+    proxy route this refuses before any CM traffic and returns {} — callers
+    use :func:`batched_fetch_steamcmd_info` with the same kwargs instead.
+    """
+    try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "batched live Steam CM/PICS lookup")
+    except Exception as e:
+        logger.warning(f"[SteamAPI] {_redact(e)}")
+        return {}
+    if proxy_url or require_proxy:
+        logger.warning(
+            f"[SteamAPI] {_proxy_refusal('batched live Steam CM/PICS lookup')} "
+            "Use batched_fetch_steamcmd_info with proxy_url instead."
+        )
+        return {}
     if access_tokens is None:
         access_tokens = {}
     if not SteamClient:
@@ -1575,14 +1868,24 @@ def batched_get_product_info(
     return all_results
 
 
-def get_manifest_id(appid, depot_id=None, use_cache=True):
+def get_manifest_id(
+    appid,
+    depot_id=None,
+    use_cache=True,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
+):
     try:
+        proxy_url = _normalize_route(proxy_url, require_proxy, "Steam depot metadata lookup")
         if not use_cache:
             # Force a refresh by clearing any existing cache for this app
             db = DatabaseManager()
             db.clear_app_info(appid)
 
-        app_data = get_depot_info_from_api(appid)
+        app_data = get_depot_info_from_api(
+            appid, **_proxy_kwargs(proxy_url, require_proxy)
+        )
         if not app_data:
             return {
                 "success": False,
@@ -1622,7 +1925,10 @@ def get_manifest_id(appid, depot_id=None, use_cache=True):
                 logger.debug(
                     f"Manifest ID not found in cached data for {appid}, trying force refresh"
                 )
-                return get_manifest_id(appid, depot_id, use_cache=False)
+                return get_manifest_id(
+                    appid, depot_id, use_cache=False,
+                    **_proxy_kwargs(proxy_url, require_proxy),
+                )
 
             return {
                 "success": False,
@@ -1650,20 +1956,36 @@ def get_manifest_id(appid, depot_id=None, use_cache=True):
 
 _branch_cache = {}
 
-def get_app_branches(appid: str, access_token: str = None, force_refresh: bool = False) -> dict:
+def get_app_branches(
+    appid: str,
+    access_token: str = None,
+    force_refresh: bool = False,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
+) -> dict:
     """
     Query Steam PICS for available open branches for an AppID.
     If force_refresh=False, returns cached branch info from DB or memory instantly.
+    Under an explicit ``proxy_url`` the live CM/PICS tier is skipped (shared
+    client, unproxyable per-request) and branches come from the SteamCMD
+    HTTP API via that proxy; under ``require_proxy`` without a proxy no
+    network tier runs and the DB/empty fallback answers.
     """
     # Normalise so int and str callers share one cache entry (clear_branch_cache
     # evicts by str(appid)).
     appid = str(appid)
     try:
+        # Normalize inside the try: a refused route lands in the DB-cache
+        # fallback below without any network tier running.
+        proxy_url = _normalize_route(proxy_url, require_proxy, "Steam branch lookup")
         if not force_refresh:
             if appid in _branch_cache:
                 return _branch_cache[appid]
 
-            info = get_depot_info_from_api(appid, access_token)
+            info = get_depot_info_from_api(
+                appid, access_token, **_proxy_kwargs(proxy_url, require_proxy)
+            )
             cached_branches = info.get("branches") if info else None
             if cached_branches and isinstance(cached_branches, dict) and len(cached_branches) > 0:
                 _branch_cache[appid] = cached_branches
@@ -1679,7 +2001,17 @@ def get_app_branches(appid: str, access_token: str = None, force_refresh: bool =
         update_provider = settings.value("update_check_api_provider", "auto", type=str)
         branches = {}
 
-        if update_provider in ("auto", "steampics"):
+        if proxy_url or require_proxy:
+            # Explicit route: SteamCMD HTTP only, never the shared CM client.
+            try:
+                cmd_info = fetch_steamcmd_info(
+                    appid, proxy_url=proxy_url, require_proxy=require_proxy
+                )
+                branches = cmd_info.get("branches", {}) if cmd_info else {}
+            except Exception as cmd_err:
+                logger.debug(f"SteamCMD branch fetch error for {appid}: {_redact(cmd_err, proxy_url)}")
+                branches = {}
+        elif update_provider in ("auto", "steampics"):
             # 1. Primary: live steam.client PICS (Valve Direct, authoritative)
             logger.debug(f"Fetching branches for AppID {appid} via live Steam PICS...")
             try:
@@ -1690,7 +2022,7 @@ def get_app_branches(appid: str, access_token: str = None, force_refresh: bool =
                     if bid:
                         branches = {"public": {"buildid": str(bid)}}
             except Exception as pics_err:
-                logger.debug(f"PICS branch fetch error for {appid}: {pics_err}")
+                logger.debug(f"PICS branch fetch error for {appid}: {_redact(pics_err, proxy_url)}")
                 branches = {}
 
             # Smooth and silent fallback to SteamCMD if PICS returned nothing
@@ -1700,7 +2032,7 @@ def get_app_branches(appid: str, access_token: str = None, force_refresh: bool =
                     cmd_info = fetch_steamcmd_info(appid)
                     branches = cmd_info.get("branches", {}) if cmd_info else {}
                 except Exception as cmd_err:
-                    logger.debug(f"SteamCMD branch fetch error for {appid}: {cmd_err}")
+                    logger.debug(f"SteamCMD branch fetch error for {appid}: {_redact(cmd_err, proxy_url)}")
                     branches = {}
         else:
             # 1. Primary: SteamCMD REST API (fast 0.2s HTTP call)
@@ -1718,7 +2050,7 @@ def get_app_branches(appid: str, access_token: str = None, force_refresh: bool =
                         if bid:
                             branches = {"public": {"buildid": str(bid)}}
                 except Exception as pics_err:
-                    logger.debug(f"PICS branch fallback error for {appid}: {pics_err}")
+                    logger.debug(f"PICS branch fallback error for {appid}: {_redact(pics_err, proxy_url)}")
                     branches = {}
 
         if branches:
