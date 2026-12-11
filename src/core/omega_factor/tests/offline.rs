@@ -4347,3 +4347,503 @@ async fn priority1_terminal_spec_save_failure_is_warning_not_fatal_after_durable
         "completed depots must not resurrect as incomplete: {incomplete:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Omega bandwidth policy: initial speed cap, persistence, resume provenance.
+// ---------------------------------------------------------------------------
+
+/// Incompressible deterministic bytes (xorshift64): the wire chunk tracks
+/// the plaintext size, so loopback elapsed time measures the throttle
+/// rate instead of a compression artifact.
+fn random_bytes(seed: u64, n: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15).max(1);
+    (0..n)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect()
+}
+
+/// One file of four 192 KiB incompressible chunks (~768 KiB of wire).
+#[allow(clippy::type_complexity)]
+fn speed_fixture() -> (Vec<u8>, Vec<(ChunkId, Vec<u8>)>, Vec<u8>) {
+    let mut content = Vec::new();
+    let mut wires = Vec::new();
+    let mut chunks = Vec::new();
+    let mut offset = 0u64;
+    for i in 0..4u64 {
+        let part = random_bytes(0x5EED + i, 192 * 1024);
+        let (id, wire) = make_wire_chunk(&part);
+        chunks.push((
+            id,
+            SteamAdler32::compute(&part).0,
+            part.len() as u32,
+            offset,
+        ));
+        offset += part.len() as u64;
+        wires.push((id, wire));
+        content.extend_from_slice(&part);
+    }
+    let manifest = serialize_manifest(&[TestFile {
+        name: "blob.bin".into(),
+        content: content.clone(),
+        chunks,
+    }]);
+    (manifest, wires, content)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn initial_speed_limit_throttles_loopback_from_first_byte_and_persists() {
+    use std::time::{Duration, Instant};
+
+    let (manifest_bytes, wires, expected) = speed_fixture();
+    let wire_total: usize = wires.iter().map(|(_, w)| w.len()).sum();
+    assert!(wire_total > 700_000, "fixture wire too small: {wire_total}");
+
+    // Rotation: the first explicit server always 403s, so fetches rotate
+    // to the good server mid-job; the single global limiter must still
+    // hold the configured rate across the rotation.
+    let bad = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("/depot/{DEPOT_ID}/chunk/.*")))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1..=10)
+        .mount(&bad)
+        .await;
+    let good = MockServer::start().await;
+    mount_chunks(&good, &wires).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+
+    const CAP: u64 = 262_144; // 256 KiB/s -> ~3s for ~768 KiB of wire
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.max_concurrency = 4;
+    req.speed_limit_bps = Some(CAP);
+    req.servers = ServerSource::Explicit(vec![
+        Server::parse_explicit(&format!("http://{}", bad.address())).unwrap(),
+        Server::parse_explicit(&format!("http://{}", good.address())).unwrap(),
+    ]);
+
+    // Control starts UNLIMITED (the historical library shape): the job
+    // request's initial cap must be applied by the engine before the
+    // first network read, not left to a post-spawn caller race.
+    let control = Control::new(4);
+    assert_eq!(control.speed_limit(), 0);
+    let (tx, drain) = drain_events();
+    let t0 = Instant::now();
+    let report = omega_factor::run_job(req, control.clone(), tx)
+        .await
+        .expect("capped job runs");
+    let elapsed = t0.elapsed();
+    let events = drain.await.unwrap();
+    bad.verify().await;
+
+    assert!(report.success(), "report: {report:?}");
+    assert_eq!(control.speed_limit(), CAP, "engine must apply the cap");
+    // Actual loopback throughput over a sufficient interval: unlimited
+    // loopback would land this in well under a second; the 256 KiB/s cap
+    // (minus at most one 64 KiB burst allowance) must take ~3s.
+    assert!(
+        elapsed >= Duration::from_millis(2000),
+        "initial cap did not throttle from the first byte: {elapsed:?} for {wire_total} wire bytes at {CAP} B/s"
+    );
+    let avg_bps = report.wire_bytes as f64 / elapsed.as_secs_f64();
+    assert!(
+        avg_bps <= CAP as f64 * 1.6,
+        "average loopback rate {avg_bps} B/s exceeds cap {CAP} B/s by too much over {elapsed:?}"
+    );
+    assert_eq!(std::fs::read(out_dir.join("blob.bin")).unwrap(), expected);
+
+    // Truthful telemetry: JobStarted carries the configured cap from the
+    // very first event; Progress keeps reporting it live.
+    let started = events.iter().find_map(|e| {
+        if let OmegaEvent::JobStarted {
+            speed_limit_bps,
+            current_concurrency,
+            requested_cell_id,
+            ..
+        } = e
+        {
+            Some((*speed_limit_bps, *current_concurrency, *requested_cell_id))
+        } else {
+            None
+        }
+    });
+    assert_eq!(started, Some((CAP, 4, 0)));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        OmegaEvent::Progress { speed_limit_bps, .. } if *speed_limit_bps == CAP
+    )));
+
+    // The cap persists as a plain request setting (no key/proxy secrets).
+    let spec = omega_factor::load_job_spec(&out_dir).unwrap();
+    assert_eq!(spec.request.speed_limit_bps, CAP);
+    let raw = std::fs::read_to_string(omega_factor::jobspec::spec_path(&out_dir)).unwrap();
+    assert!(raw.contains("\"speed_limit_bps\": 262144"), "{raw}");
+    assert!(!raw.contains(&hex(&KEY)), "depot key must not persist");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn initialized_control_cap_is_authoritative_and_persisted() {
+    // One source of truth: a Control initialized at construction (the
+    // CLI shape) wins over a differing request override, and the
+    // Control's effective value is what JobStarted reports and the
+    // spec persists. The request's 1 B/s would take minutes if applied;
+    // the initialized 10 MB/s Control must complete immediately.
+    let (manifest_bytes, wires, _expected) = build_fixture();
+    let server = MockServer::start().await;
+    mount_chunks(&server, &wires).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.speed_limit_bps = Some(1);
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
+
+    let control = Control::new_with_speed_limit(4, 10_000_000);
+    let (tx, drain) = drain_events();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        omega_factor::run_job(req, control.clone(), tx),
+    )
+    .await
+    .expect("initialized Control cap must win over the request override")
+    .expect("job runs");
+    let events = drain.await.unwrap();
+    assert!(report.success(), "report: {report:?}");
+    assert_eq!(control.speed_limit(), 10_000_000);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        OmegaEvent::JobStarted {
+            speed_limit_bps: 10_000_000,
+            ..
+        }
+    )));
+    let spec = omega_factor::load_job_spec(&out_dir).unwrap();
+    assert_eq!(
+        spec.request.speed_limit_bps, 10_000_000,
+        "persisted spec must carry the one resolved effective cap"
+    );
+}
+
+/// Spawn the binary in --machine mode with piped stdin/stdout; returns the
+/// child plus a line channel for its NDJSON events.
+fn spawn_machine_worker(
+    args: &[String],
+) -> (
+    std::process::Child,
+    std::process::ChildStdin,
+    std::sync::mpsc::Receiver<String>,
+) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_omega_factor"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("worker spawns");
+    let stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    (child, stdin, rx)
+}
+
+fn recv_line_until(
+    rx: &std::sync::mpsc::Receiver<String>,
+    needle: &str,
+    timeout: std::time::Duration,
+) -> String {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for '{needle}'");
+        let line = rx
+            .recv_timeout(remaining)
+            .unwrap_or_else(|e| panic!("waiting for '{needle}': {e}"));
+        if line.contains(needle) {
+            return line;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_speed_limit_applies_before_first_read_and_cancel_while_throttled() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let (manifest_bytes, wires, _expected) = speed_fixture();
+    let server = MockServer::start().await;
+    mount_chunks(&server, &wires).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+
+    let args: Vec<String> = vec![
+        "--machine".into(),
+        "-auto-downloads".into(),
+        "-speed-limit".into(),
+        "262144".into(),
+        "-app".into(),
+        "480".into(),
+        "-depot".into(),
+        DEPOT_ID.to_string(),
+        "-manifest".into(),
+        MANIFEST_GID.to_string(),
+        "-manifestfile".into(),
+        manifest_path.to_str().unwrap().into(),
+        "-depotkey".into(),
+        hex(&KEY),
+        "-dir".into(),
+        out_dir.to_str().unwrap().into(),
+        "-cdn-server".into(),
+        format!("http://{}", server.address()),
+    ];
+    let (mut child, mut stdin, rx) = spawn_machine_worker(&args);
+
+    // JobStarted is emitted only after durable spec/journal start; its
+    // speed_limit_bps must already be the CLI cap — i.e. configured
+    // before any chunk read, not raced in afterwards via stdin.
+    let started = recv_line_until(&rx, "\"job_started\"", Duration::from_secs(10));
+    assert!(
+        started.contains("\"speed_limit_bps\":262144"),
+        "JobStarted must carry the initial CLI cap: {started}"
+    );
+    assert!(
+        started.contains("\"current_concurrency\":16"),
+        "internal default concurrency (no -max-downloads from caller) must be 16: {started}"
+    );
+
+    // Pause holds the throttled transfer: no job_finished while paused.
+    writeln!(stdin, "{{\"cmd\":\"pause\"}}").unwrap();
+    stdin.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "paused throttled job must still be running"
+    );
+
+    // Resume, then cancel while throttled: must exit promptly (not after
+    // the multi-second capped transfer would finish) with a resumable
+    // failed spec that preserved the cap.
+    writeln!(stdin, "{{\"cmd\":\"resume\"}}").unwrap();
+    stdin.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let t_cancel = Instant::now();
+    writeln!(stdin, "{{\"cmd\":\"cancel\"}}").unwrap();
+    stdin.flush().unwrap();
+    let status = wait_for_child(&mut child, 10);
+    assert!(
+        t_cancel.elapsed() < Duration::from_secs(5),
+        "cancel during throttle must be prompt: {:?}",
+        t_cancel.elapsed()
+    );
+    assert_eq!(status.code(), Some(2), "cancelled job exits 2");
+    let spec = omega_factor::load_job_spec(&out_dir).unwrap();
+    assert_eq!(spec.status, "failed");
+    assert_eq!(
+        spec.request.speed_limit_bps, 262_144,
+        "CLI cap must persist on the interrupted job for resume"
+    );
+    assert_eq!(spec.request.max_concurrency, 16);
+    assert_eq!(spec.request.auto_concurrency, Some((2, 16)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_early_queued_stdin_speed_zero_is_not_reset_by_engine() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    // The initial CLI cap is initialized exactly once before live
+    // commands are accepted. A set_speed_limit(0) queued on stdin from
+    // the very start must survive engine startup: it must not be
+    // overwritten back to the CLI request cap (which also keeps the
+    // persisted spec and JobStarted reporting one effective source).
+    let (manifest_bytes, wires, _expected) = speed_fixture();
+    let server = MockServer::start().await;
+    mount_chunks(&server, &wires).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+
+    let args: Vec<String> = vec![
+        "--machine".into(),
+        "-speed-limit".into(),
+        "262144".into(),
+        "-app".into(),
+        "480".into(),
+        "-depot".into(),
+        DEPOT_ID.to_string(),
+        "-manifest".into(),
+        MANIFEST_GID.to_string(),
+        "-manifestfile".into(),
+        manifest_path.to_str().unwrap().into(),
+        "-depotkey".into(),
+        hex(&KEY),
+        "-dir".into(),
+        out_dir.to_str().unwrap().into(),
+        "-cdn-server".into(),
+        format!("http://{}", server.address()),
+    ];
+    let (mut child, mut stdin, rx) = spawn_machine_worker(&args);
+    writeln!(stdin, "{{\"cmd\":\"set_speed_limit\",\"value\":0}}").unwrap();
+    stdin.flush().unwrap();
+
+    // Deterministic synchronization: wait until an emitted event
+    // (JobStarted or a later Progress) reports the live-applied 0.
+    // The engine must never reset it back to the CLI request cap, so
+    // every telemetry line from that point on carries 0.
+    let effective = recv_line_until(&rx, "\"speed_limit_bps\":0", Duration::from_secs(10));
+    assert!(
+        effective.contains("job_started") || effective.contains("progress"),
+        "early stdin set_speed_limit(0) must become effective: {effective}"
+    );
+    let _ = writeln!(stdin, "{{\"cmd\":\"cancel\"}}");
+    let _ = stdin.flush();
+    let _ = wait_for_child(&mut child, 10);
+    let spec = omega_factor::load_job_spec(&out_dir).unwrap();
+    assert_eq!(
+        spec.request.speed_limit_bps, 0,
+        "persisted spec must carry the one effective cap (stdin 0), not the reset CLI request"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_resume_preserves_saved_speed_limit_and_explicit_zero_clears_it() {
+    use std::time::{Duration, Instant};
+
+    let (manifest_bytes, wires, expected) = speed_fixture();
+    let server = MockServer::start().await;
+    mount_chunks(&server, &wires).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+
+    // Seed a resumable saved spec carrying a cap (library writer, same
+    // shape a cancelled -speed-limit job leaves behind).
+    let mut seed = JobRequest::new(480, out_dir.clone());
+    seed.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path: manifest_path.clone(),
+        key_hex: hex(&KEY),
+    }];
+    seed.speed_limit_bps = Some(262_144);
+    seed.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
+    omega_factor::save_job_spec(&out_dir, &seed, "running", Some("job-seed".into())).unwrap();
+
+    // Missing -speed-limit on resume: saved cap preserved AND applied
+    // from the first byte of the resumed attempt (throttled loopback).
+    let t0 = Instant::now();
+    let resumed = run_worker_args(&[
+        "resume".into(),
+        "--machine".into(),
+        "-dir".into(),
+        out_dir.to_str().unwrap().into(),
+        "-depotkey".into(),
+        hex(&KEY),
+        "--ignore-stdin-eof".into(),
+    ]);
+    let elapsed = t0.elapsed();
+    assert!(
+        resumed.status.success(),
+        "resume must succeed: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&resumed.stdout);
+    assert!(
+        stdout.contains("\"speed_limit_bps\":262144"),
+        "resumed JobStarted must carry the preserved saved cap: {stdout}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(1500),
+        "resumed attempt must apply the saved cap from its first byte: {elapsed:?}"
+    );
+    assert_eq!(std::fs::read(out_dir.join("blob.bin")).unwrap(), expected);
+    let spec = omega_factor::load_job_spec(&out_dir).unwrap();
+    assert_eq!(spec.request.speed_limit_bps, 262_144);
+
+    // Explicit -speed-limit 0 on resume clears the saved cap (provenance:
+    // supplied flag wins, including the unlimited sentinel).
+    let cleared = run_worker_args(&[
+        "resume".into(),
+        "--machine".into(),
+        "-dir".into(),
+        out_dir.to_str().unwrap().into(),
+        "-depotkey".into(),
+        hex(&KEY),
+        "--ignore-stdin-eof".into(),
+        "-speed-limit".into(),
+        "0".into(),
+    ]);
+    assert!(
+        cleared.status.success(),
+        "zero-override resume must succeed: {}",
+        String::from_utf8_lossy(&cleared.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&cleared.stdout);
+    assert!(
+        stdout.contains("\"speed_limit_bps\":0"),
+        "zero override must report unlimited in JobStarted: {stdout}"
+    );
+    let spec = omega_factor::load_job_spec(&out_dir).unwrap();
+    assert_eq!(
+        spec.request.speed_limit_bps, 0,
+        "explicit -speed-limit 0 must clear the saved cap"
+    );
+}

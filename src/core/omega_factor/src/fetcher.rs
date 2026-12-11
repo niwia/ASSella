@@ -13,6 +13,7 @@
 //!   duplicates a straggler chunk onto a second host after 2× latency EWMA.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,6 +35,15 @@ use crate::session::TokenBroker;
 struct Bucket {
     tokens: f64,
     last: Instant,
+    /// Configured speed cap (0 = unlimited) and whether it has been
+    /// explicitly initialized (by `new_with_speed_limit`, any
+    /// `set_speed_limit`, or `initialize_speed_limit_if_unset`). Kept
+    /// under this ONE lock together with the token state so engine
+    /// startup resolution (`initialize_speed_limit_if_unset`) and live
+    /// setters serialize atomically: a live setter can never be
+    /// overwritten by a racing startup initialization.
+    speed_bps: u64,
+    speed_initialized: bool,
 }
 
 /// Live job control. Cheap to clone (all `Arc` internals); the stdio worker
@@ -41,7 +51,6 @@ struct Bucket {
 pub struct Control {
     paused: AtomicBool,
     limit: AtomicUsize,
-    speed_bps: AtomicU64,
     cancel: CancellationToken,
     notify: Notify,
     active: std::sync::Mutex<usize>,
@@ -62,17 +71,35 @@ impl Drop for Permit {
 }
 
 impl Control {
+    /// Historical constructor: unlimited and *uninitialized* — the
+    /// engine may still adopt a job request's initial cap onto it
+    /// exactly once at job start.
     pub fn new(limit: usize) -> Arc<Self> {
+        Self::build(limit, 0, false)
+    }
+
+    /// Construct with an initial speed cap (`speed_bps`, 0 = unlimited)
+    /// already in effect *and initialized*, so the cap applies before
+    /// the first network read and before any live command is accepted.
+    /// An initialized Control is authoritative: the engine resolves the
+    /// job's effective cap from it (one source for persistence/events)
+    /// and never reapplies a request cap over it.
+    pub fn new_with_speed_limit(limit: usize, speed_bps: u64) -> Arc<Self> {
+        Self::build(limit, speed_bps, true)
+    }
+
+    fn build(limit: usize, speed_bps: u64, speed_initialized: bool) -> Arc<Self> {
         Arc::new(Self {
             paused: AtomicBool::new(false),
             limit: AtomicUsize::new(limit.max(1)),
-            speed_bps: AtomicU64::new(0),
             cancel: CancellationToken::new(),
             notify: Notify::new(),
             active: std::sync::Mutex::new(0),
             bucket: std::sync::Mutex::new(Bucket {
                 tokens: 0.0,
                 last: Instant::now(),
+                speed_bps,
+                speed_initialized,
             }),
         })
     }
@@ -112,10 +139,18 @@ impl Control {
         self.active.lock().map(|g| *g).unwrap_or(0)
     }
 
-    /// 0 = unlimited.
+    /// 0 = unlimited. Explicitly configuring the cap marks it
+    /// initialized under the bucket lock: subsequent engine startup
+    /// resolution treats the Control value as authoritative and never
+    /// resets it.
     pub fn set_speed_limit(&self, bps: u64) {
-        self.speed_bps.store(bps, Ordering::SeqCst);
-        if let Ok(mut b) = self.bucket.lock() {
+        {
+            let mut b = self
+                .bucket
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            b.speed_bps = bps;
+            b.speed_initialized = true;
             b.tokens = 0.0;
             b.last = Instant::now();
         }
@@ -123,7 +158,45 @@ impl Control {
     }
 
     pub fn speed_limit(&self) -> u64 {
-        self.speed_bps.load(Ordering::SeqCst)
+        self.bucket.lock().map(|b| b.speed_bps).unwrap_or(0)
+    }
+
+    pub fn speed_limit_initialized(&self) -> bool {
+        self.bucket
+            .lock()
+            .map(|b| b.speed_initialized)
+            .unwrap_or(false)
+    }
+
+    /// Atomically initialize the cap to `bps` ONLY if not already
+    /// initialized, under the same bucket lock `set_speed_limit` takes,
+    /// and return the effective cap. A live setter racing startup can
+    /// therefore never be overwritten by initialization: either the
+    /// setter takes the lock first (initialization observes and returns
+    /// its value untouched) or initialization takes it first (the
+    /// setter, called later, overwrites normally). This is the ONLY
+    /// startup-resolution primitive — never check-then-set with
+    /// separate atomics.
+    pub fn initialize_speed_limit_if_unset(&self, bps: u64) -> u64 {
+        let (effective, changed) = {
+            let mut b = self
+                .bucket
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if b.speed_initialized {
+                (b.speed_bps, false)
+            } else {
+                b.speed_bps = bps;
+                b.speed_initialized = true;
+                b.tokens = 0.0;
+                b.last = Instant::now();
+                (bps, true)
+            }
+        };
+        if changed {
+            self.notify.notify_waiters();
+        }
+        effective
     }
 
     /// Block until a concurrency slot is free, the job is resumed, or the
@@ -154,6 +227,27 @@ impl Control {
         }
     }
 
+    /// Non-blocking `acquire`: take a concurrency slot only if one is
+    /// free right now (not paused, not cancelled, below the limit).
+    /// Used for hedged duplicate requests, which must count toward the
+    /// same global ceiling as primary fetches: under cap=1 the primary
+    /// holds the only slot, so hedging simply does not start (waiting
+    /// for a slot would stall polling the primary attempt).
+    pub fn try_acquire(self: &Arc<Self>) -> Option<Permit> {
+        if self.cancel.is_cancelled() || self.paused.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut active = self.active.lock().ok()?;
+        if *active < self.limit() {
+            *active += 1;
+            Some(Permit {
+                control: self.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
     /// Token-bucket throttle called per streamed piece. No-op when unlimited.
     pub async fn throttle(&self, n: usize) -> Result<(), FetchError> {
         let mut remaining = n as f64;
@@ -164,7 +258,22 @@ impl Control {
             if self.cancel.is_cancelled() {
                 return Err(FetchError::Cancelled);
             }
-            let rate = self.speed_bps.load(Ordering::SeqCst);
+            if self.paused.load(Ordering::SeqCst) {
+                // Pause holds an in-flight (already-received) piece too,
+                // not just new acquisitions: wait here without consuming
+                // bucket tokens until resume (or cancellation). The
+                // bucket's `last` is left untouched, so any accrual
+                // during the pause stays bounded by the existing
+                // max-burst cap when the transfer resumes.
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => return Err(FetchError::Cancelled),
+                    _ = self.notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+                continue;
+            }
+            let rate = self.speed_limit();
             if rate == 0 {
                 return Ok(());
             }
@@ -197,6 +306,90 @@ impl Control {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Active-network-time waits (deadlines exclude deliberate pause/throttle)
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`wait_active`].
+enum ActiveWait<T> {
+    Done(T),
+    /// Active-time budget exhausted (genuine network stall/trickle).
+    Timeout,
+    Cancelled,
+}
+
+/// Poll `fut` until it completes, the active-time `budget` is exhausted,
+/// or the job is cancelled — excluding deliberate pause time from the
+/// budget. Wall time spent paused (at entry or entered mid-wait, via
+/// `Control` notifications, rechecked at ≤100ms slices) is reported as
+/// the returned excluded duration and never counts against `budget`, so
+/// a healthy transfer paused past its deadline still completes after
+/// resume, while a genuinely stalled network still times out. The
+/// future is retained across slices (`&mut`), never dropped mid-poll.
+async fn wait_active<T, F>(
+    control: &Control,
+    budget: Duration,
+    fut: &mut F,
+) -> (ActiveWait<T>, Duration)
+where
+    F: Future<Output = T> + Unpin,
+{
+    let mut spent = Duration::ZERO;
+    let mut excluded = Duration::ZERO;
+    loop {
+        if control.cancel.is_cancelled() {
+            return (ActiveWait::Cancelled, excluded);
+        }
+        if control.is_paused() {
+            let wait_start = Instant::now();
+            tokio::select! {
+                biased;
+                _ = control.cancel.cancelled() => return (ActiveWait::Cancelled, excluded),
+                _ = control.notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            excluded += wait_start.elapsed();
+            continue;
+        }
+        if spent >= budget {
+            return (ActiveWait::Timeout, excluded);
+        }
+        let slice = budget.saturating_sub(spent).min(Duration::from_millis(100));
+        let seg_start = Instant::now();
+        let timed = tokio::time::timeout(slice, &mut *fut);
+        tokio::pin!(timed);
+        tokio::select! {
+            biased;
+            _ = control.cancel.cancelled() => return (ActiveWait::Cancelled, excluded),
+            r = &mut timed => {
+                spent += seg_start.elapsed();
+                match r {
+                    Ok(v) => return (ActiveWait::Done(v), excluded),
+                    Err(_) => continue,
+                }
+            }
+            _ = control.notify.notified() => {
+                // Pause/limit changed during this slice: charge at most
+                // the slice (<=100ms) and re-evaluate at the loop top.
+                spent += seg_start.elapsed().min(slice);
+                continue;
+            }
+        }
+    }
+}
+
+/// Wall elapsed since `started` minus deliberate waits (pause excluded
+/// by `wait_active` plus time spent inside `Control::throttle`, which
+/// covers both bucket waits under contention and pause-while-throttled).
+/// All attempt network budgets and reported latency/bps use this
+/// active-network time, never raw wall time. The budgets themselves
+/// are FIXED functions of the attempt deadline only — the bandwidth
+/// cap never enters them, so raising/lowering the cap (live or at
+/// header time) can never stretch or shrink a network stall bound.
+fn active_elapsed_since(started: Instant, deliberate: Duration) -> Duration {
+    started.elapsed().saturating_sub(deliberate)
 }
 
 // ---------------------------------------------------------------------------
@@ -904,12 +1097,33 @@ impl SmartFetcher {
             req = req.header(reqwest::header::HOST, &server.vhost);
         }
 
-        let resp = tokio::select! {
-            biased;
-            _ = self.control.cancel.cancelled() => return AttemptOutcome::Cancelled,
-            r = tokio::time::timeout(deadline, req.send()) => match r {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => return AttemptOutcome::Retryable {
+        // Header deadline in active-network time: deliberate pause time
+        // during the header wait is excluded and carried into the
+        // body's deliberate-wait accounting below.
+        let mut send_fut = Box::pin(req.send());
+        let (send_result, mut deliberate_wait) =
+            match wait_active(&self.control, deadline, &mut send_fut).await {
+                (ActiveWait::Done(r), excluded) => (r, excluded),
+                (ActiveWait::Timeout, _) => {
+                    return AttemptOutcome::Retryable {
+                        message: format!(
+                            "header deadline ({:.1}s) expired on {}",
+                            deadline.as_secs_f64(),
+                            server.host
+                        ),
+                        retry_after: None,
+                        auth_required: false,
+                        not_found: false,
+                        timed_out: true,
+                        latency_ms: deadline.as_secs_f64() * 1000.0,
+                    }
+                }
+                (ActiveWait::Cancelled, _) => return AttemptOutcome::Cancelled,
+            };
+        let resp = match send_result {
+            Ok(r) => r,
+            Err(e) => {
+                return AttemptOutcome::Retryable {
                     // without_url(): reqwest embeds the full request URL in
                     // its Display, which would leak ?__token__=… into logs.
                     message: format!("transport error from {}: {}", server.host, e.without_url()),
@@ -918,15 +1132,7 @@ impl SmartFetcher {
                     not_found: false,
                     timed_out: false,
                     latency_ms: 0.0,
-                },
-                Err(_) => return AttemptOutcome::Retryable {
-                    message: format!("header deadline ({:.1}s) expired on {}", deadline.as_secs_f64(), server.host),
-                    retry_after: None,
-                    auth_required: false,
-                    not_found: false,
-                    timed_out: true,
-                    latency_ms: deadline.as_secs_f64() * 1000.0,
-                },
+                };
             }
         };
 
@@ -960,62 +1166,51 @@ impl SmartFetcher {
         let wire_cap = max_wire_bytes
             .unwrap_or(DEFAULT_MAX_CHUNK_WIRE_BYTES)
             .min(DEFAULT_MAX_CHUNK_WIRE_BYTES);
-        // With a speed limit, the 60s per-piece stall timeout alone lets a
-        // 1-byte-per-59s trickle hold the attempt forever. Bound the total
-        // duration instead: deadline + generous allowance for throttled
-        // transfer of a full-cap body at the configured limit.
-        let speed_limit = self.control.speed_limit();
-        let hard_duration = if speed_limit > 0 {
-            let expected_secs = (wire_cap as u64) / speed_limit.max(1);
-            deadline + Duration::from_secs(expected_secs.saturating_mul(2).saturating_add(120))
-        } else {
-            deadline
-        };
+        // All body bounds below use ACTIVE network time: wall time minus
+        // deliberate waits (pause time excluded by `wait_active`, plus
+        // time inside `Control::throttle` — bucket waits under global
+        // contention and pause-while-throttled). The budget is FIXED:
+        // the attempt `deadline` bounds the whole attempt's active time
+        // (headers + body) regardless of the bandwidth cap, at header
+        // time or changed live mid-transfer. The cap only paces
+        // `throttle` (excluded deliberate time), so it can never stretch
+        // a network stall bound (a 1-byte-per-59s trickle refuses at
+        // `deadline` of active time in every cap state), and a healthy
+        // self-throttled transfer needs no cap-derived extension because
+        // its throttle waits never count as active time.
         let mut body: Vec<u8> = Vec::with_capacity(cap);
         let mut stream = resp.bytes_stream();
         loop {
-            if speed_limit > 0 && started.elapsed() > hard_duration {
-                return AttemptOutcome::Retryable {
-                    message: format!(
-                        "attempt exceeded maximum duration on {} (trickling server?)",
-                        server.host
-                    ),
-                    retry_after: None,
-                    auth_required: false,
-                    not_found: false,
-                    timed_out: true,
-                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-                };
-            }
-            let remaining_deadline = deadline.saturating_sub(started.elapsed());
-            if remaining_deadline.is_zero() && self.control.speed_limit() == 0 {
+            let active_elapsed = active_elapsed_since(started, deliberate_wait);
+            let remaining = deadline.saturating_sub(active_elapsed);
+            if remaining.is_zero() {
                 return AttemptOutcome::Retryable {
                     message: format!("body deadline expired on {}", server.host),
                     retry_after: None,
                     auth_required: false,
                     not_found: false,
                     timed_out: true,
-                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    latency_ms: active_elapsed.as_secs_f64() * 1000.0,
                 };
             }
-            let piece_timeout = if self.control.speed_limit() == 0 {
-                remaining_deadline
-            } else {
-                Duration::from_secs(60)
-            };
-            let piece = tokio::select! {
-                biased;
-                _ = self.control.cancel.cancelled() => return AttemptOutcome::Cancelled,
-                p = tokio::time::timeout(piece_timeout, stream.next()) => match p {
-                    Ok(item) => item,
-                    Err(_) => return AttemptOutcome::Retryable {
+            let piece_timeout = remaining;
+            let mut next_fut = Box::pin(stream.next());
+            let (piece_outcome, excluded) =
+                wait_active(&self.control, piece_timeout, &mut next_fut).await;
+            deliberate_wait += excluded;
+            let piece = match piece_outcome {
+                ActiveWait::Done(item) => item,
+                ActiveWait::Cancelled => return AttemptOutcome::Cancelled,
+                ActiveWait::Timeout => {
+                    return AttemptOutcome::Retryable {
                         message: format!("stream stalled on {}", server.host),
                         retry_after: None,
                         auth_required: false,
                         not_found: false,
                         timed_out: true,
-                        latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    },
+                        latency_ms: active_elapsed_since(started, deliberate_wait).as_secs_f64()
+                            * 1000.0,
+                    }
                 }
             };
             match piece {
@@ -1025,7 +1220,13 @@ impl SmartFetcher {
                     // losers are honestly included in wire totals.
                     self.wire_bytes
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    if let Err(e) = self.control.throttle(bytes.len()).await {
+                    // Time inside throttle is deliberate (bucket wait
+                    // under contention and/or pause): exclude it from
+                    // every active-time bound and from reported latency.
+                    let throttle_start = Instant::now();
+                    let throttle_result = self.control.throttle(bytes.len()).await;
+                    deliberate_wait += throttle_start.elapsed();
+                    if let Err(e) = throttle_result {
                         return match e {
                             FetchError::Cancelled => AttemptOutcome::Cancelled,
                             other => AttemptOutcome::Retryable {
@@ -1048,7 +1249,9 @@ impl SmartFetcher {
                             auth_required: false,
                             not_found: false,
                             timed_out: false,
-                            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            latency_ms: active_elapsed_since(started, deliberate_wait)
+                                .as_secs_f64()
+                                * 1000.0,
                         };
                     }
                     body.extend_from_slice(&bytes);
@@ -1067,7 +1270,9 @@ impl SmartFetcher {
             }
         }
 
-        let elapsed = started.elapsed();
+        // Reported host latency/throughput use active network time, so
+        // our own pause/throttle waits never poison the pool EWMA.
+        let elapsed = active_elapsed_since(started, deliberate_wait);
         let latency_ms = elapsed.as_secs_f64() * 1000.0;
         let bps = body.len() as f64 / elapsed.as_secs_f64().max(0.001);
         AttemptOutcome::Success {
@@ -1077,10 +1282,10 @@ impl SmartFetcher {
         }
     }
 
-    /// Try to take one of the (max 2) global hedge slots. Hedging is gated
-    /// by *slot availability*, not total concurrency: a slow chunk may be
-    /// duplicated whenever a slot is free, even mid-download at high
-    /// limits, while total duplicate traffic stays bounded.
+    /// Try to take one of the (max 2) global hedge slots. A hedge also
+    /// needs a free Control permit (see `attempt_with_optional_hedge`):
+    /// duplicate traffic stays bounded both by the slot cap and by the
+    /// same global concurrency ceiling as primary fetches.
     fn try_acquire_hedge_slot(&self) -> Option<HedgeSlotGuard> {
         if self.hedge_inflight.fetch_add(1, Ordering::SeqCst) < 2 {
             Some(HedgeSlotGuard {
@@ -1152,6 +1357,18 @@ impl SmartFetcher {
         // The guard releases the slot on every exit path, including future
         // cancellation.
         let Some(_hedge_guard) = self.try_acquire_hedge_slot() else {
+            let res = fut1.await;
+            return (lease1, idx1, res);
+        };
+
+        // The duplicate counts toward the same global concurrency
+        // ceiling as every primary fetch: it must hold its own Control
+        // permit for the whole raced attempt. Non-blocking only — under
+        // cap=1 the primary holds the sole slot, so no hedge starts and
+        // the primary keeps polling (blocking here would stall it).
+        // The permit drops on every exit path (win, lose, cancellation),
+        // releasing the slot exactly once.
+        let Some(_hedge_permit) = self.control.try_acquire() else {
             let res = fut1.await;
             return (lease1, idx1, res);
         };
@@ -1248,8 +1465,10 @@ impl SmartFetcher {
             // Bounded wait for an available host: cooldowns/caps are
             // transient, but waiting forever turns a sick pool (or leaked
             // slots from cancelled siblings) into a hung job. Lease guards
-            // make leaks unlikely; this budget is the backstop.
-            let pick_deadline = Instant::now() + PICK_WAIT_BUDGET;
+            // make leaks unlikely; this budget is the backstop. It is
+            // active-time budget: deliberate pause time spent waiting
+            // here does not count against it.
+            let mut pick_wait_remaining = PICK_WAIT_BUDGET;
             let mut lease = loop {
                 match self.pool.pick(depot_id.0, &tried).await {
                     Pick::AllAuthRequired => {
@@ -1273,17 +1492,31 @@ impl SmartFetcher {
                     }
                     Pick::Ready { lease } => break lease,
                     Pick::Wait { duration } => {
-                        let remaining = pick_deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
+                        if self.control.is_paused() {
+                            tokio::select! {
+                                biased;
+                                _ = self.control.cancel.cancelled() => return Err(FetchError::Cancelled),
+                                _ = self.control.notify.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                            }
+                            continue;
+                        }
+                        if pick_wait_remaining.is_zero() {
                             return Err(FetchError::Transient(pool_wait_timeout_message(
                                 depot_id.0,
                                 last_transient_broker_error.as_deref(),
                             )));
                         }
+                        let slice = duration.min(pick_wait_remaining);
+                        let seg_start = Instant::now();
                         tokio::select! {
                             biased;
                             _ = self.control.cancel.cancelled() => return Err(FetchError::Cancelled),
-                            _ = tokio::time::sleep(duration.min(remaining)) => {}
+                            _ = tokio::time::sleep(slice) => {}
+                        }
+                        if !self.control.is_paused() {
+                            pick_wait_remaining =
+                                pick_wait_remaining.saturating_sub(seg_start.elapsed());
                         }
                     }
                 }
@@ -1598,6 +1831,225 @@ mod tests {
         );
     }
 
+    #[test]
+    fn control_new_with_speed_limit_stores_initial_cap_and_default_unlimited() {
+        // The initial cap must be configured at construction (before any
+        // network read can race a later stdin command). `Control::new`
+        // keeps its historical unlimited default for backwards compat —
+        // and stays *uninitialized*, while the explicit constructor and
+        // any `set_speed_limit` call mark the cap initialized (the
+        // engine then treats the Control value as authoritative).
+        assert_eq!(Control::new(4).speed_limit(), 0);
+        assert!(!Control::new(4).speed_limit_initialized());
+        assert_eq!(
+            Control::new_with_speed_limit(4, 262_144).speed_limit(),
+            262_144
+        );
+        assert!(Control::new_with_speed_limit(4, 262_144).speed_limit_initialized());
+        assert_eq!(Control::new_with_speed_limit(4, 0).speed_limit(), 0);
+        assert!(Control::new_with_speed_limit(4, 0).speed_limit_initialized());
+        assert_eq!(Control::new_with_speed_limit(4, 9).limit(), 4);
+
+        let preset = Control::new(4);
+        assert!(!preset.speed_limit_initialized());
+        preset.set_speed_limit(1234);
+        assert!(preset.speed_limit_initialized());
+        assert_eq!(preset.speed_limit(), 1234);
+    }
+
+    #[tokio::test]
+    async fn try_acquire_respects_limit_pause_and_releases() {
+        // Hedged duplicates take permits through this path: it must
+        // count against the same global ceiling, refuse while paused
+        // or at the limit, and release exactly once on drop.
+        let control = Control::new(1);
+        let p1 = control.try_acquire().expect("first slot free");
+        assert_eq!(control.active_count(), 1);
+        assert!(
+            control.try_acquire().is_none(),
+            "second acquire must refuse at cap=1"
+        );
+        drop(p1);
+        assert_eq!(control.active_count(), 0);
+        let p2 = control.try_acquire().expect("slot freed on drop");
+        drop(p2);
+
+        control.set_paused(true);
+        assert!(control.try_acquire().is_none(), "paused must refuse");
+        control.set_paused(false);
+        let p3 = control.try_acquire().expect("resumed slot free");
+        drop(p3);
+
+        control.cancel();
+        assert!(control.try_acquire().is_none(), "cancelled must refuse");
+    }
+
+    #[test]
+    fn initialize_speed_limit_if_unset_sets_once_and_never_overwrites_live_setter() {
+        // Sequential contract of the atomic startup primitive.
+        let control = Control::new(4);
+        assert_eq!(control.initialize_speed_limit_if_unset(262_144), 262_144);
+        assert!(control.speed_limit_initialized());
+        assert_eq!(control.speed_limit(), 262_144);
+        // Second initialization observes the first, never overwrites.
+        assert_eq!(control.initialize_speed_limit_if_unset(1), 262_144);
+        assert_eq!(control.speed_limit(), 262_144);
+        // A live setter always wins afterwards (including explicit 0).
+        control.set_speed_limit(0);
+        assert_eq!(control.speed_limit(), 0);
+        assert_eq!(control.initialize_speed_limit_if_unset(262_144), 0);
+        assert_eq!(control.speed_limit(), 0);
+
+        // Constructor-initialized Control: startup init is a no-op read.
+        let preset = Control::new_with_speed_limit(4, 999);
+        assert_eq!(preset.initialize_speed_limit_if_unset(262_144), 999);
+        assert_eq!(preset.speed_limit(), 999);
+    }
+
+    #[test]
+    fn initialize_if_unset_racing_live_setter_never_overwrites_the_setter() {
+        // Deterministic interleaving (not probabilistic stress): hold
+        // the bucket lock, launch startup initialization against it
+        // (it blocks on the SAME lock `set_speed_limit` takes), signal
+        // readiness, then release and issue the live set(0). Whichever
+        // side takes the lock first, the final effective cap MUST be
+        // the live setter's 0 — initialization either observes it or
+        // is overwritten by it, never the reverse.
+        use std::sync::mpsc::channel;
+
+        let control = Control::new(4);
+        let guard = control.bucket.lock().unwrap();
+        let (ready_tx, ready_rx) = channel::<()>();
+        let (result_tx, result_rx) = channel::<u64>();
+        let init_thread = {
+            let control = control.clone();
+            std::thread::spawn(move || {
+                let _ = ready_tx.send(());
+                let effective = control.initialize_speed_limit_if_unset(262_144);
+                let _ = result_tx.send(effective);
+            })
+        };
+        ready_rx.recv().unwrap();
+        // Give the init thread its chance to block on the held lock.
+        std::thread::sleep(Duration::from_millis(50));
+        drop(guard);
+        control.set_speed_limit(0);
+        let init_returned = result_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        init_thread.join().unwrap();
+        assert!(
+            init_returned == 0 || init_returned == 262_144,
+            "init must return either the setter's value or its own pre-setter value: {init_returned}"
+        );
+        assert_eq!(
+            control.speed_limit(),
+            0,
+            "live setter was overwritten by startup initialization"
+        );
+        assert!(control.speed_limit_initialized());
+    }
+
+    #[test]
+    fn active_elapsed_excludes_deliberate_waits() {
+        let started = Instant::now();
+        std::thread::sleep(Duration::from_millis(30));
+        // Simulate 25ms of deliberate throttle/pause wait inside a
+        // ~30ms wall window: active time must drop accordingly.
+        let active = active_elapsed_since(started, Duration::from_millis(25));
+        assert!(
+            active < Duration::from_millis(25),
+            "deliberate wait was not excluded: {active:?}"
+        );
+        // Saturating: deliberate >= wall never goes negative.
+        assert_eq!(
+            active_elapsed_since(started, Duration::from_secs(60)),
+            Duration::ZERO
+        );
+    }
+
+    #[tokio::test]
+    async fn throttle_is_global_across_concurrent_callers() {
+        // One bucket shared by every caller (job-global across depots,
+        // files, and server-rotation retries): two concurrent 100_000-byte
+        // pieces at 100_000 B/s must take ~2s together, not ~1s each in
+        // parallel (which a per-call/per-file limiter would allow).
+        let control = Control::new(4);
+        control.set_speed_limit(100_000);
+        let t0 = Instant::now();
+        let c1 = control.clone();
+        let c2 = control.clone();
+        let (r1, r2) = tokio::join!(async move { c1.throttle(100_000).await }, async move {
+            c2.throttle(100_000).await
+        },);
+        r1.unwrap();
+        r2.unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1400),
+            "concurrent throttles did not share one global bucket: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "shared throttle wildly over-delayed: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn throttle_blocks_while_paused_and_resumes() {
+        // Pause must hold an in-flight throttled transfer (not just gate
+        // new chunk acquisitions) until resume.
+        let control = Control::new(4);
+        control.set_speed_limit(1_000_000);
+        control.set_paused(true);
+        let c = control.clone();
+        let mut waiter = tokio::spawn(async move { c.throttle(10_000).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut waiter)
+                .await
+                .is_err(),
+            "throttle returned while paused"
+        );
+        control.set_paused(false);
+        let res = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("throttle must finish promptly after resume")
+            .unwrap();
+        res.unwrap();
+    }
+
+    #[tokio::test]
+    async fn throttle_cancellation_interrupts_wait_promptly() {
+        let control = Control::new(4);
+        control.set_speed_limit(50_000);
+        let c = control.clone();
+        let waiter = tokio::spawn(async move { c.throttle(1_000_000).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        control.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("cancelled throttle must return promptly")
+            .unwrap();
+        assert!(
+            matches!(res, Err(FetchError::Cancelled)),
+            "expected Cancelled, got {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn throttle_zero_speed_limit_is_unlimited_override() {
+        // 0 clears a previously configured cap immediately (resume
+        // explicit-override semantics): even a huge piece passes at once.
+        let control = Control::new(4);
+        control.set_speed_limit(10_000);
+        control.set_speed_limit(0);
+        let t0 = Instant::now();
+        control.throttle(10_000_000).await.unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "zero override must be unlimited: {:?}",
+            t0.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn pool_prefers_faster_server_by_ewma() {
         let control = Control::new(8);
@@ -1842,5 +2294,308 @@ mod tests {
         assert_eq!(inner.states[0].in_flight, 0);
         assert_eq!(inner.states[1].in_flight, 0);
         assert_eq!(fetcher.hedge_inflight.load(Ordering::SeqCst), 0);
+    }
+
+    /// Hand-rolled loopback HTTP server streaming one fixed body on a
+    /// `(delay_before_piece, piece)` schedule, for deterministic
+    /// streamed-transfer tests with shortened deadline policies.
+    async fn spawn_timed_server(
+        schedule: Vec<(Duration, Vec<u8>)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let total: usize = schedule.iter().map(|(_, p)| p.len()).sum();
+        let handle = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            // Read the request headers (until the blank line).
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !bytes_window_contains(&buf, b"\r\n\r\n") {
+                match sock.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = sock.flush().await;
+            for (delay, piece) in &schedule {
+                tokio::time::sleep(*delay).await;
+                if sock.write_all(piece).await.is_err() {
+                    return;
+                }
+                let _ = sock.flush().await;
+            }
+            let _ = sock.shutdown().await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn bytes_window_contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paused_body_transfer_does_not_expire_body_deadline() {
+        // Regression: a deliberate pause longer than the body deadline
+        // must not fail a healthy in-flight transfer when resumed — the
+        // deadline governs active network time, excluding pause (and
+        // throttle) waits. The drip server takes ~240ms of active time;
+        // the pause adds 1200ms of wall time against a 600ms deadline.
+        let pieces = [vec![b'a'; 4096], vec![b'b'; 4096], vec![b'c'; 4096]];
+        let (url, server_task) = spawn_timed_server(vec![
+            (Duration::ZERO, pieces[0].clone()),
+            (Duration::from_millis(80), pieces[1].clone()),
+            (Duration::from_millis(80), pieces[2].clone()),
+        ])
+        .await;
+        let control = Control::new(1);
+        let server = Server::parse_explicit(&url).unwrap();
+        let fetcher = Arc::new(SmartFetcher::new(
+            build_client(None).unwrap(),
+            vec![server],
+            480,
+            control.clone(),
+        ));
+        let server0 = fetcher.pool.server(0).await;
+        let chunk = ChunkId([7u8; 20]);
+        let attempt_task = {
+            let fetcher = fetcher.clone();
+            tokio::spawn(async move {
+                fetcher
+                    .attempt(
+                        &server0,
+                        DepotId(731),
+                        &chunk,
+                        "",
+                        Duration::from_millis(600),
+                        None,
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        control.set_paused(true);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        control.set_paused(false);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), attempt_task)
+            .await
+            .expect("attempt must finish after resume")
+            .unwrap();
+        let _ = server_task.await;
+        match outcome {
+            AttemptOutcome::Success { bytes, .. } => {
+                let expected: Vec<u8> = pieces.concat();
+                assert_eq!(&bytes[..], &expected[..]);
+            }
+            AttemptOutcome::Retryable { message, .. } => {
+                panic!("paused healthy transfer must not time out: {message}")
+            }
+            AttemptOutcome::Cancelled => panic!("paused transfer must not be cancelled"),
+        }
+    }
+
+    fn spawn_attempt(
+        control: &Arc<Control>,
+        url: &str,
+        deadline: Duration,
+    ) -> tokio::task::JoinHandle<AttemptOutcome> {
+        let server = Server::parse_explicit(url).unwrap();
+        let fetcher = Arc::new(SmartFetcher::new(
+            build_client(None).unwrap(),
+            vec![server],
+            480,
+            control.clone(),
+        ));
+        tokio::spawn(async move {
+            let server0 = fetcher.pool.server(0).await;
+            let chunk = ChunkId([7u8; 20]);
+            fetcher
+                .attempt(&server0, DepotId(731), &chunk, "", deadline, None)
+                .await
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delayed_frame_times_out_at_fixed_budget_despite_tiny_cap() {
+        // Network stall budgets are INDEPENDENT of the bandwidth cap:
+        // with a 1 B/s cap configured before the attempt, a frame
+        // arriving after 500ms must still refuse at the fixed 300ms
+        // active budget — the cap must not stretch it (previously the
+        // capped piece timeout was 60s and the active trickle budget
+        // scaled with 1/rate, permitting hours-long holds).
+        let (url, server_task) =
+            spawn_timed_server(vec![(Duration::from_millis(500), vec![b'x'; 4096])]).await;
+        let control = Control::new_with_speed_limit(1, 1);
+        let t0 = Instant::now();
+        let task = spawn_attempt(&control, &url, Duration::from_millis(300));
+        let outcome = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("attempt must refuse bounded by the fixed network budget")
+            .unwrap();
+        let elapsed = t0.elapsed();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        match outcome {
+            AttemptOutcome::Retryable { timed_out, .. } => {
+                assert!(timed_out, "delayed frame must be a stall timeout");
+            }
+            AttemptOutcome::Success { .. } => {
+                panic!("cap stretched the frame budget: delayed frame accepted after {elapsed:?}")
+            }
+            AttemptOutcome::Cancelled => panic!("must not be cancelled"),
+        }
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "stall refusal was not bounded near the fixed budget: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_cap_set_while_waiting_frame_keeps_same_fixed_budget() {
+        // Unlimited -> tiny cap applied live while waiting for a frame:
+        // the outcome must be the SAME fixed-budget stall refusal, not
+        // a longer budget because a cap now exists.
+        let (url, server_task) =
+            spawn_timed_server(vec![(Duration::from_millis(500), vec![b'x'; 4096])]).await;
+        let control = Control::new(1);
+        let t0 = Instant::now();
+        let task = spawn_attempt(&control, &url, Duration::from_millis(300));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        control.set_speed_limit(1);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("attempt must refuse at the same fixed budget")
+            .unwrap();
+        let elapsed = t0.elapsed();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        match outcome {
+            AttemptOutcome::Retryable { timed_out, .. } => {
+                assert!(timed_out, "delayed frame must be a stall timeout");
+            }
+            AttemptOutcome::Success { .. } => {
+                panic!("live cap stretched the frame budget after {elapsed:?}")
+            }
+            AttemptOutcome::Cancelled => panic!("must not be cancelled"),
+        }
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "refusal not bounded: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn healthy_self_throttled_transfer_succeeds_beyond_wall_deadline() {
+        // The inverse invariant: a healthy fast server whose transfer
+        // is slowed ONLY by our own throttle (4096 B/s, ~3s wall for
+        // 12 KiB) against a 400ms active deadline must SUCCEED — the
+        // fixed network budget excludes throttle waits, so no false
+        // timeout, and no cap-derived extension is needed for that.
+        let pieces = [vec![b'a'; 4096], vec![b'b'; 4096], vec![b'c'; 4096]];
+        let expected: Vec<u8> = pieces.concat();
+        let (url, server_task) =
+            spawn_timed_server(pieces.into_iter().map(|p| (Duration::ZERO, p)).collect()).await;
+        let control = Control::new_with_speed_limit(1, 4096);
+        let t0 = Instant::now();
+        let task = spawn_attempt(&control, &url, Duration::from_millis(400));
+        let outcome = tokio::time::timeout(Duration::from_secs(15), task)
+            .await
+            .expect("healthy throttled transfer must succeed")
+            .unwrap();
+        let elapsed = t0.elapsed();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        match outcome {
+            AttemptOutcome::Success { bytes, .. } => {
+                assert_eq!(&bytes[..], &expected[..]);
+            }
+            AttemptOutcome::Retryable { message, .. } => {
+                panic!("self-throttled healthy transfer falsely timed out: {message}")
+            }
+            AttemptOutcome::Cancelled => panic!("must not be cancelled"),
+        }
+        assert!(
+            elapsed >= Duration::from_millis(1200),
+            "throttle did not actually pace the transfer: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(12),
+            "throttled transfer wildly over-delayed: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hedge_never_exceeds_global_cap_of_one() {
+        // Regression: a hedged duplicate must take its own Control
+        // permit. Under a global cap of 1 the primary already holds the
+        // only slot, so no hedge may start — the slow primary must win
+        // at ~3s instead of being rescued at the ~1.5s hedge delay, and
+        // the observed active count must never exceed 1.
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let slow = MockServer::start().await;
+        let fast = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/depot/731/chunk/.*$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(vec![b'x'; 4096])
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .mount(&slow)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/depot/731/chunk/.*$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 4096]))
+            .mount(&fast)
+            .await;
+
+        let control = Control::new(1);
+        let fetcher = SmartFetcher::new(
+            build_client(None).unwrap(),
+            vec![
+                Server::parse_explicit(&format!("http://{}", slow.address())).unwrap(),
+                Server::parse_explicit(&format!("http://{}", fast.address())).unwrap(),
+            ],
+            480,
+            control.clone(),
+        );
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let sampler = {
+            let control = control.clone();
+            let max_active = max_active.clone();
+            let done = done.clone();
+            tokio::spawn(async move {
+                while !done.load(Ordering::SeqCst) {
+                    max_active.fetch_max(control.active_count(), Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        let t0 = Instant::now();
+        let res = fetcher
+            .fetch_chunk_ex(DepotId(731), &ChunkId([3u8; 20]))
+            .await;
+        let elapsed = t0.elapsed();
+        done.store(true, Ordering::SeqCst);
+        let _ = sampler.await;
+        let bytes = res.expect("primary must eventually succeed");
+        assert_eq!(bytes.len(), 4096);
+        assert!(
+            elapsed >= Duration::from_millis(2500),
+            "hedge rescued the transfer despite cap=1: {elapsed:?}"
+        );
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "global concurrency cap=1 was exceeded"
+        );
+        assert_eq!(control.active_count(), 0, "permit leaked after fetch");
     }
 }

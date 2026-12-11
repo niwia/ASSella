@@ -31,7 +31,7 @@ USAGE:
                -depotkeys <file> -dir <outdir> [options]
   omega_factor list -depot <id> -manifestfile <file> -depotkeys <file> [--json]
   omega_factor servers [-cellid <n>]
-  omega_factor resume -dir <outdir> [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-validate] [-cdn-server <addr>] [--machine] [-intent <file>] [-expected-intent <id>] [-expected-job <id>] [-remaining-only] [--resume-manifest <depot>=<path> ...]
+  omega_factor resume -dir <outdir> [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-validate] [-speed-limit <bytes/sec>] [-cdn-server <addr>] [--machine] [-intent <file>] [-expected-intent <id>] [-expected-job <id>] [-remaining-only] [--resume-manifest <depot>=<path> ...]
   omega_factor ack-finalized -dir <outdir> -intent <intent_id> -job <worker_job_id>
   omega_factor incomplete -dir <outdir>
 
@@ -48,7 +48,8 @@ DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
                          depot key for depot=<app>; manifest via -manifestfile)
   -dir <path>            Output directory (default .)
   -max-downloads <n>     Global concurrent chunk fetches (default 16, live-adjustable in --machine)
-  -auto-downloads        Enable live AIMD concurrency auto-tuning (capped at -max-downloads)
+  -auto-downloads        Enable live AIMD concurrency auto-tuning (capped at -max-downloads; the internal default range is 2..16 starting at 16)
+  -speed-limit <bytes/sec> Global download speed cap in bytes/sec, applied before the first chunk read (0 = unlimited, default 0; live-adjustable in --machine via set_speed_limit; on resume an explicit value overrides the saved cap and 0 clears it, omitting the flag preserves it)
   -non-atomic            REJECTED (unsafe with moved-chunk reuse; retry atomically - kept only to fail loudly)
   -cellid <n>            Steam cell ID for CDN directory (0 = auto by geolocation)
   -use-lancache          Route via detected LAN cache (ignored when -proxy is set)
@@ -88,6 +89,10 @@ struct Cli {
     dir_set: bool,
     max_downloads: usize,
     auto_downloads: bool,
+    /// Initial global speed cap in bytes/sec (0 = unlimited). Suppliedness
+    /// on `resume` is tracked separately via `supplied` so an explicit 0
+    /// can clear a saved cap while a missing flag preserves it.
+    speed_limit: u64,
     non_atomic: bool,
     cell_id: u32,
     use_lancache: bool,
@@ -260,6 +265,7 @@ fn parse_cli() -> Result<Cli, String> {
             "max-downloads" => {
                 cli.max_downloads = parse_num(&take_value(&mut i)?, "-max-downloads")?
             }
+            "speed-limit" => cli.speed_limit = parse_num(&take_value(&mut i)?, "-speed-limit")?,
             "cellid" => cli.cell_id = parse_num(&take_value(&mut i)?, "-cellid")?,
             "proxy" => cli.proxy = Some(take_value(&mut i)?),
             "filelist" => cli.filelist = Some(PathBuf::from(take_value(&mut i)?)),
@@ -618,10 +624,11 @@ async fn cmd_download(cli: Cli) -> ExitCode {
     req.depots = specs;
     req.max_concurrency = cli.max_downloads;
     req.auto_concurrency = if cli.auto_downloads {
-        Some((2, cli.max_downloads.max(2)))
+        Some(auto_concurrency_range(cli.max_downloads))
     } else {
         None
     };
+    req.speed_limit_bps = Some(cli.speed_limit);
     req.verify = cli.verify;
     req.non_atomic = cli.non_atomic;
     req.filelist = cli.filelist.clone();
@@ -648,8 +655,38 @@ async fn cmd_download(cli: Cli) -> ExitCode {
     execute_job(req, cli.machine, cli.ignore_stdin_eof).await
 }
 
+/// AIMD range for `-auto-downloads`: the worker's own smart default is
+/// range (2, 16) starting from the `-max-downloads` value (default 16)
+/// when the caller supplies no external cap. The ceiling is honored
+/// exactly, including the cap=1 boundary: max 1 yields range (1, 1),
+/// never a silently widened (2, 2).
+fn auto_concurrency_range(max_downloads: usize) -> (usize, usize) {
+    let max_n = max_downloads.max(1);
+    (2.min(max_n), max_n)
+}
+
+/// Resume provenance for `-speed-limit`: `Some(v)` only when the flag
+/// was explicitly supplied (an explicit 0 clears the saved cap to
+/// unlimited); `None` when the flag is missing, meaning the saved
+/// request value restored from the spec stands untouched.
+fn resume_speed_limit_override(cli: &Cli) -> Option<u64> {
+    if cli.supplied.iter().any(|f| f == "speed-limit") {
+        Some(cli.speed_limit)
+    } else {
+        None
+    }
+}
+
 async fn execute_job(req: JobRequest, machine: bool, ignore_stdin_eof: bool) -> ExitCode {
-    let control = Control::new(req.max_concurrency);
+    // The initial cap is initialized exactly once HERE — on an
+    // initialized Control — BEFORE the stdin command thread spawns and
+    // before run_job touches the network. The engine therefore treats
+    // the Control as authoritative and never reapplies the request cap
+    // over it: a set_speed_limit queued on stdin from the very start
+    // (including 0) is the effective cap persisted/reported, never
+    // reset by engine startup.
+    let control =
+        Control::new_with_speed_limit(req.max_concurrency, req.speed_limit_bps.unwrap_or(0));
     if machine {
         spawn_stdin_commands(control.clone(), ignore_stdin_eof);
     }
@@ -771,6 +808,7 @@ fn unsupported_resume_flags(cli: &Cli) -> Vec<String> {
         "machine",
         "ignore-stdin-eof",
         "allow-direct-resume",
+        "speed-limit",
         "validate",
         "verify-all",
         "verify",
@@ -811,7 +849,7 @@ async fn cmd_resume(cli: Cli) -> ExitCode {
             );
         } else {
             eprintln!(
-                "error: unsupported resume flag(s): {list} - resume accepts only -dir, -depotkeys/-depotkey, -proxy, -cdn-server, -validate, -intent, -expected-intent, -expected-job, -remaining-only, --resume-manifest, --machine, --ignore-stdin-eof and --allow-direct-resume; all other settings come from the saved job spec (start a new job to change them)"
+                "error: unsupported resume flag(s): {list} - resume accepts only -dir, -depotkeys/-depotkey, -proxy, -cdn-server, -validate, -speed-limit, -intent, -expected-intent, -expected-job, -remaining-only, --resume-manifest, --machine, --ignore-stdin-eof and --allow-direct-resume; all other settings come from the saved job spec (start a new job to change them)"
             );
         }
         return ExitCode::from(1);
@@ -906,6 +944,15 @@ async fn cmd_resume(cli: Cli) -> ExitCode {
             // saved request: saved `verify=true` is preserved when the flag
             // is absent, and a supplied flag can only turn validation on.
             req.verify |= cli.verify;
+            // `-speed-limit` on resume is likewise an explicit override,
+            // but with provenance: a missing flag preserves the saved cap
+            // restored into the request above, while a supplied flag
+            // replaces it wholesale — including 0, which clears the saved
+            // cap to unlimited for this and future resumes (the resolved
+            // replacement is persisted with the running spec).
+            if let Some(v) = resume_speed_limit_override(&cli) {
+                req.speed_limit_bps = Some(v);
+            }
             // Attempt binding for the lease-time stale-dispatch checks and
             // recovery-only execution scope (see engine::run_job): ALWAYS
             // the loaded snapshot above, never merely the optional CLI
@@ -1085,5 +1132,72 @@ async fn main() -> ExitCode {
         "ack-finalized" => cmd_ack_finalized(&cli).await,
         "resume" => cmd_resume(cli).await,
         _ => cmd_download(cli).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cli_with_supplied(supplied: &[&str]) -> Cli {
+        let mut cli = Cli {
+            dir: PathBuf::from("."),
+            max_downloads: 16,
+            ..Default::default()
+        };
+        cli.supplied = supplied.iter().map(|s| s.to_string()).collect();
+        cli
+    }
+
+    #[test]
+    fn usage_documents_canonical_speed_limit_flag() {
+        assert!(
+            USAGE.contains("-speed-limit <bytes/sec>"),
+            "canonical -speed-limit must be documented in help"
+        );
+        assert!(
+            USAGE.contains("0 = unlimited"),
+            "the 0 = unlimited sentinel must be documented in help"
+        );
+    }
+
+    #[test]
+    fn auto_concurrency_range_keeps_default16_cap_and_cap1_boundary() {
+        // Internal smart default, independent of any caller-side cap:
+        // default worker max 16 with AIMD range (2, 16).
+        assert_eq!(auto_concurrency_range(16), (2, 16));
+        assert_eq!(auto_concurrency_range(32), (2, 32));
+        assert_eq!(auto_concurrency_range(2), (2, 2));
+        // The cap=1 boundary must stay exactly 1 (never silently widened
+        // to 2 by a `.max(2)` on the ceiling).
+        assert_eq!(auto_concurrency_range(1), (1, 1));
+        assert_eq!(auto_concurrency_range(0), (1, 1));
+    }
+
+    #[test]
+    fn resume_speed_limit_missing_flag_preserves_saved_explicit_zero_clears() {
+        // Provenance: only an explicitly supplied -speed-limit yields an
+        // override (explicit 0 clears to unlimited); a missing flag
+        // yields None, leaving the saved request value untouched.
+        let cli = cli_with_supplied(&[]);
+        assert_eq!(resume_speed_limit_override(&cli), None);
+
+        let mut cli = cli_with_supplied(&["speed-limit"]);
+        cli.speed_limit = 0;
+        assert_eq!(resume_speed_limit_override(&cli), Some(0));
+
+        let mut cli = cli_with_supplied(&["speed-limit"]);
+        cli.speed_limit = 999_999;
+        assert_eq!(resume_speed_limit_override(&cli), Some(999_999));
+    }
+
+    #[test]
+    fn resume_allowlist_accepts_speed_limit_override() {
+        let cli = cli_with_supplied(&["speed-limit", "dir", "machine"]);
+        assert!(
+            unsupported_resume_flags(&cli).is_empty(),
+            "-speed-limit must be an allowed resume override, got {:?}",
+            unsupported_resume_flags(&cli)
+        );
     }
 }

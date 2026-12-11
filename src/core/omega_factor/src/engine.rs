@@ -132,6 +132,27 @@ pub struct JobRequest {
     pub max_concurrency: usize,
     /// Optional live AIMD range `(min, max)` adjusting `Control::set_limit`.
     pub auto_concurrency: Option<(usize, usize)>,
+    /// Initial job-global download speed cap override in bytes/sec
+    /// (`Some(0)` = explicitly unlimited, `None` = unspecified, the
+    /// [`JobRequest::new`] default). Resolution happens exactly once at
+    /// [`run_job`] start, before any install-lease or network work, and
+    /// the resolved effective value is written back into this field —
+    /// it is the single source persisted in the job spec and reported
+    /// in events:
+    /// - Resolution is a single atomic `initialize_speed_limit_if_unset`
+    ///   under the Control's speed lock: an already-initialized Control
+    ///   (constructed via `Control::new_with_speed_limit` or any prior
+    ///   `set_speed_limit`) keeps its value; an uninitialized one adopts
+    ///   `Some(v)` (including explicit `Some(0)`), or its current value
+    ///   for `None`. A live setter racing startup always wins — it is
+    ///   either observed by initialization or overwrites it afterwards,
+    ///   never the reverse.
+    ///
+    /// The persisted spec stores the resolved plain u64 (0 = unlimited;
+    /// not a secret). One limiter governs the whole job across all
+    /// depots, files, and server-rotation retries; live
+    /// `set_speed_limit` changes still win while the job runs.
+    pub speed_limit_bps: Option<u64>,
     /// SHA-verify every chunk/file on disk, ignoring journal shortcuts.
     pub verify: bool,
     /// Requested direct in-place writes instead of staging+rename.
@@ -210,6 +231,8 @@ impl std::fmt::Debug for JobRequest {
             .field("depots", &self.depots)
             .field("output_dir", &self.output_dir)
             .field("max_concurrency", &self.max_concurrency)
+            .field("auto_concurrency", &self.auto_concurrency)
+            .field("speed_limit_bps", &self.speed_limit_bps)
             .field("verify", &self.verify)
             .field("non_atomic", &self.non_atomic)
             .field("servers", &self.servers)
@@ -236,6 +259,7 @@ impl JobRequest {
             output_dir,
             max_concurrency: 16,
             auto_concurrency: None,
+            speed_limit_bps: None,
             verify: false,
             non_atomic: false,
             filelist: None,
@@ -269,6 +293,25 @@ pub enum OmegaEvent {
         /// spec are durable. Omitted from JSON when there is no intent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         intent_id: Option<String>,
+        /// Configured job-global speed cap (bytes/sec, 0 = unlimited) in
+        /// effect from the first chunk read. This is the verbatim
+        /// configured value for display — consumers must show it as-is
+        /// rather than estimating a cap from observed throughput.
+        speed_limit_bps: u64,
+        /// Live concurrency limit at job start (the `Control` limit,
+        /// which AIMD may adjust afterwards; see `Progress`).
+        current_concurrency: usize,
+        /// Cell ID requested for CDN directory discovery (0 = auto for a
+        /// Directory route; 0 also for explicit server list / LAN cache,
+        /// which request no cell at all). This is the *request*, never a
+        /// claim about which cell the directory bound.
+        requested_cell_id: u32,
+        /// Effective server route kind: `"directory"`, `"explicit"`, or
+        /// `"lancache"`. Lets label consumers distinguish a Directory
+        /// cell-0 request (`"Auto"`) from non-Directory routes where no
+        /// cell was requested (`"N/A"`) — the bare `requested_cell_id`
+        /// 0 is ambiguous between those routes.
+        server_source: &'static str,
     },
     DepotStarted {
         depot_id: u32,
@@ -313,6 +356,11 @@ pub enum OmegaEvent {
         reused_bytes: u64,
         /// Cumulative planned fetch wire bytes (sum of `FilePlan` so far).
         planned_wire_bytes: u64,
+        /// Configured job-global speed cap in bytes/sec currently in
+        /// effect (0 = unlimited), reported verbatim for display.
+        speed_limit_bps: u64,
+        /// Live concurrency limit currently in effect (AIMD-adjusted).
+        current_concurrency: usize,
     },
     FileCompleted {
         depot_id: u32,
@@ -633,6 +681,18 @@ impl LazyFetcher {
 
     fn retries(&self) -> u64 {
         self.inner.get().map(|f| f.retries()).unwrap_or(0)
+    }
+
+    /// Configured speed cap currently in effect on the shared `Control`
+    /// (0 = unlimited), for truthful `Progress` telemetry.
+    fn speed_limit(&self) -> u64 {
+        self.control.speed_limit()
+    }
+
+    /// Live concurrency limit currently in effect on the shared
+    /// `Control` (AIMD-adjusted), for truthful `Progress` telemetry.
+    fn current_concurrency(&self) -> usize {
+        self.control.limit()
     }
 
     async fn shutdown(&self) {
@@ -1064,6 +1124,23 @@ pub async fn run_job(
                 .to_owned(),
         ));
     }
+    // Initial speed cap resolution, exactly once, BEFORE the install
+    // lease, server resolution, or any chunk read (see the field docs):
+    // a single atomic `initialize_speed_limit_if_unset` under the same
+    // lock live setters take. An already-initialized Control (the CLI
+    // constructs it that way before accepting live stdin commands)
+    // keeps its value; an uninitialized one (plain `Control::new`)
+    // adopts the request override — including `Some(0)` — or its
+    // current value for `None`. A live setter racing this call always
+    // wins (observed here or applied after), never overwritten. The
+    // resolved effective cap is written back into `req` as the single
+    // source for the persisted spec and telemetry (refreshed from the
+    // live Control at each spec save).
+    let effective_speed_limit_bps = match req.speed_limit_bps {
+        Some(v) => control.initialize_speed_limit_if_unset(v),
+        None => control.initialize_speed_limit_if_unset(control.speed_limit()),
+    };
+    req.speed_limit_bps = Some(effective_speed_limit_bps);
 
     let job_id = job_id_now();
     let root = Arc::new(InstallRoot::open(&req.output_dir)?);
@@ -1212,6 +1289,12 @@ pub async fn run_job(
     // worker-generated job_id, so the job can be resumed after this
     // process (or the embedding app) exits. Keys/proxy secrets are not
     // stored unless persist_keys was opted into; see jobspec.rs.
+    // Refresh the request cap from the live Control right before the
+    // save: persistence and the JobStarted event below report the one
+    // effective cap (including any live command already applied), and
+    // the engine never writes a stale request value back over it.
+    req.speed_limit_bps = Some(control.speed_limit());
+    let started_speed_limit_bps = req.speed_limit_bps.unwrap_or(0);
     save_job_spec_in(root.omega(), &req, "running", Some(job_id.clone()))
         .map_err(OmegaError::Io)?;
     // JobStarted follows durable journal start + running spec (including
@@ -1225,6 +1308,17 @@ pub async fn run_job(
                 .install_intent
                 .as_ref()
                 .map(|intent| intent.intent_id.clone()),
+            speed_limit_bps: started_speed_limit_bps,
+            current_concurrency: control.limit(),
+            requested_cell_id: match &req.servers {
+                ServerSource::Directory { cell_id } => *cell_id,
+                ServerSource::Explicit(_) | ServerSource::Lancache => 0,
+            },
+            server_source: match &req.servers {
+                ServerSource::Directory { .. } => "directory",
+                ServerSource::Explicit(_) => "explicit",
+                ServerSource::Lancache => "lancache",
+            },
         })
         .await;
 
@@ -1680,6 +1774,10 @@ pub async fn run_job(
     } else {
         "failed"
     };
+    // Final save refreshes from the live Control again (same one-source
+    // rule as the running save): the persisted cap is the effective cap
+    // at save time, never a stale startup snapshot.
+    req.speed_limit_bps = Some(control.speed_limit());
     if let Err(e) = save_job_spec_in(root.omega(), &req, spec_status, Some(job_id.clone())) {
         housekeeping_warnings.push(format!(
             "failed to persist final job spec (status={spec_status}: {e}); terminal housekeeping only - per-depot journal records are durable and reconcilable without re-downloading committed content"
@@ -2127,6 +2225,8 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                         verified_bytes: verified_bytes.load(Ordering::Relaxed),
                         reused_bytes: reused_bytes_total.load(Ordering::Relaxed),
                         planned_wire_bytes: planned_wire_bytes.load(Ordering::Relaxed),
+                        speed_limit_bps: ctx.control.speed_limit(),
+                        current_concurrency: ctx.control.limit(),
                     })
                     .await;
             }
@@ -2157,6 +2257,8 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             verified_bytes: verified_bytes.load(Ordering::Relaxed),
             reused_bytes: reused_bytes_total.load(Ordering::Relaxed),
             planned_wire_bytes: planned_wire_bytes.load(Ordering::Relaxed),
+            speed_limit_bps: ctx.control.speed_limit(),
+            current_concurrency: ctx.control.limit(),
         })
         .await;
     let cfg_err: Option<std::io::Error> = {
@@ -2601,6 +2703,8 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                 verified_bytes: task.verified_bytes.load(Ordering::Relaxed),
                 reused_bytes: task.reused_bytes_total.load(Ordering::Relaxed),
                 planned_wire_bytes: task.planned_wire_bytes.load(Ordering::Relaxed),
+                speed_limit_bps: task.fetcher.speed_limit(),
+                current_concurrency: task.fetcher.current_concurrency(),
             })
             .await;
     }
@@ -2683,6 +2787,8 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                             verified_bytes: verified_c.load(Ordering::Relaxed),
                             reused_bytes: reused_c.load(Ordering::Relaxed),
                             planned_wire_bytes: planned_c.load(Ordering::Relaxed),
+                            speed_limit_bps: fetcher.speed_limit(),
+                            current_concurrency: fetcher.current_concurrency(),
                         })
                         .await;
                 }
@@ -2939,5 +3045,70 @@ mod tests {
         assert!(try_claim_progress_slot(&last, 1_000 + PROGRESS_INTERVAL_MS));
         // Clock going backwards never re-opens the slot spuriously.
         assert!(!try_claim_progress_slot(&last, 500));
+    }
+
+    #[test]
+    fn job_request_default_speed_limit_is_unspecified() {
+        // Backwards compat: existing `JobRequest::new` callers get None
+        // (unspecified), which the engine resolves against the caller's
+        // Control — never an invented cap, and `Some(0)` stays available
+        // as the explicit-unlimited override.
+        let req = JobRequest::new(480, PathBuf::from("."));
+        assert_eq!(req.speed_limit_bps, None);
+        assert_eq!(req.max_concurrency, 16);
+    }
+
+    #[test]
+    fn job_started_and_progress_serialize_configured_telemetry() {
+        // Machine consumers display the *configured* cap and the live
+        // concurrency from these fields verbatim — they must be present
+        // and truthful (0 = unlimited), not left for callers to guess.
+        let started = OmegaEvent::JobStarted {
+            job_id: "job-1".to_owned(),
+            depots: 2,
+            intent_id: None,
+            speed_limit_bps: 262_144,
+            current_concurrency: 16,
+            requested_cell_id: 7,
+            server_source: "directory",
+        };
+        let json = serde_json::to_value(&started).unwrap();
+        assert_eq!(json["type"], "job_started");
+        assert_eq!(json["speed_limit_bps"], 262_144);
+        assert_eq!(json["current_concurrency"], 16);
+        assert_eq!(json["requested_cell_id"], 7);
+        assert_eq!(json["server_source"], "directory");
+
+        let progress = OmegaEvent::Progress {
+            depot_id: 731,
+            completed_bytes: 10,
+            total_bytes: 100,
+            wire_bytes_total: 10,
+            verified_bytes: 0,
+            reused_bytes: 0,
+            planned_wire_bytes: 100,
+            speed_limit_bps: 262_144,
+            current_concurrency: 3,
+        };
+        let json = serde_json::to_value(&progress).unwrap();
+        assert_eq!(json["speed_limit_bps"], 262_144);
+        assert_eq!(json["current_concurrency"], 3);
+
+        // Unlimited is reported explicitly as 0, never omitted/guessed.
+        let unlimited = serde_json::to_value(&OmegaEvent::JobStarted {
+            job_id: "job-2".to_owned(),
+            depots: 1,
+            intent_id: None,
+            speed_limit_bps: 0,
+            current_concurrency: 1,
+            requested_cell_id: 0,
+            server_source: "lancache",
+        })
+        .unwrap();
+        assert_eq!(unlimited["speed_limit_bps"], 0);
+        // Non-Directory routes report cell 0 AND their route kind, so
+        // consumers show N/A rather than a directory Auto.
+        assert_eq!(unlimited["requested_cell_id"], 0);
+        assert_eq!(unlimited["server_source"], "lancache");
     }
 }

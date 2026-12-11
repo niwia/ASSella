@@ -9,6 +9,11 @@
 //!   re-supply keys (verified against the fingerprint). Set
 //!   `JobRequest::persist_keys` to store keys inline (same trust level as
 //!   the output directory itself).
+//! - The initial speed cap (`speed_limit_bps`, 0 = unlimited) is a plain
+//!   request setting, not a secret: it persists verbatim so a resume
+//!   re-applies the saved cap from its first byte unless an explicit
+//!   resume override replaces it (explicit 0 clears it). Specs predating
+//!   the field load it as the serde default 0.
 //! - Proxy URLs are never persisted (they may embed credentials); resume
 //!   re-supplies `-proxy` explicitly. `proxy_present` remembers that one
 //!   was in effect for a single attempt, while `proxy_required` is the
@@ -445,6 +450,12 @@ pub struct PersistedRequest {
     pub output_dir: PathBuf,
     pub max_concurrency: usize,
     pub auto_concurrency: Option<(usize, usize)>,
+    /// Initial global speed cap in bytes/sec (0 = unlimited). Plain
+    /// request setting — deliberately not treated as a secret (unlike
+    /// depot keys/proxy URLs above). Absent (serde default 0) in specs
+    /// written before this field existed.
+    #[serde(default)]
+    pub speed_limit_bps: u64,
     pub verify: bool,
     pub non_atomic: bool,
     pub filelist: Option<PathBuf>,
@@ -475,6 +486,22 @@ pub struct JobSpecFile {
     /// written before intent support — those remain usable conservatively.
     #[serde(default)]
     pub install_intent: Option<InstallIntent>,
+}
+
+/// Clamp a saved/requested AIMD range to the job's concurrency ceiling:
+/// the effective max never exceeds `max_concurrency` (floor 1, so the
+/// cap=1 boundary stays exactly 1) and the min is clamped into
+/// `1..=effective_max`. Applied both when persisting a request and when
+/// restoring a saved spec, so legacy widened bounds (e.g. `(2, 2)` with
+/// max 1) can never resurrect above the ceiling on resume.
+fn normalize_auto_concurrency(
+    range: Option<(usize, usize)>,
+    max_concurrency: usize,
+) -> Option<(usize, usize)> {
+    let (min_n, max_n) = range?;
+    let effective_max = max_n.min(max_concurrency.max(1)).max(1);
+    let effective_min = min_n.clamp(1, effective_max);
+    Some((effective_min, effective_max))
 }
 
 fn key_fingerprint(key_hex: &str) -> String {
@@ -517,7 +544,14 @@ impl JobSpecFile {
                 depots,
                 output_dir: req.output_dir.clone(),
                 max_concurrency: req.max_concurrency,
-                auto_concurrency: req.auto_concurrency,
+                auto_concurrency: normalize_auto_concurrency(
+                    req.auto_concurrency,
+                    req.max_concurrency,
+                ),
+                // Resolved effective cap (run_job writes the resolution
+                // back into the request before any spec save); an
+                // unresolved request persists the unlimited default.
+                speed_limit_bps: req.speed_limit_bps.unwrap_or(0),
                 verify: req.verify,
                 non_atomic: req.non_atomic,
                 filelist: req.filelist.clone(),
@@ -601,7 +635,15 @@ impl JobSpecFile {
         let mut req = JobRequest::new(self.request.app_id, self.request.output_dir.clone());
         req.depots = depots;
         req.max_concurrency = self.request.max_concurrency;
-        req.auto_concurrency = self.request.auto_concurrency;
+        // Normalize saved AIMD bounds against the saved concurrency
+        // ceiling: legacy specs written with a widened ceiling (e.g.
+        // auto (2, 2) alongside max_concurrency 1) must never restore
+        // as a live range above the saved max.
+        req.auto_concurrency =
+            normalize_auto_concurrency(self.request.auto_concurrency, self.request.max_concurrency);
+        // The saved cap is an explicit persisted value (0 = unlimited):
+        // restore it as an explicit override, never as "unspecified".
+        req.speed_limit_bps = Some(self.request.speed_limit_bps);
         req.verify = self.request.verify;
         req.non_atomic = self.request.non_atomic;
         req.filelist = self.request.filelist.clone();
@@ -948,6 +990,108 @@ mod tests {
             .into_request(&keys, Some("socks5h://127.0.0.1:1080".into()))
             .unwrap_err();
         assert!(error.to_string().contains("fingerprint"));
+    }
+
+    #[test]
+    fn spec_roundtrip_persists_speed_limit_as_plain_request_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = sample_req(dir.path());
+        req.speed_limit_bps = Some(262_144);
+        save_job_spec(dir.path(), &req, "running", Some("job-speed".into())).unwrap();
+
+        let raw = std::fs::read_to_string(spec_path(dir.path())).unwrap();
+        // Persisted plainly (it is not a secret), while key/proxy secrets
+        // stay stripped exactly as before.
+        assert!(
+            raw.contains("\"speed_limit_bps\": 262144"),
+            "speed cap must persist in the spec: {raw}"
+        );
+        assert!(
+            !raw.contains("secret"),
+            "proxy credentials must not persist"
+        );
+        assert!(
+            !raw.contains(&"ab".repeat(32)),
+            "depot key must not persist by default"
+        );
+
+        let spec = load_job_spec(dir.path()).unwrap();
+        assert_eq!(spec.request.speed_limit_bps, 262_144);
+        let mut keys = HashMap::new();
+        keys.insert(481, "ab".repeat(32));
+        let restored = spec
+            .into_request(&keys, Some("socks5h://127.0.0.1:1080".into()))
+            .unwrap();
+        assert_eq!(
+            restored.speed_limit_bps,
+            Some(262_144),
+            "resume must restore the saved cap as an explicit override"
+        );
+
+        // Default (no cap configured) persists 0 = unlimited.
+        let dir2 = tempfile::tempdir().unwrap();
+        let req2 = sample_req(dir2.path());
+        save_job_spec(dir2.path(), &req2, "running", Some("job-default".into())).unwrap();
+        let spec2 = load_job_spec(dir2.path()).unwrap();
+        assert_eq!(spec2.request.speed_limit_bps, 0);
+    }
+
+    #[test]
+    fn old_spec_without_speed_limit_field_loads_as_unlimited() {
+        // Specs written before the speed-limit field existed have no
+        // `speed_limit_bps` key at all: serde default 0 (unlimited), and
+        // the restored request carries 0 — never an invented cap.
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = sample_req(dir.path());
+        req.speed_limit_bps = Some(262_144);
+        save_job_spec(dir.path(), &req, "running", Some("job-legacy".into())).unwrap();
+        let path = spec_path(dir.path());
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["request"]
+            .as_object_mut()
+            .unwrap()
+            .remove("speed_limit_bps");
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let loaded = load_job_spec(dir.path()).unwrap();
+        assert_eq!(loaded.request.speed_limit_bps, 0);
+        let mut keys = HashMap::new();
+        keys.insert(481, "ab".repeat(32));
+        let resumed = loaded
+            .into_request(&keys, Some("socks5h://127.0.0.1:1080".into()))
+            .unwrap();
+        assert_eq!(resumed.speed_limit_bps, Some(0));
+    }
+
+    #[test]
+    fn restored_auto_concurrency_is_normalized_to_saved_max_concurrency() {
+        // Legacy saved bounds (2, 2) alongside max_concurrency=1 (written
+        // by the old widening `.max(2)` ceiling) must not resurrect as a
+        // live concurrency of 2: restoring normalizes the saved AIMD
+        // range against the saved max_concurrency.
+        let dir = tempfile::tempdir().unwrap();
+        let req = sample_req(dir.path());
+        save_job_spec(dir.path(), &req, "running", Some("job-aimd".into())).unwrap();
+        let path = spec_path(dir.path());
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["request"]["max_concurrency"] = serde_json::json!(1);
+        value["request"]["auto_concurrency"] = serde_json::json!([2, 2]);
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let loaded = load_job_spec(dir.path()).unwrap();
+        let mut keys = HashMap::new();
+        keys.insert(481, "ab".repeat(32));
+        let restored = loaded
+            .into_request(&keys, Some("socks5h://127.0.0.1:1080".into()))
+            .unwrap();
+        assert_eq!(restored.max_concurrency, 1);
+        assert_eq!(
+            restored.auto_concurrency,
+            Some((1, 1)),
+            "saved AIMD range must be normalized to the saved max_concurrency ceiling"
+        );
     }
 
     #[test]
