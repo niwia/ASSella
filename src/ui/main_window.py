@@ -860,6 +860,7 @@ class MainWindow(
                 game_data, selected_depots, dest_path = build_resume_game_data(job)
                 self.job_queue.add_resume_job(game_data, selected_depots, dest_path)
         elif choice == "discard":
+            discard_targets = []
             for job in jobs:
                 # Bind the discard to the exact attempt that was prompted:
                 # if a newer attempt replaced the spec in the meantime,
@@ -869,11 +870,34 @@ class MainWindow(
                     from core.omega_resume import intent_fingerprint
 
                     intent_fp = intent_fingerprint(job.install_intent) or None
-                dismiss_incomplete_omega_job(
-                    job.output_dir,
-                    expected_job_id=getattr(job, "job_id", None),
-                    expected_intent_fingerprint=intent_fp,
+                discard_targets.append(
+                    (
+                        job.output_dir,
+                        getattr(job, "job_id", None),
+                        intent_fp,
+                    )
                 )
+
+            def _discard_worker():
+                for out_dir, jid, fp in discard_targets:
+                    try:
+                        dismiss_incomplete_omega_job(
+                            out_dir,
+                            expected_job_id=jid,
+                            expected_intent_fingerprint=fp,
+                        )
+                    except Exception as err:
+                        logger.warning(
+                            f"Failed to discard incomplete Omega job at {out_dir}: {err}"
+                        )
+
+            discard_thread = threading.Thread(
+                target=_discard_worker,
+                daemon=True,
+                name="OmegaDiscardWorker",
+            )
+            self._omega_discard_thread = discard_thread
+            discard_thread.start()
 
     def _queue_after_update_check(self, callback) -> None:
         """Run `callback` once, after the running (or next) update check ends.

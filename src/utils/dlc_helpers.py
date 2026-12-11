@@ -1161,6 +1161,7 @@ def purge_and_sanitize_for_dlc_only(
         get_additional_depots,
         get_decryption_keys,
         get_dlc_data,
+        is_depot_shared_with_other_games,
     )
     from utils.yaml.core import _get_section_bounds, _read_config_content
 
@@ -1621,11 +1622,16 @@ def purge_and_sanitize_for_dlc_only(
     if exact_scope:
         pins_to_remove = [
             str(d) for d in current_pins.keys()
-            if str(d) in all_game_depots and str(d) not in desired_depots
+            if str(d) in all_game_depots
+            and str(d) not in desired_depots
+            and not is_depot_shared_with_other_games(str(d), excluding_appid=appid_str)
         ]
     elif user_sel_set is not None:
         pins_to_remove = [
-            d for d in all_game_depots if d in current_pins and d not in user_sel_set
+            str(d) for d in all_game_depots
+            if d in current_pins
+            and d not in user_sel_set
+            and not is_depot_shared_with_other_games(str(d), excluding_appid=appid_str)
         ]
 
     # --- apply the whole config diff in ONE batch write ------------------

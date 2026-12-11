@@ -1133,6 +1133,12 @@ pub async fn run_job(
                         _ => false,
                     };
                 if matches && is_resume_dispatch {
+                    // Suppression relies on this ack being durable, not
+                    // merely visible: prove the parent directory entry
+                    // with a pinned-dir fsync first. A sync failure
+                    // propagates as io (not a finalized suppression) and
+                    // the ack is left intact for a later retry.
+                    crate::jobspec::fsync_pinned_dir(root.omega()).map_err(OmegaError::Io)?;
                     return Err(OmegaError::Config(format!(
                         "attempt already finalized (ack on disk for job '{}'); refusing to rerun it",
                         spec_job.unwrap_or_default()

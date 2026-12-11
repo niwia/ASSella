@@ -860,9 +860,7 @@ def load_pending_finalization(output_dir: str | Path) -> Optional[Dict[str, Any]
 _ACK_FILENAME = "finalization-done.json"
 
 
-def load_finalization_ack(output_dir: str | Path) -> Optional[Dict[str, Any]]:
-    """Load the durable finalization ack ``{intent_id, worker_job_id}``."""
-    raw = _read_pinned_json_at(output_dir, _ACK_FILENAME)
+def _parse_finalization_ack(raw: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
     worker = raw.get("worker_job_id")
@@ -873,6 +871,72 @@ def load_finalization_ack(output_dir: str | Path) -> Optional[Dict[str, Any]]:
         "intent_id": str(intent_id) if intent_id else None,
         "worker_job_id": str(worker),
     }
+
+
+def load_finalization_ack(output_dir: str | Path) -> Optional[Dict[str, Any]]:
+    """Load the finalization ack ``{intent_id, worker_job_id}`` (raw read).
+
+    This is a plain pinned read: it does NOT prove the ack's directory
+    entry durable. Suppression decisions must use
+    ``load_durable_finalization_ack`` instead.
+    """
+    return _parse_finalization_ack(_read_pinned_json_at(output_dir, _ACK_FILENAME))
+
+
+def finalization_ack_matches(
+    ack: Optional[Dict[str, Any]],
+    spec_job_id: Any,
+    spec_intent_id: Any,
+) -> bool:
+    """Exact ack identity for one spec attempt (modern and legacy).
+
+    Modern specs (embedded intent): worker **and** intent id must both
+    match exactly. Legacy specs (no embedded intent): worker must
+    match and the ack intent must be ``None`` (job‑only ack). No
+    nullable‑intent exclusions: a legacy job‑only ack is a real
+    already‑finalized signal, and a modern ack is never satisfied by
+    a job‑only (or foreign‑intent) ack.
+    """
+    if not ack or not spec_job_id or not str(spec_job_id).strip():
+        return False
+    if str(ack.get("worker_job_id") or "") != str(spec_job_id):
+        return False
+    ack_intent = ack.get("intent_id")
+    if spec_intent_id:
+        return ack_intent is not None and str(ack_intent) == str(spec_intent_id)
+    return ack_intent is None
+
+
+def load_durable_finalization_ack(output_dir: str | Path) -> Optional[Dict[str, Any]]:
+    """Load the ack only after verifying its directory entry is durable.
+
+    Required ack durability invariant: a visible ack file whose
+    ``.omega`` directory entry was never synced (e.g. the writer's
+    directory fsync failed with EIO and its rollback unlink failed
+    too) must never suppress recovery. Readers that act on an ack --
+    discovery suppression, dispatch refusal, finalizer already‑acked
+    refusal -- must use this loader. The ack is read AND the directory
+    is fsynced through the SAME pinned descriptor in one context:
+    closing and reopening between read and sync would let a replaced
+    ``.omega`` directory's sync validate a different directory's ack.
+    On sync failure the ack is treated as absent, leaving the attempt
+    discoverable for retry; once a later sync succeeds the same
+    visible ack becomes trustworthy.
+    """
+    try:
+        with _pinned_omega_fd(output_dir, create=False) as dir_fd:
+            ack = _parse_finalization_ack(_read_json_at(dir_fd, _ACK_FILENAME))
+            if ack is None:
+                return None
+            os.fsync(dir_fd)
+            return ack
+    except OSError as err:
+        logger.debug(
+            "[OmegaResume] Finalization ack at %s is not directory-durable "
+            "(%s); ignoring it for suppression",
+            output_dir, err,
+        )
+        return None
 
 
 def write_finalization_ack(output_dir: str | Path, intent_id: Optional[str], worker_job_id: str) -> bool:
@@ -1388,13 +1452,13 @@ def inspect_omega_job(
     # successfully finalized attempt still carries its embedded intent +
     # completed journal in the spec, which would otherwise re-offer a
     # finalization-only retry on every startup.
-    ack = load_finalization_ack(output_dir)
-    if ack and ack.get("worker_job_id") == spec_job_id:
-        _ack_intent = ack.get("intent_id")
-        if _ack_intent is None and intent is None:
-            return None
-        if intent is not None and _ack_intent == intent.get("intent_id"):
-            return None
+    ack = load_durable_finalization_ack(output_dir)
+    if finalization_ack_matches(
+        ack,
+        spec_job_id,
+        intent.get("intent_id") if intent is not None else None,
+    ):
+        return None
 
     state = _journal_state_for_job(output_dir, spec_ids, raw.get("job_id"), spec_manifests)
     inc_ids = state["incomplete_ids"]

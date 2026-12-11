@@ -3,11 +3,25 @@
 
     QT_QPA_PLATFORM=offscreen python3 scripts/test_top_bar_search.py
 """
+import atexit
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
+_TOPBAR_ROOT = tempfile.mkdtemp(prefix="top-bar-search-env-")
+atexit.register(lambda: shutil.rmtree(_TOPBAR_ROOT, ignore_errors=True))
+_TOPBAR_HOME = Path(_TOPBAR_ROOT) / "home"
+(_TOPBAR_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
+(_TOPBAR_HOME / ".config").mkdir(parents=True, exist_ok=True)
+(_TOPBAR_HOME / ".cache").mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_TOPBAR_HOME)
+os.environ["XDG_DATA_HOME"] = str(_TOPBAR_HOME / ".local" / "share")
+os.environ["XDG_CONFIG_HOME"] = str(_TOPBAR_HOME / ".config")
+os.environ["XDG_CACHE_HOME"] = str(_TOPBAR_HOME / ".cache")
+os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt

@@ -1,11 +1,27 @@
 #!/usr/bin/env python3
 """Unit tests for stealth proxy wiring in DownloadDepotsTask."""
 
+import atexit
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+_PROXY_TEST_ROOT = tempfile.mkdtemp(prefix="ddt-proxy-test-")
+atexit.register(lambda: shutil.rmtree(_PROXY_TEST_ROOT, ignore_errors=True))
+_PROXY_HOME = Path(_PROXY_TEST_ROOT) / "home"
+(_PROXY_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
+(_PROXY_HOME / ".config").mkdir(parents=True, exist_ok=True)
+(_PROXY_HOME / ".cache").mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_PROXY_HOME)
+os.environ["XDG_DATA_HOME"] = str(_PROXY_HOME / ".local" / "share")
+os.environ["XDG_CONFIG_HOME"] = str(_PROXY_HOME / ".config")
+os.environ["XDG_CACHE_HOME"] = str(_PROXY_HOME / ".cache")
+os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Add src to path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -61,16 +77,22 @@ class TestDownloadDepotsTaskProxy(unittest.TestCase):
 
     def test_04_prepare_downloads_injects_proxy_and_suppresses_lancache(self):
         """Verify that _prepare_downloads appends -proxy and omits -use-lancache when proxy_url is set."""
-        import tempfile, shutil
+        import struct
+
         manifest_dir = os.path.join(tempfile.gettempdir(), "mistwalker_manifests")
         os.makedirs(manifest_dir, exist_ok=True)
 
         depot_id = "1794684"
         manifest_id = "5505101475645329500"
-        src_manifest = os.path.expanduser("~/.local/share/ACCELA/manifests/1794684_5505101475645329500.manifest")
         dest_manifest = os.path.join(manifest_dir, f"{depot_id}_{manifest_id}.manifest")
-        if os.path.exists(src_manifest):
-            shutil.copy2(src_manifest, dest_manifest)
+        # Minimal valid Valve DepotManifest container (payload + metadata + eof)
+        # so the test runs offline without touching real $HOME or Steam CDN.
+        minimal_manifest = (
+            struct.pack("<II", 0x71F617D0, 0)
+            + struct.pack("<II", 0x1F481236, 0)
+            + struct.pack("<II", 0x32C415AB, 0)
+        )
+        Path(dest_manifest).write_bytes(minimal_manifest)
 
         game_data = {
             "appid": "1794680",

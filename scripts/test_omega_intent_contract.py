@@ -10,14 +10,28 @@ temp dirs only, no GUI beyond an offscreen QApplication, no network, no
 live Steam, and the bundled worker is only probed with ``--help``.
 """
 
+import atexit
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+_INTENT_TEST_ROOT = tempfile.mkdtemp(prefix="omega-intent-env-")
+atexit.register(lambda: shutil.rmtree(_INTENT_TEST_ROOT, ignore_errors=True))
+_INTENT_HOME = Path(_INTENT_TEST_ROOT) / "home"
+(_INTENT_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
+(_INTENT_HOME / ".config").mkdir(parents=True, exist_ok=True)
+(_INTENT_HOME / ".cache").mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_INTENT_HOME)
+os.environ["XDG_DATA_HOME"] = str(_INTENT_HOME / ".local" / "share")
+os.environ["XDG_CONFIG_HOME"] = str(_INTENT_HOME / ".config")
+os.environ["XDG_CACHE_HOME"] = str(_INTENT_HOME / ".cache")
+os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

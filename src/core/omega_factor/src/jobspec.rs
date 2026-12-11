@@ -344,13 +344,30 @@ pub fn load_staged_intent_file(path: &Path) -> Result<InstallIntent> {
     Ok(intent)
 }
 
+/// fsync a directory (by its pinned handle path, e.g. `InstallRoot`'s
+/// `/proc/self/fd/N` omega directory) and propagate any failure. An ack
+/// *visible* in that directory is only durable once the parent directory
+/// entry itself is synced — file-content fsync alone (what `write_atomic`
+/// already does for a fresh ack) does not cover an ack written by
+/// another/earlier process whose directory entry was never synced. Every
+/// path that *relies* on an existing ack (idempotent Ok in
+/// [`ack_finalized`], already-finalized suppression in the engine) must
+/// pass this sync first; a failure propagates as `io` and the valid ack
+/// is left intact for a later retry — never unlinked on a transient
+/// sync error.
+pub(crate) fn fsync_pinned_dir(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
 /// Record ASSella's finalization acknowledgement for one bound
 /// (intent, worker job): writes `.omega/finalization-done.json`
 /// (`{intent_id, worker_job_id}`, 0600 atomic + fsync via the private
 /// writer) **while holding the install lease**, so Python can finalize
 /// sidecars only after this durable ack and then clean them up safely
 /// (no caller-side lock-file handling needed at consume time).
-/// Idempotent for the same pair; a mismatched pair, a spec that does not
+/// Idempotent for the same pair (the existing-ack branch requires a
+/// successful parent-directory fsync before returning Ok — see
+/// [`fsync_pinned_dir`]); a mismatched pair, a spec that does not
 /// bind exactly this intent+job, a bound job without a durable
 /// `depot_completed` for every requested depot+manifest in its journal
 /// segment, or a conflicting existing ack is an error and writes nothing
@@ -381,7 +398,12 @@ pub fn ack_finalized(output_dir: &Path, intent_id: &str, job_id: &str) -> Result
         if existing.get("intent_id").and_then(|v| v.as_str()) == Some(intent_id)
             && existing.get("worker_job_id").and_then(|v| v.as_str()) == Some(job_id)
         {
-            return Ok(()); // idempotent: same ack already durable
+            // Idempotent, but only once the ack's directory entry is
+            // proven durable: a merely-visible ack from another process
+            // may not survive a crash. Sync failure propagates (the
+            // valid ack is left untouched for retry — never unlinked).
+            fsync_pinned_dir(root.omega()).map_err(OmegaError::Io)?;
+            return Ok(());
         }
         return Err(OmegaError::Config(format!(
             "finalization ack conflict: {FINALIZATION_ACK_FILENAME} already acknowledges a different intent/job"
@@ -1019,6 +1041,28 @@ mod tests {
         let loaded2 = load_job_spec(dir.path()).unwrap();
         assert!(loaded2.request.proxy_required);
         assert!(!loaded2.request.proxy_present);
+    }
+
+    #[test]
+    fn fsync_pinned_dir_propagates_actual_fd_errors() {
+        // Real directory: sync succeeds.
+        let dir = tempfile::tempdir().unwrap();
+        fsync_pinned_dir(dir.path()).unwrap();
+        // Real failing fd: /dev/full refuses fsync (EINVAL on Linux).
+        // The exact production helper used by the existing-ack and
+        // engine-suppression branches must propagate it — callers
+        // translate that to an io error and leave the ack intact,
+        // rather than returning Ok / suppressing on a visible-but-
+        // undurable ack. A faulty-filesystem EIO cannot be injected
+        // into a pinned temp dir in-process; this actual fd error is
+        // the available seam-level proof.
+        #[cfg(unix)]
+        if std::fs::File::open("/dev/full").is_ok() {
+            assert!(
+                fsync_pinned_dir(Path::new("/dev/full")).is_err(),
+                "/dev/full fsync must fail and propagate"
+            );
+        }
     }
 
     #[test]

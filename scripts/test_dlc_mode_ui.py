@@ -10,11 +10,23 @@ Two pieces are covered here:
 
     python3 scripts/test_dlc_mode_ui.py
 """
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
 
+_DLC_UI_ROOT = tempfile.mkdtemp(prefix="dlc-mode-ui-env-")
+atexit.register(lambda: shutil.rmtree(_DLC_UI_ROOT, ignore_errors=True))
+_DLC_UI_HOME = Path(_DLC_UI_ROOT) / "home"
+(_DLC_UI_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
+(_DLC_UI_HOME / ".config").mkdir(parents=True, exist_ok=True)
+(_DLC_UI_HOME / ".cache").mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_DLC_UI_HOME)
+os.environ["XDG_DATA_HOME"] = str(_DLC_UI_HOME / ".local" / "share")
+os.environ["XDG_CONFIG_HOME"] = str(_DLC_UI_HOME / ".config")
+os.environ["XDG_CACHE_HOME"] = str(_DLC_UI_HOME / ".cache")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
 

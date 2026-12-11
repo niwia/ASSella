@@ -23,10 +23,25 @@ Verification test suite for DLC-Only mode UX improvements:
      Steam-owned installs while DLC tools remain available.
 """
 
+import atexit
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+
+_DLC_UX_ROOT = tempfile.mkdtemp(prefix="dlc-only-ux-env-")
+atexit.register(lambda: shutil.rmtree(_DLC_UX_ROOT, ignore_errors=True))
+_DLC_UX_HOME = Path(_DLC_UX_ROOT) / "home"
+(_DLC_UX_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
+(_DLC_UX_HOME / ".config").mkdir(parents=True, exist_ok=True)
+(_DLC_UX_HOME / ".cache").mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_DLC_UX_HOME)
+os.environ["XDG_DATA_HOME"] = str(_DLC_UX_HOME / ".local" / "share")
+os.environ["XDG_CONFIG_HOME"] = str(_DLC_UX_HOME / ".config")
+os.environ["XDG_CACHE_HOME"] = str(_DLC_UX_HOME / ".cache")
+os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
 
 # Ensure src/ is on PYTHONPATH
 REPO_ROOT = Path(__file__).resolve().parent.parent

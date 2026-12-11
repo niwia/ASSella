@@ -1,9 +1,25 @@
 #!/usr/bin/env python3
 """Targeted test suite for depot dialog titlebar theming, DLC-only button removal, and install path visibility."""
 
-import sys
+import atexit
 import os
+import shutil
+import sys
+import tempfile
 from pathlib import Path
+
+_THEMING_ROOT = tempfile.mkdtemp(prefix="dialog-theming-env-")
+atexit.register(lambda: shutil.rmtree(_THEMING_ROOT, ignore_errors=True))
+_THEMING_HOME = Path(_THEMING_ROOT) / "home"
+(_THEMING_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
+(_THEMING_HOME / ".config").mkdir(parents=True, exist_ok=True)
+(_THEMING_HOME / ".cache").mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_THEMING_HOME)
+os.environ["XDG_DATA_HOME"] = str(_THEMING_HOME / ".local" / "share")
+os.environ["XDG_CONFIG_HOME"] = str(_THEMING_HOME / ".config")
+os.environ["XDG_CACHE_HOME"] = str(_THEMING_HOME / ".cache")
+os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Add src to python path
 src_dir = Path(__file__).resolve().parent.parent / "src"

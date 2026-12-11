@@ -422,8 +422,10 @@ class PostInstallMixin:
             return True
         try:
             from core.omega_resume import (
+                finalization_ack_matches,
                 install_lease,
                 intent_fingerprint,
+                load_durable_finalization_ack,
                 load_job_spec_file,
                 sanitize_install_intent,
             )
@@ -507,6 +509,20 @@ class PostInstallMixin:
             elif intent is not None:
                 raise RuntimeError(
                     "finalize binding changed: payload intent is not bound in the saved spec"
+                )
+            # Already-finalized repeat check UNDER the held lease, before
+            # any write: a queued retry racing another finalizer that
+            # already acked this exact attempt (modern worker+intent, or
+            # legacy worker+NULL intent) must refuse with zero IO beyond
+            # this lease acquisition. Only a directory-durable ack counts.
+            _existing_ack = load_durable_finalization_ack(chosen)
+            if finalization_ack_matches(
+                _existing_ack,
+                spec_job,
+                embedded.get("intent_id") if embedded is not None else None,
+            ):
+                raise RuntimeError(
+                    "this attempt was already finalized (finalization ack on disk)"
                 )
         except Exception as err:
             self._finalize_error = str(err)
@@ -1452,9 +1468,13 @@ class PostInstallMixin:
         # ACF installs (Steam owns the manifest; no SLS entitlement needed)
         # and REQUIRED only where the job actually depends on SLS
         # entitlements (see _sls_entitlement_required).
+        required = self._sls_entitlement_required()
         if config_enabled:
-            self._add_appids_to_slssteam_config(
-                required=self._sls_entitlement_required()
+            self._add_appids_to_slssteam_config(required=required)
+        elif required:
+            raise RuntimeError(
+                "SLSsteam config management is disabled, but this install "
+                "requires SLS entitlements"
             )
 
     def _sls_entitlement_required(self) -> bool:
@@ -1486,6 +1506,11 @@ class PostInstallMixin:
                 return True
         except Exception as err:
             logger.debug(f"[PostInstall] Experimental-mode check skipped: {err}")
+        try:
+            if is_slssteam_mode_enabled():
+                return True
+        except Exception as err:
+            logger.debug(f"[PostInstall] SLSsteam-mode check skipped: {err}")
         meta = getattr(self, "current_job_metadata", None) or {}
         if (
             meta.get("register_at0m")
@@ -2258,7 +2283,6 @@ class PostInstallMixin:
                 is_pinned = bool(
                     self.game_data.get("is_rollback")
                     or self.game_data.get("_is_rollback")
-                    or self.game_data.get("manifest_overrides")
                 )
                 if _saved_pin is not None:
                     is_pinned = is_pinned or _saved_pin
@@ -2272,8 +2296,8 @@ class PostInstallMixin:
                             is_pinned = is_pinned or _gs().value(
                                 f"pin_build/{appid}", False, type=bool
                             )
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            logger.debug(f"[PostInstall] Pin build lookup skipped for {appid}: {e}")
 
                 if is_pinned:
                     logger.info(

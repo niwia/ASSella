@@ -557,20 +557,17 @@ class OmegaDownloadTask(QObject):
             self.download_dir = resume_dir
             if resume_dir:
                 game_data["_omega_output_dir"] = resume_dir
-                from core.omega_resume import load_install_intent, load_pending_finalization
-
-                intent = load_install_intent(resume_dir)
-                if intent is None:
-                    pending = load_pending_finalization(resume_dir)
-                    if pending:
-                        intent = pending.get("install_intent")
-                if intent is not None:
-                    game_data["_omega_install_intent"] = intent
-                    if intent.get("intent_id"):
-                        game_data["_omega_intent_id"] = intent["intent_id"]
-                    bound_worker = game_data.get("_omega_resume_job_id") or intent.get("worker_job_id")
-                    if bound_worker:
-                        game_data.setdefault("_omega_worker_job_id", bound_worker)
+                # Embedded-spec-only identity: game_data already mirrors
+                # the spec-bound intent via build_resume_game_data (or
+                # carries none for legacy snapshot jobs). Never promote
+                # a loose install-intent file or marker-embedded intent
+                # here -- discovery deliberately does not offer those,
+                # and the finalizer binds only to the embedded intent.
+                # Legacy pending markers still contribute their desired/
+                # manifest snapshot via build_resume_game_data fields.
+                bound_worker = game_data.get("_omega_resume_job_id")
+                if bound_worker:
+                    game_data.setdefault("_omega_worker_job_id", bound_worker)
             self.progress.emit("Content already complete; finalizing installation locally.")
             self._emit_completed()
             return
@@ -977,11 +974,11 @@ class OmegaDownloadTask(QObject):
         content identity already carried in the payload.
         """
         from core.omega_resume import (
+            finalization_ack_matches,
             intent_fingerprint,
             intent_matches_spec,
             journal_completes_saved_job,
-            load_finalization_ack,
-            load_install_intent,
+            load_durable_finalization_ack,
             load_job_spec_file,
             load_pending_finalization,
             pending_matches_spec,
@@ -1002,19 +999,34 @@ class OmegaDownloadTask(QObject):
         if payload_job and spec_job_id and str(payload_job) != spec_job_id:
             return "saved job changed since resume was queued (job id mismatch)"
         spec_depots = [d for d in req["depots"] if isinstance(d, dict)]
-        intent = game_data.get("_omega_install_intent") or load_install_intent(output_dir)
-        if intent and not intent_matches_spec(
-            intent, spec_depots, str(req.get("app_id") or game_data.get("appid") or "")
-        ):
-            return "install intent no longer matches the saved job"
+        # Embedded-spec-only identity (mirrors discovery): the payload
+        # intent (from build_resume_game_data's embedded mirror) is the
+        # only intent that may dispatch. Loose install-intent files and
+        # marker-embedded intents are never consulted here -- a payload
+        # intent with no embedded spec intent is unbound and refused.
+        spec_intent = sanitize_install_intent(spec.get("install_intent"))
+        _payload_raw = game_data.get("_omega_install_intent")
+        payload_intent = sanitize_install_intent(_payload_raw) if _payload_raw else None
+        if payload_intent is not None and spec_intent is None:
+            return (
+                "install intent is not bound in the saved job spec "
+                "(loose/marker intent is not recoverable identity)"
+            )
+        _appid_str = str(req.get("app_id") or game_data.get("appid") or "")
+        for _cand in (spec_intent, payload_intent):
+            if _cand is not None and not intent_matches_spec(_cand, spec_depots, _appid_str):
+                return "install intent no longer matches the saved job"
         # Identity binding: a competing attempt with identical content but
         # a different intent_id must never dispatch against this spec.
-        spec_intent = sanitize_install_intent(spec.get("install_intent"))
-        payload_intent = sanitize_install_intent(intent) if intent else None
         payload_intent_id = game_data.get("_omega_intent_id") or (
             payload_intent.get("intent_id") if payload_intent else None
         )
         spec_intent_id = spec_intent.get("intent_id") if spec_intent else None
+        if payload_intent_id and spec_intent is None:
+            return (
+                "install intent is not bound in the saved job spec "
+                "(loose/marker intent is not recoverable identity)"
+            )
         if (
             payload_intent_id
             and spec_intent_id
@@ -1025,22 +1037,20 @@ class OmegaDownloadTask(QObject):
             if intent_fingerprint(payload_intent) != intent_fingerprint(spec_intent):
                 return "install intent no longer matches the saved job (intent content mismatch)"
         # An already-acknowledged attempt must never dispatch again.
-        ack = load_finalization_ack(output_dir)
-        if ack and spec_intent is not None:
-            if (
-                ack.get("intent_id") == spec_intent.get("intent_id")
-                and spec_job_id
-                and ack.get("worker_job_id") == spec_job_id
-            ):
-                return "this attempt was already finalized (finalization ack on disk)"
+        # Only a directory-durable ack counts: a visible but unsynced
+        # ack (writer dir-fsync + rollback unlink both EIO) must leave
+        # the attempt dispatchable for retry.
+        ack = load_durable_finalization_ack(output_dir)
+        if finalization_ack_matches(ack, spec_job_id, spec_intent_id):
+            return "this attempt was already finalized (finalization ack on disk)"
         if game_data.get("_omega_finalization_only"):
             pending = load_pending_finalization(output_dir)
             if pending is None:
                 # Journal-proven completion is sufficient without a marker
                 # (crash between worker success and marker write): the
-                # spec-bound intent must match and this job's own journal
-                # segment must prove every requested depot complete.
-                bound = intent or load_install_intent(output_dir)
+                # embedded spec-bound intent must match and this job's own
+                # journal segment must prove every requested depot complete.
+                bound = spec_intent
                 if not (
                     bound
                     and intent_matches_spec(
@@ -1228,16 +1238,19 @@ class OmegaDownloadTask(QObject):
                 logger.debug(f"[OmegaTask] Manifest snapshot to {dest} failed: {err}")
 
     def _spec_bound_intent(self, game_data):
-        """Intent bound into the saved spec on disk (authoritative source)."""
+        """Intent bound into the saved spec on disk (ONLY source).
+
+        Mirrors discovery's embedded-only rule: loose intent files and
+        marker-embedded intents are never consulted, and the payload
+        intent is never used as a fallback. Returns ``None`` for
+        legacy specs saved before embedded intent support.
+        """
         from core.omega_resume import load_job_spec_file, sanitize_install_intent
 
         spec = load_job_spec_file(self.download_dir)
         if spec:
-            intent = sanitize_install_intent(spec.get("install_intent"))
-            if intent is not None:
-                return intent
-        payload = game_data.get("_omega_install_intent")
-        return sanitize_install_intent(payload) if payload else None
+            return sanitize_install_intent(spec.get("install_intent"))
+        return None
 
     def _retain_existing_intent(self, game_data):
         """Mirror the spec-bound intent into game_data (Rust resume path).
@@ -1246,7 +1259,9 @@ class OmegaDownloadTask(QObject):
         support. Legacy subsets must not be promoted to a fake "full"
         intent from the spec/execution selection: finalization then
         merge-preserves existing records instead of pruning (see
-        post_install / assella_metadata).
+        post_install / assella_metadata). When the spec binds no intent,
+        any payload intent keys are cleared so a loose/marker intent can
+        never ride along into launch staging or expected-id binding.
         """
         game_data["_omega_output_dir"] = self.download_dir
         existing = self._spec_bound_intent(game_data)
@@ -1254,6 +1269,9 @@ class OmegaDownloadTask(QObject):
             game_data["_omega_install_intent"] = existing
             if existing.get("intent_id"):
                 game_data["_omega_intent_id"] = existing["intent_id"]
+        else:
+            game_data.pop("_omega_install_intent", None)
+            game_data.pop("_omega_intent_id", None)
         return existing
 
     def _stage_intent_before_launch(self, game_data, selected_depots, commands, proxy_url, *, is_resume):

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Hermetic tests for omega_factor startup resume, eventemitter compat, and multi-arch tarball packaging."""
 
+import atexit
 import json
 import os
 import shutil
@@ -11,6 +12,19 @@ import unittest
 import zlib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+_OMEGA_RESUME_TEST_ROOT = tempfile.mkdtemp(prefix="omega-resume-env-")
+atexit.register(lambda: shutil.rmtree(_OMEGA_RESUME_TEST_ROOT, ignore_errors=True))
+_OMEGA_RESUME_HOME = Path(_OMEGA_RESUME_TEST_ROOT) / "home"
+(_OMEGA_RESUME_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
+(_OMEGA_RESUME_HOME / ".config").mkdir(parents=True, exist_ok=True)
+(_OMEGA_RESUME_HOME / ".cache").mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_OMEGA_RESUME_HOME)
+os.environ["XDG_DATA_HOME"] = str(_OMEGA_RESUME_HOME / ".local" / "share")
+os.environ["XDG_CONFIG_HOME"] = str(_OMEGA_RESUME_HOME / ".config")
+os.environ["XDG_CACHE_HOME"] = str(_OMEGA_RESUME_HOME / ".cache")
+os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -537,7 +551,21 @@ class TestOmegaResume(unittest.TestCase):
         self.assertTrue(spec_path.exists())
 
         with patch("ui.dialogs.themed_message_box.ThemedMessageBox.choices", return_value="discard"):
-            MainWindow._on_incomplete_omega_jobs_found(mw, [job])
+            import threading
+            from core.omega_resume import dismiss_incomplete_omega_job as _real_dismiss
+
+            calling_tid = threading.get_ident()
+            worker_tids = []
+
+            def _tracked_dismiss(*a, **k):
+                worker_tids.append(threading.get_ident())
+                return _real_dismiss(*a, **k)
+
+            with patch("core.omega_resume.dismiss_incomplete_omega_job", side_effect=_tracked_dismiss):
+                MainWindow._on_incomplete_omega_jobs_found(mw, [job])
+                mw._omega_discard_thread.join(timeout=5.0)
+        self.assertEqual(len(worker_tids), 1)
+        self.assertNotEqual(worker_tids[0], calling_tid, "discard I/O must run off GUI thread")
         self.assertFalse(spec_path.exists())
 
 
@@ -596,6 +624,7 @@ class TestOmegaResume(unittest.TestCase):
             with patch("ui.dialogs.themed_message_box.ThemedMessageBox.choices", return_value="discard") as choices2:
                 MainWindow._retry_pending_omega_prompt(mw)
             choices2.assert_called_once()
+        mw._omega_discard_thread.join(timeout=5.0)
         self.assertFalse(spec_path.exists())
 
     def test_prepare_downloads_recovers_from_local_ddm_and_manifests_without_network(self):

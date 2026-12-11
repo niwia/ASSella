@@ -1246,6 +1246,358 @@ class TestOmegaFinalizeTransaction(unittest.TestCase):
         self.assertEqual(ack["worker_job_id"], "j1")
         self.assertEqual(ack["intent_id"], intent["intent_id"])
 
+    def _unlink_bomb(self):
+        real_unlink = os.unlink
+
+        def _bomb(path, *a, **k):
+            if str(path) == "finalization-done.json":
+                raise OSError("ack rollback unlink EIO (injected)")
+            return real_unlink(path, *a, **k)
+
+        return _bomb
+
+    def test_ack_dir_fsync_and_unlink_eio_never_suppresses(self):
+        """Blocker 2 combined EIO at the actual writer seam: dir fsync
+        fails AND rollback unlink fails, so the writer returns False
+        yet the ack file remains visible. Discovery and dispatch must
+        NOT treat it as durable until a later directory sync succeeds."""
+        from core.omega_resume import (
+            build_resume_game_data,
+            inspect_omega_job,
+            load_durable_finalization_ack,
+            load_finalization_ack,
+            write_finalization_ack,
+        )
+        from core.tasks.omega_download_task import OmegaDownloadTask
+
+        _gd, intent = self._bound_install()
+        bomb_fsync = self._dir_fsync_bomb()
+        bomb_unlink = self._unlink_bomb()
+        with patch("os.fsync", bomb_fsync), patch("os.unlink", bomb_unlink):
+            ack_ok = write_finalization_ack(self.game_dir, intent["intent_id"], "j1")
+            self.assertFalse(ack_ok, "writer must refuse when dir sync fails")
+            # Visible but nondurable: raw read sees it, durable read does not.
+            self.assertIsNotNone(load_finalization_ack(self.game_dir))
+            self.assertIsNone(load_durable_finalization_ack(self.game_dir))
+            # Discovery still offers the attempt (not suppressed).
+            job = inspect_omega_job(
+                str(self.game_dir),
+                key_lookup=lambda _a: {"481": "ab" * 32, "482": "ab" * 32},
+            )
+            self.assertIsNotNone(job)
+            self.assertTrue(job.finalization_only)
+            # Dispatch validation likewise does not treat it as acked.
+            gd2, _sel, _dest = build_resume_game_data(job)
+            self.assertIsNone(OmegaDownloadTask()._validate_resume_binding(gd2))
+
+        # Directory sync recovered: the same visible ack is now durable
+        # and safely suppresses both discovery and dispatch.
+        ack = load_durable_finalization_ack(self.game_dir)
+        self.assertIsNotNone(ack)
+        self.assertEqual(ack["worker_job_id"], "j1")
+        self.assertIsNone(
+            inspect_omega_job(
+                str(self.game_dir),
+                key_lookup=lambda _a: {"481": "ab" * 32, "482": "ab" * 32},
+            )
+        )
+        gd2, _sel, _dest = build_resume_game_data(job)
+        err = OmegaDownloadTask()._validate_resume_binding(gd2)
+        self.assertIsNotNone(err)
+        self.assertIn("already finalized", err)
+
+    def test_production_completion_dir_fsync_and_unlink_eio(self):
+        """Blocker 2 at the production seam: combined dir-fsync +
+        rollback-unlink EIO during the queued finalizer's ack leaves
+        the job failed/unpublished with marker retained, and discovery
+        still offers recovery until directory sync recovers."""
+        from core.omega_resume import (
+            inspect_omega_job,
+            load_finalization_ack,
+            load_pending_finalization,
+        )
+
+        gd, _intent = self._bound_install()
+        mw, gm_existing = self._main_window()
+        dummy = self._make_dummy(gd, mw)
+        with patch.object(self.db_manager_cls, "upsert_app_info", self._db_wrapper(dummy)), \
+             patch("core.omega_resume.write_finalization_ack", self._ack_wrapper(dummy, mode="real")), \
+             patch("os.fsync", self._dir_fsync_bomb()), \
+             patch("os.unlink", self._unlink_bomb()), \
+             patch("utils.manifest_resolver.restore_all_game_symlinks", self._symlink_wrapper()):
+            self._drive_production(dummy)
+            self._assert_failed_no_publish(dummy, mw, gm_existing)
+            self.assertGreaterEqual(len(self.rec["ack"]), 1)
+            self.assertIsNotNone(
+                load_finalization_ack(self.game_dir),
+                "ack file remains visible after failed rollback unlink",
+            )
+            self.assertIsNotNone(load_pending_finalization(self.game_dir))
+            # Still discoverable while directory sync keeps failing.
+            job = inspect_omega_job(
+                str(self.game_dir),
+                key_lookup=lambda _a: {"481": "ab" * 32, "482": "ab" * 32},
+            )
+            self.assertIsNotNone(job)
+            self.assertTrue(job.finalization_only)
+
+        # Sync recovered: suppression is now safe and effective.
+        self.assertIsNone(
+            inspect_omega_job(
+                str(self.game_dir),
+                key_lookup=lambda _a: {"481": "ab" * 32, "482": "ab" * 32},
+            )
+        )
+
+    def _build_legacy_case(self, *, with_loose, tag=""):
+        from core.omega_resume import (
+            build_install_intent,
+            build_resume_game_data,
+            inspect_omega_job,
+            write_install_intent,
+            write_pending_finalization,
+        )
+
+        root = self.tmp / f"legacy-{with_loose}{tag}"
+        lib = root / "lib"
+        game_dir = lib / "steamapps" / "common" / "LegacyGame"
+        omega = game_dir / ".omega"
+        omega.mkdir(parents=True)
+        (lib / "depotcache").mkdir(parents=True, exist_ok=True)
+        spec = {
+            "schema_version": 1,
+            "status": "completed",
+            "saved_unix": 1700000000,
+            "job_id": "j-legacy",
+            "request": {
+                "app_id": 480,
+                "depots": [
+                    {"depot_id": 481, "manifest_id": 111, "manifest_path": "", "key_hex": ""},
+                    {"depot_id": 482, "manifest_id": 222, "manifest_path": "", "key_hex": ""},
+                ],
+                "output_dir": str(game_dir),
+                "verify": False,
+                "filelist": None,
+                "proxy_present": False,
+                "proxy_required": False,
+            },
+            "key_fingerprints": {},
+            # Legacy spec: NO embedded intent.
+        }
+        (omega / "job.json").write_text(json.dumps(spec), encoding="utf-8")
+        frames = b"".join([
+            _pack_journal_frame({"kind": "job_started", "job_id": "j-legacy"}),
+            _pack_journal_frame({"kind": "depot_completed", "job_id": "j-legacy", "depot_id": 481, "manifest_id": 111}),
+            _pack_journal_frame({"kind": "depot_completed", "job_id": "j-legacy", "depot_id": 482, "manifest_id": 222}),
+            _pack_journal_frame({"kind": "job_finished", "job_id": "j-legacy"}),
+        ])
+        (omega / "journal.log").write_bytes(frames)
+        write_pending_finalization(
+            game_dir,
+            {
+                "appid": "480",
+                "game_name": "Legacy Game",
+                "installdir": "LegacyGame",
+                "selected_depots_list": ["481", "482"],
+                "manifests": {"481": "111", "482": "222"},
+            },
+            None,
+            worker_job_id="j-legacy",
+        )
+        if with_loose:
+            stale = build_install_intent(
+                {"appid": "480", "game_name": "Legacy Game", "installdir": "LegacyGame",
+                 "buildid": "888", "branch": "public"},
+                ["481", "482"],
+                manifests={"481": "111", "482": "222"},
+            )
+            write_install_intent(game_dir, dict(stale, worker_job_id="j-old"))
+
+        job = inspect_omega_job(
+            str(game_dir),
+            key_lookup=lambda _a: {"481": "ab" * 32, "482": "ab" * 32},
+        )
+        self.assertIsNotNone(job)
+        self.assertTrue(job.finalization_only)
+        self.assertIsNone(job.install_intent)
+        gd, selected, _dest = build_resume_game_data(job)
+        self.assertEqual(selected, [])
+        self.assertNotIn("_omega_install_intent", gd)
+        # Legacy snapshot from the pending marker is preserved.
+        self.assertEqual(gd.get("_omega_marker_desired_depots"), ["481", "482"])
+        return lib, game_dir, gd
+
+    def _legacy_finalization_case(self, *, with_loose):
+        from core.tasks.omega_download_task import OmegaDownloadTask
+
+        lib, game_dir, gd = self._build_legacy_case(with_loose=with_loose)
+
+        # Production dispatch: validation + finalization-only shortcut
+        # must not promote the stale loose intent into the payload.
+        task = OmegaDownloadTask()
+        events = {"completed": 0, "error": []}
+        task.completed.connect(lambda: events.__setitem__("completed", events["completed"] + 1))
+        task.error.connect(lambda e: events["error"].append(e))
+        task.run(gd, [], str(lib))
+        self.assertEqual(events["completed"], 1, events["error"])
+        self.assertEqual(events["error"], [])
+        self.assertNotIn("_omega_install_intent", gd)
+
+        # Production finalizer: job-only (legacy) ack, same outcome
+        # with or without the stale loose sidecar.
+        mw, _gm = self._main_window()
+        dummy = self._make_dummy(gd, mw)
+        with patch.object(self.db_manager_cls, "upsert_app_info", self._db_wrapper(dummy)), \
+             patch("core.omega_resume.write_finalization_ack", self._ack_wrapper(dummy, mode="real")), \
+             patch("utils.manifest_resolver.restore_all_game_symlinks", self._symlink_wrapper()):
+            self._drive_production(dummy)
+        self.assertFalse(dummy._failed_at_finish)
+        from core.omega_resume import load_finalization_ack, load_pending_finalization
+
+        ack = load_finalization_ack(game_dir)
+        self.assertIsNotNone(ack)
+        self.assertIsNone(ack["intent_id"], "legacy specs ack by job id alone")
+        self.assertEqual(ack["worker_job_id"], "j-legacy")
+        self.assertIsNone(load_pending_finalization(game_dir))
+        return ack
+
+    def test_legacy_finalization_dispatch_ignores_stale_loose_intent(self):
+        """Blocker 1: legacy pending (no intent) + same-scope OLD loose
+        intent on disk. Discovery offers the legacy snapshot; dispatch
+        must not promote the stale intent, and finalize/ack succeed
+        job-only exactly as without the stale file."""
+        ack_with = self._legacy_finalization_case(with_loose=True)
+        ack_without = self._legacy_finalization_case(with_loose=False)
+        self.assertEqual(ack_with, ack_without)
+
+    def test_dispatch_rejects_payload_intent_without_embedded_spec(self):
+        """Blocker 1 negative: a queued payload carrying a loose/marker
+        intent against a legacy (unembedded) spec fails dispatch
+        validation before any launch/finalization."""
+        from core.omega_resume import build_install_intent
+        from core.tasks.omega_download_task import OmegaDownloadTask
+
+        # Validate a queued payload whose intent identity does not
+        # match the embedded spec intent (same fail-closed surface as
+        # unbound loose-intent dispatch against a legacy spec).
+        gd = {
+            "appid": "480",
+            "from_omega_resume": True,
+            "_omega_resume_output_dir": str(self.game_dir),
+            "_omega_resume_job_id": "j1",
+            "_omega_finalization_only": True,
+            "_omega_install_intent": build_install_intent(
+                {"appid": "480"}, ["481", "482"], manifests={"481": "111", "482": "222"}
+            ),
+        }
+        # Bound fixture spec embeds an intent with a different id than
+        # this fresh payload intent -> identity mismatch refusal (the
+        # same fail-closed surface as unbound loose intent dispatch).
+        self._bound_install()
+        err = OmegaDownloadTask()._validate_resume_binding(gd)
+        self.assertIsNotNone(err)
+        self.assertIn("no longer matches", err)
+
+    def test_legacy_job_only_ack_refused_at_dispatch(self):
+        """Reviewer repro 1a: legacy (job-only) ack already on disk
+        BEFORE dispatch must refuse the queued retry -- no completed
+        signal, even though the modern embedded-intent check never
+        applied to legacy acks."""
+        from core.omega_resume import write_finalization_ack
+        from core.tasks.omega_download_task import OmegaDownloadTask
+
+        _lib, game_dir, gd = self._build_legacy_case(with_loose=False, tag="-ackfirst")
+        self.assertTrue(write_finalization_ack(game_dir, None, "j-legacy"))
+
+        task = OmegaDownloadTask()
+        events = {"completed": 0, "error": []}
+        task.completed.connect(lambda: events.__setitem__("completed", events["completed"] + 1))
+        task.error.connect(lambda e: events["error"].append(e))
+        task.run(gd, [], str(_lib))
+        self.assertEqual(events["completed"], 0)
+        self.assertEqual(len(events["error"]), 1)
+        self.assertIn("already finalized", str(events["error"][0]))
+
+    def test_legacy_ack_after_dispatch_refused_by_finalizer_zero_io(self):
+        """Reviewer repro 1b: ack lands AFTER dispatch but BEFORE the
+        queued finalizer runs (racing finalizer). The finalizer must
+        repeat the already-acked check under its lease and refuse
+        with zero writes -- no steps, no DB, no counter/status."""
+        from core.omega_resume import (
+            load_finalization_ack,
+            load_pending_finalization,
+            write_finalization_ack,
+        )
+        from core.tasks.omega_download_task import OmegaDownloadTask
+
+        lib, game_dir, gd = self._build_legacy_case(with_loose=False, tag="-ackrace")
+        task = OmegaDownloadTask()
+        events = {"completed": 0, "error": []}
+        task.completed.connect(lambda: events.__setitem__("completed", events["completed"] + 1))
+        task.error.connect(lambda e: events["error"].append(e))
+        task.run(gd, [], str(lib))
+        self.assertEqual(events["completed"], 1, events["error"])
+
+        # Racing finalizer acks first (job-only legacy ack).
+        self.assertTrue(write_finalization_ack(game_dir, None, "j-legacy"))
+
+        mw, gm_existing = self._main_window()
+        dummy = self._make_dummy(gd, mw)
+        with patch.object(self.db_manager_cls, "upsert_app_info", self._db_wrapper(dummy)), \
+             patch("core.omega_resume.write_finalization_ack", self._ack_wrapper(dummy, mode="real")), \
+             patch("utils.manifest_resolver.restore_all_game_symlinks", self._symlink_wrapper()):
+            self._drive_production(dummy)
+
+        self._assert_failed_no_publish(dummy, mw, gm_existing)
+        self._assert_zero_side_effects()
+        self.assertIn("already finalized", str(dummy._finalize_error or ""))
+        ack = load_finalization_ack(game_dir)
+        self.assertEqual(ack, {"intent_id": None, "worker_job_id": "j-legacy"})
+        self.assertIsNotNone(load_pending_finalization(game_dir))
+
+    def test_durable_ack_read_and_fsync_same_pinned_descriptor(self):
+        """Reviewer repro 2: read and directory fsync must use ONE
+        pinned descriptor. Replacing .omega between read and sync
+        must not let the replacement directory's sync validate the
+        ack read from the original directory (fsync inode proof)."""
+        import stat as _stat
+
+        from core.omega_resume import load_durable_finalization_ack, write_finalization_ack
+
+        _gd, intent = self._bound_install()
+        self.assertTrue(write_finalization_ack(self.game_dir, intent["intent_id"], "j1"))
+        omega_dir = self.game_dir / ".omega"
+        orig_ino = omega_dir.stat().st_ino
+        real_fsync = os.fsync
+        seen = {}
+
+        def _swap_then_fsync(fd):
+            try:
+                is_dir = _stat.S_ISDIR(os.fstat(fd).st_mode)
+            except OSError:
+                is_dir = False
+            if is_dir and "ino" not in seen:
+                seen["ino"] = os.fstat(fd).st_ino
+                # Attacker swap between read and sync: move the real
+                # .omega aside, install a replacement with a foreign ack.
+                moved = self.game_dir / ".omega-moved"
+                omega_dir.rename(moved)
+                omega_dir.mkdir()
+                (omega_dir / "finalization-done.json").write_text(
+                    json.dumps({"intent_id": "evil", "worker_job_id": "evil"}),
+                    encoding="utf-8",
+                )
+            return real_fsync(fd)
+
+        with patch("os.fsync", _swap_then_fsync):
+            ack = load_durable_finalization_ack(self.game_dir)
+        # The ack returned (and synced) is the ORIGINAL directory's,
+        # proven by fsync inode identity -- never the replacement's.
+        self.assertEqual(seen.get("ino"), orig_ino)
+        self.assertIsNotNone(ack)
+        self.assertEqual(ack["worker_job_id"], "j1")
+        self.assertEqual(ack["intent_id"], intent["intent_id"])
+
     def test_production_completion_dir_fsync_eio_no_publish(self):
         """Blocker 1 at the production seam: dir-only EIO during the
         ack fails the queued finalizer -- no publication, marker and
@@ -1273,6 +1625,66 @@ class TestOmegaFinalizeTransaction(unittest.TestCase):
         self.assertIsNotNone(load_install_intent(self.game_dir))
         self.assertEqual(self.rec["shortcut"], 0)
         self.assertEqual(self.rec["steamless"], 0)
+
+    def test_unpinned_verify_with_manifest_overrides_never_writes_acf(self):
+        """Standards S1: verify populates manifest_overrides without pinning;
+        under ACF-independent mode an unpinned verify must not fall through
+        to the fallback ACF writer."""
+        from managers.finalize.post_install import PostInstallMixin
+
+        gd, _intent = self._bound_install(
+            with_omega=False,
+            intent_updates={"pin_build": False},
+        )
+        gd["job_type"] = "verify"
+        gd["pin_build"] = False
+        gd["is_rollback"] = False
+        gd["manifest_overrides"] = {"481": "111", "482": "222"}
+        mw, _gm = self._main_window()
+        dummy = self._make_dummy(gd, mw, stub_platform=False)
+        with patch("utils.slssteam_integration._experimental_mode_enabled", return_value=True), \
+             patch("utils.slssteam_integration.is_sls_filewatcher_dead", return_value=False), \
+             patch("utils.slssteam_integration._is_slssteam_available", return_value=True), \
+             patch("utils.slssteam_integration.install_via_sls") as sls_install, \
+             patch("utils.dlc_helpers.is_dlc_only_mode", return_value=False):
+            ok = PostInstallMixin._create_acf_file(dummy, size_on_disk=200)
+        self.assertTrue(ok)
+        sls_install.assert_not_called()
+        self.assertFalse(
+            (self.lib / "steamapps" / "appmanifest_480.acf").exists(),
+            "unpinned verify must never write an ACF under ACF-independent mode",
+        )
+
+    def test_required_dlc_registration_not_skipped_when_disabled_or_sls_mode(self):
+        """Standards S2: required SLS/DLC entitlement registration must not be
+        silently skipped when config_enabled=False, and dependent SLSsteam
+        library_mode must require entitlement sync."""
+        from managers.finalize.post_install import PostInstallMixin
+
+        gd_dlc, _intent = self._bound_install(
+            with_omega=False,
+            intent_updates={"is_dlc_only": True},
+        )
+        mw, _gm = self._main_window()
+        dummy_disabled = self._make_dummy(gd_dlc, mw, stub_platform=False)
+        with patch("managers.finalize.post_install.sys.platform", "linux"), \
+             patch.object(dummy_disabled, "_set_linux_binary_permissions"):
+            with self.assertRaises(RuntimeError):
+                PostInstallMixin._finalize_platform_specifics(
+                    dummy_disabled, config_enabled=False
+                )
+
+        # Dependent SLSsteam mode (library_mode=True, experimental=False)
+        # still requires SLS entitlement registration (including DLCs).
+        gd_lib, _ = self._bound_install(
+            with_omega=False,
+            intent_updates={"is_dlc_only": False},
+        )
+        dummy_lib = self._make_dummy(gd_lib, mw, stub_platform=False)
+        with patch("utils.slssteam_integration._experimental_mode_enabled", return_value=False), \
+             patch("managers.finalize.post_install.is_slssteam_mode_enabled", return_value=True), \
+             patch("utils.dlc_helpers.is_dlc_only_mode", return_value=False):
+            self.assertTrue(PostInstallMixin._sls_entitlement_required(dummy_lib))
 
 
 if __name__ == "__main__":

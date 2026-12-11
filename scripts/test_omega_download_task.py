@@ -7,8 +7,10 @@ Input resolution (DownloadDepotsTask._prepare_downloads) is stubbed to
 fabricated DDM-style argv, which is exactly the seam the omega task parses.
 """
 
+import atexit
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -17,6 +19,18 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+_OMEGA_TASK_TEST_ROOT = tempfile.mkdtemp(prefix="omega-task-env-")
+atexit.register(lambda: shutil.rmtree(_OMEGA_TASK_TEST_ROOT, ignore_errors=True))
+_OMEGA_TASK_HOME = Path(_OMEGA_TASK_TEST_ROOT) / "home"
+(_OMEGA_TASK_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
+(_OMEGA_TASK_HOME / ".config").mkdir(parents=True, exist_ok=True)
+(_OMEGA_TASK_HOME / ".cache").mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_OMEGA_TASK_HOME)
+os.environ["XDG_DATA_HOME"] = str(_OMEGA_TASK_HOME / ".local" / "share")
+os.environ["XDG_CONFIG_HOME"] = str(_OMEGA_TASK_HOME / ".config")
+os.environ["XDG_CACHE_HOME"] = str(_OMEGA_TASK_HOME / ".cache")
+os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 

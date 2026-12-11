@@ -15,11 +15,25 @@ Verification test suite for:
      - get_selected_dlc_data regression test
 """
 
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+_SLS_LUA_ROOT = tempfile.mkdtemp(prefix="sls-lua-env-")
+atexit.register(lambda: shutil.rmtree(_SLS_LUA_ROOT, ignore_errors=True))
+_SLS_LUA_HOME = Path(_SLS_LUA_ROOT) / "home"
+(_SLS_LUA_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
+(_SLS_LUA_HOME / ".config").mkdir(parents=True, exist_ok=True)
+(_SLS_LUA_HOME / ".cache").mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_SLS_LUA_HOME)
+os.environ["XDG_DATA_HOME"] = str(_SLS_LUA_HOME / ".local" / "share")
+os.environ["XDG_CONFIG_HOME"] = str(_SLS_LUA_HOME / ".config")
+os.environ["XDG_CACHE_HOME"] = str(_SLS_LUA_HOME / ".cache")
+os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
 
 # Ensure src/ is on PYTHONPATH
 REPO_ROOT = Path(__file__).resolve().parent.parent

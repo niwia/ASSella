@@ -24,12 +24,28 @@ Verification test suite for:
      - Excluded from interceptor switches and .bak archiving
 """
 
-import os
-import sys
+import atexit
 import json
+import os
+import shutil
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+_ATOM_DLC_ROOT = tempfile.mkdtemp(prefix="atom-dlc-env-")
+atexit.register(lambda: shutil.rmtree(_ATOM_DLC_ROOT, ignore_errors=True))
+_ATOM_DLC_HOME = Path(_ATOM_DLC_ROOT) / "home"
+(_ATOM_DLC_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
+(_ATOM_DLC_HOME / ".config").mkdir(parents=True, exist_ok=True)
+(_ATOM_DLC_HOME / ".cache").mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_ATOM_DLC_HOME)
+os.environ["XDG_DATA_HOME"] = str(_ATOM_DLC_HOME / ".local" / "share")
+os.environ["XDG_CONFIG_HOME"] = str(_ATOM_DLC_HOME / ".config")
+os.environ["XDG_CACHE_HOME"] = str(_ATOM_DLC_HOME / ".cache")
+os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Ensure src/ is on PYTHONPATH
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -719,7 +735,8 @@ Lobster = {
         live.is_processing = True
         live.is_cancelling = False
         live.job_finished = MagicMock()
-        TaskManager._continue_start_download(live, **_kwargs())
+        with patch("managers.task_manager.TaskRunner"):
+            TaskManager._continue_start_download(live, **_kwargs())
         live.job_finished.assert_not_called()
         print("  [PASS] Cancel during probe closes the job; no double/phantom finish")
 
@@ -783,10 +800,6 @@ Lobster = {
                 proc.kill()
                 proc.wait(timeout=10)
         print("  [PASS] Workshop cancel terminates the whole process tree")
-
-if __name__ == "__main__":
-    unittest.main()
-
 
 if __name__ == "__main__":
     unittest.main()

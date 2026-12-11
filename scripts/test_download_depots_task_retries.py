@@ -1,13 +1,28 @@
 #!/usr/bin/env python3
 """Unit tests for retry, failover, and cleanup control-flow in DownloadDepotsTask."""
 
+import atexit
 import os
+import shutil
 import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+_RETRY_TEST_ROOT = tempfile.mkdtemp(prefix="ddt-retries-test-")
+atexit.register(lambda: shutil.rmtree(_RETRY_TEST_ROOT, ignore_errors=True))
+_RETRY_HOME = Path(_RETRY_TEST_ROOT) / "home"
+(_RETRY_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
+(_RETRY_HOME / ".config").mkdir(parents=True, exist_ok=True)
+(_RETRY_HOME / ".cache").mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_RETRY_HOME)
+os.environ["XDG_DATA_HOME"] = str(_RETRY_HOME / ".local" / "share")
+os.environ["XDG_CONFIG_HOME"] = str(_RETRY_HOME / ".config")
+os.environ["XDG_CACHE_HOME"] = str(_RETRY_HOME / ".cache")
+os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 

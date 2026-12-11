@@ -3529,6 +3529,51 @@ async fn fresh_verify_and_update_supersede_finalization_ack() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_ack_idempotent_path_preserves_ack_and_engine_still_suppresses() {
+    // The existing-ack branch of `ack_finalized` must return Ok only
+    // after a successful pinned parent-dir fsync (its error propagation
+    // is unit-proven in jobspec against a real failing fd; a directory
+    // EIO cannot be injected into a tempdir in-process), must preserve
+    // the valid ack byte-for-byte, and the engine's ack guard must
+    // still suppress an exact resume once that sync succeeds.
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let mut req = empty_request(dir.path(), &out, DEPOT_ID, MANIFEST_GID, &["hello.txt"]);
+    req.install_intent = Some(ack_regression_intent("intent-ack-1", MANIFEST_GID));
+    assert!(run_offline(req).await.unwrap().success());
+    let bound_job = omega_factor::load_job_spec(&out)
+        .unwrap()
+        .job_id
+        .expect("completed job bound");
+
+    omega_factor::ack_finalized(&out, "intent-ack-1", &bound_job).unwrap();
+    let ack_path = out.join(".omega/finalization-done.json");
+    let ack_bytes = std::fs::read(&ack_path).unwrap();
+
+    // Idempotent second ack: Ok (parent fsync succeeded), ack preserved.
+    omega_factor::ack_finalized(&out, "intent-ack-1", &bound_job).unwrap();
+    assert_eq!(
+        std::fs::read(&ack_path).unwrap(),
+        ack_bytes,
+        "idempotent existing-ack Ok must preserve the valid ack untouched"
+    );
+
+    // Engine suppression still fires for an exact resume of the acked job.
+    let mut resume = empty_request(dir.path(), &out, DEPOT_ID, MANIFEST_GID, &["hello.txt"]);
+    resume.expected_job_id = Some(bound_job.clone());
+    let err = run_offline(resume).await.unwrap_err();
+    assert!(
+        err.to_string().contains("already finalized"),
+        "acked exact resume must still be suppressed after dir sync: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&ack_path).unwrap(),
+        ack_bytes,
+        "engine suppression must not modify the ack"
+    );
+}
+
 #[cfg(unix)]
 fn make_fifo(path: &std::path::Path) {
     assert!(

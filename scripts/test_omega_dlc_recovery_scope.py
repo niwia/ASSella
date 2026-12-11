@@ -703,6 +703,39 @@ class TestOmegaDlcSparsePayload(unittest.TestCase):
             self.assertEqual(self._depots(), set())
             self.assertEqual(self._keys(), {})
 
+    def test_rescope_preserves_shared_manifest_pin_for_other_game(self):
+        """Standards S3: DLC re-scoping removes unselected unshared ManifestIds
+        but preserves ManifestIds shared with another game."""
+        from utils.dlc_helpers import purge_and_sanitize_for_dlc_only
+        from core.native_steam.steam_manifest_pinning import get_manifest_ids
+
+        self.config.write_text(
+            "Plugins: yes\n"
+            f"AdditionalApps:\n  - {DLC_SELECTED}\n  - {DLC_STALE}\n"
+            f"AdditionalDepots:\n  - {DEPOT_SELECTED}\n  - {DEPOT_STALE}\n"
+            f"DecryptionKeys:\n  {DEPOT_SELECTED}: {KEY_SELECTED}\n  {DEPOT_STALE}: {KEY_STALE}\n"
+            f"ManifestIds:\n  {DEPOT_SELECTED}: 1111111\n  {DEPOT_STALE}: 2222222\n",
+            encoding="utf-8",
+        )
+        gd = _game_data([DLC_SELECTED], [DEPOT_SELECTED])
+        with patch(
+            "utils.yaml_config_manager.is_depot_shared_with_other_games",
+            side_effect=lambda did, **_k: str(did) == DEPOT_STALE,
+        ):
+            summary = purge_and_sanitize_for_dlc_only(
+                PARENT,
+                "Fake Game",
+                game_data=gd,
+                config_path=self.config,
+                selected_dlcs=[DLC_SELECTED],
+                desired_depot_ids=[DEPOT_SELECTED],
+            )
+        self.assertTrue(summary["config_ok"])
+        pins = get_manifest_ids(self.config)
+        self.assertIn(DEPOT_STALE, pins, "shared depot manifest pin must be preserved")
+        self.assertEqual(pins[DEPOT_STALE], "2222222")
+        self.assertIn(DEPOT_SELECTED, pins)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

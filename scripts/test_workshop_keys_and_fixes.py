@@ -4,11 +4,27 @@ Test suite for Steam Workshop AppKey indicators, complications, depot extractor,
 and Cached Tab CPU fix.
 """
 
+import atexit
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+_WORKSHOP_TEST_ROOT = tempfile.mkdtemp(prefix="workshop-keys-env-")
+atexit.register(lambda: shutil.rmtree(_WORKSHOP_TEST_ROOT, ignore_errors=True))
+_WORKSHOP_HOME = Path(_WORKSHOP_TEST_ROOT) / "home"
+(_WORKSHOP_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
+(_WORKSHOP_HOME / ".config").mkdir(parents=True, exist_ok=True)
+(_WORKSHOP_HOME / ".cache").mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_WORKSHOP_HOME)
+os.environ["XDG_DATA_HOME"] = str(_WORKSHOP_HOME / ".local" / "share")
+os.environ["XDG_CONFIG_HOME"] = str(_WORKSHOP_HOME / ".config")
+os.environ["XDG_CACHE_HOME"] = str(_WORKSHOP_HOME / ".cache")
+os.environ.setdefault("XDG_RUNTIME_DIR", tempfile.gettempdir())
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Ensure src/ is on sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
