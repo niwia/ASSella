@@ -180,7 +180,14 @@ def run_headless_helper(app_id: int, logger: logging.Logger):
 
     # 4. Download depots
     logger.info("Initializing download task...")
-    download_task = select_depot_download_task(get_settings())
+    try:
+        download_task = select_depot_download_task(get_settings())
+    except RuntimeError as selection_err:
+        # Capped Omega selection with no worker (see core.download_engine):
+        # fail with the actionable remedy instead of crashing or silently
+        # falling back to unlimited DDM. No post-processing runs after this.
+        logger.error(f"Download engine selection failed: {selection_err}")
+        sys.exit(1)
     
     # Direct download logs to logger
     download_task.progress.connect(logger.info)

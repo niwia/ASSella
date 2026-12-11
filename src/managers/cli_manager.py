@@ -656,7 +656,15 @@ def run_cli_download_flow(
 
     # 7. Start Download using selected depot engine (omega_factor or DepotDownloaderMod)
     game_data["selected_depots_list"] = selected_depots
-    download_task = select_depot_download_task(get_settings())
+    try:
+        download_task = select_depot_download_task(get_settings())
+    except RuntimeError as selection_err:
+        # Capped Omega selection with no worker (see core.download_engine):
+        # return the existing failure code with the actionable remedy
+        # instead of crashing or silently running unlimited via DDM.
+        logger.error(f"Download engine selection failed: {selection_err}")
+        console.print(f"[bold red]Download aborted: {selection_err}[/bold red]")
+        return 1
     success = run_download_with_rich_progress(
         download_task, game_data, selected_depots, target_dest, console, logger
     )
@@ -863,6 +871,7 @@ def run_cli_mode(
         return path
 
     total_zips = len(command_line_zips)
+    selection_failed = False
 
     for index, zip_path in enumerate(command_line_zips):
         current_job = index + 1
@@ -918,7 +927,18 @@ def run_cli_mode(
 
         game_data["selected_depots_list"] = selected_depots
 
-        download_task = select_depot_download_task(settings)
+        try:
+            download_task = select_depot_download_task(settings)
+        except RuntimeError as selection_err:
+            # Capped Omega selection with no worker (see
+            # core.download_engine): abort the batch as failed — never
+            # crash uncaught, never claim success, never fall back to
+            # unlimited DDM for the remaining ZIPs either.
+            logger.error(
+                f"Download engine selection failed for {game_data.get('game_name')}: {selection_err}"
+            )
+            selection_failed = True
+            break
         success = run_download_with_rich_progress(
             download_task, game_data, selected_depots, dest_path, console, logger
         )
@@ -933,11 +953,14 @@ def run_cli_mode(
             logger.info(f"Download complete: {game_data.get('game_name', 'Unknown')}")
 
     logger.info(f"\n{'=' * 50}")
-    logger.info(f"All {total_zips} ZIP(s) processed")
+    if selection_failed:
+        logger.error("Aborted: download engine selection failed (see above); batch not completed.")
+    else:
+        logger.info(f"All {total_zips} ZIP(s) processed")
     logger.info(f"{'=' * 50}")
 
     _clean_shutdown(app)
-    sys.exit(0)
+    sys.exit(1 if selection_failed else 0)
 
 
 

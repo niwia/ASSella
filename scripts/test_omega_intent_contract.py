@@ -252,7 +252,7 @@ class TestIntentProducerContract(unittest.TestCase):
         manifest_file = Path(self.tmp) / "481_999.manifest"
         manifest_file.write_bytes(b"fake")
 
-        def fake_prepare(_self, game_data, selected, dest_path, proxy_url=None, require_dotnet=True):
+        def fake_prepare(_self, game_data, selected, dest_path, proxy_url=None, require_dotnet=True, **_kw):
             _self.download_dir = str(self.out_dir)
             _self.temp_file_list = None
             _self.temp_file_lists = []

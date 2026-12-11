@@ -105,11 +105,41 @@ class SettingsDialog(QDialog):
         self.workshop_steam_checkbox = None
         self.enable_workshop_downloader_checkbox = None
         self.workshop_max_dl_spinbox = None
-        self.auto_tune_checkbox = None
+        self.workshop_max_dl_slider = None
+        self.workshop_max_dl_val_lbl = None
+        self.workshop_max_dl_label = None
+        self.workshop_max_dl_hint_lbl = None
+        self.workshop_cell_id_label = None
+        self.max_downloads_slider = None
+        self.max_downloads_val_lbl = None
+        self.max_downloads_label = None
+        self.max_downloads_hint_lbl = None
+        self.download_speed_limit_slider = None
+        self.download_speed_limit_val_lbl = None
+        self.download_speed_limit_label = None
+        self.download_speed_limit_hint_lbl = None
+        self.download_speed_limit_max_label = None
+        self.download_speed_limit_max_spinbox = None
+        self.download_speed_limit_auto_checkbox = None
+        self.download_speed_limit_auto_reset_btn = None
+        self.download_speed_limit_range_hint_lbl = None
+        # Live display-range (MB/s) for the fixed 0..1000 speed slider ticks;
+        # set by the Downloads builder, None until that page is built.
+        self._download_speed_limit_range_mbps = None
+        # Authoritative pending speed limit (fractional MB/s): the exact
+        # stored value at page build, replaced only when the user
+        # genuinely moves the slider.  Slider ticks are display-only, so
+        # an untouched save (or a range/mode change) must never quantize
+        # this value through the tick grid.  None until Downloads is built.
+        self._download_speed_limit_pending_mbps = None
+        # Pending "clear observed estimate" from the Reset estimate button;
+        # persisted only by _save_download_settings (cancel keeps it).
+        self._download_speed_observed_reset_pending = False
+        self.download_region_hint_lbl = None
         self.download_engine_combo = None
+        self.download_engine_status_note = None
         self.download_region_combo = None
         self.download_cell_id_input = None
-        self.workshop_auto_tune_checkbox = None
         self.workshop_cell_id_input = None
         self.enable_vapor_checkbox = None
         self.vapor_disable_updates_checkbox = None
@@ -539,6 +569,34 @@ class SettingsDialog(QDialog):
             self._update_achievements_button_state()
         except Exception as _silent_err:
             logger.debug("[settings] _after_page_built: ignored %s", _silent_err, exc_info=False)
+        # If the Downloads page was already built, re-sync its engine-specific
+        # controls (e.g. Advanced was just built and now owns the engine
+        # selector). Skipped entirely while Downloads is still unbuilt so
+        # its page stays lazy.
+        if (
+            getattr(self, "max_downloads_slider", None) is not None
+            or getattr(self, "download_speed_limit_slider", None) is not None
+        ):
+            try:
+                from ui.dialogs.settings_tabs.downloads_tab import (
+                    refresh_download_policy_controls,
+                )
+
+                refresh_download_policy_controls(self)
+            except Exception as _silent_err:
+                logger.debug("[settings] _after_page_built: ignored %s", _silent_err, exc_info=False)
+        # Same re-sync for the Advanced tab's workshop fixed-count slider
+        # (DDM-only; Omega workshop downloads use the global speed limit).
+        # Skipped while Advanced is unbuilt so its page stays lazy.
+        if getattr(self, "workshop_max_dl_slider", None) is not None:
+            try:
+                from ui.dialogs.settings_tabs.advanced_tab import (
+                    refresh_workshop_policy_controls,
+                )
+
+                refresh_workshop_policy_controls(self)
+            except Exception as _silent_err:
+                logger.debug("[settings] _after_page_built: ignored %s", _silent_err, exc_info=False)
         if self.experimental_acf_independent_checkbox is None or getattr(self, "_acf_gate_done", False):
             return
         self._acf_gate_done = True
@@ -1049,16 +1107,23 @@ class SettingsDialog(QDialog):
                 "workshop_steam_enabled",
                 self.workshop_steam_checkbox.isChecked(),
             )
-        if hasattr(self, "workshop_max_dl_slider") and self.workshop_max_dl_slider is not None:
-            self.settings.setValue(
-                "workshop_max_downloads",
-                self.workshop_max_dl_slider.value(),
-            )
-        if hasattr(self, "workshop_auto_tune_checkbox") and self.workshop_auto_tune_checkbox is not None:
-            self.settings.setValue(
-                "workshop_auto_max_downloads",
-                self.workshop_auto_tune_checkbox.isChecked(),
-            )
+        # Workshop fixed count is DDM-only in the UI; a disabled slider
+        # (Omega selected) still holds its value, so saving it here
+        # preserves the stored count across engine switches.
+        _ws_slider = getattr(self, "workshop_max_dl_slider", None)
+        if _ws_slider is not None:
+            try:
+                from utils.settings import normalize_max_downloads
+
+                self.settings.setValue(
+                    "workshop_max_downloads",
+                    normalize_max_downloads(_ws_slider.value()),
+                )
+            except (RuntimeError, ValueError, TypeError, OverflowError) as _silent_err:
+                logger.debug("[settings] _save_download_settings: ignored %s", _silent_err, exc_info=False)
+        # The legacy workshop auto-tune preference is deliberately not
+        # written here any more (the toggle UI was removed); any stored
+        # value is left untouched.
         if self.workshop_cell_id_input is not None:
             self.settings.setValue(
                 "workshop_cell_id",
@@ -1147,32 +1212,115 @@ class SettingsDialog(QDialog):
                 self.update_provider_combo.currentData() or "auto"
             )
 
-        val = 8
-        if hasattr(self, "max_downloads_slider") and self.max_downloads_slider:
+        # Persist the Downloads sliders only when the Downloads page was
+        # actually built. Writing defaults here would silently overwrite a
+        # stored preference whenever the user opened and closed Settings
+        # without visiting Downloads (or after its widgets were destroyed).
+        # Disabled sliders (wrong engine selected) still hold their value,
+        # so switching engines preserves each engine's own preference. The
+        # legacy auto-tune preference is deliberately left untouched: it is
+        # no longer written by this UI and is ignored by the download path.
+        max_slider = getattr(self, "max_downloads_slider", None)
+        if max_slider is not None:
             try:
-                val = max(1, min(30, int(self.max_downloads_slider.value())))
-            except (ValueError, TypeError) as _silent_err:
+                from utils.settings import normalize_max_downloads
+
+                val = normalize_max_downloads(max_slider.value())
+                self.settings.setValue("max_downloads", val)
+            except (RuntimeError, ValueError, TypeError, OverflowError) as _silent_err:
                 logger.debug("[settings] _save_download_settings: ignored %s", _silent_err, exc_info=False)
-        self.settings.setValue("max_downloads", val)
-        if hasattr(self, "auto_tune_checkbox") and self.auto_tune_checkbox is not None:
-            self.settings.setValue(
-                "auto_max_downloads",
-                self.auto_tune_checkbox.isChecked(),
-            )
-        if getattr(self, "download_region_combo", None) is not None:
-            data = self.download_region_combo.currentData()
-            cell_val = 0
-            if data == "custom":
-                txt = (
-                    self.download_cell_id_input.text().strip()
-                    if getattr(self, "download_cell_id_input", None) is not None
-                    else ""
+        # The speed slider is a fixed 0..1000 tick range over a smaller
+        # display range (manual max or Auto estimate, expanded to include
+        # the current limit), but ticks are display-only: the saved value
+        # is the dialog's pending exact scalar (the stored value at page
+        # build, replaced only by a genuine slider move).  Saving an
+        # untouched dialog -- or one where only range/mode/max changed --
+        # therefore preserves the exact cap (e.g. 0.015 MB/s at a 20 MB/s
+        # range, 12.9 MB/s at a 1000 MB/s range) instead of quantizing it
+        # to the nearest tick.  The tick conversion remains only as a
+        # fallback for a built page that somehow never set the pending
+        # scalar.  The range mode and manual max persist alongside it --
+        # the learned observed estimate is independent and is only
+        # written when the user pressed Reset estimate, never as a side
+        # effect of saving the slider.  Each widget group is saved in its
+        # own guard so a destroyed widget cannot block the others.
+        speed_slider = getattr(self, "download_speed_limit_slider", None)
+        if speed_slider is not None:
+            try:
+                from utils.settings import (
+                    DOWNLOAD_SPEED_LIMIT_SETTING_KEY,
+                    clamp_download_speed_limit_mbps,
+                    download_speed_slider_tick_to_mbps,
+                    get_download_speed_effective_range_max_mbps,
                 )
-                if txt.isdigit():
-                    cell_val = max(0, int(txt))
-            elif isinstance(data, int):
-                cell_val = max(0, data)
-            self.settings.setValue("download_cell_id", cell_val)
+
+                pending_mbps = getattr(self, "_download_speed_limit_pending_mbps", None)
+                if pending_mbps is not None:
+                    speed_mbps = clamp_download_speed_limit_mbps(pending_mbps)
+                else:
+                    range_max_mbps = getattr(self, "_download_speed_limit_range_mbps", None)
+                    if range_max_mbps is None:
+                        range_max_mbps = get_download_speed_effective_range_max_mbps(self.settings)
+                    speed_mbps = download_speed_slider_tick_to_mbps(
+                        speed_slider.value(), range_max_mbps
+                    )
+                self.settings.setValue(DOWNLOAD_SPEED_LIMIT_SETTING_KEY, speed_mbps)
+            except (RuntimeError, ValueError, TypeError, OverflowError) as _silent_err:
+                logger.debug("[settings] _save_download_settings: ignored %s", _silent_err, exc_info=False)
+        speed_auto_cb = getattr(self, "download_speed_limit_auto_checkbox", None)
+        if speed_auto_cb is not None:
+            try:
+                from utils.settings import (
+                    DOWNLOAD_SPEED_RANGE_MODE_AUTO,
+                    DOWNLOAD_SPEED_RANGE_MODE_MANUAL,
+                    DOWNLOAD_SPEED_RANGE_MODE_SETTING_KEY,
+                )
+
+                self.settings.setValue(
+                    DOWNLOAD_SPEED_RANGE_MODE_SETTING_KEY,
+                    DOWNLOAD_SPEED_RANGE_MODE_AUTO
+                    if speed_auto_cb.isChecked()
+                    else DOWNLOAD_SPEED_RANGE_MODE_MANUAL,
+                )
+            except (RuntimeError, ValueError, TypeError, OverflowError, AttributeError) as _silent_err:
+                logger.debug("[settings] _save_download_settings: ignored %s", _silent_err, exc_info=False)
+        speed_max_spin = getattr(self, "download_speed_limit_max_spinbox", None)
+        if speed_max_spin is not None:
+            try:
+                from utils.settings import (
+                    DOWNLOAD_SPEED_MAX_SETTING_KEY,
+                    normalize_download_speed_max_mbps,
+                )
+
+                self.settings.setValue(
+                    DOWNLOAD_SPEED_MAX_SETTING_KEY,
+                    normalize_download_speed_max_mbps(speed_max_spin.value()),
+                )
+            except (RuntimeError, ValueError, TypeError, OverflowError, AttributeError) as _silent_err:
+                logger.debug("[settings] _save_download_settings: ignored %s", _silent_err, exc_info=False)
+        if getattr(self, "_download_speed_observed_reset_pending", False):
+            try:
+                from utils.settings import clear_download_speed_observation
+
+                if clear_download_speed_observation(self.settings):
+                    self._download_speed_observed_reset_pending = False
+            except (RuntimeError, ValueError, TypeError, OverflowError, AttributeError) as _silent_err:
+                logger.debug("[settings] _save_download_settings: ignored %s", _silent_err, exc_info=False)
+        if getattr(self, "download_region_combo", None) is not None:
+            # Single resolver shared with the Downloads-tab preview: a
+            # blank/invalid custom entry saves as Auto (0), exactly as
+            # previewed.
+            from utils.settings import resolve_download_region_cell
+
+            data = self.download_region_combo.currentData()
+            txt = (
+                self.download_cell_id_input.text()
+                if data == "custom" and getattr(self, "download_cell_id_input", None) is not None
+                else ""
+            )
+            self.settings.setValue(
+                "download_cell_id", resolve_download_region_cell(data, txt)
+            )
         if getattr(self, "download_engine_combo", None) is not None:
             from core.download_engine import set_selected_download_engine
 

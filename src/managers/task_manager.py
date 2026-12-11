@@ -1444,7 +1444,15 @@ class TaskManager(
 
                 self.download_task = NativeSteamDownloadTask()
         else:
-            self.download_task = self._select_download_task_for_job()
+            try:
+                self.download_task = self._select_download_task_for_job()
+            except RuntimeError as selection_err:
+                # Capped Omega selection with no worker: never silently
+                # fall back to unlimited DDM (see download_engine). Surface
+                # the actionable remedy as this job's error instead.
+                logger.error(f"[TaskManager] Download engine selection failed: {selection_err}")
+                self._handle_task_error((RuntimeError, str(selection_err), None))
+                return
         self.download_task.progress.connect(logger.info)
         self.download_task.progress_percentage.connect(
             self.main_window.progress_bar.setValue,
@@ -1559,12 +1567,19 @@ class TaskManager(
 
         self.main_window.progress_bar.setVisible(True)
         self.main_window.progress_bar.setValue(0)
-        self.main_window.speed_label.setVisible(False)
+        # Visible status label: workshop tasks emit the shared
+        # cap/region speed format on speed_update (see task wiring below).
+        self.main_window.speed_label.setVisible(True)
+        self.main_window.speed_label.setText("")
 
         from core.tasks.download_workshop_task import DownloadWorkshopTask
 
         self.workshop_task = DownloadWorkshopTask()
         self.workshop_task.progress.connect(logger.info)
+        self.workshop_task.speed_update.connect(
+            self.main_window.speed_label.setText,
+            Qt.ConnectionType.QueuedConnection,
+        )
         self.workshop_task.progress_percentage.connect(
             self.main_window.progress_bar.setValue,
             Qt.ConnectionType.QueuedConnection,
@@ -2650,6 +2665,44 @@ class TaskManager(
         )
         if proc is not None:
             if target_proc is not None and proc.poll() is not None:
+                # Parent already reaped: stale timers for a PREVIOUS job
+                # must never touch another process (identity check), but
+                # if this is still the current task's proc and its owned
+                # group lives (descendant holding inherited stdout),
+                # schedule bounded group cleanup off-thread.
+                _task = getattr(self, "download_task", None)
+                if _task is None or getattr(_task, "process", None) is not proc:
+                    return
+                _pgid = getattr(_task, "_owned_pgid", None)
+                try:
+                    from core.download_engine import process_group_alive
+
+                    _group_alive = process_group_alive(_pgid)
+                except Exception:
+                    _group_alive = False
+                if not _group_alive:
+                    return
+
+                def _group_cleanup(_p=proc, _pgid=_pgid):
+                    try:
+                        from core.download_engine import shutdown_process
+
+                        shutdown_process(
+                            _p,
+                            grace_timeout=2,
+                            kill_timeout=2,
+                            owned_pgid=_pgid,
+                        )
+                    except Exception as cleanup_err:
+                        logger.debug(
+                            f"[TaskManager] Owned-group cleanup failed: {cleanup_err}"
+                        )
+
+                threading.Thread(
+                    target=_group_cleanup,
+                    name="omega-owned-group-cleanup",
+                    daemon=True,
+                ).start()
                 return
             if psutil is None:
                 logger.error(

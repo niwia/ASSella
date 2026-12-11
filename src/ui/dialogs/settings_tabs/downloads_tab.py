@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 
@@ -12,6 +13,8 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QPushButton,
     QSlider,
+    QSpinBox,
+    QCheckBox,
     QLineEdit,
     QTabWidget,
     QDialog,
@@ -26,6 +29,8 @@ from ui.dialogs.settings_tabs.windows_depot_warning import WindowsDepotWarningDi
 from utils.helpers import create_checkbox_setting
 from utils.paths import is_valid_download_directory, is_blacklisted_system_path, normalize_to_library_root
 
+logger = logging.getLogger(__name__)
+
 
 def _scrolled(page: QWidget) -> QScrollArea:
     area = QScrollArea()
@@ -35,6 +40,347 @@ def _scrolled(page: QWidget) -> QScrollArea:
     area.setStyleSheet("QScrollArea { border: none; background: transparent; }")
     area.setWidget(page)
     return area
+
+
+def _horizontal_slider_style(color: str) -> str:
+    return """
+        QSlider::groove:horizontal {
+            border: none;
+            height: 6px;
+            background: rgba(255, 255, 255, 0.1);
+            border-radius: 3px;
+        }
+        QSlider::sub-page:horizontal {
+            background: %s;
+            border-radius: 3px;
+        }
+        QSlider::handle:horizontal {
+            background: %s;
+            border: none;
+            width: 16px;
+            height: 16px;
+            margin: -5px 0;
+            border-radius: 8px;
+        }
+        QSlider::handle:horizontal:hover {
+            background: white;
+        }
+    """ % (color, color)
+
+
+def _alive_widget(dialog, name: str):
+    """Return ``dialog.<name>`` if it exists and its C++ widget is not deleted."""
+    widget = getattr(dialog, name, None)
+    if widget is None:
+        return None
+    try:
+        from PyQt6 import sip
+
+        if sip.isdeleted(widget):
+            return None
+    except Exception as err:
+        logger.debug("[settings] could not check widget %s liveness: %s", name, err)
+    return widget
+
+
+# -- Download-policy (engine) control state ---------------------------------
+# Concurrency (``max_downloads``) is a DepotDownloaderMod-only, exact fixed
+# count.  The speed limit (``download_speed_limit_mbps``) is an
+# omega_factor-only cap.  Neither takes effect on a job that is already
+# running; both are picked up by the next download job.
+_MAX_DL_TOOLTIP_DDM = (
+    "DepotDownloaderMod only: downloads use exactly this fixed number of "
+    "concurrent chunk downloads. Applies to the next download job, not a "
+    "download that is already running."
+)
+_MAX_DL_TOOLTIP_OMEGA = (
+    "Not used by omega_factor: this fixed concurrency applies only to "
+    "DepotDownloaderMod (select it under Settings -> Advanced -> Download "
+    "Engine). Your saved value is kept unchanged. Applies to the next "
+    "download job."
+)
+_SPEED_TOOLTIP_OMEGA = (
+    "omega_factor only: maximum total download speed in MB/s (decimal: "
+    "1 MB = 1,000,000 bytes), adjustable in fine fractional steps. "
+    "The slider always has 1,000 steps across its current range (see "
+    "the range controls below), so at a 15 MB/s range one step is "
+    "0.015 MB/s. 0 means Unlimited. Applies to the next download job, "
+    "not a download that is already running."
+)
+_SPEED_RANGE_TOOLTIP_MANUAL = (
+    "Manual slider range only: this maximum sizes the slider's display "
+    "range in MB/s. It does not cap downloads and does not change your "
+    "configured speed limit. When it is below your current limit, the "
+    "display range expands to your current limit so that limit stays "
+    "reachable. Applies to the next download job."
+)
+_SPEED_RANGE_TOOLTIP_AUTO = (
+    "Auto slider range: the display range follows the fastest sustained "
+    "speed observed during ordinary uncapped downloads (default "
+    "20 MB/s until one is observed), expanded to include your current "
+    "limit when higher. Observed speed reflects Steam CDN/proxy "
+    "delivery, not your line capacity; no speed-test traffic is "
+    "generated. Applies to the next download job."
+)
+_SPEED_RANGE_HINT_DDM = (
+    "Not supported by DepotDownloaderMod — the slider range is not used "
+    "with that engine; your saved limit, manual max, mode and observed "
+    "estimate are kept unchanged."
+)
+_SPEED_TOOLTIP_DDM = (
+    "Not supported by DepotDownloaderMod: no speed cap is applied with "
+    "that engine. This limit applies only to omega_factor (select it "
+    "under Settings -> Advanced -> Download Engine). Your saved value is "
+    "kept unchanged. Applies to the next download job."
+)
+_MAX_DL_HINT_DDM = (
+    "DepotDownloaderMod only: exactly this fixed count is used. "
+    "Applies to the next download job."
+)
+_MAX_DL_HINT_OMEGA = (
+    "Not used by omega_factor — this fixed count is for "
+    "DepotDownloaderMod only; your saved value is kept unchanged."
+)
+_SPEED_HINT_OMEGA = (
+    "omega_factor only. 0 = Unlimited. Applies to the next download job."
+)
+_SPEED_HINT_DDM = (
+    "Not supported by DepotDownloaderMod — no speed cap is applied "
+    "with that engine; your saved value is kept unchanged."
+)
+
+
+def _selected_is_omega(dialog) -> bool:
+    try:
+        from core.download_engine import ENGINE_OMEGA, get_selected_download_engine
+
+        return get_selected_download_engine(getattr(dialog, "settings", None)) == ENGINE_OMEGA
+    except Exception as err:
+        logger.debug("[settings] could not read download engine, assuming omega_factor: %s", err)
+        return True
+
+
+def refresh_download_speed_range_hint(dialog) -> None:
+    """Rewrite the slider-range hint from live widget/settings state.
+
+    Describes which base drives the display range (manual max vs the
+    Auto observed estimate / 20 MB/s default), whether the range was
+    expanded to include the current limit, and -- honestly -- that an
+    observed speed is CDN/proxy delivery speed, not line capacity.
+    No-op when the hint widget does not exist or is deleted (lazy page).
+    Under DepotDownloaderMod the caller (``refresh_download_policy_controls``)
+    overwrites this with the DDM text.
+    """
+    hint = _alive_widget(dialog, "download_speed_limit_range_hint_lbl")
+    if hint is None:
+        return
+    settings = getattr(dialog, "settings", None)
+    try:
+        from utils.settings import (
+            DOWNLOAD_SPEED_LIMIT_DEFAULT_RANGE_MBPS,
+            download_speed_slider_tick_to_mbps,
+            format_download_speed_limit_mbps,
+            get_download_speed_limit_mbps,
+            get_download_speed_max_mbps,
+            get_download_speed_observed_max_mbps,
+            get_download_speed_range_mode,
+            normalize_download_speed_max_mbps,
+        )
+
+        auto_cb = _alive_widget(dialog, "download_speed_limit_auto_checkbox")
+        if auto_cb is not None:
+            try:
+                is_auto = bool(auto_cb.isChecked())
+            except (RuntimeError, AttributeError):
+                is_auto = get_download_speed_range_mode(settings) == "auto"
+        else:
+            is_auto = get_download_speed_range_mode(settings) == "auto"
+        spin = _alive_widget(dialog, "download_speed_limit_max_spinbox")
+        if spin is not None:
+            try:
+                manual_max = normalize_download_speed_max_mbps(spin.value())
+            except (RuntimeError, AttributeError, TypeError, ValueError, OverflowError):
+                manual_max = get_download_speed_max_mbps(settings)
+        else:
+            manual_max = get_download_speed_max_mbps(settings)
+        reset_pending = bool(getattr(dialog, "_download_speed_observed_reset_pending", False))
+        observed = 0 if reset_pending else get_download_speed_observed_max_mbps(settings)
+        auto_base = observed if observed > 0 else DOWNLOAD_SPEED_LIMIT_DEFAULT_RANGE_MBPS
+        slider = _alive_widget(dialog, "download_speed_limit_slider")
+        range_max = getattr(dialog, "_download_speed_limit_range_mbps", None)
+        # The pending exact scalar is authoritative (ticks are display
+        # only and may not even represent it at the current range); the
+        # tick conversion is only a fallback for a page that never set it.
+        pending_mbps = getattr(dialog, "_download_speed_limit_pending_mbps", None)
+        if pending_mbps is not None:
+            try:
+                current_mbps = float(pending_mbps)
+            except (TypeError, ValueError, OverflowError):
+                current_mbps = get_download_speed_limit_mbps(settings)
+        elif slider is not None and range_max is not None:
+            try:
+                current_mbps = download_speed_slider_tick_to_mbps(slider.value(), range_max)
+            except (RuntimeError, TypeError, ValueError, OverflowError):
+                current_mbps = get_download_speed_limit_mbps(settings)
+        else:
+            current_mbps = get_download_speed_limit_mbps(settings)
+            if range_max is None:
+                from utils.settings import get_download_speed_effective_range_max_mbps
+
+                range_max = get_download_speed_effective_range_max_mbps(settings)
+        range_text = format_download_speed_limit_mbps(range_max)
+        expanded = float(range_max) > float(manual_max if not is_auto else auto_base)
+        truthful = (
+            "Observed speed reflects what the Steam CDN/proxy path actually "
+            "delivered during normal downloads, not your line capacity."
+        )
+        if is_auto:
+            if observed > 0:
+                head = (
+                    f"Auto range: fastest sustained uncapped speed observed so "
+                    f"far ≈ {format_download_speed_limit_mbps(observed)}."
+                )
+            else:
+                head = (
+                    "Auto range: default maximum "
+                    f"{format_download_speed_limit_mbps(DOWNLOAD_SPEED_LIMIT_DEFAULT_RANGE_MBPS)} "
+                    "until an uncapped download is observed; no speed-test "
+                    "traffic is generated."
+                )
+            body = head
+            if expanded:
+                body += (
+                    f" Range expanded to {range_text} to include your current "
+                    f"limit of {format_download_speed_limit_mbps(current_mbps)}; the "
+                    "limit itself is unchanged."
+                )
+            else:
+                body += f" Slider range is 0–{range_text}."
+            hint.setText(f"{body} {truthful}")
+        else:
+            body = (
+                f"Manual max {format_download_speed_limit_mbps(manual_max)} sets the "
+                "slider range only — it does not cap downloads and does not "
+                f"change your current limit of {format_download_speed_limit_mbps(current_mbps)}."
+            )
+            if expanded:
+                body += (
+                    f" Display range expanded to {range_text} so your current "
+                    "limit stays reachable; your limit itself is unchanged."
+                )
+            else:
+                body += f" Slider range is 0–{range_text}."
+            hint.setText(body)
+        hint.setToolTip(_SPEED_RANGE_TOOLTIP_AUTO if is_auto else _SPEED_RANGE_TOOLTIP_MANUAL)
+    except Exception as err:
+        logger.debug("[settings] could not refresh speed range hint: %s", err)
+
+
+def refresh_download_policy_controls(dialog) -> None:
+    """Sync the Downloads tab's engine-specific controls with the selected engine.
+
+    Safe to call when the Downloads page has not been built yet, or when
+    some of its widgets have already been destroyed (lazy Settings pages):
+    missing/deleted widgets are simply skipped.  Disabled controls keep
+    their current values so switching engines never overwrites the other
+    engine's saved preference.
+    """
+    is_omega = _selected_is_omega(dialog)
+
+    accent = str(getattr(dialog, "accent_color", "") or "#C06C84")
+    grey = "rgba(255, 255, 255, 0.28)"
+    label_on = "color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;"
+    label_off = "color: rgba(255, 255, 255, 0.45); font-size: 9.5pt; font-weight: 500; border: none; background: transparent;"
+    value_on = "color: rgba(255, 255, 255, 0.8); font-size: 9pt; font-weight: bold; border: none; background: transparent;"
+    value_off = "color: rgba(255, 255, 255, 0.4); font-size: 9pt; font-weight: bold; border: none; background: transparent;"
+    hint_style = "color: rgba(255, 255, 255, 0.55); font-size: 8.5pt; border: none; background: transparent;"
+
+    # Concurrent downloads: DepotDownloaderMod only (exact fixed count).
+    max_slider = _alive_widget(dialog, "max_downloads_slider")
+    if max_slider is not None:
+        max_slider.setEnabled(not is_omega)
+        max_slider.setStyleSheet(_horizontal_slider_style(accent if not is_omega else grey))
+        max_slider.setToolTip(_MAX_DL_TOOLTIP_OMEGA if is_omega else _MAX_DL_TOOLTIP_DDM)
+    max_label = _alive_widget(dialog, "max_downloads_label")
+    if max_label is not None:
+        max_label.setText(
+            "Concurrent Downloads (DDM only):" if is_omega else "Concurrent Downloads:"
+        )
+        max_label.setStyleSheet(label_off if is_omega else label_on)
+        max_label.setToolTip(_MAX_DL_TOOLTIP_OMEGA if is_omega else _MAX_DL_TOOLTIP_DDM)
+    max_value = _alive_widget(dialog, "max_downloads_val_lbl")
+    if max_value is not None:
+        max_value.setEnabled(not is_omega)
+        max_value.setStyleSheet(value_off if is_omega else value_on)
+    max_hint = _alive_widget(dialog, "max_downloads_hint_lbl")
+    if max_hint is not None:
+        max_hint.setText(_MAX_DL_HINT_OMEGA if is_omega else _MAX_DL_HINT_DDM)
+        max_hint.setStyleSheet(hint_style)
+
+    # Download speed limit: omega_factor only.
+    speed_slider = _alive_widget(dialog, "download_speed_limit_slider")
+    if speed_slider is not None:
+        speed_slider.setEnabled(is_omega)
+        speed_slider.setStyleSheet(_horizontal_slider_style(accent if is_omega else grey))
+        speed_slider.setToolTip(_SPEED_TOOLTIP_DDM if not is_omega else _SPEED_TOOLTIP_OMEGA)
+        # Keep the accessible description engine-accurate alongside the tooltip.
+        speed_slider.setAccessibleDescription(
+            _SPEED_TOOLTIP_DDM if not is_omega else _SPEED_TOOLTIP_OMEGA
+        )
+    speed_label = _alive_widget(dialog, "download_speed_limit_label")
+    if speed_label is not None:
+        speed_label.setText(
+            "Download Speed Limit:" if is_omega else "Download Speed Limit (Omega only):"
+        )
+        speed_label.setStyleSheet(label_on if is_omega else label_off)
+        speed_label.setToolTip(_SPEED_TOOLTIP_DDM if not is_omega else _SPEED_TOOLTIP_OMEGA)
+    speed_value = _alive_widget(dialog, "download_speed_limit_val_lbl")
+    if speed_value is not None:
+        speed_value.setEnabled(is_omega)
+        speed_value.setStyleSheet(value_on if is_omega else value_off)
+    speed_hint = _alive_widget(dialog, "download_speed_limit_hint_lbl")
+    if speed_hint is not None:
+        speed_hint.setText(_SPEED_HINT_OMEGA if is_omega else _SPEED_HINT_DDM)
+        speed_hint.setStyleSheet(hint_style)
+
+    # Slider-range controls (Auto toggle, manual max, reset estimate) are
+    # omega_factor-only like the limit itself.  The manual max spinbox is
+    # additionally disabled while Auto is checked (Auto ignores it).
+    # Disabled controls keep their values, so a DDM spell never overwrites
+    # the stored mode/manual max/observed estimate.
+    auto_cb = _alive_widget(dialog, "download_speed_limit_auto_checkbox")
+    auto_checked = False
+    if auto_cb is not None:
+        try:
+            auto_checked = bool(auto_cb.isChecked())
+        except (RuntimeError, AttributeError):
+            auto_checked = False
+        auto_cb.setEnabled(is_omega)
+        auto_cb.setToolTip(_SPEED_RANGE_TOOLTIP_AUTO)
+    max_spin = _alive_widget(dialog, "download_speed_limit_max_spinbox")
+    if max_spin is not None:
+        max_spin.setEnabled(is_omega and not auto_checked)
+        max_spin.setToolTip(_SPEED_RANGE_TOOLTIP_MANUAL)
+    max_spin_label = _alive_widget(dialog, "download_speed_limit_max_label")
+    if max_spin_label is not None:
+        max_spin_label.setStyleSheet(label_on if (is_omega and not auto_checked) else label_off)
+        max_spin_label.setToolTip(_SPEED_RANGE_TOOLTIP_MANUAL)
+    reset_btn = _alive_widget(dialog, "download_speed_limit_auto_reset_btn")
+    if reset_btn is not None:
+        reset_btn.setEnabled(is_omega)
+        reset_btn.setToolTip(
+            "Clear the observed-speed estimate (saved when Settings is "
+            "saved). Auto range then falls back to the 20 MB/s default; "
+            "your speed limit and manual max are unchanged."
+        )
+    range_hint = _alive_widget(dialog, "download_speed_limit_range_hint_lbl")
+    if range_hint is not None:
+        range_hint.setStyleSheet(hint_style)
+        if is_omega:
+            refresh_download_speed_range_hint(dialog)
+        else:
+            range_hint.setText(_SPEED_RANGE_HINT_DDM)
+            range_hint.setToolTip(_SPEED_RANGE_TOOLTIP_MANUAL)
 
 
 def create_downloads_tab(dialog) -> QWidget:
@@ -283,90 +629,321 @@ def create_downloads_tab(dialog) -> QWidget:
         )
         dl_layout.addWidget(dialog.desktop_shortcut_checkbox)
 
-    from utils.auto_tune import get_learned_display
-    learned_text = get_learned_display(dialog.settings, "auto_tune_best")
-    dialog.auto_tune_checkbox = create_checkbox_setting(
-        f"Auto adapting limiter ({learned_text})",
-        "auto_max_downloads",
-        True,
-        dialog,
-        "Automatically adjusts concurrency within the slider limit. Off = use the slider value exactly.",
+    # Download speed limit (omega_factor only), in the place formerly
+    # occupied by the removed adaptive limiter. The persisted value is
+    # fractional decimal MB/s (see utils.settings); 0 = Unlimited.
+    #
+    # The slider widget itself always spans 0..1000 ticks; those ticks
+    # are mapped onto a display *range* (manual max in Manual mode, the
+    # Auto observed estimate -- 20 MB/s default -- in Auto mode, expanded
+    # to include the current limit).  Enter 15 as the manual max and the
+    # slider resolves 0..15 MB/s in 0.015 MB/s steps instead of 1 MB/s
+    # steps over 0..1000.  The range only sizes the slider: it never caps
+    # a download and changing it never rewrites the configured limit.
+    # Mode/manual/reset are pending state persisted by
+    # SettingsDialog._save_download_settings, exactly like the limit.
+    from utils.settings import (
+        DOWNLOAD_SPEED_LIMIT_DEFAULT_RANGE_MBPS,
+        DOWNLOAD_SPEED_LIMIT_SLIDER_TICKS,
+        download_speed_limit_mbps_to_slider_tick,
+        download_speed_slider_tick_to_mbps,
+        format_download_speed_limit_mbps,
+        get_download_speed_effective_range_max_mbps,
+        get_download_speed_limit_mbps,
+        get_download_speed_max_mbps,
+        get_download_speed_observed_max_mbps,
+        get_download_speed_range_mode,
+        normalize_download_speed_max_mbps,
+        normalize_max_downloads,
     )
-    dl_layout.addWidget(dialog.auto_tune_checkbox)
 
+    speed_limit_layout = QHBoxLayout()
+    speed_limit_layout.setContentsMargins(2, 2, 2, 2)
+    speed_limit_layout.setSpacing(10)
+
+    speed_limit_label = QLabel("Download Speed Limit:")
+    speed_limit_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
+    speed_limit_label.setToolTip(_SPEED_TOOLTIP_OMEGA)
+    speed_limit_layout.addWidget(speed_limit_label)
+    dialog.download_speed_limit_label = speed_limit_label
+
+    dialog.download_speed_limit_slider = QSlider(Qt.Orientation.Horizontal)
+    dialog.download_speed_limit_slider.setRange(0, DOWNLOAD_SPEED_LIMIT_SLIDER_TICKS)
+    dialog.download_speed_limit_slider.setSingleStep(1)
+    dialog.download_speed_limit_slider.setPageStep(100)
+    dialog.download_speed_limit_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+    dialog.download_speed_limit_slider.setTickInterval(100)
+    dialog.download_speed_limit_slider.setStyleSheet(_horizontal_slider_style(dialog.accent_color))
+    dialog.download_speed_limit_slider.setToolTip(_SPEED_TOOLTIP_OMEGA)
+    # Accessible labelling: the visible label is the slider's buddy, and
+    # name/description carry the units, the 0 = Unlimited meaning and the
+    # next-job timing for assistive technology.
+    speed_limit_label.setBuddy(dialog.download_speed_limit_slider)
+    dialog.download_speed_limit_slider.setAccessibleDescription(_SPEED_TOOLTIP_OMEGA)
+
+    # Live display range (MB/s) shared with the save path / engine note,
+    # plus the authoritative pending limit: the *exact* stored scalar.
+    # The slider tick below is computed from it for display only -- at
+    # some ranges the exact value has no exact tick (0.015 MB/s at a
+    # 1000 MB/s range renders at tick 1, the minimum positive tick, so
+    # it neither looks Unlimited nor gets stuck un-clearable at tick 0;
+    # 12.9 at a 1000 MB/s range renders at tick 13), and nothing may
+    # requantize the pending value from that tick unless the user
+    # genuinely moves the slider.
+    dialog._download_speed_limit_range_mbps = get_download_speed_effective_range_max_mbps(dialog.settings)
+    dialog._download_speed_observed_reset_pending = False
+    current_speed_mbps = get_download_speed_limit_mbps(dialog.settings)
+    dialog._download_speed_limit_pending_mbps = current_speed_mbps
+    dialog.download_speed_limit_slider.setValue(
+        download_speed_limit_mbps_to_slider_tick(
+            current_speed_mbps, dialog._download_speed_limit_range_mbps
+        )
+    )
+
+    dialog.download_speed_limit_val_lbl = QLabel(
+        format_download_speed_limit_mbps(current_speed_mbps)
+    )
+    dialog.download_speed_limit_val_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.8); font-size: 9pt; font-weight: bold; border: none; background: transparent;")
+    dialog.download_speed_limit_val_lbl.setFixedWidth(96)
+
+    def _live_speed_mbps() -> float:
+        # Authoritative pending scalar if set (exact stored value, or
+        # the tick value of the user's last genuine slider move); the
+        # tick conversion is only a fallback for an unset pending value.
+        pending = getattr(dialog, "_download_speed_limit_pending_mbps", None)
+        if pending is not None:
+            return float(pending)
+        return download_speed_slider_tick_to_mbps(
+            dialog.download_speed_limit_slider.value(),
+            getattr(dialog, "_download_speed_limit_range_mbps", None),
+        )
+
+    def _update_speed_accessible(mbps: float) -> None:
+        text = format_download_speed_limit_mbps(mbps)
+        dialog.download_speed_limit_slider.setAccessibleName(
+            f"Download Speed Limit: {text}"
+        )
+        dialog.download_speed_limit_val_lbl.setAccessibleName(
+            "Download speed limit value"
+        )
+        dialog.download_speed_limit_val_lbl.setAccessibleDescription(
+            "Unlimited — no speed limit"
+            if mbps == 0
+            else f"{text[:-len(' MB/s')]} decimal megabytes per second"
+        )
+
+    _update_speed_accessible(current_speed_mbps)
+
+    def _on_speed_limit_changed(val: int) -> None:
+        # A genuine slider move is the *only* path that quantizes the
+        # chosen cap to the tick grid (range changes block signals, so
+        # they never reach here).  Moving the slider never recomputes
+        # the range: the mapping stays stable while dragging.
+        mbps = download_speed_slider_tick_to_mbps(
+            val, getattr(dialog, "_download_speed_limit_range_mbps", None)
+        )
+        dialog._download_speed_limit_pending_mbps = mbps
+        dialog.download_speed_limit_val_lbl.setText(format_download_speed_limit_mbps(mbps))
+        _update_speed_accessible(mbps)
+
+    dialog.download_speed_limit_slider.valueChanged.connect(_on_speed_limit_changed)
+    speed_limit_layout.addWidget(dialog.download_speed_limit_slider, 1)
+    speed_limit_layout.addWidget(dialog.download_speed_limit_val_lbl)
+    dl_layout.addLayout(speed_limit_layout)
+
+    # Range controls: Auto toggle, manual max spinbox (next to the
+    # slider's range), and a reset for the observed estimate.  Unchecking
+    # Auto makes the spinbox the manual override; checking Auto disables
+    # it (its value is preserved) and the range follows the estimate.
+    speed_range_layout = QHBoxLayout()
+    speed_range_layout.setContentsMargins(2, 2, 2, 2)
+    speed_range_layout.setSpacing(10)
+
+    speed_range_label = QLabel("Slider range:")
+    speed_range_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
+    speed_range_label.setToolTip(_SPEED_RANGE_TOOLTIP_AUTO)
+    speed_range_layout.addWidget(speed_range_label)
+
+    dialog.download_speed_limit_auto_checkbox = QCheckBox("Auto")
+    dialog.download_speed_limit_auto_checkbox.setChecked(
+        get_download_speed_range_mode(dialog.settings) == "auto"
+    )
+    dialog.download_speed_limit_auto_checkbox.setToolTip(_SPEED_RANGE_TOOLTIP_AUTO)
+    dialog.download_speed_limit_auto_checkbox.setAccessibleName("Auto slider range")
+    speed_range_layout.addWidget(dialog.download_speed_limit_auto_checkbox)
+
+    speed_max_label = QLabel("Manual max:")
+    speed_max_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
+    speed_max_label.setToolTip(_SPEED_RANGE_TOOLTIP_MANUAL)
+    speed_range_layout.addWidget(speed_max_label)
+    dialog.download_speed_limit_max_label = speed_max_label
+
+    dialog.download_speed_limit_max_spinbox = QSpinBox()
+    dialog.download_speed_limit_max_spinbox.setRange(1, 1000)
+    dialog.download_speed_limit_max_spinbox.setSingleStep(1)
+    dialog.download_speed_limit_max_spinbox.setSuffix(" MB/s")
+    dialog.download_speed_limit_max_spinbox.setValue(get_download_speed_max_mbps(dialog.settings))
+    dialog.download_speed_limit_max_spinbox.setFixedWidth(118)
+    dialog.download_speed_limit_max_spinbox.setStyleSheet("""
+        QSpinBox {
+            background-color: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            border-radius: 6px;
+            padding: 4px 8px;
+            color: #FFFFFF;
+            font-size: 8.5pt;
+        }
+    """)
+    dialog.download_speed_limit_max_spinbox.setToolTip(_SPEED_RANGE_TOOLTIP_MANUAL)
+    dialog.download_speed_limit_max_spinbox.setAccessibleName("Manual slider range maximum")
+    dialog.download_speed_limit_max_spinbox.setAccessibleDescription(_SPEED_RANGE_TOOLTIP_MANUAL)
+    speed_max_label.setBuddy(dialog.download_speed_limit_max_spinbox)
+    speed_range_layout.addWidget(dialog.download_speed_limit_max_spinbox)
+
+    dialog.download_speed_limit_auto_reset_btn = QPushButton("Reset estimate")
+    dialog.download_speed_limit_auto_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    dialog.download_speed_limit_auto_reset_btn.setToolTip(
+        "Clear the observed-speed estimate (saved when Settings is "
+        "saved). Auto range then falls back to the 20 MB/s default; "
+        "your speed limit and manual max are unchanged."
+    )
+    speed_range_layout.addWidget(dialog.download_speed_limit_auto_reset_btn)
+    speed_range_layout.addStretch()
+    dl_layout.addLayout(speed_range_layout)
+
+    def _apply_speed_range(new_range_mbps: float, preserve_mbps: float) -> None:
+        new_range = float(new_range_mbps)
+        if not (new_range > 0):
+            new_range = float(DOWNLOAD_SPEED_LIMIT_DEFAULT_RANGE_MBPS)
+        new_range = max(1.0, min(1000.0, new_range))
+        dialog._download_speed_limit_range_mbps = new_range
+        # The preserved scalar stays authoritative and exact; only its
+        # tick *display* is recomputed (signals blocked, so the genuine-
+        # move handler cannot requantize it).
+        dialog._download_speed_limit_pending_mbps = float(preserve_mbps)
+        slider = dialog.download_speed_limit_slider
+        slider.blockSignals(True)
+        try:
+            slider.setValue(download_speed_limit_mbps_to_slider_tick(preserve_mbps, new_range))
+        finally:
+            slider.blockSignals(False)
+        dialog.download_speed_limit_val_lbl.setText(
+            format_download_speed_limit_mbps(preserve_mbps)
+        )
+        _update_speed_accessible(float(preserve_mbps))
+        refresh_download_speed_range_hint(dialog)
+
+    def _recompute_speed_range() -> None:
+        # Preserve the exact pending value: the new range must expand
+        # to include it, never silently lower or requantize it.
+        current = _live_speed_mbps()
+        if dialog.download_speed_limit_auto_checkbox.isChecked():
+            observed = (
+                0
+                if getattr(dialog, "_download_speed_observed_reset_pending", False)
+                else get_download_speed_observed_max_mbps(dialog.settings)
+            )
+            base = float(observed) if observed > 0 else float(DOWNLOAD_SPEED_LIMIT_DEFAULT_RANGE_MBPS)
+        else:
+            base = float(
+                normalize_download_speed_max_mbps(dialog.download_speed_limit_max_spinbox.value())
+            )
+        _apply_speed_range(max(base, current), current)
+
+    def _on_speed_auto_toggled(checked: bool) -> None:
+        dialog.download_speed_limit_max_spinbox.setEnabled(not checked)
+        _recompute_speed_range()
+
+    def _on_speed_max_changed(_val: int) -> None:
+        _recompute_speed_range()
+
+    def _on_speed_reset_estimate() -> None:
+        dialog._download_speed_observed_reset_pending = True
+        _recompute_speed_range()
+
+    dialog.download_speed_limit_auto_checkbox.toggled.connect(_on_speed_auto_toggled)
+    dialog.download_speed_limit_max_spinbox.valueChanged.connect(_on_speed_max_changed)
+    dialog.download_speed_limit_auto_reset_btn.clicked.connect(_on_speed_reset_estimate)
+
+    dialog.download_speed_limit_hint_lbl = QLabel(_SPEED_HINT_OMEGA)
+    dialog.download_speed_limit_hint_lbl.setWordWrap(True)
+    dialog.download_speed_limit_hint_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.55); font-size: 8.5pt; border: none; background: transparent;")
+    dl_layout.addWidget(dialog.download_speed_limit_hint_lbl)
+
+    dialog.download_speed_limit_range_hint_lbl = QLabel("")
+    dialog.download_speed_limit_range_hint_lbl.setWordWrap(True)
+    dialog.download_speed_limit_range_hint_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.55); font-size: 8.5pt; border: none; background: transparent;")
+    dl_layout.addWidget(dialog.download_speed_limit_range_hint_lbl)
+    refresh_download_speed_range_hint(dialog)
+
+    # Concurrent downloads: DepotDownloaderMod only, exact fixed count.
     slider_layout = QHBoxLayout()
     slider_layout.setContentsMargins(2, 2, 2, 2)
     slider_layout.setSpacing(10)
 
     max_dl_label = QLabel("Concurrent Downloads:")
     max_dl_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
-    max_dl_label.setToolTip("Set maximum concurrent downloads (1-30). Lower values (e.g. 1-2) reduce network usage.")
+    max_dl_label.setToolTip(_MAX_DL_TOOLTIP_DDM)
     slider_layout.addWidget(max_dl_label)
+    dialog.max_downloads_label = max_dl_label
 
     dialog.max_downloads_slider = QSlider(Qt.Orientation.Horizontal)
     dialog.max_downloads_slider.setRange(1, 30)
     dialog.max_downloads_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
     dialog.max_downloads_slider.setTickInterval(1)
-    dialog.max_downloads_slider.setStyleSheet("""
-        QSlider::groove:horizontal {
-            border: none;
-            height: 6px;
-            background: rgba(255, 255, 255, 0.1);
-            border-radius: 3px;
-        }
-        QSlider::sub-page:horizontal {
-            background: %s;
-            border-radius: 3px;
-        }
-        QSlider::handle:horizontal {
-            background: %s;
-            border: none;
-            width: 16px;
-            height: 16px;
-            margin: -5px 0;
-            border-radius: 8px;
-        }
-        QSlider::handle:horizontal:hover {
-            background: white;
-        }
-    """ % (dialog.accent_color, dialog.accent_color))
+    dialog.max_downloads_slider.setStyleSheet(_horizontal_slider_style(dialog.accent_color))
+    dialog.max_downloads_slider.setToolTip(_MAX_DL_TOOLTIP_DDM)
 
-    current_max = dialog.settings.value("max_downloads", 8, type=int)
+    # Shared finite/bounded normalization: nan/inf/garbage fall back to 8
+    # instead of raising out of the lazy page build.
+    current_max = normalize_max_downloads(dialog.settings.value("max_downloads", 8))
     dialog.max_downloads_slider.setValue(current_max)
 
-    dialog.max_downloads_val_lbl = QLabel(str(current_max))
+    dialog.max_downloads_val_lbl = QLabel(str(dialog.max_downloads_slider.value()))
     dialog.max_downloads_val_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.8); font-size: 9pt; font-weight: bold; border: none; background: transparent;")
     dialog.max_downloads_val_lbl.setFixedWidth(30)
-    dialog.max_downloads_slider.valueChanged.connect(lambda val: dialog.max_downloads_val_lbl.setText(str(val)))
+
+    def _on_max_downloads_changed(val: int) -> None:
+        dialog.max_downloads_val_lbl.setText(str(val))
+
+    dialog.max_downloads_slider.valueChanged.connect(_on_max_downloads_changed)
 
     slider_layout.addWidget(dialog.max_downloads_slider, 1)
     slider_layout.addWidget(dialog.max_downloads_val_lbl)
-
-    def _refresh_dl_labels():
-        try:
-            auto_on = dialog.auto_tune_checkbox.isChecked()
-        except (AttributeError, RuntimeError):
-            auto_on = True
-        if auto_on:
-            max_dl_label.setText("Max Concurrent Downloads (Auto cap):")
-            max_dl_label.setToolTip(
-                "Auto-tune is ON: concurrency adapts between depots based on measured speed. The slider sets the maximum."
-            )
-        else:
-            max_dl_label.setText("Concurrent Downloads:")
-            max_dl_label.setToolTip("Set maximum concurrent downloads (1-30). Lower values (e.g. 1-2) reduce network usage.")
-
-    try:
-        dialog.auto_tune_checkbox.toggled.connect(lambda _c: _refresh_dl_labels())
-    except (AttributeError, RuntimeError):
-        pass
-    _refresh_dl_labels()
-
     dl_layout.addLayout(slider_layout)
+
+    dialog.max_downloads_hint_lbl = QLabel(_MAX_DL_HINT_DDM)
+    dialog.max_downloads_hint_lbl.setWordWrap(True)
+    dialog.max_downloads_hint_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.55); font-size: 8.5pt; border: none; background: transparent;")
+    dl_layout.addWidget(dialog.max_downloads_hint_lbl)
+
+    # Enable/disable both sliders for the currently selected engine. The
+    # Advanced tab's engine selector re-runs this while Settings is open.
+    refresh_download_policy_controls(dialog)
+
+    # If Advanced (and its engine status note) already exists, hook this
+    # slider's capped/uncapped flips into that note so a missing-worker
+    # fallback/refusal message stays accurate while Settings remains open.
+    # Guarded on the note existing, so an unbuilt Advanced page is neither
+    # built nor imported here.
+    if getattr(dialog, "download_engine_status_note", None) is not None:
+        try:
+            from ui.dialogs.settings_tabs.advanced_tab import (
+                install_download_engine_note_cap_sync,
+            )
+
+            install_download_engine_note_cap_sync(dialog)
+        except Exception as err:
+            logger.debug("[settings] could not install engine-note cap sync: %s", err)
 
     # Download Region (Steam Cell ID; 0 = Auto by geolocation)
     from PyQt6.QtGui import QIntValidator
-    from utils.settings import STEAM_DOWNLOAD_REGIONS, get_download_cell_id
+    from utils.settings import (
+        STEAM_DOWNLOAD_REGIONS,
+        format_download_region,
+        get_download_cell_id,
+        resolve_download_region_cell,
+    )
 
     region_row = QHBoxLayout()
     region_row.setContentsMargins(2, 2, 2, 2)
@@ -374,13 +951,19 @@ def create_downloads_tab(dialog) -> QWidget:
 
     region_label = QLabel("Download Region:")
     region_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
-    region_label.setToolTip(
-        "Steam CDN cell region. Auto (0) picks edges near your IP/proxy geolocation; override if ISP peering or GeoIP is suboptimal."
+    region_tooltip = (
+        "Steam CDN cell region. Auto (0) picks edges near your IP/proxy geolocation; "
+        "override if ISP peering or GeoIP is suboptimal. This is only a routing hint "
+        "and does not guarantee the nearest server or server locality. The saved "
+        "region applies to the next download job; an already-running or resumed "
+        "download keeps the region captured when it started."
     )
+    region_label.setToolTip(region_tooltip)
     region_row.addWidget(region_label, 1)
 
     dialog.download_region_combo = ModernComboBox()
     dialog.download_region_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+    dialog.download_region_combo.setToolTip(region_tooltip)
     for label, cid in STEAM_DOWNLOAD_REGIONS:
         dialog.download_region_combo.addItem(label, cid)
     dialog.download_region_combo.addItem("Custom Cell ID...", "custom")
@@ -401,17 +984,44 @@ def create_downloads_tab(dialog) -> QWidget:
         dialog.download_cell_id_input.setText(str(cur_cell))
         dialog.download_cell_id_input.setVisible(True)
 
+    def _current_region_cell() -> int:
+        # Single resolver shared with the save path: a blank/invalid
+        # custom entry previews (and saves as) Auto/0, never the
+        # previously stored region.
+        return resolve_download_region_cell(
+            dialog.download_region_combo.currentData(),
+            dialog.download_cell_id_input.text(),
+        )
+
+    def _update_region_hint():
+        display = format_download_region(_current_region_cell())
+        dialog.download_region_hint_lbl.setText(
+            f"Selected region: {display}. This region is a routing hint only "
+            "and does not guarantee the nearest server or server locality. "
+            "The saved region applies to the next download job; an "
+            "already-running or resumed download keeps the region captured "
+            "when it started."
+        )
+
     def _on_region_changed(_idx):
         is_custom = dialog.download_region_combo.currentData() == "custom"
         dialog.download_cell_id_input.setVisible(is_custom)
         if is_custom and not dialog.download_cell_id_input.text().strip():
             dialog.download_cell_id_input.setFocus()
+        _update_region_hint()
 
     dialog.download_region_combo.currentIndexChanged.connect(_on_region_changed)
+    dialog.download_cell_id_input.textChanged.connect(lambda _t: _update_region_hint())
     size_control(dialog.download_region_combo, "md")
     region_row.addWidget(dialog.download_region_combo)
     region_row.addWidget(dialog.download_cell_id_input)
     dl_layout.addLayout(region_row)
+
+    dialog.download_region_hint_lbl = QLabel("")
+    dialog.download_region_hint_lbl.setWordWrap(True)
+    dialog.download_region_hint_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.55); font-size: 8.5pt; border: none; background: transparent;")
+    dl_layout.addWidget(dialog.download_region_hint_lbl)
+    _update_region_hint()
 
     gen_layout.addWidget(dl_card)
 

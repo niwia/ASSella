@@ -1496,7 +1496,12 @@ class MainWindow(
         self.progress_controls_layout.setContentsMargins(2, 1, 2, 1)
         self.progress_controls_layout.setSpacing(6)
 
-        self.speed_label = ElidedLabel("", enable_tooltip=False)
+        # preserve_suffix: the fixed cap/region tail of the shared speed
+        # format stays visible at narrow widths; the variable phase/path
+        # head absorbs elision instead (all other labels keep defaults).
+        self.speed_label = ElidedLabel(
+            "", enable_tooltip=False, preserve_suffix=True
+        )
         self.speed_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.speed_label.setVisible(False)
         self.progress_controls_layout.addWidget(self.speed_label, 1)

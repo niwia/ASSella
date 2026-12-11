@@ -15,6 +15,15 @@ from utils.settings import get_settings
 from utils.paths import Paths
 from utils.helpers import get_base_path, get_dotnet_path
 from core import steam_helpers
+from core.download_engine import (
+    format_eta,
+    format_speed_label,
+    format_wire_speed,
+    proxy_provider_kwargs,
+    redact_proxy_text,
+    redact_proxy_url,
+    shutdown_process,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +39,9 @@ except ImportError:
 class DownloadWorkshopTask(QObject):
     progress = pyqtSignal(str)
     progress_percentage = pyqtSignal(int)
+    # Visible status label (cap + requested region), consumed by
+    # TaskManager's speed label like the depot tasks' speed_update.
+    speed_update = pyqtSignal(str)
     completed = pyqtSignal()
     error = pyqtSignal(tuple)
 
@@ -37,7 +49,17 @@ class DownloadWorkshopTask(QObject):
         super().__init__()
         self._is_running = True
         self.process: Optional[subprocess.Popen] = None
+        self._owned_pgid = None
         self._kuroko_manager = None
+        # Effective (display) cap/region: seeded from the run-start
+        # launch-policy snapshot, then worker telemetry wins when present
+        # (requested_cell_id 0 clears a preset region token).
+        self._effective_speed_limit_bps = 0
+        self._effective_cell_id = 0
+        self._ws_wire_prev = 0
+        self._ws_wire_time = 0.0
+        self._ws_wire_ema = 0.0
+        self._ws_last_speed_emit = 0.0
         self.ddm_exe = str(Paths.depot_downloader_dll())
         self.manifests_dir = os.path.join(get_base_path(), "manifests")
         self.keys_file = str(Paths.workshop_keys())
@@ -46,6 +68,40 @@ class DownloadWorkshopTask(QObject):
     @property
     def is_running_flag(self) -> bool:
         return self._is_running
+
+    def _note_worker_telemetry(self, ev):
+        """Effective cap/region from worker fields (display only).
+
+        ``speed_limit_bps`` on job_started/progress is authoritative
+        (including explicit 0); ``requested_cell_id`` only on job_started,
+        where a present 0 (explicit servers / LANcache route) clears any
+        preset region instead of falsely naming the lost cellid.
+        """
+        if not isinstance(ev, dict):
+            return
+        if "speed_limit_bps" in ev:
+            try:
+                self._effective_speed_limit_bps = max(
+                    0, int(ev.get("speed_limit_bps") or 0)
+                )
+            except (TypeError, ValueError) as field_err:
+                logger.debug(f"[WorkshopDownload] Ignoring invalid speed_limit_bps telemetry: {field_err}")
+        if ev.get("type") == "job_started" and "requested_cell_id" in ev:
+            try:
+                self._effective_cell_id = max(0, int(ev.get("requested_cell_id") or 0))
+            except (TypeError, ValueError) as field_err:
+                logger.debug(f"[WorkshopDownload] Ignoring invalid requested_cell_id telemetry: {field_err}")
+
+    def _emit_status_label(self, phase_text=None, speed_text=None, eta_text=None):
+        self.speed_update.emit(
+            format_speed_label(
+                speed_text,
+                eta_text=eta_text,
+                phase_text=phase_text,
+                speed_limit_bps=getattr(self, "_effective_speed_limit_bps", 0),
+                cell_id=getattr(self, "_effective_cell_id", 0),
+            )
+        )
 
     @property
     def _wireproxy_manager(self):
@@ -117,11 +173,50 @@ class DownloadWorkshopTask(QObject):
         logger.info("Stopping Workshop Download Task...")
         self._is_running = False
         proc = self.process
-        if proc and proc.poll() is None:
-            if getattr(self, "_omega_machine", False) and proc.stdin is not None:
+        _pgid = getattr(self, "_owned_pgid", None)
+        try:
+            _parent_running = bool(proc) and proc.poll() is None
+        except Exception:
+            _parent_running = bool(proc)
+        # Owned-group validity for scheduling even when the leader is
+        # already reaped: captured pgid must be this proc's own pid
+        # (helper re-validates before signalling; stale/foreign pgids are
+        # never signalled). Lifecycle owner state is this stop() call
+        # itself (_is_running=False above) — no timer fires without it.
+        _has_owned_group = bool(
+            proc is not None
+            and isinstance(_pgid, int)
+            and not isinstance(_pgid, bool)
+            and _pgid > 1
+            and _pgid == getattr(proc, "pid", None)
+        )
+        if proc is not None and (_parent_running or _has_owned_group):
+
+            def _escalate(p=proc, _pgid=_pgid):
+                # Independent bounded escalation (Timer thread): a child
+                # ignoring SIGTERM is SIGKILLed (whole owned group) so the
+                # reader thread can never strand on silent stdout after
+                # stop() — even if the parent already exited leaving a
+                # group descendant holding the pipe. No-op if all dead.
+                shutdown_process(
+                    p,
+                    grace_timeout=3,
+                    kill_timeout=2,
+                    terminate_tree=self._terminate_process_tree,
+                    kill_tree=self._kill_process_tree,
+                    owned_pgid=_pgid,
+                )
+
+            if not _parent_running:
+                # Leader already reaped: schedule group cleanup anyway
+                # (descendant may still hold inherited stdout).
+                timer = threading.Timer(0.0, _escalate)
+                timer.daemon = True
+                timer.start()
+            elif getattr(self, "_omega_machine", False) and proc.stdin is not None:
                 # omega_factor honours a cooperative cancel on stdin and
                 # flushes its journal/resume state; SIGTERM would race it.
-                # Escalate to the tree terminate only after a grace window.
+                # Escalate only after a grace window.
                 try:
                     proc.stdin.write('{"cmd": "cancel"}\n')
                     proc.stdin.flush()
@@ -130,15 +225,14 @@ class DownloadWorkshopTask(QObject):
                     logger.debug(f"[WorkshopDownload] Cooperative cancel failed: {err}")
                     self._terminate_process_tree(proc)
                 else:
-                    def _escalate(p=proc):
-                        if p.poll() is None:
-                            self._terminate_process_tree(p)
-
                     timer = threading.Timer(3.0, _escalate)
                     timer.daemon = True
                     timer.start()
             else:
                 self._terminate_process_tree(proc)
+                timer = threading.Timer(3.0, _escalate)
+                timer.daemon = True
+                timer.start()
         manager, self._kuroko_manager = self._kuroko_manager, None
         if manager is not None:
             try:
@@ -147,12 +241,25 @@ class DownloadWorkshopTask(QObject):
                 logger.debug(f"[WorkshopDownload] Error stopping stealth proxy manager on cancel: {e}")
 
     def log(self, msg: str):
-        self.progress.emit(msg)
+        # Central guarantee: no workshop status/log line ever echoes a raw
+        # proxy credential (URLs, command logs, provider errors).
+        self.progress.emit(redact_proxy_text(msg))
 
-    def fetch_manifest(self, wid: str, api_key: str):
+    def fetch_manifest(self, wid: str, api_key: str, proxy_url=None, require_proxy: bool = False):
         try:
             from core import manifest_provider
-            result, err = manifest_provider.fetch_workshop_manifest(wid, api_key=api_key, dest_dir=self.manifests_dir)
+            _prov_kw = proxy_provider_kwargs(
+                manifest_provider.fetch_workshop_manifest, proxy_url, require_proxy
+            )
+            if _prov_kw is None:
+                self.log(
+                    "  [Error] Manifest request blocked: proxied fetch unavailable "
+                    "(provider cannot route per-client); refusing direct fetch."
+                )
+                return None
+            result, err = manifest_provider.fetch_workshop_manifest(
+                wid, api_key=api_key, dest_dir=self.manifests_dir, **_prov_kw
+            )
             if result and not err:
                 return result
             if err:
@@ -351,36 +458,59 @@ class DownloadWorkshopTask(QObject):
         total_items = len(wids)
         percentage_regex = re.compile(r"(\d{1,3}(?:\.\d{1,2})?)%")
 
-        # Auto-tune: slider value is the cap when on, exact value when off.
-        from utils import auto_tune as _auto_tune
+        # Launch policy (shared helper in core.download_engine), snapshot
+        # at run start: DDM uses the queued workshop concurrency FIXED;
+        # Omega ignores it entirely (internal worker AIMD defaults) and
+        # instead receives the explicit speed-cap snapshot. The legacy
+        # external autotuner is gone — nothing is read or learned here.
         from utils.settings import get_download_cell_id
         _settings = get_settings()
         if not cellid:
             _cid = get_download_cell_id(_settings)
             if _cid > 0:
                 cellid = str(_cid)
-        _cap = _auto_tune.clamp(int(max_downloads) if str(max_downloads).isdigit() else 8, 1, 30)
-        _auto_on = _auto_tune.is_auto_enabled(_settings, "workshop_auto_max_downloads")
-        _best_key = "workshop_auto_tune_best"
-        if _auto_on:
-            current_n = _auto_tune.get_start_concurrency(
-                _settings,
-                cap_key="workshop_max_downloads",
-                auto_key="workshop_auto_max_downloads",
-                best_key=_best_key,
-                default_start=_cap,
-                default_cap=_cap,
-                dest_path=dest_path,
-            )
-            # Keep the queued cap if the stored best predates it.
-            current_n = min(_cap, max(current_n, 1))
-            self.log(f"  -> Auto-tune ON: starting at {current_n} concurrent chunks (cap {_cap}).")
-        else:
-            current_n = _cap
+        try:
+            _fixed_n = max(1, min(30, int(max_downloads)))
+        except (TypeError, ValueError):
+            _fixed_n = 8
 
-        from core.download_engine import resolve_active_omega_binary
+        from core.download_engine import (
+            OmegaLaunchPolicy,
+            capped_omega_fallback_error,
+            omega_worker_capability_error,
+            omega_worker_missing_capabilities,
+            resolve_active_omega_binary,
+        )
+
+        try:
+            _policy_cell = int(cellid) if cellid else 0
+        except (TypeError, ValueError) as cell_err:
+            logger.debug(f"[WorkshopDownload] Ignoring invalid queued cellid {cellid!r}: {cell_err}")
+            _policy_cell = 0
+        _policy = OmegaLaunchPolicy.snapshot(_settings, cell_id=_policy_cell)
 
         omega_bin = resolve_active_omega_binary(_settings)
+        # Display seed: telemetry may refine these per item, the launch
+        # snapshot itself stays in _policy for every spawned command.
+        # DDM has no cap: its effective display cap stays 0 (region only).
+        self._effective_speed_limit_bps = _policy.speed_limit_bps if omega_bin else 0
+        self._effective_cell_id = _policy.cell_id
+        if not omega_bin:
+            # Capped Omega selection with no worker must never silently
+            # fall back to unlimited DDM; cap 0 keeps the old fallback and
+            # an explicit DDM selection is unaffected (see helper).
+            _fallback_err = capped_omega_fallback_error(_settings, omega_available=False)
+            if _fallback_err:
+                self.log(f"  [Error] {_fallback_err}")
+                self.error.emit((RuntimeError, _fallback_err, None))
+                return
+        if omega_bin:
+            _missing = omega_worker_missing_capabilities(omega_bin, _policy.speed_limit_args())
+            if _missing:
+                _cap_err = omega_worker_capability_error(omega_bin, _missing)
+                self.log(f"  [Error] {_cap_err}")
+                self.error.emit((RuntimeError, _cap_err, None))
+                return
         dotnet_exe = None if omega_bin else get_dotnet_path()
         if not omega_bin and not dotnet_exe:
             self.log("  [Error] dotnet runtime not found. Please install .NET 9 runtime.")
@@ -409,13 +539,13 @@ class DownloadWorkshopTask(QObject):
                     else:
                         mode = _settings.value("stealth_proxy_mode", "warp", type=str).strip().lower()
                         mode_display = "WARP" if mode == "warp" else ("WireGuard" if mode == "wireguard" else mode.capitalize())
-                    endpoint = self._kuroko_manager.proxy_url.split("://")[-1]
+                    endpoint = redact_proxy_url(self._kuroko_manager.proxy_url)
                     self._proxy_info_tag = f"[via Stealth: {mode_display} ({endpoint})]"
-                    self.log(f"  Stealth proxy active: {mode_display} ({self._kuroko_manager.proxy_url})")
+                    self.log(f"  Stealth proxy active: {mode_display} ({endpoint})")
                 elif proxy_url:
-                    endpoint = proxy_url.split("://")[-1]
+                    endpoint = redact_proxy_url(proxy_url)
                     self._proxy_info_tag = f"[via Stealth: Proxy ({endpoint})]"
-                    self.log(f"  Routing download through custom proxy: {proxy_url}")
+                    self.log(f"  Routing download through custom proxy: {endpoint}")
                 break
             except Exception as e:
                 self.log(f"  [Error] Stealth proxy setup failed: {e}")
@@ -423,7 +553,12 @@ class DownloadWorkshopTask(QObject):
                     self.completed.emit()
                     return
                 from utils.kuroko import prompt_stealth_fallback
-                action = prompt_stealth_fallback(str(e))
+                # Omega fails closed on prompt timeout (silence is never
+                # consent to drop the proxy); DDM keeps its legacy
+                # timeout-proceeds-direct behavior unchanged.
+                action = prompt_stealth_fallback(
+                    redact_proxy_text(str(e)), on_timeout="cancel" if omega_bin else "direct"
+                )
                 if action == "retry":
                     self.log("  Retrying stealth connection (reconnecting/rotating)...")
                     failover_from = getattr(getattr(self, "_kuroko_manager", None), "endpoint_id", None) or "active"
@@ -439,21 +574,37 @@ class DownloadWorkshopTask(QObject):
                 else:
                     self._is_running = False
                     self.log("  Download cancelled due to stealth connection failure.")
-                    self.error.emit((type(e), f"Stealth proxy error: {e}", None))
+                    self.error.emit((type(e), f"Stealth proxy error: {redact_proxy_text(e)}", None))
                     return
 
         from utils.helpers import get_dotnet_env
         dotnet_env = get_dotnet_env()
 
+        _succeeded = 0
+        _failed = 0
+        _failed_ids = []
         try:
             for idx, wid in enumerate(wids):
                 if not self._is_running:
                     break
 
                 self.log(f"\n{'─' * 52}\n  Workshop ID : {wid}\n  -> Fetching manifest...")
-                info = self.fetch_manifest(wid, api_key)
+                if omega_bin:
+                    # Request-scoped proxying for the manifest provider
+                    # (required exactly when this run acquired a proxy;
+                    # explicit-direct/disabled stays unrequired). DDM
+                    # keeps provider defaults unchanged.
+                    info = self.fetch_manifest(
+                        wid, api_key,
+                        proxy_url=proxy_url,
+                        require_proxy=bool(proxy_url),
+                    )
+                else:
+                    info = self.fetch_manifest(wid, api_key)
                 if not info:
                     self.log("  [Error] Could not fetch manifest. Skipping.")
+                    _failed += 1
+                    _failed_ids.append(wid)
                     continue
 
                 appid = info["appid"]
@@ -475,6 +626,8 @@ class DownloadWorkshopTask(QObject):
                         self.log(f"  [OK] Depot key for App ID {appid} already cached in keys file.")
                     else:
                         self.log("  [Error] No depot key found for App ID. Skipping.")
+                        _failed += 1
+                        _failed_ids.append(wid)
                         continue
                 else:
                     if not self.key_exists(appid):
@@ -488,11 +641,9 @@ class DownloadWorkshopTask(QObject):
                 else:
                     out_dir = os.path.join(dest_path, "mods", appid, wid)
 
-                _size_before = self._get_dir_size(out_dir) if os.path.isdir(out_dir) else 0
-                _t0 = time.time()
-                _errors = 0
-
                 if omega_bin:
+                    # Internal AIMD defaults (no -max-downloads from any
+                    # settings/queue value) + explicit speed-cap snapshot.
                     cmd = [
                         omega_bin,
                         "--machine",
@@ -502,8 +653,7 @@ class DownloadWorkshopTask(QObject):
                         "-manifestfile", manifest_path,
                         "-depotkeys", self.keys_file,
                         "-dir", out_dir,
-                        "-max-downloads", str(current_n),
-                    ]
+                    ] + _policy.auto_downloads_args() + _policy.speed_limit_args()
                 else:
                     cmd = [
                         dotnet_exe, self.ddm_exe,
@@ -512,19 +662,22 @@ class DownloadWorkshopTask(QObject):
                         "-manifestfile", manifest_path,
                         "-depotkeys", self.keys_file,
                         "-dir", out_dir,
-                        "-max-downloads", str(current_n),
+                        "-max-downloads", str(_fixed_n),
                     ]
                 if proxy_url:
                     cmd.extend(["-proxy", str(proxy_url)])
                 if cellid:
                     cmd += ["-cellid", str(cellid)]
-                if omega_bin and _auto_on:
-                    cmd.append("-auto-downloads")
 
                 self.log(f"  → Running    : {' '.join(map(str, cmd))}")
 
+                proc = None
+                owned_pgid = None
                 try:
                     self._omega_machine = bool(omega_bin)
+                    _session_kw = (
+                        {"start_new_session": True} if os.name == "posix" else {}
+                    )
                     proc = subprocess.Popen(
                         cmd,
                         stdin=subprocess.PIPE if omega_bin else None,
@@ -534,8 +687,19 @@ class DownloadWorkshopTask(QObject):
                         encoding="utf-8",
                         errors="replace",
                         env=dotnet_env,
+                        **_session_kw,
                     )
                     self.process = proc
+                    owned_pgid = proc.pid if os.name == "posix" else None
+                    self._owned_pgid = owned_pgid
+                    # Per-item display state: reseed from the launch
+                    # snapshot, then this worker's telemetry refines it.
+                    self._effective_speed_limit_bps = _policy.speed_limit_bps if omega_bin else 0
+                    self._effective_cell_id = _policy.cell_id
+                    self._ws_wire_prev = 0
+                    self._ws_wire_time = 0.0
+                    self._ws_wire_ema = 0.0
+                    self._ws_last_speed_emit = 0.0
                     self._ws_flood = 0
                     self._ws_flood_last = 0.0
                     self._ws_flood_last_line = ""
@@ -560,8 +724,11 @@ class DownloadWorkshopTask(QObject):
                             except ValueError as jerr:
                                 logger.debug(f"[WorkshopDownload] Non-JSON line ignored: {jerr}")
                             else:
+                                self._note_worker_telemetry(ev)
                                 etype = ev.get("type", "")
-                                if etype == "progress":
+                                if etype == "job_started":
+                                    self._emit_status_label(phase_text="Downloading...")
+                                elif etype == "progress":
                                     comp = ev.get("completed_bytes", 0) or 0
                                     tot = ev.get("total_bytes", 0) or 0
                                     if tot > 0:
@@ -569,6 +736,46 @@ class DownloadWorkshopTask(QObject):
                                         total_percent = int(((idx + (item_percent / 100.0)) / total_items) * 100)
                                         total_percent = max(0, min(100, total_percent))
                                         self.progress_percentage.emit(total_percent)
+                                    _now_ws = time.time()
+                                    _wire = ev.get("wire_bytes_total")
+                                    if _wire is not None:
+                                        _wire_val = float(_wire or 0)
+                                        if (
+                                            _wire_val > self._ws_wire_prev
+                                            and self._ws_wire_time
+                                            and _now_ws > self._ws_wire_time
+                                        ):
+                                            _inst = (_wire_val - self._ws_wire_prev) / max(
+                                                _now_ws - self._ws_wire_time, 0.001
+                                            )
+                                            self._ws_wire_ema = (
+                                                _inst
+                                                if self._ws_wire_ema == 0
+                                                else self._ws_wire_ema * 0.65 + _inst * 0.35
+                                            )
+                                        if _wire_val > self._ws_wire_prev:
+                                            self._ws_wire_prev = _wire_val
+                                        self._ws_wire_time = _now_ws
+                                    if _now_ws - self._ws_last_speed_emit >= 0.5:
+                                        self._ws_last_speed_emit = _now_ws
+                                        if self._ws_wire_ema > 1024:
+                                            _planned = float(ev.get("planned_wire_bytes") or 0)
+                                            _eta = (
+                                                format_eta(max(_planned - float(_wire or 0), 0) / self._ws_wire_ema)
+                                                if _planned > float(_wire or 0)
+                                                else "Calculating..."
+                                            )
+                                            self._emit_status_label(
+                                                speed_text=format_wire_speed(self._ws_wire_ema),
+                                                eta_text=_eta,
+                                            )
+                                        else:
+                                            self._emit_status_label(phase_text="Downloading...")
+                                elif etype == "phase":
+                                    _phase_detail = f"{ev.get('phase', '')} {ev.get('filename', '')}".strip()
+                                    if _phase_detail:
+                                        _phase_detail = _phase_detail[0].upper() + _phase_detail[1:]
+                                        self._emit_status_label(phase_text=f"{_phase_detail}...")
                                 elif etype == "file_completed":
                                     self.log(f"    Completed: {ev.get('filename', '')}")
                                 elif etype == "chunk_failed":
@@ -600,6 +807,9 @@ class DownloadWorkshopTask(QObject):
                             continue
                         if line_str.strip().startswith("Downloading depot ") and getattr(self, "_proxy_info_tag", None):
                             line_str = f"{line_str.strip()} {self._proxy_info_tag}"
+                        if line_str.strip().startswith("Downloading depot "):
+                            # DDM (and non-machine) status: region only, no cap.
+                            self._emit_status_label(phase_text="Downloading...")
                         self.log(f"    {line_str}")
 
                         # Calculate dynamic multi-item progress
@@ -619,70 +829,48 @@ class DownloadWorkshopTask(QObject):
                         else:
                             self.log(f"    {self._ws_flood_last_line}")
                         self._ws_flood = 0
-                    # A stopped DepotDownloader can ignore SIGTERM (or be wedged); never
-                    # block the worker forever on it. Escalate to SIGKILL after the grace
-                    # period so run() always reaches its terminal state.
-                    try:
-                        proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        logger.warning(
-                            "[WorkshopDownload] DepotDownloader ignored SIGTERM for 10s; killing it."
-                        )
-                        self._kill_process_tree(proc)
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            logger.error(
-                                "[WorkshopDownload] Process tree survived SIGKILL; abandoning the wait."
-                            )
+                    # Shared bounded reaping (stdin close -> tree terminate
+                    # -> wait -> tree kill -> wait -> stream closes). A
+                    # wedged DepotDownloader can never block run() forever.
+                    shutdown_process(
+                        proc,
+                        grace_timeout=3,
+                        kill_timeout=5,
+                        terminate_tree=self._terminate_process_tree,
+                        kill_tree=self._kill_process_tree,
+                        wait_first_timeout=10,
+                        owned_pgid=owned_pgid,
+                    )
                     self.process = None
+                    self._owned_pgid = None
 
                     if proc.returncode == 0 and not omega_failed:
                         self.log(f"  [OK] Download complete -> {out_dir}")
+                        _succeeded += 1
                     else:
                         self.log(f"  [Error] DepotDownloader exited with code {proc.returncode}.")
-                        _errors = 1
-                        if _auto_on:
-                            try:
-                                current_n = _auto_tune.record_result(
-                                    get_settings(), _best_key, current_n, 0.0, _cap, _errors, dest_path=dest_path
-                                )
-                                self.log(f"  -> Auto-tune: trouble seen, next: {current_n} (cap {_cap}).")
-                            except Exception as _at_err:
-                                logger.debug(f"Auto-tune step failed: {_at_err}")
+                        _failed += 1
+                        _failed_ids.append(wid)
                         continue
                 except Exception as e:
+                    # A reader/launch exception must never orphan the child:
+                    # bounded-reap whatever was spawned before moving on.
+                    if proc is not None:
+                        shutdown_process(
+                            proc,
+                            grace_timeout=3,
+                            kill_timeout=2,
+                            terminate_tree=self._terminate_process_tree,
+                            kill_tree=self._kill_process_tree,
+                            owned_pgid=owned_pgid,
+                        )
+                        if self.process is proc:
+                            self.process = None
+                            self._owned_pgid = None
                     self.log(f"  [Error] Failed to launch DepotDownloader: {e}")
-                    if _auto_on:
-                        try:
-                            current_n = _auto_tune.record_result(
-                                get_settings(), _best_key, current_n, 0.0, _cap, 1, dest_path=dest_path
-                            )
-                        except Exception as _at_err:
-                            logger.debug(f"Auto-tune step failed: {_at_err}")
+                    _failed += 1
+                    _failed_ids.append(wid)
                     continue
-
-            if _auto_on:
-                try:
-                    _elapsed = max(0.001, time.time() - _t0)
-                    _delta = max(0, self._get_dir_size(out_dir) - _size_before)
-                    if not _auto_tune.should_learn(_delta):
-                        logger.debug(
-                            f"Auto-tune: workshop {wid} moved {_delta} bytes — "
-                            f"validation-only, holding at {current_n}"
-                        )
-                        self.log(f"  → Auto-tune: validation-only, holding at {current_n} (cap {_cap}).")
-                    else:
-                        _mbps = _delta / _elapsed
-                        current_n = _auto_tune.record_result(
-                            get_settings(), _best_key, current_n, float(_mbps), _cap, _errors, dest_path=dest_path
-                        )
-                        self.log(
-                            f"  → Auto-tune: {_auto_tune.format_speed(_mbps)} "
-                            f"→ next: {current_n} (cap {_cap})."
-                        )
-                except Exception as _at_err:
-                    logger.debug(f"Auto-tune step failed: {_at_err}")
 
             if steam_integration and dest_path:
                 self.log("  → Applying Steam integration...")
@@ -698,6 +886,25 @@ class DownloadWorkshopTask(QObject):
         if not self._is_running:
             self.log("\n  Download task cancelled by user.")
             self.completed.emit()
+            return
+
+        if _failed:
+            # Never claim batch success over failed/skipped items: all-
+            # failed and partial batches are explicit job failures (no
+            # 100%, no completed/history success). Steam integration was
+            # only ever applied to individually successful items.
+            if _succeeded == 0:
+                _fail_msg = (
+                    f"All {len(wids)} workshop item(s) failed "
+                    f"({', '.join(str(_w) for _w in _failed_ids)}); nothing was downloaded."
+                )
+            else:
+                _fail_msg = (
+                    f"Workshop download incomplete: {_failed} of {len(wids)} item(s) failed "
+                    f"({', '.join(str(_w) for _w in _failed_ids)}); {_succeeded} succeeded."
+                )
+            self.log(f"  [Error] {_fail_msg}")
+            self.error.emit((RuntimeError, _fail_msg, None))
             return
 
         self.log(f"\n{'─' * 52}\n  All tasks finished.")

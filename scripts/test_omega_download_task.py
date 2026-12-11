@@ -43,7 +43,7 @@ from core.tasks.omega_download_task import OmegaDownloadTask
 FAKE_WORKER = r'''
 import json, os, sys, time
 if "--help" in sys.argv or "-h" in sys.argv:
-    print("omega_factor -intent <file> -expected-intent <id> -expected-job <id> -remaining-only ack-finalized -validate --allow-direct-resume")
+    print("omega_factor -intent <file> -expected-intent <id> -expected-job <id> -remaining-only -speed-limit <bytes/sec> ack-finalized -validate --allow-direct-resume")
     sys.exit(0)
 outdir = os.environ["FAKE_OMEGA_DIR"]
 scenario = os.environ.get("FAKE_OMEGA_SCENARIO", "success")
@@ -65,7 +65,7 @@ except Exception:
     pass
 def emit(obj):
     print(json.dumps(obj), flush=True)
-emit({"type":"job_started","job_id":"fake-1","depots":1})
+emit({"type":"job_started","job_id":"fake-1","depots":1,"speed_limit_bps":123000000,"current_concurrency":4,"requested_cell_id":31})
 emit({"type":"depot_started","depot_id":481,"manifest_id":999,"total_bytes":1000,
       "total_compressed_bytes":500,"total_files":1})
 emit({"type":"file_plan","depot_id":481,"filename":"a.bin","fetch_chunks":1,
@@ -89,11 +89,20 @@ if scenario == "rotate_resume":
         json.dump(hist, f)
     if len(hist) == 1:
         emit({"type":"progress","depot_id":481,"completed_bytes":250,"total_bytes":1000,
-              "wire_bytes_total":200,"verified_bytes":0,"reused_bytes":0,"planned_wire_bytes":500})
+              "wire_bytes_total":200,"verified_bytes":0,"reused_bytes":0,"planned_wire_bytes":500,
+              "speed_limit_bps":99000000,"current_concurrency":7})
         emit({"type":"depot_failed","depot_id":481,"message":"socks5 proxy connection timed out"})
         emit({"type":"job_finished","job_id":"fake-1","success":False,
               "wire_bytes":200,"chunks_fetched":0,"retries":1})
         sys.exit(2)
+if scenario == "secret_echo":
+    emit({"type":"chunk_failed","depot_id":481,
+          "message":"connect via socks5h://alice:s3cret@127.0.0.1:1080 refused"})
+    emit({"type":"depot_failed","depot_id":481,
+          "message":"tunnel via socks5h://alice:s3cret@127.0.0.1:1080 died"})
+    emit({"type":"job_finished","job_id":"fake-1","success":False,
+          "wire_bytes":0,"chunks_fetched":0,"retries":0})
+    sys.exit(2)
 emit({"type":"chunk_completed","depot_id":481,"bytes":1000,"wire_bytes_total":500})
 emit({"type":"progress","depot_id":481,"completed_bytes":1000,"total_bytes":1000,
       "wire_bytes_total":500,"verified_bytes":0,"reused_bytes":0,"planned_wire_bytes":500})
@@ -138,7 +147,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         os.environ["FAKE_OMEGA_DIR"] = self.fake_dir
         os.environ["FAKE_OMEGA_SCENARIO"] = scenario
 
-        def fake_prepare(_self, game_data, selected, dest_path, proxy_url=None, require_dotnet=True):
+        def fake_prepare(_self, game_data, selected, dest_path, proxy_url=None, require_dotnet=True, **_kw):
             _self.download_dir = self.out_dir
             _self.temp_file_list = None
             _self.temp_file_lists = []
@@ -244,7 +253,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         # partial install is never produced or finalized.
         task = self._start("success")
 
-        def fake_prepare_partial(_self, game_data, selected, dest_path, proxy_url=None, require_dotnet=True):
+        def fake_prepare_partial(_self, game_data, selected, dest_path, proxy_url=None, require_dotnet=True, **_kw):
             _self.download_dir = self.out_dir
             _self.temp_file_list = None
             _self.temp_file_lists = []
@@ -317,31 +326,35 @@ class TestOmegaDownloadTask(unittest.TestCase):
             tm._kill_download_process(target_proc=proc1)
         ps_cls.assert_not_called()
 
-    def test_auto_tune_learns_from_wire_throughput(self):
-        from unittest.mock import MagicMock
-
+    def test_omega_never_trains_legacy_autotune(self):
+        # Legacy external autotune is removed entirely: Omega carries no
+        # learning hook and its argv never contains a settings-derived
+        # -max-downloads (internal worker AIMD only, via -auto-downloads).
         task = OmegaDownloadTask()
         task.download_dir = self.out_dir
-        task.actual_download_bytes_for_this_job = 10_000_000
-        task._first_wire_at = 1000.0
-        task._last_wire_at = 1002.0
-        task._auto_used_n = 6
-        settings = MagicMock()
-        with patch("utils.auto_tune.is_auto_enabled", return_value=True), \
-             patch("utils.auto_tune.should_learn", return_value=True), \
-             patch("utils.auto_tune.get_cap", return_value=8), \
-             patch("utils.auto_tune.format_speed", return_value="4.8 MB/s"), \
-             patch("utils.auto_tune.record_result", return_value=8) as rec:
-            task._learn_auto_tune(settings, retries=2)
-        rec.assert_called_once()
-        args, kwargs = rec.call_args
-        self.assertEqual(args[0], settings)
-        self.assertEqual(args[1], "auto_tune_best")
-        self.assertEqual(args[2], 6)
-        self.assertEqual(args[3], 5_000_000.0)
-        self.assertEqual(args[4], 8)
-        self.assertEqual(args[5], 2)
-        self.assertEqual(kwargs.get("dest_path"), self.out_dir)
+        self.assertFalse(hasattr(task, "_learn_auto_tune"))
+        self.assertFalse(hasattr(task, "_auto_used_n"))
+        # The dead utils.auto_tune module itself was retired with the
+        # feature (no production references remained anywhere in src/).
+        import importlib.util
+
+        self.assertIsNone(importlib.util.find_spec("utils.auto_tune"))
+        argv = task._build_argv(
+            "omega_factor",
+            {"appid": "480"},
+            [[
+                "dotnet", "DDM.dll", "-app", "480", "-depot", "481",
+                "-manifest", "999", "-manifestfile", self.manifest_file,
+                "-depotkeys", self.keys_file, "-max-downloads", "13",
+                "-dir", self.out_dir,
+            ]],
+            None,
+            settings=None,
+        )
+        self.assertIn("-auto-downloads", argv)
+        self.assertNotIn("-max-downloads", argv)
+        # settings=None -> explicit unlimited snapshot, still always passed.
+        self.assertEqual(argv[argv.index("-speed-limit") + 1], "0")
 
     def test_failure_path_emits_error(self):
         task = self._start("fail")
@@ -351,6 +364,82 @@ class TestOmegaDownloadTask(unittest.TestCase):
         kind, msg, _ = self.events["error"][0]
         self.assertIs(kind, RuntimeError)
         self.assertIn("synthetic depot failure", msg)
+
+    def test_worker_secret_echo_redacted_from_all_signals(self):
+        # Real fake-worker subprocess echoes a credential-bearing proxy URL
+        # in chunk/depot failure messages: no progress/error/speed signal
+        # may ever carry the secret (host endpoint may remain visible).
+        task = self._start("secret_echo")
+        task.run(self.game_data, ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 0)
+        self.assertEqual(len(self.events["error"]), 1)
+        joined = "\n".join(
+            self.events["progress"]
+            + self.events["speed"]
+            + [str(e[1]) for e in self.events["error"]]
+        )
+        self.assertNotIn("s3cret", joined)
+        self.assertNotIn("alice", joined)
+        self.assertIn("127.0.0.1:1080", joined)
+
+    def test_prep_required_proxy_refusal_never_spawns_child(self):
+        # Actual run() with REAL prep: a proxy is required for this job,
+        # the manifest exists nowhere locally, and the (old-signature)
+        # providers cannot route per-client — prep must fail closed to
+        # local-only, the job errors, and no worker child is spawned.
+        task = OmegaDownloadTask()
+        events = {"progress": [], "error": [], "completed": 0}
+        task.progress.connect(events["progress"].append)
+        task.error.connect(events["error"].append)
+        task.completed.connect(
+            lambda: events.__setitem__("completed", events["completed"] + 1)
+        )
+
+        class _FakeSettings:
+            def value(self, key, default=None, type=None):
+                if type is bool:
+                    return bool(default)
+                return default
+
+        gen_calls, dl_calls = [], []
+
+        def fake_gen_old(depot_id, manifest_id, depot_key=None):
+            gen_calls.append(depot_id)
+            return (b"valid-bytes", None)
+
+        def fake_dl_old(app_id, branch="public", force_update=True):
+            dl_calls.append(app_id)
+            return (None, "should-not-be-called")
+
+        game_data = {
+            "appid": "480",
+            "game_name": "Fake",
+            "manifests": {"481": "999"},
+            "depots": {"481": {"key": "ab" * 32, "size": "1000"}},
+        }
+        fake_dir = Path(self.tmp) / "refusal-fake"
+        fake_dir.mkdir()
+        os.environ["FAKE_OMEGA_DIR"] = str(fake_dir)
+        with patch.object(
+            DownloadDepotsTask, "_setup_stealth_proxy",
+            return_value="socks5h://alice:s3cret@127.0.0.1:1080",
+        ), patch.object(DownloadDepotsTask, "_cleanup_stealth_proxy", return_value=None), \
+             patch.object(DownloadDepotsTask, "_cleanup_temp_files", return_value=None), \
+             patch.object(DownloadDepotsTask, "_copy_manifests_to_steam_depotcache", return_value=None), \
+             patch.object(omega_mod, "find_omega_binary", return_value=self.fake_bin), \
+             patch("utils.settings.get_settings", return_value=_FakeSettings()), \
+             patch("core.tasks.download_depots_task.get_settings", return_value=_FakeSettings()), \
+             patch("core.tasks.download_depots_task.get_dotnet_path", return_value="dotnet"), \
+             patch("tempfile.gettempdir", return_value=self.tmp), \
+             patch("core.morrenus_api.generate_single_manifest", fake_gen_old), \
+             patch("core.morrenus_api.download_manifest", fake_dl_old):
+            task.run(game_data, ["481"], self.tmp)
+        self.assertEqual(events["completed"], 0)
+        self.assertEqual(len(events["error"]), 1)
+        self.assertIn("Unable to obtain valid manifests", events["error"][0][1])
+        self.assertEqual(gen_calls, [])
+        self.assertEqual(dl_calls, [])
+        self.assertFalse((fake_dir / "argv.json").exists(), "no child may spawn")
 
     def test_pause_resume_via_stdin_commands(self):
         task = self._start("pause")
@@ -476,7 +565,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
 
         self.assertEqual(
             omega_mod._format_heartbeat(0.0, "hashing HallsOfTorment.pck"),
-            "Hashing HallsOfTorment.pck...",
+            "Hashing HallsOfTorment.pck... | Auto",
         )
         fast = omega_mod._format_heartbeat(3 * 1024 * 1024, "downloading depot 481")
         self.assertIn("Speed: 3.0 MB/s", fast)
@@ -550,6 +639,49 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertIn("socks5h://127.0.0.1:1082", hist[1])
         self.assertIn("-depotkeys", hist[1])
         self.assertEqual(task.actual_download_bytes_for_this_job, 700)
+
+    def test_proxy_rotation_reuses_run_start_speed_snapshot(self):
+        # Next-job semantics: the cap is frozen at run start; a settings
+        # edit mid-job (here: 7 -> 99 MB/s during rotation setup) must not
+        # change the in-process rotation resume.
+        task = self._start("rotate_resume")
+
+        class _FakeSettings:
+            def __init__(self):
+                self.speed_mbps = 7
+
+            def value(self, key, default=None, type=None):
+                if key == "download_speed_limit_mbps":
+                    return self.speed_mbps
+                if type is bool:
+                    return bool(default)
+                return default
+
+        fake_settings = _FakeSettings()
+        proxies = ["socks5h://127.0.0.1:1081", "socks5h://127.0.0.1:1082"]
+
+        def setup_proxy(*_a, **_kw):
+            url = proxies.pop(0)
+            if not proxies:
+                fake_settings.speed_mbps = 99
+            return url
+
+        with patch("utils.settings.get_settings", return_value=fake_settings), \
+             patch.object(DownloadDepotsTask, "_setup_stealth_proxy", side_effect=setup_proxy):
+            task.run(self.game_data, ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 1)
+        hist = json.loads(Path(self.fake_dir, "invocations.json").read_text())
+        self.assertEqual(len(hist), 2)
+        for invocation in hist:
+            self.assertEqual(
+                invocation[invocation.index("-speed-limit") + 1], "7000000", invocation
+            )
+            self.assertNotIn("-max-downloads", invocation)
+        self.assertIn("-auto-downloads", hist[0])
+        # Configured snapshot is immutable for the run even though the
+        # workers reported effective caps of 123/99 MB/s for display.
+        self.assertEqual(task._configured_speed_limit_bps, 7_000_000)
+        self.assertEqual(task._speed_limit_bps, 123_000_000)
 
     def test_select_depot_download_task_uses_setting_and_binary(self):
         from PyQt6.QtCore import QSettings
@@ -726,6 +858,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         with patch("core.tasks.download_workshop_task.get_settings", return_value=s_ws), \
              patch("utils.kuroko.resolve_stealth_proxy_url", return_value=(None, None)), \
              patch("core.download_engine.resolve_active_omega_binary", return_value=self.fake_bin), \
+             patch("core.download_engine.omega_worker_missing_capabilities", return_value=[]), \
              patch("core.tasks.download_workshop_task.get_dotnet_path", return_value=None), \
              patch("core.tasks.download_workshop_task.subprocess.Popen", return_value=wproc) as wpopen, \
              patch.object(wt, "fetch_manifest", return_value={"appid": "480", "manifest_id": "999", "depot_key": "ab" * 32, "manifest_path": self.manifest_file}), \
@@ -734,6 +867,9 @@ class TestOmegaDownloadTask(unittest.TestCase):
         wcmd = wpopen.call_args[0][0]
         self.assertEqual(wcmd[0], self.fake_bin)
         self.assertIn("-ugc", wcmd)
+        self.assertIn("-auto-downloads", wcmd)
+        self.assertIn("-speed-limit", wcmd)
+        self.assertNotIn("-max-downloads", wcmd)
         self.assertIn(50, wpcts)
 
         # 4. UninstallMixin._delete_single_dlc_depot uses omega_factor list on local manifest.
@@ -866,7 +1002,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
 
         task.toggle_pause(True)
         self.assertTrue(task._is_paused)
-        self.assertEqual(speeds[-1], "Paused | waiting to resume...")
+        self.assertEqual(speeds[-1], "Paused | waiting to resume... | Auto")
         self.assertIn("Download paused (omega).", msgs)
         self.assertIn(b'"cmd": "pause"', proc.stdin.getvalue())
 
@@ -884,7 +1020,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         stop.set()
         hb.join(timeout=2.0)
         self.app.processEvents()
-        self.assertEqual(speeds, ["Paused | waiting to resume..."], speeds)
+        self.assertEqual(speeds, ["Paused | waiting to resume... | Auto"], speeds)
 
         task.toggle_pause(False)
         self.assertFalse(task._is_paused)

@@ -23,6 +23,14 @@ from utils.helpers import (
 from utils.settings import get_settings
 from utils.lua_parsing import iter_live_matches
 
+from core.download_engine import (
+    get_fixed_max_downloads,
+    proxy_provider_kwargs,
+    redact_proxy_text,
+    redact_proxy_url,
+    region_suffix,
+)
+
 # Third-party imports
 try:
     import psutil
@@ -98,9 +106,10 @@ class DownloadDepotsTask(QObject):
         self._dl_pct_time: Optional[float] = None
         self._dl_err_since_pct = 0
         self._dl_last_output = 0.0
-        self._auto_enabled = False
-        self._auto_cap = 8
-        self._auto_best_key = "auto_tune_best"
+        # Requested download region for speed labels: set by
+        # _prepare_downloads from the -cellid the request actually carries
+        # (0 = auto; the label then omits the region entirely).
+        self._requested_cell_id = 0
         self._kuroko_manager = None
         self._proxy_info_tag = None
 
@@ -117,6 +126,15 @@ class DownloadDepotsTask(QObject):
             return
         self._terminal_signal_emitted = True
         self.error.emit(payload)
+
+    def _requested_region_suffix(self) -> str:
+        """Region suffix for speed labels (requested cellid only; no cap).
+
+        DDM has no speed-cap argument or label — the region tag names the
+        cellid this request actually carried (captured in prep), nothing
+        more.
+        """
+        return region_suffix(getattr(self, "_requested_cell_id", 0))
 
     @property
     def is_running_flag(self) -> bool:
@@ -164,12 +182,12 @@ class DownloadDepotsTask(QObject):
                     proxy_url = self._setup_stealth_proxy(settings, failover_from=failover_from)
                     break
                 except Exception as e:
-                    logger.warning(f"[DownloadDepotsTask] Stealth proxy setup failed: {e}")
+                    logger.warning(f"[DownloadDepotsTask] Stealth proxy setup failed: {redact_proxy_text(e)}")
                     if not self._is_running:
                         self._emit_completed()
                         return
                     from utils.kuroko import prompt_stealth_fallback
-                    user_action = prompt_stealth_fallback(str(e))
+                    user_action = prompt_stealth_fallback(redact_proxy_text(str(e)))
                     if user_action == "retry":
                         self.progress.emit("Retrying stealth connection (reconnecting/rotating)...")
                         failover_from = getattr(getattr(self, "_kuroko_manager", None), "endpoint_id", None) or "active"
@@ -182,7 +200,7 @@ class DownloadDepotsTask(QObject):
                     else:
                         self._is_running = False
                         self.progress.emit("Download cancelled due to stealth connection failure.")
-                        logger.info(f"[DownloadDepotsTask] User cancelled download on stealth failure: {e}")
+                        logger.info(f"[DownloadDepotsTask] User cancelled download on stealth failure: {redact_proxy_text(e)}")
                         self._emit_error((InterruptedError, "Download cancelled due to stealth connection failure.", None))
                         return
 
@@ -323,7 +341,7 @@ class DownloadDepotsTask(QObject):
                                         else:
                                             c.extend(["-proxy", active_url])
                                     current_cmd = commands[i]
-                                    self.progress.emit(f"Failed over to new stealth endpoint: {active_url}. Resuming depot {depot_id}...")
+                                    self.progress.emit(f"Failed over to new stealth endpoint: {redact_proxy_url(active_url)}. Resuming depot {depot_id}...")
                                     return_code = self._execute_depot_cmd(current_cmd, creation_flags, depot_id)
                                     if not self._is_running:
                                         logger.info("Download task stopping because stop() was called.")
@@ -332,7 +350,7 @@ class DownloadDepotsTask(QObject):
                                     if return_code == 0:
                                         failed_over = True
                             except Exception as failover_err:
-                                logger.warning(f"[DownloadDepotsTask] Stealth pool failover failed: {failover_err}")
+                                logger.warning(f"[DownloadDepotsTask] Stealth pool failover failed: {redact_proxy_text(failover_err)}")
 
                         # 2b. If rotation failed or is disabled, prompt user with modal fallback
                         if not failed_over and return_code != 0:
@@ -341,7 +359,7 @@ class DownloadDepotsTask(QObject):
                                 self._emit_completed()
                                 return
                             from utils.kuroko import prompt_stealth_fallback
-                            user_action = prompt_stealth_fallback(net_err)
+                            user_action = prompt_stealth_fallback(redact_proxy_text(net_err))
                             if user_action == "retry":
                                 self.progress.emit(f"Stealth dropped mid-download. Reconnecting stealth proxy for depot {depot_id}...")
                                 prev_id = getattr(getattr(self, "_kuroko_manager", None), "endpoint_id", None) or "active"
@@ -363,7 +381,7 @@ class DownloadDepotsTask(QObject):
                                             self._emit_completed()
                                             return
                                 except Exception as retry_err:
-                                    logger.warning(f"[DownloadDepotsTask] Stealth retry failed: {retry_err}")
+                                    logger.warning(f"[DownloadDepotsTask] Stealth retry failed: {redact_proxy_text(retry_err)}")
                             elif user_action == "direct":
                                 self.progress.emit(f"Stealth dropped mid-download. Proceeding directly (non-stealth) for depot {depot_id}...")
                                 self._cleanup_stealth_proxy()
@@ -597,7 +615,7 @@ class DownloadDepotsTask(QObject):
                                 f"Download failed for depot {depot_id} (Manifest {mf_id_disp}) "
                                 "after retries."
                             )
-                        error_msg = header + "\n\n" + "\n".join(details)
+                        error_msg = redact_proxy_text(header + "\n\n" + "\n".join(details))
                     self.progress.emit(f"ERROR: {error_msg}")
                     logger.error(f"[DownloadDepotsTask] {error_msg}")
                     self._cleanup_temp_files()
@@ -608,53 +626,8 @@ class DownloadDepotsTask(QObject):
                 self.completed_so_far_for_this_job += self.current_depot_size
                 self.actual_download_bytes_for_this_job += self._current_depot_downloaded_bytes
                 self.actual_uncompressed_bytes_for_this_job += self._current_depot_uncompressed_bytes
-                # Auto-tune: learn from this depot, adjust the rest (if enabled).
-                # Validation-only depots (no wire bytes) hold N without
-                # training: local checksum throughput must never become
-                # the network baseline.
-                if self._auto_enabled:
-                    try:
-                        from utils import auto_tune as _auto_tune
-                        used_n = _auto_tune.get_cmd_concurrency(current_cmd, self._auto_cap)
-                        wire_bytes = self._current_depot_downloaded_bytes
-                        t0 = getattr(self, "_dl_phase_start", 0.0) or depot_start_time
-                        t1 = getattr(self, "_dl_phase_end", 0.0) or time.time()
-                        dl_secs = max(0.0, t1 - t0)
-                        if not _auto_tune.should_learn(wire_bytes, dl_secs):
-                            logger.debug(
-                                f"[DownloadDepotsTask] Auto-tune: depot {depot_id} "
-                                f"moved {wire_bytes} wire bytes in {dl_secs:.1f}s — too small to learn, holding N={used_n}"
-                            )
-                            self.progress.emit(
-                                f"Auto-tune: depot {depot_id} too small to measure, holding at "
-                                f"{used_n} (cap {self._auto_cap})."
-                            )
-                        else:
-                            # Real network speed: bytes that crossed the wire during
-                            # the download phase only (reused/validated bytes and the
-                            # planning phase are not network work).
-                            speed_bps = wire_bytes / dl_secs
-                            next_n = _auto_tune.record_result(
-                                get_settings(),
-                                self._auto_best_key,
-                                used_n,
-                                float(speed_bps),
-                                self._auto_cap,
-                                self._current_depot_errors,
-                                dest_path=getattr(self, "download_dir", ""),
-                            )
-                            for _later_cmd in commands[i + 1:]:
-                                _auto_tune.set_cmd_concurrency(_later_cmd, next_n)
-                            self.progress.emit(
-                                f"Auto-tune: depot {depot_id} @ {_auto_tune.format_speed(speed_bps)} "
-                                f"with {used_n} chunks → next: {next_n} (cap {self._auto_cap})."
-                            )
-                            logger.info(
-                                f"[DownloadDepotsTask] Auto-tune: depot {depot_id} "
-                                f"{speed_bps:.0f} B/s N={used_n} errors={self._current_depot_errors} → N={next_n}"
-                            )
-                    except Exception as _at_err:
-                        logger.debug(f"[DownloadDepotsTask] Auto-tune step failed: {_at_err}")
+                # No legacy autotune: DDM runs at the fixed max_downloads
+                # captured by _prepare_downloads; nothing is learned here.
                 self._current_depot_downloaded_bytes = 0
                 self._current_depot_uncompressed_bytes = 0
                 self._last_speed_calc_time = 0.0
@@ -742,13 +715,13 @@ class DownloadDepotsTask(QObject):
             raise
 
         except (OSError, subprocess.SubprocessError) as e:
-            self.progress.emit(f"An unexpected error occurred during download: {e}")
+            self.progress.emit(f"An unexpected error occurred during download: {redact_proxy_text(e)}")
             logger.error(f"Download subprocess failed: {e}", exc_info=True)
             self.process = None
             self._emit_error((type(e), str(e), None))
             raise
         except Exception as e:
-            self.progress.emit(f"An unexpected error occurred during download: {e}")
+            self.progress.emit(f"An unexpected error occurred during download: {redact_proxy_text(e)}")
             logger.error(f"Download task failed: {e}", exc_info=True)
             self.process = None
             self._emit_error((type(e), str(e), None))
@@ -1064,7 +1037,8 @@ class DownloadDepotsTask(QObject):
             # Join buffered lines and emit as a single signal
             # This reduces the number of signals sent to the main thread
             combined_log = "\n".join(self._log_buffer)
-            self.progress.emit(combined_log)
+            # Worker-controlled text crosses the status boundary redacted.
+            self.progress.emit(redact_proxy_text(combined_log))
             self._log_buffer.clear()
             self._last_log_time = time.time()
 
@@ -1097,7 +1071,7 @@ class DownloadDepotsTask(QObject):
             from utils.kuroko import is_network_or_proxy_error
             if is_network_or_proxy_error(line):
                 self._current_depot_network_error = line
-        # Count chunk-level trouble for the auto-tune controller and throttle GUI flood.
+        # Count chunk-level trouble for flood throttling / error reporting.
         is_chunk_retry = (
             "failed to download chunk" in lower_line
             or "encountered error downloading chunk" in lower_line
@@ -1192,7 +1166,9 @@ class DownloadDepotsTask(QObject):
             if current_time - self._last_speed_calc_time >= 1.0:
                 self._last_speed_calc_time = current_time
                 self._smooth_speed_bps = 0.0
-                self.speed_update.emit("Validating local files... | ETA: Calculating...")
+                self.speed_update.emit(
+                    f"Validating local files... | ETA: Calculating...{self._requested_region_suffix()}"
+                )
 
         # Check for percentage update
         match = self.percentage_regex.search(line)
@@ -1231,7 +1207,9 @@ class DownloadDepotsTask(QObject):
                     if self._last_speed_calc_time == 0.0:
                         self._last_speed_calc_time = current_time
                         self._last_downloaded_bytes = total_progress_bytes
-                        self.speed_update.emit("Speed: 0.00 B/s | ETA: Calculating...")
+                        self.speed_update.emit(
+                            f"Speed: 0.00 B/s | ETA: Calculating...{self._requested_region_suffix()}"
+                        )
                     elif current_time - self._last_speed_calc_time >= 1.0:
                         elapsed = current_time - self._last_speed_calc_time
                         bytes_diff = total_progress_bytes - self._last_downloaded_bytes
@@ -1273,7 +1251,7 @@ class DownloadDepotsTask(QObject):
                         else:
                             eta_str = "Calculating..."
 
-                        speed_display = f"Speed: {speed_str} | ETA: {eta_str}"
+                        speed_display = f"Speed: {speed_str} | ETA: {eta_str}{self._requested_region_suffix()}"
                         self.speed_update.emit(speed_display)
                         logger.debug(f"Download Progress: {total_percentage}% | {speed_display} | Completed: {total_progress_bytes:.0f} bytes")
                 else:
@@ -1287,7 +1265,9 @@ class DownloadDepotsTask(QObject):
                     if self._last_speed_calc_time == 0.0:
                         self._last_speed_calc_time = current_time
                         self._last_downloaded_bytes = percentage
-                        self.speed_update.emit("Downloading game files... | ETA: Calculating...")
+                        self.speed_update.emit(
+                            f"Downloading game files... | ETA: Calculating...{self._requested_region_suffix()}"
+                        )
                     elif current_time - self._last_speed_calc_time >= 1.0:
                         elapsed = current_time - self._last_speed_calc_time
                         pct_diff = percentage - self._last_downloaded_bytes
@@ -1307,7 +1287,9 @@ class DownloadDepotsTask(QObject):
                         else:
                             eta_str = "Calculating..."
 
-                        self.speed_update.emit(f"Downloading... ({percentage:.1f}%) | ETA: {eta_str}")
+                        self.speed_update.emit(
+                            f"Downloading... ({percentage:.1f}%) | ETA: {eta_str}{self._requested_region_suffix()}"
+                        )
             except ValueError:
                 pass
 
@@ -1326,10 +1308,28 @@ class DownloadDepotsTask(QObject):
         dest_path: str,
         proxy_url: Optional[str] = None,
         require_dotnet: bool = True,
+        for_omega: Optional[bool] = None,
+        require_proxy: bool = False,
     ) -> Tuple[List[List[str]], List[str], List[int]]:
         """
         Prepares the list of commands, identifies skipped depots, and gathers sizes.
+
+        ``for_omega`` selects the launch policy for the returned commands:
+        DDM commands carry the fixed ``max_downloads`` setting, while Omega
+        commands carry NO ``-max-downloads`` at all (the Omega builder adds
+        the worker's internal ``-auto-downloads`` defaults and must never
+        read or reverse-parse a legacy settings value). ``None`` infers the
+        policy from ``require_dotnet`` (the historical Omega-prep signal).
+
+        ``require_proxy`` (Omega only; DDM callers leave the default) makes
+        prep's own network fallbacks request-scoped to ``proxy_url``: they
+        are passed the explicit provider kwargs, and anything that cannot
+        route per-client fails closed to local-cache-only inputs instead
+        of being invoked direct.
         """
+        if for_omega is None:
+            for_omega = not require_dotnet
+        _require_proxy = bool(require_proxy and for_omega)
         temp_dir = tempfile.gettempdir()
         # Per-attempt exclusive keys file (mkstemp: O_EXCL, 0600): a fixed
         # shared name let concurrent/leftover processes truncate each
@@ -1381,7 +1381,16 @@ class DownloadDepotsTask(QObject):
                     try:
                         self.progress.emit(f"Fetching fresh decryption key for depot {depot_id} via Hubcap...")
                         from core import morrenus_api
-                        zip_res, z_err = morrenus_api.download_manifest(appid_str, force_update=True)
+                        _dl_kw = proxy_provider_kwargs(
+                            morrenus_api.download_manifest, proxy_url, _require_proxy
+                        )
+                        if _dl_kw is None:
+                            raise RuntimeError(
+                                "proxied Hubcap key fetch unavailable (provider cannot route per-client); failing closed to local keys"
+                            )
+                        zip_res, z_err = morrenus_api.download_manifest(
+                            appid_str, force_update=True, **_dl_kw
+                        )
                         if zip_res and os.path.exists(zip_res):
                             import zipfile
                             recovered_keys = {}
@@ -1401,7 +1410,7 @@ class DownloadDepotsTask(QObject):
                                     logger.info(f"[DownloadDepotsTask] Recovered fresh key for depot {depot_id} via live Hubcap bundle")
                                     self.progress.emit(f"Successfully recovered decryption key for depot {depot_id}")
                     except Exception as fetch_err:
-                        logger.warning(f"[DownloadDepotsTask] Failed live key fetch for depot {depot_id}: {fetch_err}")
+                        logger.warning(f"[DownloadDepotsTask] Failed live key fetch for depot {depot_id}: {redact_proxy_text(fetch_err)}")
 
                 if key:
                     f.write(f"{depot_id};{key}\n")
@@ -1437,33 +1446,14 @@ class DownloadDepotsTask(QObject):
         dotnet_cmd = dotnet_path
         dll_path = resource_path(os.path.join("deps", "DepotDownloader.dll"))
 
-        # Get max downloads from settings (slider = exact value when
-        # auto-tune is off, cap when auto-tune is on).
+        # Launch-policy split (shared helper in core.download_engine):
+        # DDM keeps the fixed max_downloads setting exactly; the legacy
+        # autotuner is gone. Omega prep must not read max_downloads or any
+        # autotuner state at all — its commands simply omit the flag and
+        # OmegaDownloadTask stages the worker's internal defaults instead.
         settings = get_settings()
-        from utils import auto_tune as _auto_tune
-
-        self._auto_cap = _auto_tune.get_cap(settings, "max_downloads", 8)
-        self._auto_enabled = _auto_tune.is_auto_enabled(settings, "auto_max_downloads")
-        self._auto_best_key = "auto_tune_best"
-        if self._auto_enabled:
-            max_downloads = _auto_tune.get_start_concurrency(
-                settings,
-                cap_key="max_downloads",
-                auto_key="auto_max_downloads",
-                best_key=self._auto_best_key,
-                default_start=8,
-                default_cap=8,
-                dest_path=download_dir,
-            )
-            self.progress.emit(
-                f"Auto-tune ON: starting at {max_downloads} concurrent chunks "
-                f"(cap {self._auto_cap})."
-            )
-            logger.info(
-                f"[DownloadDepotsTask] Auto-tune enabled: start N={max_downloads} cap={self._auto_cap}"
-            )
-        else:
-            max_downloads = self._auto_cap
+        max_downloads = None if for_omega else get_fixed_max_downloads(settings)
+        self._requested_cell_id = 0
 
         commands = []
         skipped_depots = []
@@ -1509,7 +1499,17 @@ class DownloadDepotsTask(QObject):
             if not manifest_id and appid_str:
                 try:
                     from core import steam_api
-                    app_depots = steam_api.get_app_depots(appid_str) or {}
+                    _pics_kw = proxy_provider_kwargs(
+                        steam_api.get_app_depots, proxy_url, _require_proxy
+                    )
+                    if _pics_kw is None:
+                        # Cold PICS cannot route per-client here: fail
+                        # closed to the local-cache manifest resolution
+                        # already attempted above; never invoke it direct.
+                        raise RuntimeError(
+                            "proxied PICS lookup unavailable (provider cannot route per-client); failing closed to local manifests"
+                        )
+                    app_depots = steam_api.get_app_depots(appid_str, **_pics_kw) or {}
                     pics_depot_info = app_depots.get(depot_id_str)
                     if not pics_depot_info and depot_id_str.isdigit():
                         pics_depot_info = app_depots.get(int(depot_id_str))
@@ -1517,7 +1517,14 @@ class DownloadDepotsTask(QObject):
                     from utils.depot_utils import get_depot_manifest_gid
                     manifest_id = get_depot_manifest_gid(pics_depot_info, branch=game_data.get("branch", "public"))
                     if not manifest_id and depot_id_str:
-                        m_res = steam_api.get_manifest_id(appid_str, depot_id_str)
+                        _mid_kw = proxy_provider_kwargs(
+                            steam_api.get_manifest_id, proxy_url, _require_proxy
+                        )
+                        if _mid_kw is None:
+                            raise RuntimeError(
+                                "proxied PICS manifest lookup unavailable; failing closed to local manifests"
+                            )
+                        m_res = steam_api.get_manifest_id(appid_str, depot_id_str, **_mid_kw)
                         if isinstance(m_res, dict) and m_res.get("success"):
                             manifest_id = m_res.get("manifest_id")
                     if manifest_id:
@@ -1525,7 +1532,7 @@ class DownloadDepotsTask(QObject):
                             f"[DownloadDepotsTask] Recovered manifest ID {manifest_id} for depot {depot_id_str} from Steam PICS"
                         )
                 except Exception as e:
-                    logger.warning(f"[DownloadDepotsTask] Failed Steam PICS lookup for depot {depot_id_str}: {e}")
+                    logger.warning(f"[DownloadDepotsTask] Failed Steam PICS lookup for depot {depot_id_str}: {redact_proxy_text(e)}")
 
             if manifest_id:
                 game_data.setdefault("manifests", {})[depot_id_str] = str(manifest_id)
@@ -1603,9 +1610,17 @@ class DownloadDepotsTask(QObject):
                     depots_map = game_data.get("depots", {})
                     d_info = depots_map.get(str(depot_id)) or depots_map.get(int(depot_id)) or {}
                     depot_key = d_info.get("key") if isinstance(d_info, dict) else None
-                    manifest_bytes, gen_err = morrenus_api.generate_single_manifest(depot_id, manifest_id, depot_key=depot_key)
+                    _gen_kw = proxy_provider_kwargs(
+                        morrenus_api.generate_single_manifest, proxy_url, _require_proxy
+                    )
+                    if _gen_kw is None:
+                        manifest_bytes, gen_err = None, "proxied manifest generation unavailable (provider cannot route per-client)"
+                    else:
+                        manifest_bytes, gen_err = morrenus_api.generate_single_manifest(
+                            depot_id, manifest_id, depot_key=depot_key, **_gen_kw
+                        )
                     if gen_err:
-                        prep_gen_err = str(gen_err)
+                        prep_gen_err = redact_proxy_text(gen_err)
                     if manifest_bytes:
                         os.makedirs(os.path.dirname(manifest_file_path), exist_ok=True)
                         with open(manifest_file_path, "wb") as mf:
@@ -1616,9 +1631,15 @@ class DownloadDepotsTask(QObject):
                         import zipfile
                         app_id = appid_str
                         target_branch = game_data.get("branch") or morrenus_api.get_selected_branch(app_id)
-                        fpath, err = morrenus_api.download_manifest(app_id, target_branch)
+                        _bundle_kw = proxy_provider_kwargs(
+                            morrenus_api.download_manifest, proxy_url, _require_proxy
+                        )
+                        if _bundle_kw is None:
+                            fpath, err = None, "proxied bundle download unavailable (provider cannot route per-client)"
+                        else:
+                            fpath, err = morrenus_api.download_manifest(app_id, target_branch, **_bundle_kw)
                         if err:
-                            prep_gen_err = f"{prep_gen_err}; bundle: {err}" if prep_gen_err else str(err)
+                            prep_gen_err = f"{prep_gen_err}; bundle: {redact_proxy_text(err)}" if prep_gen_err else redact_proxy_text(err)
                         if fpath and os.path.exists(fpath):
                             with zipfile.ZipFile(fpath, "r") as zip_ref:
                                 for item_name in zip_ref.namelist():
@@ -1628,8 +1649,8 @@ class DownloadDepotsTask(QObject):
                                             mf.write(zip_ref.read(item_name))
                                         self.progress.emit(f"Successfully extracted fallback manifest: {os.path.basename(dest_item_path)}")
                 except Exception as e:
-                    prep_gen_err = str(e)
-                    self.progress.emit(f"Warning: Failed to fetch fallback manifest from Hubcap: {e}")
+                    prep_gen_err = redact_proxy_text(e)
+                    self.progress.emit(f"Warning: Failed to fetch fallback manifest from Hubcap: {redact_proxy_text(e)}")
 
             # Pre-download Sanity Check: Ensure valid non-empty manifest file exists on disk
             from utils.manifest_resolver import sanitize_manifest_file, is_valid_manifest, validate_manifest_reason
@@ -1651,9 +1672,17 @@ class DownloadDepotsTask(QObject):
                     if not d_key and appid_str:
                         from managers.depot_key_manager import DepotKeyManager
                         d_key = DepotKeyManager().get_depot_keys(appid_str).get(str(depot_id))
-                    em_bytes, em_gen_err = morrenus_api.generate_single_manifest(depot_id, manifest_id, depot_key=d_key)
+                    _em_kw = proxy_provider_kwargs(
+                        morrenus_api.generate_single_manifest, proxy_url, _require_proxy
+                    )
+                    if _em_kw is None:
+                        em_bytes, em_gen_err = None, "proxied emergency generation unavailable (provider cannot route per-client)"
+                    else:
+                        em_bytes, em_gen_err = morrenus_api.generate_single_manifest(
+                            depot_id, manifest_id, depot_key=d_key, **_em_kw
+                        )
                     if em_gen_err:
-                        em_err = str(em_gen_err)
+                        em_err = redact_proxy_text(em_gen_err)
                     if em_bytes:
                         from utils.manifest_resolver import sanitize_manifest_bytes
                         em_clean = sanitize_manifest_bytes(em_bytes)
@@ -1667,8 +1696,8 @@ class DownloadDepotsTask(QObject):
                             _, v_reason = validate_manifest_reason(em_clean)
                             em_err = f"recovered payload invalid ({v_reason})"
                 except Exception as _em_err:
-                    em_err = str(_em_err)
-                    logger.debug(f"[DownloadDepotsTask] Emergency wudrm pre-check failed: {_em_err}")
+                    em_err = redact_proxy_text(_em_err)
+                    logger.debug(f"[DownloadDepotsTask] Emergency wudrm pre-check failed: {redact_proxy_text(_em_err)}")
 
                 if not emergency_ok:
                     reason_parts = [f"Validation: {pre_reason}"]
@@ -1698,11 +1727,14 @@ class DownloadDepotsTask(QObject):
                 manifest_file_path,
                 "-depotkeys",
                 keys_path,
-                "-max-downloads",
-                str(max_downloads),
                 "-dir",
                 download_dir,
             ]
+            if not for_omega:
+                # DDM fixed concurrency (the Omega builder never sees this
+                # flag: Omega prep omits it entirely, by policy above).
+                _md_idx = cmd_args.index("-dir")
+                cmd_args[_md_idx:_md_idx] = ["-max-downloads", str(max_downloads)]
 
             # Only validate existing files when explicitly verifying integrity or requested
             is_verify = game_data.get("job_type") == "verify" or game_data.get("validate", False)
@@ -1732,9 +1764,12 @@ class DownloadDepotsTask(QObject):
             login_id = random.randint(1, 2147483647)
             cmd_args.extend(["-loginid", str(login_id)])
 
-            # 4b. Steam download region (cell_id; 0 = auto geolocation)
+            # 4b. Steam download region (cell_id; 0 = auto geolocation).
+            # Recorded as THIS request's requested region for speed labels;
+            # a later settings change must not relabel a running job.
             from utils.settings import get_download_cell_id
             cell_id = get_download_cell_id(settings)
+            self._requested_cell_id = int(cell_id or 0)
             if cell_id > 0:
                 cmd_args.extend(["-cellid", str(cell_id)])
 
@@ -1833,15 +1868,15 @@ class DownloadDepotsTask(QObject):
             else:
                 mode = settings.value("stealth_proxy_mode", "warp", type=str).strip().lower()
                 mode_display = "WARP" if mode == "warp" else ("WireGuard" if mode == "wireguard" else mode.capitalize())
-            endpoint = manager.proxy_url.split("://")[-1]
+            endpoint = redact_proxy_url(manager.proxy_url)
             self._proxy_info_tag = f"[via Stealth: {mode_display} ({endpoint})]"
-            self.progress.emit(f"Stealth proxy active: {mode_display} ({manager.proxy_url})")
-            logger.info(f"[DownloadDepotsTask] Stealth proxy active: mode={mode_display}, endpoint={manager.proxy_url}")
+            self.progress.emit(f"Stealth proxy active: {mode_display} ({endpoint})")
+            logger.info(f"[DownloadDepotsTask] Stealth proxy active: mode={mode_display}, endpoint={endpoint}")
         elif proxy_url:
-            endpoint = proxy_url.split("://")[-1]
+            endpoint = redact_proxy_url(proxy_url)
             self._proxy_info_tag = f"[via Stealth: Proxy ({endpoint})]"
-            self.progress.emit(f"Routing download through custom proxy: {proxy_url}")
-            logger.info(f"[DownloadDepotsTask] Custom proxy active: {proxy_url}")
+            self.progress.emit(f"Routing download through custom proxy: {endpoint}")
+            logger.info(f"[DownloadDepotsTask] Custom proxy active: {endpoint}")
         return proxy_url
 
     def _cleanup_stealth_proxy(self):

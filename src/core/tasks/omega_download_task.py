@@ -20,6 +20,7 @@ the `use_omega_factor` QSettings toggle:
 
 import json
 import logging
+import math
 import os
 import platform
 import shutil
@@ -36,8 +37,18 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from utils.helpers import resource_path
 
 from core.download_engine import (
+    OmegaLaunchPolicy,
     find_omega_binary as _find_omega_binary,
+    format_speed_label as _format_speed_label,
+    format_wire_speed as _format_wire_speed,
+    get_download_speed_limit_bps,
+    omega_worker_help_text as _shared_worker_help_text,
+    omega_worker_missing_capabilities as _shared_worker_missing_capabilities,
+    redact_proxy_text as _redact_proxy_text,
+    region_suffix as _region_suffix,
     select_depot_download_task as _select_depot_download_task,
+    shutdown_process as _shutdown_process_shared,
+    speed_cap_suffix as _cap_suffix,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,48 +64,33 @@ def select_depot_download_task(settings=None):
     return _select_depot_download_task(settings, binary_finder=find_omega_binary)
 
 
-# Cached `--help` text per worker binary identity (path + mtime + size).
-# The intent/resume protocol flags (-intent, -expected-job, -expected-intent,
-# -remaining-only) only exist on workers built from the intent-capable
-# source; an older bundled binary would reject them as unknown flags. The
-# task probes capabilities once per binary before launching and fails
-# closed with a rebuild message instead of silently dropping the flags.
-_WORKER_HELP_CACHE: dict = {}
-_WORKER_PROTOCOL_TOKENS = ("-intent", "-expected-job", "-expected-intent", "-remaining-only")
+# Cached `--help` text per worker binary identity (path + mtime + size) —
+# the probe itself lives in core.download_engine (shared with the workshop
+# and selective launches). The intent/resume protocol flags (-intent,
+# -expected-job, -expected-intent, -remaining-only) only exist on workers
+# built from the intent-capable source, and -speed-limit only on
+# speed-capable workers; an older bundled binary would reject them as
+# unknown flags (and, for the cap, would silently run unlimited). The task
+# probes capabilities once per binary before launching and fails closed
+# with a rebuild message instead of silently dropping the flags.
+_WORKER_PROTOCOL_TOKENS = (
+    "-intent",
+    "-expected-job",
+    "-expected-intent",
+    "-remaining-only",
+    "-speed-limit",
+)
 
 
 def _worker_help_text(binary) -> str:
-    key = None
-    try:
-        st = os.stat(binary)
-        key = (str(binary), st.st_mtime_ns, st.st_size)
-    except OSError:
-        key = (str(binary), None, None)
-    if key in _WORKER_HELP_CACHE:
-        return _WORKER_HELP_CACHE[key]
-    try:
-        proc = subprocess.run(
-            [str(binary), "--help"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        text = (proc.stdout or "") + (proc.stderr or "")
-    except Exception as err:
-        logger.debug(f"[OmegaTask] Worker capability probe failed for {binary}: {err}")
-        text = ""
-    _WORKER_HELP_CACHE[key] = text
-    return text
+    return _shared_worker_help_text(binary)
 
 
 def _worker_missing_capabilities(binary, argv) -> list:
     """Protocol tokens present in ``argv`` that this worker's help lacks."""
-    required = [tok for tok in _WORKER_PROTOCOL_TOKENS if tok in argv]
-    if not required:
-        return []
-    help_text = _worker_help_text(binary)
-    return [tok for tok in required if tok not in help_text]
+    return _shared_worker_missing_capabilities(
+        binary, argv, required_tokens=_WORKER_PROTOCOL_TOKENS
+    )
 
 
 def _flag_value(cmd, name):
@@ -107,23 +103,40 @@ def _flag_value(cmd, name):
 
 
 def _fmt_speed(bps: float) -> str:
-    if bps < 1024:
-        return f"{bps:.1f} B/s"
-    if bps < 1024**2:
-        return f"{bps / 1024:.1f} KB/s"
-    return f"{bps / (1024**2):.1f} MB/s"
+    return _format_wire_speed(bps)
 
 
-def _format_heartbeat(ema_bps: float, phase_detail: str) -> str:
+def _format_heartbeat(
+    ema_bps: float,
+    phase_detail: str,
+    speed_limit_bps: int = 0,
+    cell_id: int = 0,
+    region_not_applicable: bool = False,
+) -> str:
     """Speed-label text for event silence (hashing/planning/token stalls).
 
     Pure helper so the heartbeat format is unit-testable without threads.
+    The configured cap (when > 0, regardless of the observed speed) and
+    the requested region ride along exactly as in the live speed label, so
+    silence never drops them — the region is always present (explicit
+    code / ``cell N`` / ``Auto`` / ``N/A`` for a non-Directory route).
     """
     phase = (phase_detail or "working").strip() or "working"
     phase = phase[0].upper() + phase[1:]
     if ema_bps and ema_bps > 1024:
-        return f"Speed: {_fmt_speed(ema_bps)} | {phase}..."
-    return f"{phase}..."
+        return _format_speed_label(
+            _fmt_speed(ema_bps),
+            phase_text=f"{phase}...",
+            speed_limit_bps=speed_limit_bps,
+            cell_id=cell_id,
+            region_not_applicable=region_not_applicable,
+        )
+    return _format_speed_label(
+        phase_text=f"{phase}...",
+        speed_limit_bps=speed_limit_bps,
+        cell_id=cell_id,
+        region_not_applicable=region_not_applicable,
+    )
 
 
 def _fmt_eta(seconds: float) -> str:
@@ -208,7 +221,31 @@ class OmegaDownloadTask(QObject):
         self._first_wire_at = 0.0
         self._last_wire_at = 0.0
         self._last_retries = 0
-        self._auto_used_n = 0
+        # Launch-policy snapshot for this run (set at run start; reused
+        # verbatim across proxy rotations — never re-read from settings).
+        # ``_configured_speed_limit_bps`` is IMMUTABLE for the run and is
+        # the only value ever passed on launches; ``_speed_limit_bps`` is
+        # the EFFECTIVE cap (worker telemetry may move it for display).
+        self._configured_speed_limit_bps = 0
+        self._speed_limit_bps = 0
+        self._launch_cell_id = 0
+        self._launch_region_not_applicable = False
+        self._launch_policy = OmegaLaunchPolicy()
+        self._owned_pgid = None
+        # Passive slider-range observation (bounded scalars only, never a
+        # sample list): best sustained wire-EMA seen while uncapped and
+        # actively receiving fresh bytes. Reset per run, and persisted
+        # (background, on this worker thread) ONLY after a successful job.
+        self._passive_obs_candidate_bps = 0.0
+        self._passive_obs_samples = 0
+        self._passive_obs_active_s = 0.0
+        self._passive_obs_prev_wire = 0
+        self._passive_obs_prev_t = 0.0
+        self._passive_obs_window_wire0 = 0
+        self._passive_obs_window_t0 = 0.0
+        self._passive_obs_best_bps = 0.0
+        self._passive_obs_best_samples = 0
+        self._passive_obs_best_active_s = 0.0
         # True only after the user explicitly picks "direct" in a stealth
         # fallback prompt during this run. A startup Resume click, a missing
         # proxy URL, stealth being disabled, or a prompt timeout never set
@@ -236,6 +273,353 @@ class OmegaDownloadTask(QObject):
             return
         self._terminal_signal_emitted = True
         self.error.emit(payload)
+
+    def _emit_progress(self, text):
+        # Worker-controlled text (messages, filenames, stderr tails) and
+        # helper narration cross the status boundary redacted — a raw
+        # proxy credential echoed by the worker can never reach the UI.
+        self.progress.emit(_redact_proxy_text(text))
+
+    def _emit_speed(self, text):
+        self.speed_update.emit(_redact_proxy_text(text))
+
+    def _set_launch_snapshot(
+        self, speed_limit_bps, cell_id=0, region_not_applicable: bool = False
+    ):
+        """Freeze this run's CONFIGURED launch policy (cap + region).
+
+        Called once at run start (fresh or startup resume) and by the argv
+        builders with the explicit launch value; proxy rotations reuse
+        ``_configured_speed_limit_bps`` verbatim. Also seeds the effective
+        (display) values — later worker telemetry moves only those.
+        """
+        policy = OmegaLaunchPolicy(
+            speed_limit_bps=speed_limit_bps,
+            cell_id=cell_id,
+            region_not_applicable=region_not_applicable,
+        )
+        self._launch_policy = policy
+        self._configured_speed_limit_bps = policy.speed_limit_bps
+        self._speed_limit_bps = policy.speed_limit_bps
+        self._launch_cell_id = policy.cell_id
+        self._launch_region_not_applicable = policy.region_not_applicable
+        return policy
+
+    def _set_effective_telemetry(
+        self, speed_limit_bps=None, cell_id=None, region_not_applicable=None
+    ):
+        """Update display-only effective cap/region from worker telemetry."""
+        if speed_limit_bps is not None:
+            self._speed_limit_bps = max(0, int(speed_limit_bps))
+        if cell_id is not None:
+            self._launch_cell_id = max(0, int(cell_id))
+        if region_not_applicable is not None:
+            self._launch_region_not_applicable = bool(region_not_applicable)
+
+    def _label_suffix(self) -> str:
+        """Effective-cap + requested-region suffix for speed labels."""
+        return _cap_suffix(getattr(self, "_speed_limit_bps", 0)) + _region_suffix(
+            getattr(self, "_launch_cell_id", 0),
+            region_not_applicable=getattr(
+                self, "_launch_region_not_applicable", False
+            ),
+        )
+
+    def _paused_label(self) -> str:
+        return f"Paused | waiting to resume...{self._label_suffix()}"
+
+    # -- passive speed-range observation (ordinary Omega route only) -------
+    # No benchmark traffic and no legacy concurrency tuner: while a normal
+    # uncapped Omega download is actively receiving fresh wire bytes, one
+    # uninterrupted window is observed passively into bounded scalars.
+    # The candidate is that SAME window's fresh-wire delta divided by its
+    # elapsed active time — never a peak single EMA sample, so a brief
+    # spike followed by seconds of slow transfer cannot be persisted as
+    # the sustained rate. Once a window qualifies (>=3 samples over >=5s)
+    # its average is copied into the separate BEST-qualified scalar,
+    # which survives later pause/stall/verify interruptions of the
+    # active window — but ANY positive-cap sample clears it (safest:
+    # capped learning is never retained), and persistence additionally
+    # requires the launch-configured cap to be 0. The best candidate is
+    # persisted ONLY after a fully successful job (see run()), on this
+    # worker thread, via the settings-owned
+    # ``record_download_speed_observation_bps(settings, speed_bps)``
+    # helper — which updates only the learned slider range and must never
+    # touch the manual speed-limit preference or this run's configured cap.
+    _PASSIVE_OBS_MIN_SAMPLES = 3
+    _PASSIVE_OBS_MIN_ACTIVE_S = 5.0
+    _PASSIVE_OBS_MAX_GAP_S = 2.0
+
+    def _reset_passive_observation(self):
+        self._passive_obs_candidate_bps = 0.0
+        self._passive_obs_samples = 0
+        self._passive_obs_active_s = 0.0
+        self._passive_obs_prev_wire = 0
+        self._passive_obs_prev_t = 0.0
+        self._passive_obs_window_wire0 = 0
+        self._passive_obs_window_t0 = 0.0
+        self._passive_obs_best_bps = 0.0
+        self._passive_obs_best_samples = 0
+        self._passive_obs_best_active_s = 0.0
+
+    def _invalidate_passive_window(self, wire, now, *, clear_best=False):
+        """Reset the ACTIVE window (capped/paused/stalled/invalid sample).
+
+        The best-qualified scalar is retained through pause/stall/verify
+        interruptions; only a positive-cap sample passes ``clear_best``
+        (capped learning must never survive into a persist).
+        """
+        self._passive_obs_candidate_bps = 0.0
+        self._passive_obs_samples = 0
+        self._passive_obs_active_s = 0.0
+        self._passive_obs_prev_wire = wire
+        self._passive_obs_prev_t = now
+        self._passive_obs_window_wire0 = wire
+        self._passive_obs_window_t0 = 0.0
+        if clear_best:
+            self._passive_obs_best_bps = 0.0
+            self._passive_obs_best_samples = 0
+            self._passive_obs_best_active_s = 0.0
+
+    def _note_passive_observation(self, ema_bps, wire_total):
+        """Observe one sample in the current uninterrupted window.
+
+        Bounded scalars only (no sample list). A window continues only
+        while every sample is eligible: EFFECTIVE cap exactly 0 (any
+        positive cap telemetry excludes the sample and invalidates the
+        window), not paused, fresh wire bytes arriving (reuse/verify/
+        preparing progress never counts), and gaps between samples at
+        most ``_PASSIVE_OBS_MAX_GAP_S`` — any interruption (capped,
+        paused, stalled/no-fresh-bytes, long gap, malformed sample)
+        resets the window, and the next eligible sample starts a new
+        one. The candidate is derived per sample as
+        ``(wire - window_start_wire) / (now - window_start_t)`` so it is
+        the sustained average of this one window, not a peak EMA.
+        Qualifying windows copy their average into the best-qualified
+        scalar (see the section comment); interruptions reset only the
+        active window, except a positive cap which also clears best.
+        """
+        now = time.time()
+        try:
+            wire = int(wire_total or 0)
+            ema = float(ema_bps or 0.0)
+        except (TypeError, ValueError, OverflowError) as err:
+            # Best-effort display-side observer: a malformed numeric sample
+            # must never fail the download, but it is reported (types
+            # only — no payload echo) rather than silently swallowed.
+            logger.debug(
+                "[OmegaTask] Ignoring invalid passive speed sample "
+                "(ema type=%s, wire type=%s): %s",
+                type(ema_bps).__name__,
+                type(wire_total).__name__,
+                type(err).__name__,
+            )
+            self._invalidate_passive_window(0, now)
+            return
+        if not math.isfinite(ema):
+            self._invalidate_passive_window(wire, now)
+            return
+        if int(getattr(self, "_speed_limit_bps", 0) or 0) > 0:
+            # Capped (exact effective-cap flag): exclude, reset the
+            # active window AND clear any best-qualified candidate —
+            # capped learning is never allowed to persist.
+            self._invalidate_passive_window(wire, now, clear_best=True)
+            return
+        if getattr(self, "_is_paused", False):
+            # Paused: reset — pre-pause samples can never be averaged
+            # across the pause interval into a later window.
+            self._invalidate_passive_window(wire, now)
+            return
+        if ema <= 0 or wire <= 0 or wire <= int(getattr(self, "_passive_obs_prev_wire", 0) or 0):
+            # No fresh wire progress (preparing/verifying/stall): reset.
+            self._invalidate_passive_window(wire, now)
+            return
+        prev_t = float(getattr(self, "_passive_obs_prev_t", 0.0) or 0.0)
+        gap = (now - prev_t) if prev_t > 0 else 0.0
+        window_t0 = float(getattr(self, "_passive_obs_window_t0", 0.0) or 0.0)
+        if (
+            window_t0 <= 0
+            or int(getattr(self, "_passive_obs_samples", 0) or 0) <= 0
+            or (prev_t > 0 and gap > self._PASSIVE_OBS_MAX_GAP_S)
+        ):
+            # Start a NEW uninterrupted window at this sample (first
+            # eligible sample, or after any interruption/long gap).
+            self._passive_obs_window_wire0 = wire
+            self._passive_obs_window_t0 = now
+            self._passive_obs_samples = 1
+            self._passive_obs_active_s = 0.0
+            self._passive_obs_candidate_bps = 0.0
+        else:
+            elapsed = max(0.0, now - window_t0)
+            self._passive_obs_active_s = elapsed
+            self._passive_obs_samples = (
+                int(getattr(self, "_passive_obs_samples", 0) or 0) + 1
+            )
+            if elapsed > 0:
+                fresh = wire - int(
+                    getattr(self, "_passive_obs_window_wire0", wire) or 0
+                )
+                self._passive_obs_candidate_bps = (
+                    float(fresh) / elapsed if fresh > 0 else 0.0
+                )
+            # Promote a qualifying active window into the retained best
+            # scalar (bounded: keep only the highest qualified average).
+            if (
+                self._passive_obs_candidate_bps > 0
+                and int(getattr(self, "_passive_obs_samples", 0) or 0)
+                >= self._PASSIVE_OBS_MIN_SAMPLES
+                and elapsed >= self._PASSIVE_OBS_MIN_ACTIVE_S
+                and self._passive_obs_candidate_bps
+                > float(getattr(self, "_passive_obs_best_bps", 0.0) or 0.0)
+            ):
+                self._passive_obs_best_bps = self._passive_obs_candidate_bps
+                self._passive_obs_best_samples = int(self._passive_obs_samples)
+                self._passive_obs_best_active_s = elapsed
+        self._passive_obs_prev_wire = wire
+        self._passive_obs_prev_t = now
+
+    def _passive_best_bps(self):
+        """Best qualified sustained bps to persist, or 0.0.
+
+        Requires the launch-configured cap to be exactly 0 (a capped
+        launch never learns, even if effective telemetry later drops to
+        0) and prefers the retained best-qualified window over the
+        still-running active window.
+        """
+        if int(getattr(self, "_configured_speed_limit_bps", 0) or 0) > 0:
+            return 0.0
+        best = float(getattr(self, "_passive_obs_best_bps", 0.0) or 0.0)
+        if (
+            math.isfinite(best)
+            and best > 0
+            and int(getattr(self, "_passive_obs_best_samples", 0) or 0)
+            >= self._PASSIVE_OBS_MIN_SAMPLES
+            and float(getattr(self, "_passive_obs_best_active_s", 0.0) or 0.0)
+            >= self._PASSIVE_OBS_MIN_ACTIVE_S
+        ):
+            return best
+        try:
+            cand = float(getattr(self, "_passive_obs_candidate_bps", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        if (
+            math.isfinite(cand)
+            and cand > 0
+            and int(getattr(self, "_passive_obs_samples", 0) or 0)
+            >= self._PASSIVE_OBS_MIN_SAMPLES
+            and float(getattr(self, "_passive_obs_active_s", 0.0) or 0.0)
+            >= self._PASSIVE_OBS_MIN_ACTIVE_S
+        ):
+            return cand
+        return 0.0
+
+    def _passive_observation_valid(self) -> bool:
+        """True when a bounded candidate meets the sustained bar."""
+        return self._passive_best_bps() > 0
+
+    def _persist_passive_speed_observation(self, settings) -> bool:
+        """Persist a valid candidate via the settings-owned helper.
+
+        Called only on the successful-completion path of ``run()`` (never
+        on cancel/error/mismatch returns) and only from that worker
+        thread. Best-effort: a missing/failing helper (older settings
+        module, validation refusal) is logged at debug and never fails
+        the completed job. This never changes the manual speed-limit
+        preference or the configured cap snapshot.
+        """
+        cand_float = self._passive_best_bps()
+        if cand_float <= 0:
+            return False
+        cand_bps = int(round(cand_float))
+        if cand_bps <= 0:
+            return False
+        try:
+            from utils.settings import record_download_speed_observation_bps
+        except Exception as err:
+            logger.debug(
+                f"[OmegaTask] Passive speed observation helper unavailable ({err}); not persisting"
+            )
+            return False
+        try:
+            record_download_speed_observation_bps(settings, cand_bps)
+        except Exception as err:
+            logger.debug(
+                f"[OmegaTask] Passive speed observation not persisted: {err}"
+            )
+            return False
+        return True
+
+    @staticmethod
+    def _saved_spec_region(output_dir):
+        """(cell_id, region_not_applicable) from the SAVED job spec.
+
+        The current settings region must never relabel a resumed job: its
+        content route is bound to the saved spec. Handles the Rust serde
+        forms (``{"Directory": {"cell_id": N}}`` -> ``(N, False)``;
+        ``{"Lancache": ...}`` / ``{"Explicit": [...]}`` -> ``(0, True)``
+        so the label honestly reads ``N/A`` instead of pretending any
+        selected cell was used) and flatter test forms. A missing or
+        unrecognised spec/route yields ``(0, True)`` (unknown -> ``N/A``).
+        """
+        try:
+            from core.omega_resume import load_job_spec_file
+
+            spec = load_job_spec_file(str(output_dir or ""))
+        except Exception as err:
+            logger.debug(f"[OmegaTask] Saved-spec region read skipped for {output_dir}: {err}")
+            return 0, True
+        if not isinstance(spec, dict):
+            return 0, True
+        request = spec.get("request") if isinstance(spec.get("request"), dict) else {}
+        servers = request.get("servers") if isinstance(request, dict) else None
+
+        def _find_cell(value, depth=0):
+            if depth > 4:
+                return None
+            if isinstance(value, dict):
+                if isinstance(value.get("cell_id"), (int, float)) and not isinstance(
+                    value.get("cell_id"), bool
+                ):
+                    return int(value["cell_id"])
+                for sub in value.values():
+                    found = _find_cell(sub, depth + 1)
+                    if found is not None:
+                        return found
+            elif isinstance(value, (list, tuple)):
+                for sub in value:
+                    found = _find_cell(sub, depth + 1)
+                    if found is not None:
+                        return found
+            return None
+
+        if isinstance(servers, dict):
+            if "Lancache" in servers or "Explicit" in servers:
+                return 0, True
+            kind = str(servers.get("kind") or servers.get("type") or "").strip().lower()
+            if kind in ("lancache", "explicit"):
+                return 0, True
+            found = _find_cell(servers)
+            if found is not None:
+                return max(0, int(found)), False
+            return 0, True
+        if isinstance(servers, (list, tuple)):
+            # A bare server list is an explicit-server route.
+            return (0, True) if servers else (0, True)
+        if isinstance(request, dict):
+            found = _find_cell({"cell_id": request.get("cell_id", request.get("cellid"))})
+            if found is not None:
+                return max(0, int(found)), False
+        return 0, True
+
+    @staticmethod
+    def _saved_spec_cell_id(output_dir) -> int:
+        """Requested cell id from the SAVED job spec (resume label source).
+
+        Kept for existing callers/tests; prefer ``_saved_spec_region``
+        for the full (cell, not-applicable) route state.
+        """
+        cell_id, _not_applicable = OmegaDownloadTask._saved_spec_region(output_dir)
+        return cell_id
 
     # -- control ------------------------------------------------------------
     def _send_cmd(self, obj: dict) -> bool:
@@ -269,24 +653,30 @@ class OmegaDownloadTask(QObject):
 
     def toggle_pause(self, pause: bool):
         if self.process is None or self.process.poll() is not None:
-            self.progress.emit(
+            self._emit_progress(
                 "[omega] Cannot pause/resume: no download process running."
             )
             return
         if self._send_cmd({"cmd": "pause" if pause else "resume"}):
             self._is_paused = bool(pause)
             if pause:
-                self.speed_update.emit("Paused | waiting to resume...")
+                # A paused interval ends any passive-observation window:
+                # pre-pause samples must never average across the pause.
+                self._invalidate_passive_window(
+                    int(getattr(self, "actual_download_bytes_for_this_job", 0) or 0),
+                    time.time(),
+                )
+                self._emit_speed(self._paused_label())
                 # Heartbeat must not re-emit the identical paused label
                 # every tick; it checks/sets this flag instead.
                 self._paused_label_emitted = True
             else:
                 self._paused_label_emitted = False
-            self.progress.emit(
+            self._emit_progress(
                 "Download paused (omega)." if pause else "Download resumed (omega)."
             )
         else:
-            self.progress.emit("[omega] Failed to send pause/resume command.")
+            self._emit_progress("[omega] Failed to send pause/resume command.")
 
     def _acquire_stealth_proxy(self, helper, settings, failover_from=None):
         """Acquire a stealth proxy with fail-closed retry/direct/cancel prompting.
@@ -306,7 +696,7 @@ class OmegaDownloadTask(QObject):
                     return False, None
                 return True, proxy_url
             except Exception as e:
-                logger.warning(f"[OmegaTask] Stealth proxy setup failed: {e}")
+                logger.warning(f"[OmegaTask] Stealth proxy setup failed: {_redact_proxy_text(e)}")
                 if not self._is_running:
                     self._emit_completed()
                     return False, None
@@ -315,7 +705,7 @@ class OmegaDownloadTask(QObject):
                 # Omega fails closed: an unanswered prompt (timeout) is NOT
                 # consent to go direct. The legacy DDM task keeps its
                 # timeout-proceeds-direct behavior by not passing on_timeout.
-                user_action = prompt_stealth_fallback(str(e), on_timeout="cancel")
+                user_action = prompt_stealth_fallback(_redact_proxy_text(str(e)), on_timeout="cancel")
                 if not self._is_running:
                     # Stop pressed while the modal was up: honor it over the
                     # prompt answer (including an explicit Direct click).
@@ -323,7 +713,7 @@ class OmegaDownloadTask(QObject):
                     self._emit_completed()
                     return False, None
                 if user_action == "retry":
-                    self.progress.emit(
+                    self._emit_progress(
                         "Retrying stealth connection (reconnecting/rotating)..."
                     )
                     failover_from = (
@@ -338,12 +728,12 @@ class OmegaDownloadTask(QObject):
                     continue
                 if user_action == "direct":
                     self._stealth_direct_explicit = True
-                    self.progress.emit(
+                    self._emit_progress(
                         "[Warning] Stealth connection failed. Continuing with direct (non-stealth) connection per user request."
                     )
                     return True, None
                 self._is_running = False
-                self.progress.emit(
+                self._emit_progress(
                     "Download cancelled due to stealth connection failure."
                 )
                 self._emit_error(
@@ -374,7 +764,7 @@ class OmegaDownloadTask(QObject):
             try:
                 url = helper._setup_stealth_proxy(settings, failover_from=failover_from)
             except Exception as e:
-                logger.warning(f"[OmegaTask] Replacement stealth proxy setup failed: {e}")
+                logger.warning(f"[OmegaTask] Replacement stealth proxy setup failed: {_redact_proxy_text(e)}")
                 err_text = str(e)
             if url and self._is_running:
                 return True, url, False
@@ -388,7 +778,7 @@ class OmegaDownloadTask(QObject):
                 "replacement proxy is currently available (stealth may be "
                 "disabled in settings)."
             )
-            user_action = prompt_stealth_fallback(msg, on_timeout="cancel")
+            user_action = prompt_stealth_fallback(_redact_proxy_text(msg), on_timeout="cancel")
             if not self._is_running:
                 # Stop pressed while the modal was up: wins over any answer.
                 self._stealth_direct_explicit = False
@@ -396,13 +786,13 @@ class OmegaDownloadTask(QObject):
                 return False, None, False
             if user_action == "direct":
                 self._stealth_direct_explicit = True
-                self.progress.emit(
+                self._emit_progress(
                     "[Warning] Resuming the previously proxied job directly, "
                     "per your explicit choice."
                 )
                 return True, None, True
             if user_action == "retry":
-                self.progress.emit("Retrying stealth connection (reconnecting/rotating)...")
+                self._emit_progress("Retrying stealth connection (reconnecting/rotating)...")
                 failover_from = (
                     getattr(
                         getattr(helper, "_kuroko_manager", None),
@@ -420,7 +810,7 @@ class OmegaDownloadTask(QObject):
                 "Omega resume cancelled: the interrupted job required a proxy "
                 "and no explicit direct-download consent was given."
             )
-            self.progress.emit(f"ERROR: {cancel_msg}")
+            self._emit_progress(f"ERROR: {cancel_msg}")
             self._emit_error((InterruptedError, cancel_msg, None))
             return False, None, False
         self._emit_completed()
@@ -428,15 +818,20 @@ class OmegaDownloadTask(QObject):
 
     def _run_worker(self, argv, stderr_tail: deque) -> bool:
         """Spawn one omega_factor worker invocation and consume its NDJSON events."""
-        self.progress.emit(f"[omega] Starting worker: {' '.join(map(str, argv[:2]))} …")
+        self._emit_progress(f"[omega] Starting worker: {' '.join(map(str, argv[:2]))} …")
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        # Owned POSIX session/group for bounded group reaping (a worker
+        # descendant can never outlive shutdown holding our pipes).
+        _session_kw = {"start_new_session": True} if os.name == "posix" else {}
         self.process = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             creationflags=creation_flags,
+            **_session_kw,
         )
+        self._owned_pgid = self.process.pid if os.name == "posix" else None
         stderr_thread = threading.Thread(
             target=self._drain_stderr, args=(stderr_tail,), daemon=True
         )
@@ -482,7 +877,7 @@ class OmegaDownloadTask(QObject):
                     prev_wire = wire
                     prev_t = now
                     continue
-                text = "Paused | waiting to resume..."
+                text = self._paused_label()
             else:
                 self._paused_label_emitted = False
                 if wire > prev_wire and now > prev_t:
@@ -495,12 +890,20 @@ class OmegaDownloadTask(QObject):
                     prev_wire = wire
                     prev_t = now
                     continue
-                text = _format_heartbeat(ema, self._phase_detail)
+                text = _format_heartbeat(
+                    ema,
+                    self._phase_detail,
+                    speed_limit_bps=getattr(self, "_speed_limit_bps", 0),
+                    cell_id=getattr(self, "_launch_cell_id", 0),
+                    region_not_applicable=getattr(
+                        self, "_launch_region_not_applicable", False
+                    ),
+                )
             prev_wire = wire
             prev_t = now
             if now - self._last_event_at >= 2.0 or self._is_paused:
                 try:
-                    self.speed_update.emit(text)
+                    self._emit_speed(text)
                     if self._is_paused:
                         self._paused_label_emitted = True
                 except (RuntimeError, TypeError) as err:
@@ -520,7 +923,18 @@ class OmegaDownloadTask(QObject):
         self._first_wire_at = 0.0
         self._last_wire_at = 0.0
         self._last_retries = 0
-        self._auto_used_n = 0
+        # Launch-policy snapshot for this run (set at run start; reused
+        # verbatim across proxy rotations — never re-read from settings).
+        # ``_configured_speed_limit_bps`` is IMMUTABLE for the run and is
+        # the only value ever passed on launches; ``_speed_limit_bps`` is
+        # the EFFECTIVE cap (worker telemetry may move it for display).
+        self._configured_speed_limit_bps = 0
+        self._speed_limit_bps = 0
+        self._launch_cell_id = 0
+        self._launch_region_not_applicable = False
+        self._launch_policy = OmegaLaunchPolicy()
+        self._owned_pgid = None
+        self._reset_passive_observation()
         self._stealth_direct_explicit = False
         self._resume_keys_path = None
         self._omega_worker_job_id = None
@@ -532,7 +946,7 @@ class OmegaDownloadTask(QObject):
         self._helper = helper
         # Surface helper progress (manifest/key preparation narration).
         try:
-            helper.progress.connect(self.progress.emit)
+            helper.progress.connect(self._emit_progress)
         except (TypeError, RuntimeError) as err:
             logger.debug(f"[OmegaTask] Helper progress signal connect skipped: {err}")
 
@@ -544,7 +958,7 @@ class OmegaDownloadTask(QObject):
             if binding_err:
                 msg = f"Omega resume aborted: {binding_err}."
                 logger.error(f"[OmegaTask] {msg}")
-                self.progress.emit(f"ERROR: {msg}")
+                self._emit_progress(f"ERROR: {msg}")
                 self._emit_error((RuntimeError, msg, None))
                 return
 
@@ -568,7 +982,7 @@ class OmegaDownloadTask(QObject):
                 bound_worker = game_data.get("_omega_resume_job_id")
                 if bound_worker:
                     game_data.setdefault("_omega_worker_job_id", bound_worker)
-            self.progress.emit("Content already complete; finalizing installation locally.")
+            self._emit_progress("Content already complete; finalizing installation locally.")
             self._emit_completed()
             return
 
@@ -580,7 +994,7 @@ class OmegaDownloadTask(QObject):
                 "Disable 'Use omega_factor engine' or install the binary."
             )
             logger.error(f"[OmegaTask] {msg}")
-            self.progress.emit(f"ERROR: {msg}")
+            self._emit_progress(f"ERROR: {msg}")
             self._emit_error((RuntimeError, msg, None))
             return
 
@@ -600,6 +1014,27 @@ class OmegaDownloadTask(QObject):
             )
             resume_proxy_required = bool(
                 is_omega_resume and game_data.get("_omega_resume_proxy_required")
+            )
+            # Launch-policy snapshot at task-run start (next-job semantics):
+            # the configured speed cap is frozen HERE for fresh launches and
+            # for this explicitly user-invoked startup resume, passed
+            # explicitly (including 0) to the worker, and reused verbatim
+            # for every in-process proxy rotation below. The requested
+            # region for a resume comes from the SAVED spec, never from the
+            # current setting; for a fresh job _build_argv() fills it from
+            # the -cellid the request actually carries.
+            _snapshot_bps = get_download_speed_limit_bps(settings)
+            _resume_dir_for_label = (
+                str(game_data.get("_omega_resume_output_dir") or "") if is_omega_resume else ""
+            )
+            if is_omega_resume:
+                _snapshot_cell, _snapshot_region_na = self._saved_spec_region(
+                    _resume_dir_for_label
+                )
+            else:
+                _snapshot_cell, _snapshot_region_na = 0, False
+            self._set_launch_snapshot(
+                _snapshot_bps, _snapshot_cell, region_not_applicable=_snapshot_region_na
             )
             explicit_direct = False
             if resume_proxy_required:
@@ -672,6 +1107,7 @@ class OmegaDownloadTask(QObject):
                     ),
                     recover_incomplete=True,
                     manifest_overrides=manifest_overrides,
+                    speed_limit_bps=self._configured_speed_limit_bps,
                 )
                 self.total_download_size_for_this_job = 0
                 self.actual_download_bytes_for_this_job = 0
@@ -696,7 +1132,7 @@ class OmegaDownloadTask(QObject):
                         "restore the exact keys/manifests locally or start a new download."
                     )
                 logger.error(f"[OmegaTask] {err_msg}")
-                self.progress.emit(f"ERROR: {err_msg}")
+                self._emit_progress(f"ERROR: {err_msg}")
                 self._emit_error((InterruptedError, err_msg, None))
                 return
             else:
@@ -707,6 +1143,11 @@ class OmegaDownloadTask(QObject):
                     dest_path,
                     proxy_url=proxy_url,
                     require_dotnet=False,
+                    for_omega=True,
+                    # Request-scoped transport for prep's own network
+                    # fallbacks: required exactly when this run acquired a
+                    # proxy (explicit-direct/disabled stays unrequired).
+                    require_proxy=bool(proxy_url),
                 )
                 self.download_dir = helper.download_dir
 
@@ -717,10 +1158,10 @@ class OmegaDownloadTask(QObject):
                             "Please verify the depot ID or manifest ID, or choose another build."
                         )
                         logger.error(f"[OmegaTask] {err_msg}")
-                        self.progress.emit(f"ERROR: {err_msg}")
+                        self._emit_progress(f"ERROR: {err_msg}")
                         self._emit_error((RuntimeError, err_msg, None))
                     else:
-                        self.progress.emit("No valid download commands to execute. Task finished.")
+                        self._emit_progress("No valid download commands to execute. Task finished.")
                         self._emit_completed()
                     return
 
@@ -730,7 +1171,7 @@ class OmegaDownloadTask(QObject):
                         f"missing or invalid manifests: {', '.join(skipped_depots)}"
                     )
                     logger.error(f"[OmegaTask] {err_msg}")
-                    self.progress.emit(f"ERROR: {err_msg}")
+                    self._emit_progress(f"ERROR: {err_msg}")
                     self._emit_error((RuntimeError, err_msg, None))
                     return
 
@@ -750,7 +1191,7 @@ class OmegaDownloadTask(QObject):
                                 "Free space or choose another download location."
                             )
                             logger.error(f"[OmegaTask] {err_msg}")
-                            self.progress.emit(f"ERROR: {err_msg}")
+                            self._emit_progress(f"ERROR: {err_msg}")
                             self._emit_error((RuntimeError, err_msg, None))
                             return
                     except Exception as disk_err:
@@ -770,20 +1211,34 @@ class OmegaDownloadTask(QObject):
                 argv = self._build_argv(
                     binary, game_data, commands, proxy_url, settings,
                     intent_path=staged_intent_path,
+                    speed_limit_bps=self._configured_speed_limit_bps,
                 )
             # Capability gate: never hand protocol flags to a worker that
             # predates them (it would reject the launch as unknown flags
             # after prep already ran). Fail closed before spawning.
             missing_caps = _worker_missing_capabilities(binary, argv)
             if missing_caps:
+                _cap_parts = []
+                _protocol_missing = [t for t in missing_caps if t != "-speed-limit"]
+                if _protocol_missing:
+                    _cap_parts.append(
+                        f"omega_factor worker at {binary} predates the install-intent/resume "
+                        f"protocol (missing {', '.join(_protocol_missing)} in --help); refusing to "
+                        "launch with flags it would reject."
+                    )
+                if "-speed-limit" in missing_caps:
+                    _cap_parts.append(
+                        f"omega_factor worker at {binary} lacks -speed-limit in --help; refusing "
+                        "to launch because that worker would silently ignore the configured "
+                        "speed cap and run unlimited."
+                    )
                 err_msg = (
-                    f"omega_factor worker at {binary} predates the install-intent/resume "
-                    f"protocol (missing {', '.join(missing_caps)} in --help); refusing to "
-                    "launch with flags it would reject. Rebuild the bundled worker with "
-                    "scripts/build-omega.sh (CARGO_NET_OFFLINE=true bash scripts/build-omega.sh)."
+                    " ".join(_cap_parts)
+                    + " Rebuild the bundled worker with scripts/build-omega.sh "
+                    "(CARGO_NET_OFFLINE=true bash scripts/build-omega.sh)."
                 )
                 logger.error(f"[OmegaTask] {err_msg}")
-                self.progress.emit(f"ERROR: {err_msg}")
+                self._emit_progress(f"ERROR: {err_msg}")
                 self._emit_error((RuntimeError, err_msg, None))
                 return
 
@@ -816,7 +1271,7 @@ class OmegaDownloadTask(QObject):
                         )
                         or "active"
                     )
-                    self.progress.emit(
+                    self._emit_progress(
                         f"[omega] Stealth transport failure ({rotations}/{_MAX_STEALTH_ROTATIONS}); "
                         "rotating endpoint and resuming…"
                     )
@@ -840,7 +1295,26 @@ class OmegaDownloadTask(QObject):
                             or game_data.get("_omega_intent_id")
                         ),
                         recover_incomplete=True,
+                        # SAME run-start snapshot — never re-read settings
+                        # mid-job (a settings edit applies to the next job).
+                        speed_limit_bps=self._configured_speed_limit_bps,
                     )
+                    # Rotation introduces resume-only tokens the initial
+                    # (fresh) gate never checked; gate them before spawning.
+                    _rot_missing = _worker_missing_capabilities(binary, argv)
+                    if _rot_missing:
+                        err_msg = (
+                            f"omega_factor worker at {binary} lacks required launch "
+                            f"flag(s) {', '.join(_rot_missing)} in --help; refusing to "
+                            "rotate/resume with flags it would reject or silently "
+                            "ignore. Rebuild the bundled worker with "
+                            "scripts/build-omega.sh (CARGO_NET_OFFLINE=true bash "
+                            "scripts/build-omega.sh)."
+                        )
+                        logger.error(f"[OmegaTask] {err_msg}")
+                        self._emit_progress(f"ERROR: {err_msg}")
+                        self._emit_error((RuntimeError, err_msg, None))
+                        return
                     continue
 
                 parts = []
@@ -849,11 +1323,11 @@ class OmegaDownloadTask(QObject):
                 tail = "\n".join(list(stderr_tail)[-5:]).strip()
                 if tail:
                     parts.append(f"Worker output:\n{tail}")
-                full_detail = (
+                full_detail = _redact_proxy_text(
                     "\n".join(parts)
                     or "omega_factor exited without completing the job"
                 )
-                self.progress.emit(f"ERROR: {full_detail}")
+                self._emit_progress(f"ERROR: {full_detail}")
                 self._emit_error((RuntimeError, full_detail, None))
                 return
 
@@ -863,7 +1337,7 @@ class OmegaDownloadTask(QObject):
                     f"current execution ({getattr(self, '_last_error_detail', '')}); refusing to finalize"
                 )
                 logger.error(f"[OmegaTask] {err_msg}")
-                self.progress.emit(f"ERROR: {err_msg}")
+                self._emit_progress(f"ERROR: {err_msg}")
                 self._emit_error((RuntimeError, err_msg, None))
                 return
 
@@ -873,7 +1347,7 @@ class OmegaDownloadTask(QObject):
                     f"({getattr(self, '_last_error_detail', '')}); refusing to finalize"
                 )
                 logger.error(f"[OmegaTask] {err_msg}")
-                self.progress.emit(f"ERROR: {err_msg}")
+                self._emit_progress(f"ERROR: {err_msg}")
                 self._emit_error((RuntimeError, err_msg, None))
                 return
 
@@ -887,9 +1361,17 @@ class OmegaDownloadTask(QObject):
                     f"missing or invalid manifests: {', '.join(skipped_depots)}"
                 )
                 logger.error(f"[OmegaTask] {err_msg}")
-                self.progress.emit(f"ERROR: {err_msg}")
+                self._emit_progress(f"ERROR: {err_msg}")
                 self._emit_error((RuntimeError, err_msg, None))
                 return
+
+            # Passive speed-range observation: persist only now that the
+            # job is a verified success (all mismatch/skipped returns
+            # above have passed; cancel/error never reach here). Runs on
+            # this worker thread (background); best-effort and scalar —
+            # the settings-owned helper updates only the learned range,
+            # never the manual cap or this run's snapshot.
+            self._persist_passive_speed_observation(settings)
 
             # Durable pending-finalization marker: written after the worker
             # completed, before completed() triggers ASSella finalization.
@@ -912,7 +1394,9 @@ class OmegaDownloadTask(QObject):
                     f"[OmegaTask] Could not write pending-finalization marker: {marker_err}"
                 )
 
-            self._learn_auto_tune(settings, retries=getattr(self, "_last_retries", 0))
+            # No external autotune learning: Omega concurrency is the
+            # worker's internal AIMD only (see _build_argv), and the legacy
+            # autotuner state is never read or trained by this engine.
 
             # Match DownloadDepotsTask success side-effects ASSella relies on.
             try:
@@ -925,11 +1409,11 @@ class OmegaDownloadTask(QObject):
 
         except FileNotFoundError as e:
             msg = f"ERROR: omega_factor worker failed to start: {e}"
-            self.progress.emit(msg)
+            self._emit_progress(msg)
             self._emit_error((type(e), str(e), None))
         except Exception as e:
             logger.exception("[OmegaTask] download task failed")
-            self.progress.emit(f"An unexpected error occurred during download: {e}")
+            self._emit_progress(f"An unexpected error occurred during download: {_redact_proxy_text(e)}")
             self._emit_error((type(e), str(e), None))
         finally:
             self._shutdown_process()
@@ -1338,48 +1822,15 @@ class OmegaDownloadTask(QObject):
                 return val
         return None
 
-    def _learn_auto_tune(self, settings, retries=0):
-        """Feed real wire throughput into ASSella's shared auto-tune table.
-
-        Mirrors DownloadDepotsTask: only download-phase wire bytes count
-        (first->last wire movement, excluding hashing/planning/validate
-        time), and small samples hold N instead of training.
-        """
-        try:
-            from utils import auto_tune as _auto_tune
-
-            if not _auto_tune.is_auto_enabled(settings, "auto_max_downloads"):
-                return
-            wire = self.actual_download_bytes_for_this_job
-            start = getattr(self, "_first_wire_at", 0.0) or 0.0
-            end = getattr(self, "_last_wire_at", 0.0) or 0.0
-            secs = max(end - start, 0.0)
-            if not wire or not _auto_tune.should_learn(wire, secs):
-                return
-            cap = _auto_tune.get_cap(settings, "max_downloads", 8)
-            used_n = getattr(self, "_auto_used_n", 0) or cap
-            speed_bps = wire / secs
-            next_n = _auto_tune.record_result(
-                settings,
-                "auto_tune_best",
-                used_n,
-                float(speed_bps),
-                cap,
-                int(retries or 0),
-                dest_path=self.download_dir,
-            )
-            self.progress.emit(
-                f"Auto-tune: @ {_auto_tune.format_speed(speed_bps)} "
-                f"with {used_n} chunks → next: {next_n} (cap {cap})."
-            )
-        except Exception as err:
-            logger.debug(f"[OmegaTask] Auto-tune learn skipped: {err}")
-
     def _build_resume_argv(
         self, binary, keys_path, proxy_url, allow_direct_resume=False, resume_dir=None,
         expected_job_id=None, expected_intent_id=None, recover_incomplete=False,
-        manifest_overrides=None,
+        manifest_overrides=None, speed_limit_bps=None,
     ):
+        # ``speed_limit_bps=None`` omits the flag entirely (the worker then
+        # preserves the saved spec's cap); an explicit value — including 0 —
+        # overrides it for this attempt. Python startup resumes and proxy
+        # rotations always pass the run-start snapshot explicitly.
         argv = [binary, "resume", "--machine", "-dir", resume_dir or self.download_dir]
         if keys_path:
             argv += ["-depotkeys", keys_path]
@@ -1397,14 +1848,38 @@ class OmegaDownloadTask(QObject):
             argv.append("-remaining-only")
         for did in sorted((manifest_overrides or {}), key=lambda d: (0, int(d)) if str(d).isdigit() else (1, str(d))):
             argv += ["--resume-manifest", f"{did}={manifest_overrides[did]}"]
+        if speed_limit_bps is not None:
+            _bps = max(0, int(speed_limit_bps))
+            argv += ["-speed-limit", str(_bps)]
+            # Keep the task snapshot in sync with what this attempt runs.
+            self._set_launch_snapshot(
+                _bps,
+                getattr(self, "_launch_cell_id", 0),
+                region_not_applicable=getattr(
+                    self, "_launch_region_not_applicable", False
+                ),
+            )
         return argv
 
-    def _build_argv(self, binary, game_data, commands, proxy_url, settings, intent_path=None, allow_direct_resume=False):
+    def _build_argv(
+        self, binary, game_data, commands, proxy_url, settings, intent_path=None,
+        allow_direct_resume=False, speed_limit_bps=None,
+    ):
+        # Omega launch policy (shared helper): internal worker AIMD defaults
+        # via -auto-downloads and NEVER a settings/prep -max-downloads. Any
+        # -max-downloads present in the prepared DDM-style commands is
+        # deliberately not read, passed, or trained on. ``speed_limit_bps``
+        # is the run-start snapshot (run() passes it explicitly); when a
+        # direct caller omits it, settings are consulted once here — with
+        # settings=None that means the unlimited explicit 0.
+        if speed_limit_bps is None:
+            speed_limit_bps = (
+                get_download_speed_limit_bps(settings) if settings is not None else 0
+            )
         appid = str(game_data.get("appid", ""))
         argv = [binary, "--machine", "-app", appid]
         depot_triples = []
         keys_path = None
-        max_downloads = None
         filelist = None
         cellid = None
         validate = False
@@ -1416,7 +1891,6 @@ class OmegaDownloadTask(QObject):
             if depot is not None or manifestfile is not None or manifest is not None:
                 depot_triples.append((depot, manifest, manifestfile))
             keys_path = keys_path or _flag_value(cmd, "-depotkeys")
-            max_downloads = max_downloads or _flag_value(cmd, "-max-downloads")
             filelist = filelist or _flag_value(cmd, "-filelist")
             cellid = cellid or _flag_value(cmd, "-cellid")
             if "-validate" in cmd:
@@ -1437,24 +1911,38 @@ class OmegaDownloadTask(QObject):
         argv += ["-dir", self.download_dir]
         if cellid:
             argv += ["-cellid", str(cellid)]
-        if max_downloads:
-            argv += ["-max-downloads", max_downloads]
-            try:
-                self._auto_used_n = int(max_downloads)
-            except (TypeError, ValueError):
-                self._auto_used_n = 0
-        try:
-            from utils import auto_tune as _auto_tune
-
-            if _auto_tune.is_auto_enabled(settings, "auto_max_downloads"):
-                argv.append("-auto-downloads")
-        except Exception as err:
-            logger.debug(f"[OmegaTask] auto_max_downloads check skipped: {err}")
+        # Internal adaptive defaults (worker start 16, AIMD range 2..16)
+        # and the explicit startup speed-cap snapshot (including 0). The
+        # requested region for labels is the -cellid this request carries;
+        # a job_started event may later refine it to the effective route.
+        # Mirror the worker's route precedence (main.rs): explicit CDN
+        # servers win; -use-lancache is only a LAN-cache route without a
+        # proxy (with a proxy it falls back to Directory). Non-Directory
+        # routes requested no cell, so their labels read N/A — never a
+        # pretended selected region.
+        argv.append("-auto-downloads")
+        _cdn_servers = list(
+            game_data.get("cdn_servers") or game_data.get("_omega_cdn_servers") or []
+        )
+        _region_not_applicable = bool(_cdn_servers) or (
+            use_lancache and not proxy_url
+        )
+        _policy = OmegaLaunchPolicy(
+            speed_limit_bps=speed_limit_bps,
+            cell_id=int(cellid) if cellid and str(cellid).isdigit() else 0,
+            region_not_applicable=_region_not_applicable,
+        )
+        argv += _policy.speed_limit_args()
+        self._set_launch_snapshot(
+            _policy.speed_limit_bps,
+            _policy.cell_id,
+            region_not_applicable=_region_not_applicable,
+        )
         if validate:
             argv.append("-validate")
         if filelist:
             argv += ["-filelist", filelist]
-        for _cdn in (game_data.get("cdn_servers") or game_data.get("_omega_cdn_servers") or []):
+        for _cdn in _cdn_servers:
             argv += ["-cdn-server", str(_cdn)]
         if proxy_url:
             argv += ["-proxy", str(proxy_url)]
@@ -1480,31 +1968,20 @@ class OmegaDownloadTask(QObject):
             logger.debug(f"[OmegaTask] stderr reader stopped: {err}")
 
     def _shutdown_process(self):
+        # Shared bounded reaping: stdin close -> terminate -> wait ->
+        # kill -> wait (the kill is waited on too) -> stream closes.
         proc = self.process
         if proc is None:
             return
         try:
-            if proc.stdin:
-                proc.stdin.close()
-        except OSError as err:
-            logger.debug(f"[OmegaTask] Closing worker stdin failed: {err}")
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except (OSError, subprocess.SubprocessError) as err:
-                logger.debug(f"[OmegaTask] Graceful worker terminate failed ({err}); killing")
-                try:
-                    proc.kill()
-                except OSError as kill_err:
-                    logger.debug(f"[OmegaTask] Worker kill failed: {kill_err}")
-        for stream in (proc.stdout, proc.stderr):
-            try:
-                if stream:
-                    stream.close()
-            except OSError as err:
-                logger.debug(f"[OmegaTask] Closing worker stream failed: {err}")
-        self.process = None
+            _shutdown_process_shared(
+                proc,
+                wait_first_timeout=2.0,
+                owned_pgid=getattr(self, "_owned_pgid", None),
+            )
+        finally:
+            self._owned_pgid = None
+            self.process = None
 
     def _read_events(self) -> bool:
         """Consume NDJSON events; return True iff JobFinished(success).
@@ -1562,7 +2039,7 @@ class OmegaDownloadTask(QObject):
         def flush_flood(force=False):
             nonlocal flood_count, flood_last, flood_last_emit
             if flood_count and (force or time.time() - flood_last_emit >= 5.0):
-                self.progress.emit(
+                self._emit_progress(
                     f"[omega] {flood_count} chunk error(s). Last: {flood_last}"
                 )
                 flood_count = 0
@@ -1574,7 +2051,7 @@ class OmegaDownloadTask(QObject):
             # line + Qt queued signal per file.
             nonlocal skipped_count, skipped_last, skipped_last_emit
             if skipped_count and (force or time.time() - skipped_last_emit >= 5.0):
-                self.progress.emit(
+                self._emit_progress(
                     f"[omega] {skipped_count} file(s) skipped (up to date). "
                     f"Last: {skipped_last}"
                 )
@@ -1596,6 +2073,62 @@ class OmegaDownloadTask(QObject):
                     self._highest_pct_emitted = pct
                     self.progress_percentage.emit(pct)
 
+        def note_worker_launch_fields(ev):
+            # Worker telemetry is authoritative for labels when present:
+            # job_started/progress carry the EFFECTIVE speed_limit_bps
+            # (including live stdin set_speed_limit changes, and an
+            # explicit 0) and job_started carries requested_cell_id plus
+            # server_source for the effective route. Directory routes name
+            # their requested cell (0 = Auto); explicit/LAN-cache routes
+            # requested no cell and read N/A — a selected cell is never
+            # pretended to be in use there. Absent fields (older workers
+            # without server_source) keep the startup snapshot route
+            # captured at run start; a positive requested_cell_id still
+            # implies a Directory route and clears N/A.
+            if not isinstance(ev, dict):
+                return
+            changed_bps = None
+            changed_cell = None
+            changed_na = None
+            if "speed_limit_bps" in ev:
+                try:
+                    changed_bps = max(0, int(ev.get("speed_limit_bps") or 0))
+                except (TypeError, ValueError) as field_err:
+                    logger.debug(f"[OmegaTask] Ignoring invalid speed_limit_bps telemetry: {field_err}")
+            if ev.get("type") == "job_started":
+                route = str(ev.get("server_source") or "").strip().lower()
+                if route in ("explicit", "lancache"):
+                    changed_na = True
+                    changed_cell = 0
+                elif route == "directory":
+                    changed_na = False
+                elif route:
+                    # Unknown route string from a newer worker: never
+                    # guess a region for it.
+                    changed_na = True
+                    changed_cell = 0
+                if "requested_cell_id" in ev:
+                    try:
+                        parsed_cell = max(0, int(ev.get("requested_cell_id") or 0))
+                    except (TypeError, ValueError) as field_err:
+                        logger.debug(f"[OmegaTask] Ignoring invalid requested_cell_id telemetry: {field_err}")
+                        parsed_cell = None
+                    if parsed_cell is not None and changed_na is not True:
+                        changed_cell = parsed_cell
+                        if parsed_cell > 0:
+                            changed_na = False
+                    elif parsed_cell is not None and changed_na is True:
+                        # Keep N/A: the requested cell was not used.
+                        changed_cell = 0
+            if (
+                changed_bps is not None
+                or changed_cell is not None
+                or changed_na is not None
+            ):
+                # Display-only: the immutable configured snapshot (used for
+                # every launch, incl. rotations) is never touched here.
+                self._set_effective_telemetry(changed_bps, changed_cell, changed_na)
+
         def sample_speed(wire, verified):
             # Speed from wire bytes only; verify work reported separately.
             nonlocal wire_prev, wire_time, wire_ema, verified_prev, last_speed_emit
@@ -1611,18 +2144,31 @@ class OmegaDownloadTask(QObject):
             if wire > wire_prev and now > wire_time:
                 inst = (wire - wire_prev) / max(now - wire_time, 0.001)
                 wire_ema = inst if wire_ema == 0 else wire_ema * 0.65 + inst * 0.35
+            # Passive speed-range observation: only the existing wire EMA
+            # over fresh wire bytes feeds it (never reuse-derived bytes);
+            # eligibility (uncapped/paused/fresh) is decided inside.
+            if wire_ema > 0:
+                self._note_passive_observation(wire_ema, wire)
             denom = max(
                 sum(compressed_totals.values()),
                 sum(planned_wire.values()),
             )
             if wire_ema > 1024 and denom > 0:
                 eta = _fmt_eta(max(denom - wire, 0) / wire_ema)
-                self.speed_update.emit(
-                    f"Speed: {_fmt_speed(wire_ema)} | ETA: {eta}"
+                self._emit_speed(
+                    _format_speed_label(
+                        _fmt_speed(wire_ema),
+                        eta_text=eta,
+                        speed_limit_bps=getattr(self, "_speed_limit_bps", 0),
+                        cell_id=getattr(self, "_launch_cell_id", 0),
+                        region_not_applicable=getattr(
+                            self, "_launch_region_not_applicable", False
+                        ),
+                    )
                 )
             elif verified > verified_prev:
-                self.speed_update.emit(
-                    "Validating local files... | ETA: Calculating..."
+                self._emit_speed(
+                    f"Validating local files... | ETA: Calculating...{self._label_suffix()}"
                 )
             self._wire_ema_bps = wire_ema
             wire_prev = wire
@@ -1645,6 +2191,7 @@ class OmegaDownloadTask(QObject):
                 continue
             etype = ev.get("type", "")
             self._last_event_at = time.time()
+            note_worker_launch_fields(ev)
 
             if etype == "depot_started":
                 did = ev.get("depot_id")
@@ -1652,7 +2199,7 @@ class OmegaDownloadTask(QObject):
                 completed_by_depot.setdefault(did, 0)
                 compressed_totals[did] = ev.get("total_compressed_bytes", 0) or 0
                 refresh_phase_detail(f"downloading depot {did}")
-                self.progress.emit(
+                self._emit_progress(
                     f"--- Starting download for depot {did} "
                     f"[Size: {totals[did]} bytes] ---"
                 )
@@ -1718,7 +2265,7 @@ class OmegaDownloadTask(QObject):
                 active_phases.pop((did, fname), None)
                 refresh_phase_detail(f"downloading depot {did}" if did is not None else None)
                 flush_skipped()
-                self.progress.emit(f"Completed: {fname}")
+                self._emit_progress(f"Completed: {fname}")
             elif etype == "file_skipped":
                 did = ev.get("depot_id")
                 fname = str(ev.get("filename", "") or "")
@@ -1728,7 +2275,7 @@ class OmegaDownloadTask(QObject):
                 skipped_last = fname
                 flush_skipped()
             elif etype == "file_removed":
-                self.progress.emit(f"Removed stale file: {ev.get('filename', '')}")
+                self._emit_progress(f"Removed stale file: {ev.get('filename', '')}")
             elif etype == "chunk_failed":
                 flood_count += 1
                 flood_last = str(ev.get("message", ""))
@@ -1736,7 +2283,7 @@ class OmegaDownloadTask(QObject):
                 flush_flood()
             elif etype == "depot_failed":
                 self._last_error_detail = str(ev.get("message", ""))
-                self.progress.emit(
+                self._emit_progress(
                     f"ERROR: depot {ev.get('depot_id')} failed: {self._last_error_detail}"
                 )
             elif etype == "depot_finished":
@@ -1745,7 +2292,7 @@ class OmegaDownloadTask(QObject):
                 b_dl = ev.get("bytes_downloaded", 0) or 0
                 if did is not None:
                     finished_uncompressed[did] = b_dl
-                self.progress.emit(
+                self._emit_progress(
                     f"Depot {did} done "
                     f"({ev.get('files_completed', 0)} files)"
                 )

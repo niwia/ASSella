@@ -125,7 +125,8 @@ class TestStealthProxyCallers(unittest.TestCase):
         mock_proc.returncode = 0
         mock_proc.poll.return_value = 0
 
-        with patch("utils.kuroko.resolve_stealth_proxy_url", return_value=("socks5h://127.0.0.1:11080", mock_manager)):
+        with patch("utils.kuroko.resolve_stealth_proxy_url", return_value=("socks5h://127.0.0.1:11080", mock_manager)), \
+             patch("core.download_engine.omega_worker_missing_capabilities", return_value=[]):
             with patch("core.tasks.download_workshop_task.subprocess.Popen", return_value=mock_proc) as mock_popen:
                 with patch.object(task, "fetch_manifest", return_value={"appid": "123", "manifest_id": "456", "depot_key": "abc", "manifest_path": "/tmp/m.manifest"}):
                     with patch.object(task, "key_exists", return_value=True):
@@ -152,7 +153,8 @@ class TestStealthProxyCallers(unittest.TestCase):
         error_results = []
         task.error.connect(lambda err: error_results.append(err))
 
-        with patch("utils.kuroko.resolve_stealth_proxy_url", side_effect=RuntimeError("WireGuard file not found")):
+        with patch("utils.kuroko.resolve_stealth_proxy_url", side_effect=RuntimeError("WireGuard file not found")), \
+             patch("core.download_engine.omega_worker_missing_capabilities", return_value=[]):
             with patch("core.tasks.download_workshop_task.subprocess.Popen") as mock_popen:
                 task.run({
                     "wids": ["9999"],
