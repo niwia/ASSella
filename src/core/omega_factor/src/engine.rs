@@ -1104,16 +1104,12 @@ pub async fn run_job(
     }
 
     let mut reports: Vec<DepotReport> = early_reports;
-    let mut old_manifests: Vec<(u32, DepotManifest)> = Vec::new();
     let mut compacted_records: Vec<Record> = vec![Record::job_started(&job_id, req.depots.len())];
 
     while let Some(joined) = set.join_next().await {
         match joined {
             Ok(res) => {
                 if res.report.ok {
-                    if let Some(old) = res.old_manifest {
-                        old_manifests.push((res.report.depot_id, old));
-                    }
                     compacted_records.extend(res.records);
                 }
                 reports.push(res.report);
@@ -1136,6 +1132,9 @@ pub async fn run_job(
     // was installed: a crash must not forget the old file set.
     if reports.iter().any(|r| r.ok) {
         let finalized = (|| -> std::io::Result<Vec<(u32, String)>> {
+            // Deletion authority is the durable pending set, not an optional
+            // manifest cache used for chunk reuse.
+            let mut old_manifests: Vec<(u32, DepotManifest)> = Vec::new();
             let mut config = DepotConfig::load_in(root.config())?;
             for r in reports.iter().filter(|r| r.ok) {
                 if let Some(info) = config.depots.get(&r.depot_id) {
@@ -1305,7 +1304,6 @@ struct DepotCtx {
 
 struct DepotRunResult {
     report: DepotReport,
-    old_manifest: Option<DepotManifest>,
     records: Vec<Record>,
 }
 
@@ -1334,7 +1332,6 @@ impl DepotCtx {
                 files_removed: 0,
                 bytes_downloaded: 0,
             },
-            old_manifest: None,
             records: Vec::new(),
         }
     }
@@ -1429,7 +1426,11 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             .get_mut(&ctx.spec.depot_id)
             .expect("just inserted");
         info.install_order = ctx.install_order;
-        if let Some(old) = &prev {
+        // Native ownership is authoritative even when the optional delta
+        // manifest is missing/corrupt. Never let that cache invent deletions.
+        if let Some(files) = &info.files {
+            info.pending_prune.extend(files.iter().cloned());
+        } else if let Some(old) = &prev {
             for file in &old.files {
                 if let Ok(path) = sanitize_rel_path(&file.filename) {
                     info.pending_prune.push(path.to_string_lossy().into_owned());
@@ -1788,7 +1789,6 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             files_removed: 0,
             bytes_downloaded,
         },
-        old_manifest,
         records: depot_records,
     }
 }
@@ -1882,7 +1882,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                     .map_err(|e| format!("unlink {}: {e}", dest.display()))?;
                 // Replace the inode, never truncate it: the old destination may
                 // be hard-linked to a file outside this installation.
-                crate::depot_config::write_atomic(&dest, &[])
+                crate::depot_config::write_content_atomic(&dest, &[])
                     .map_err(|e| format!("write {}: {e}", dest.display()))?;
                 reconcile_executable(&dest, flags)
                     .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
@@ -2074,7 +2074,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                     .map_err(|e| format!("unlink {}: {e}", out_p.display()))?;
             }
             let part_existed = out_p.exists();
-            let f = crate::install_root::open_private(
+            let f = crate::install_root::open_content(
                 &out_p,
                 OpenOptions::new()
                     .create(true)

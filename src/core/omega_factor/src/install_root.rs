@@ -275,6 +275,18 @@ pub(crate) fn read_private(path: &Path) -> io::Result<Vec<u8>> {
 /// Mutable state/staging files must not be symlinks, devices, or hard links.
 /// Checking the opened inode (not just the path) avoids check/open races.
 pub(crate) fn open_private(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    open_single_link_regular(path, options, 0o600)
+}
+
+/// Staged payloads become installed content on promotion. Their private parent
+/// directory protects scratch data; the inode uses normal content permissions.
+pub(crate) fn open_content(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    open_single_link_regular(path, options, 0o666)
+}
+
+fn open_single_link_regular(path: &Path, options: &mut OpenOptions, mode: u32) -> io::Result<File> {
+    #[cfg(not(unix))]
+    let _ = mode;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -282,7 +294,7 @@ pub(crate) fn open_private(path: &Path, options: &mut OpenOptions) -> io::Result
             .custom_flags(
                 (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
             )
-            .mode(0o600);
+            .mode(mode);
         let file = options.open(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.nlink() != 1 {

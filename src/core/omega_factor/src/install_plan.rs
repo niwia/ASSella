@@ -11,7 +11,7 @@ use crate::filter::FileFilter;
 use crate::install_root::InstallRoot;
 use crate::manifest::DepotManifest;
 use crate::planner::sanitize_rel_path;
-use crate::types::DepotId;
+use crate::types::{DepotId, ManifestId};
 
 type Destination = (PathBuf, std::ffi::OsString);
 
@@ -83,13 +83,30 @@ impl InstallPlan {
                     .map(|p| sanitize_rel_path(p))
                     .collect::<Result<Vec<_>>>()?
             } else if info.manifest_id != 0 {
-                let (_, key) = installed.get_installed(DepotId(id)).ok_or_else(|| {
-                    OmegaError::Config(format!("cannot recover installed key for depot {id}"))
-                })?;
+                let recovery_error = |reason: String| {
+                    let gid = info.manifest_id;
+                    OmegaError::Config(format!(
+                        "cannot recover ownership of unrequested installed depot {id} \
+                         (manifest {gid}): {reason}. Include depot {id} in a full update/verify \
+                         with its manifest and valid depot key to rebuild ownership; \
+                         verifying only the other depots cannot repair this record"
+                    ))
+                };
+                let (_, key) = installed
+                    .get_installed(DepotId(id))
+                    .ok_or_else(|| recovery_error("missing or invalid saved depot key".into()))?;
                 let name = format!("{id}_{}.manifest", info.manifest_id);
                 let bytes = crate::install_root::read_private(&root.manifests().join(&name))
-                    .or_else(|_| crate::install_root::read_private(&root.config().join(&name)))?;
-                crate::engine::load_manifest(&bytes, &key)?
+                    .or_else(|_| crate::install_root::read_private(&root.config().join(&name)))
+                    .map_err(|e| recovery_error(format!("cannot read cached {name}: {e}")))?;
+                let manifest = crate::engine::load_manifest(&bytes, &key)
+                    .map_err(|e| recovery_error(format!("cannot decode cached {name}: {e}")))?;
+                if !manifest.matches_identity(DepotId(id), ManifestId(info.manifest_id)) {
+                    return Err(recovery_error(format!(
+                        "cached {name} metadata does not match the saved depot/manifest identity"
+                    )));
+                }
+                manifest
                     .files
                     .iter()
                     .map(|f| sanitize_rel_path(&f.filename))
@@ -135,15 +152,45 @@ impl InstallPlan {
             declarations.push((order, id, owned));
         }
         declarations.sort_by_key(|(order, _, _)| *order);
+        // Prepare all requested parents before comparing identities. Creating
+        // a later directory can make an earlier dangling alias resolve; doing
+        // these in one pass would miss duplicate destinations/overlay owners.
+        // Errors stay depot-local, as in the identity pass below.
+        {
+            let mut pending: Vec<_> = declarations
+                .iter()
+                .filter(|(_, id, _)| requested_ids.contains(id))
+                .flat_map(|(_, _, paths)| paths.iter())
+                .collect();
+            while !pending.is_empty() {
+                let before = pending.len();
+                pending.retain(|rel| root.content(rel, true).is_err());
+                // A later successful parent can unlock a chain of dangling
+                // aliases. Retry only unresolved paths, stopping on no progress.
+                if pending.len() == before {
+                    break;
+                }
+            }
+        }
         let mut physical: HashMap<Destination, u32> = HashMap::new();
         let mut logical = Vec::new();
         for (_, id, paths) in declarations {
             let mut seen = HashSet::new();
             for rel in paths {
-                // Pin/create parents before scheduling any writers. This also
-                // catches aliases into private namespaces before content work.
-                let destination = match root.content(&rel, true) {
+                // Identity comparison is read-only. A missing or obstructed
+                // sibling parent cannot contain a retained file; keep its
+                // logical declaration, but do not repair its tree.
+                let destination = match root.content(&rel, false) {
                     Ok(path) => path.identity()?,
+                    Err(e)
+                        if !requested_ids.contains(&id)
+                            && matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) =>
+                    {
+                        continue
+                    }
                     // run_depot reports this path as a depot-local failure.
                     Err(_) if requested_ids.contains(&id) => {
                         (PathBuf::from("!unresolved"), rel.as_os_str().to_os_string())

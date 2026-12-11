@@ -193,7 +193,7 @@ pub(crate) fn load_previous_manifest(
                     if old.filenames_encrypted {
                         let _ = old.decrypt_filenames(&old_key);
                     }
-                    if !old.filenames_encrypted {
+                    if !old.filenames_encrypted && old.matches_identity(depot_id, old_id) {
                         return Some(old);
                     }
                 }
@@ -226,13 +226,13 @@ pub(crate) fn load_previous_manifest(
         }
     }
     candidates.sort_by_key(|(gid, _)| *gid);
-    let (_, path) = candidates.pop()?;
+    let (gid, path) = candidates.pop()?;
     let bytes = crate::install_root::read_private(&path).ok()?;
     let mut old = DepotManifest::parse(&bytes).ok()?;
     if old.filenames_encrypted {
         let _ = old.decrypt_filenames(current_key);
     }
-    if old.filenames_encrypted {
+    if old.filenames_encrypted || !old.matches_identity(depot_id, ManifestId(gid)) {
         return None;
     }
     Some(old)
@@ -943,7 +943,11 @@ pub(crate) fn prune_removed_files_in(
             Ok(path) => {
                 retained.insert(path.identity()?);
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
             Err(e) => return Err(e),
         }
     }
@@ -961,7 +965,15 @@ pub(crate) fn prune_removed_files_in(
             }
             let path = match root.content(&rel, false) {
                 Ok(path) => path,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                // No stale child can exist below a missing/non-directory parent.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue
+                }
                 Err(e) => return Err(e),
             };
             if retained.contains(&path.identity()?) {

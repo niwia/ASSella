@@ -2060,6 +2060,154 @@ async fn failed_metadata_commit_remains_discoverable_and_can_resume() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn native_ownership_prunes_safely_without_trusting_the_delta_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    for damage in ["wrong-depot", "wrong-gid", "wrong-paths", "missing"] {
+        let out = dir.path().join(damage);
+        assert!(run_offline(empty_request(
+            dir.path(),
+            &out,
+            731,
+            10,
+            &["keep.txt", "obsolete.txt"]
+        ))
+        .await
+        .unwrap()
+        .success());
+        std::fs::write(out.join("precious.txt"), b"user data").unwrap();
+        let wrong = serialize_manifest_for(
+            &[TestFile {
+                name: "precious.txt".into(),
+                content: Vec::new(),
+                chunks: Vec::new(),
+            }],
+            if damage == "wrong-depot" { 733 } else { 731 },
+            if damage == "wrong-gid" { 999 } else { 10 },
+        );
+        for path in [
+            out.join(".DepotDownloader/731_10.manifest"),
+            out.join(".DepotDownloader/manifests/731_10.manifest"),
+        ] {
+            if damage == "missing" {
+                std::fs::remove_file(path).unwrap();
+            } else {
+                std::fs::write(path, &wrong).unwrap();
+            }
+        }
+        let result = run_offline(empty_request(dir.path(), &out, 731, 11, &["keep.txt"])).await;
+        assert_eq!(
+            std::fs::read(out.join("precious.txt")).unwrap(),
+            b"user data",
+            "{damage}"
+        );
+        assert!(result.unwrap().success(), "{damage}");
+        assert!(
+            !out.join("obsolete.txt").exists(),
+            "lost persisted deletion candidates when cache was {damage}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mismatched_legacy_cache_cannot_authorize_pruning_a_siblings_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let mut initial = empty_request(dir.path(), &out, 731, 10, &["a.txt", "shared.txt"]);
+    initial
+        .depots
+        .extend(empty_request(dir.path(), &out, 732, 20, &["shared.txt"]).depots);
+    assert!(run_offline(initial).await.unwrap().success());
+    let config = out.join(".DepotDownloader/depot.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    state["depots"]["732"]
+        .as_object_mut()
+        .unwrap()
+        .remove("files");
+    std::fs::write(&config, serde_json::to_vec(&state).unwrap()).unwrap();
+    // A valid manifest, but for a different depot/GID, cached under B's name.
+    let wrong = serialize_manifest_for(
+        &[TestFile {
+            name: "unrelated.txt".into(),
+            content: Vec::new(),
+            chunks: Vec::new(),
+        }],
+        733,
+        30,
+    );
+    for path in [
+        out.join(".DepotDownloader/732_20.manifest"),
+        out.join(".DepotDownloader/manifests/732_20.manifest"),
+    ] {
+        std::fs::write(path, &wrong).unwrap();
+    }
+    let result = run_offline(empty_request(dir.path(), &out, 731, 11, &["a.txt"])).await;
+    assert!(
+        out.join("shared.txt").exists(),
+        "mismatched cache allowed deleting the unrequested sibling's file"
+    );
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("732") && error.contains("20") && error.contains("metadata"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broken_legacy_sibling_reports_how_to_recover_without_losing_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    for missing_key in [false, true] {
+        let out = dir.path().join(if missing_key {
+            "bad-key"
+        } else {
+            "missing-manifest"
+        });
+        let mut initial = empty_request(dir.path(), &out, 731, 10, &["a.txt"]);
+        initial
+            .depots
+            .extend(empty_request(dir.path(), &out, 732, 20, &["shared.txt"]).depots);
+        assert!(run_offline(initial).await.unwrap().success());
+        let path = out.join(".DepotDownloader/depot.json");
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        state["depots"]["732"]
+            .as_object_mut()
+            .unwrap()
+            .remove("files");
+        if missing_key {
+            state["depots"]["732"]["depot_key"] = serde_json::json!("invalid");
+        } else {
+            std::fs::remove_file(out.join(".DepotDownloader/732_20.manifest")).unwrap();
+            std::fs::remove_file(out.join(".DepotDownloader/manifests/732_20.manifest")).unwrap();
+        }
+        let legacy_state = serde_json::to_vec(&state).unwrap();
+        std::fs::write(&path, &legacy_state).unwrap();
+        let mut update = empty_request(dir.path(), &out, 731, 11, &["new.txt"]);
+        update.verify = true;
+        let error = run_offline(update).await.unwrap_err().to_string();
+        assert!(
+            error.contains("732")
+                && error.contains("20")
+                && error.to_lowercase().contains("verify"),
+            "unhelpful recovery diagnostic: {error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), legacy_state);
+        assert!(!out.join("new.txt").exists());
+        let mut recovery = empty_request(dir.path(), &out, 731, 11, &["new.txt"]);
+        recovery
+            .depots
+            .extend(empty_request(dir.path(), &out, 732, 20, &["shared.txt"]).depots);
+        recovery.verify = true;
+        assert!(run_offline(recovery).await.unwrap().success());
+        assert!(
+            omega_factor::depot_config::DepotConfig::load(&out).depots[&732]
+                .files
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unknown_legacy_depots_defer_destructive_pruning() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("install");
@@ -2082,6 +2230,81 @@ async fn unknown_legacy_depots_defer_destructive_pruning() {
             .pending_prune
             .is_empty()
     );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn aliases_to_new_directories_cannot_hide_duplicate_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    for nested in [false, true] {
+        let out = dir.path().join(if nested { "nested" } else { "simple" });
+        std::fs::create_dir(&out).unwrap();
+        std::os::unix::fs::symlink(if nested { "via/new" } else { "real" }, out.join("alias"))
+            .unwrap();
+        if nested {
+            std::os::unix::fs::symlink("real", out.join("via")).unwrap();
+        }
+        let names: &[&str] = if nested {
+            &["alias/shared.txt", "via/new/shared.txt", "real/probe.txt"]
+        } else {
+            &["alias/shared.txt", "real/shared.txt"]
+        };
+        let req = empty_request(dir.path(), &out, 731, 10, names);
+        let result = run_offline(req).await;
+        assert!(
+            result.is_err(),
+            "accepted aliased destinations after creating the target parent (nested={nested})"
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate aliased destination"));
+        assert!(!out
+            .join(if nested {
+                "real/new/shared.txt"
+            } else {
+                "real/shared.txt"
+            })
+            .exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn updating_one_depot_does_not_recreate_or_repair_sibling_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    for obstructed in [false, true] {
+        let out = dir
+            .path()
+            .join(if obstructed { "obstructed" } else { "missing" });
+        let mut initial = empty_request(
+            dir.path(),
+            &out,
+            731,
+            10,
+            &["a.txt", "optional/deep/old-a.txt"],
+        );
+        initial
+            .depots
+            .extend(empty_request(dir.path(), &out, 732, 20, &["optional/deep/b.txt"]).depots);
+        assert!(run_offline(initial).await.unwrap().success());
+        std::fs::remove_dir_all(out.join("optional")).unwrap();
+        if obstructed {
+            std::fs::write(out.join("optional"), b"leave this alone").unwrap();
+        }
+        let update = empty_request(dir.path(), &out, 731, 11, &["new.txt"]);
+        assert!(run_offline(update).await.unwrap().success());
+        assert!(out.join("new.txt").exists());
+        assert!(
+            !out.join("optional").is_dir(),
+            "planning recreated unrequested sibling directories"
+        );
+        if obstructed {
+            assert_eq!(
+                std::fs::read(out.join("optional")).unwrap(),
+                b"leave this alone"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2135,6 +2358,102 @@ async fn private_state_directory_symlinks_are_rejected_before_writing() {
             "accepted {namespace} directory symlink"
         );
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn content_permissions_follow_umask_without_exposing_private_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let content = b"normal content permissions".to_vec();
+    let (id, wire) = make_wire_chunk(&content);
+    let manifest = dir.path().join("permissions.manifest");
+    std::fs::write(
+        &manifest,
+        serialize_manifest(&[
+            TestFile {
+                name: "empty.txt".into(),
+                content: Vec::new(),
+                chunks: Vec::new(),
+            },
+            TestFile {
+                name: "data.bin".into(),
+                chunks: vec![(
+                    id,
+                    SteamAdler32::compute(&content).0,
+                    content.len() as u32,
+                    0,
+                )],
+                content,
+            },
+        ]),
+    )
+    .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wire))
+        .mount(&server)
+        .await;
+    for (mask, expected) in [("0022", 0o644), ("0002", 0o664), ("0077", 0o600)] {
+        let out = dir.path().join(mask);
+        let result = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "umask \"$1\"; shift; exec \"$@\"",
+                "omega-permissions-test",
+                mask,
+            ])
+            .arg(env!("CARGO_BIN_EXE_omega_factor"))
+            .args([
+                "-app",
+                "480",
+                "-depot",
+                &DEPOT_ID.to_string(),
+                "-manifest",
+                &MANIFEST_GID.to_string(),
+                "-depotkey",
+                &hex(&KEY),
+                "-manifestfile",
+            ])
+            .arg(&manifest)
+            .arg("-dir")
+            .arg(&out)
+            .args(["-cdn-server", &format!("http://{}", server.address())])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        for name in ["empty.txt", "data.bin"] {
+            assert_eq!(
+                std::fs::metadata(out.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                expected,
+                "{name}, umask {mask}"
+            );
+        }
+        for name in [
+            ".omega/job.json",
+            ".omega/journal.log",
+            ".omega/install.lock",
+            ".DepotDownloader/depot.json",
+        ] {
+            assert_eq!(
+                std::fs::metadata(out.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "private {name}, umask {mask}"
+            );
+        }
     }
 }
 

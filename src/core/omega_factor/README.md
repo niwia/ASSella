@@ -76,14 +76,25 @@ See `SPIKE.md` for the historical foundation evaluation and benchmark data.
   This requires Linux 5.6+ and `/proc/self/fd`. Relative internal directory
   symlinks are supported; escaping links and aliases into private namespaces
   are rejected. Private state/staging directories never follow symlinks.
-- Empty files use atomic inode replacement too. Mutable staging/journal files
-  must be single-link regular files, and permission reconciliation refuses to
-  chmod a shared hard-linked inode. `-non-atomic` does not bypass those guards.
+- Empty files use atomic inode replacement too. New content files use normal
+  `0666 & ~umask` creation permissions, with executable flags reconciled on
+  promotion; private state/index files stay owner-only (`0600`). Existing
+  unchanged files and resumed staging inodes retain their established modes.
+  Mutable staging/journal files must be single-link regular files, and
+  permission reconciliation refuses to chmod a shared hard-linked inode.
+  `-non-atomic` does not bypass those guards.
 - Ownership includes installed depots outside the current request and compares
   resolved destinations, so stale aliases cannot delete retained files. New
   depots take precedence in request order; persisted overlay order survives
-  subset resumes and updates. Conflicting aliases within one depot are rejected.
+  subset resumes and updates. Conflicting aliases within one depot are rejected,
+  including dangling aliases resolved by creating another requested parent.
+  Planning never creates or repairs unrequested sibling directories; missing
+  or non-directory sibling parents do not block unrelated updates.
 - Old deletion candidates are persisted in `depot.json` before content changes.
+  Native recorded file declarations, not optional delta caches, authorize
+  deletions. Missing or mismatched caches cannot invent paths to remove or
+  prevent cleanup of recorded obsolete files. Cached identity metadata must
+  match its depot/manifest filename before reuse or legacy ownership recovery.
   Completion is journaled only after required manifests/configuration and
   pruning are committed. Depot metadata/pruning failures remain discoverable
   and resumable, including a failure after the new manifest ID was saved.
@@ -92,6 +103,11 @@ See `SPIKE.md` for the historical foundation evaluation and benchmark data.
   ownership before destructive cleanup. Selective/filelist jobs also retain
   pending deletions for a later full-depot reconciliation. Corrupt native
   configuration is never silently overwritten with an empty configuration.
+  A tracked legacy sibling without a `files` declaration still needs its valid
+  saved key and cached manifest. If either is missing or corrupt, the error
+  names that depot/manifest and explains how to recover: include the affected
+  sibling in a full update/verify with its manifest and key. Verifying only
+  the other depots cannot repair that ownership record.
 - A formerly proxied job cannot resume directly without explicit
   `-allow-direct-resume` consent; otherwise re-supply `-proxy`.
 

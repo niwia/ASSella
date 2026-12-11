@@ -42,6 +42,14 @@ impl DepotManifest {
         }
     }
 
+    /// Legacy payload-only manifests omit identity fields. When metadata is
+    /// present it must agree with the cache name/request, never silently label
+    /// another depot's file list as this depot's deletion authority.
+    pub(crate) fn matches_identity(&self, depot: DepotId, manifest: ManifestId) -> bool {
+        self.depot_id.is_none_or(|id| id == depot)
+            && self.manifest_id.is_none_or(|id| id == manifest)
+    }
+
     pub fn parse(data: &[u8]) -> Result<Self, ManifestError> {
         // Steam's CDN serves manifests ZIP-wrapped (a `.manifest` entry in
         // a PKZip archive); unwrap before section parsing so raw CDN
