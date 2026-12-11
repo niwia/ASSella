@@ -1055,12 +1055,17 @@ def purge_and_sanitize_for_dlc_only(
     game_data: Optional[dict] = None,
     selected_depots: Optional[List[str]] = None,
     config_path: Optional[Path] = None,
+    *,
+    selected_dlcs: Optional[Any] = None,
+    desired_depot_ids: Optional[Any] = None,
+    resume_keys: Optional[Any] = None,
+    owned_dlc_ids: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Sanity check and purge applied settings when DLC-only mode is active,
     retaining ONLY the depots the user explicitly selected.
     Works for BOTH ASSella mode and Native Steam (at0m) mode:
-      1. SLSsteam config.yaml:
+      1. SLSsteam config.yaml (single batch write, in-place):
          - Removes base game AppID from AdditionalApps (adds DLC AppIDs or DlcData).
          - Configures AdditionalDepots to contain ONLY the depots the user selected.
          - Cleans DecryptionKeys for unselected depots and base game AppID.
@@ -1070,6 +1075,32 @@ def purge_and_sanitize_for_dlc_only(
       2. Local Game Directory:
          - Detects and reverts Goldberg Steam emulator (.valve backups restored, steam_settings & steam_appid.txt removed).
          - Detects and removes EOS proxy (restoring original EOS DLL).
+
+    Scope contract: ``selected_dlcs`` (DLC AppIDs) and ``desired_depot_ids``
+    (depot IDs) are authoritative when passed -- including an explicit
+    empty list, which means "nothing selected", unlike ``None`` (unknown).
+    Callers recovering a persisted job (omega resume) MUST pass both
+    directly from the persisted intent; this function never re-derives
+    them from current settings in that case. Recovery game_data without
+    a direct scope is refused rather than inferred.
+
+    Keys/ownership contract (exact scope only): every desired depot
+    must have a validated decryption key available. Candidates are
+    tried in order -- fingerprint-matched resume keys (``resume_keys``
+    kwarg, or ``game_data["_resume_keys"]`` in a recovery payload),
+    depot metadata, ``depot_keys``, then the existing config -- and
+    when the payload carries a saved spec fingerprint
+    (``game_data["_resume_key_fingerprints"]``) **every** candidate
+    source must match it or is rejected in favour of the next source.
+    With no saved fingerprint for a depot, any valid 64-hex candidate
+    is accepted (deliberate semantics mirroring
+    ``omega_resume.inspect``: provenance is the resume payload). No
+    matching candidate refuses the sync before any write. Stale DLC entries are pruned only when a trusted record
+    attributes them to this parent (job ``dlcs`` map, ``DlcData`` block,
+    plugin-library record, wrapper metadata in the install dir, or an
+    explicit ``owned_dlc_ids``); ``[DLC]``-tagged ``AdditionalApps``
+    entries with no such record are preserved and the exact sync is
+    refused rather than guessed at or claimed successful.
     """
     summary: Dict[str, Any] = {
         "base_app_removed": False,
@@ -1080,185 +1111,497 @@ def purge_and_sanitize_for_dlc_only(
         "base_depots_kept": [],
         "base_keys_removed": [],
         "base_keys_kept": [],
+        "keys_added": [],
         "fake_app_removed": False,
         "launch_options_removed": False,
         "manifest_ids_removed": [],
         "goldberg_restored": [],
         "eos_proxy_removed": False,
+        # ``ok``/``config_ok`` distinguish "the desired state already
+        # holds" (success, nothing written) from a refused/failed write.
+        # Callers must not treat an unchanged config as a failure merely
+        # because nothing was added or removed.
+        "ok": False,
+        "config_ok": False,
+        "refused": False,
+        "error": "",
+        "missing_keys": [],
+        "unattributed_dlc_ids": [],
+        "keys_from_resume": [],
     }
     appid_str = str(appid).strip()
     if not appid_str or appid_str in ("0", "N/A", "unknown"):
+        summary["error"] = f"invalid appid: {appid!r}"
+        return summary
+
+    game_data = game_data or {}
+    is_recovery = bool(game_data.get("from_omega_resume"))
+    if is_recovery and selected_dlcs is None and desired_depot_ids is None:
+        # Legacy recovery without a directly-passed persisted scope:
+        # refuse rather than infer entitlement from today's settings,
+        # saved selections, or (transitively) network discovery.
+        summary["refused"] = True
+        summary["error"] = (
+            "legacy omega recovery lacks authoritative persisted DLC selection "
+            "(selected_dlcs/desired_depot_ids); refusing to infer from current "
+            "settings or network -- rerun the original job so its install "
+            "intent is persisted"
+        )
+        logger.error(
+            "purge_and_sanitize_for_dlc_only: %s (appid %s)",
+            summary["error"],
+            appid_str,
+        )
         return summary
 
     from utils.yaml_config_manager import (
         WriteOutcome,
-        get_user_config_path,
-        get_dlc_data,
-        remove_additional_app,
-        add_additional_app,
-        add_additional_app_outcome,
-        remove_additional_depot,
-        add_additional_depot,
-        add_additional_depots_batch,
+        batch_config_edit,
+        get_additional_apps,
         get_additional_depots,
-        add_decryption_key,
-        remove_decryption_key,
         get_decryption_keys,
-        remove_fake_app_id,
-        remove_launch_option,
-        add_dlc_data_batch,
-        remove_dlc_data,
+        get_dlc_data,
     )
+    from utils.yaml.core import _get_section_bounds, _read_config_content
+
     try:
-        from core.native_steam.steam_manifest_pinning import remove_manifest_ids, get_manifest_ids
+        from core.native_steam.steam_manifest_pinning import get_manifest_ids
     except ImportError:
-        remove_manifest_ids, get_manifest_ids = None, None
+        get_manifest_ids = None
 
     if config_path is None:
         try:
+            from utils.yaml_config_manager import get_user_config_path
+
             config_path = get_user_config_path()
         except Exception:
             config_path = None
+    config_path = Path(config_path) if config_path is not None else None
+    config_exists = bool(config_path and config_path.exists())
 
-    # Resolve user's selected depots
-    user_sel = selected_depots
-    if not user_sel and game_data:
-        user_sel = game_data.get("selected_depots") or (
-            game_data.get("metadata", {}).get("selected_depots_list")
+    # --- snapshots of the current config (read-only, before the batch) ---
+    existing_apps: List[str] = []
+    existing_depots: List[str] = []
+    existing_keys: Dict[str, str] = {}
+    existing_dlc_data: Dict[str, str] = {}
+    if config_exists:
+        try:
+            existing_apps = list(get_additional_apps(config_path) or [])
+        except Exception:
+            existing_apps = []
+        try:
+            existing_depots = list(get_additional_depots(config_path) or [])
+        except Exception:
+            existing_depots = []
+        try:
+            existing_keys = dict(get_decryption_keys(config_path) or {})
+        except Exception:
+            existing_keys = {}
+        try:
+            existing_dlc_data = dict(get_dlc_data(config_path, appid_str) or {})
+        except Exception:
+            existing_dlc_data = {}
+
+    depots_meta: Dict[str, Any] = (
+        game_data.get("depots") if isinstance(game_data.get("depots"), dict) else {}
+    )
+    gd_dlcs_map: Dict[str, str] = {}
+    _gd_dlcs_raw = game_data.get("dlcs") or {}
+    if isinstance(_gd_dlcs_raw, dict):
+        gd_dlcs_map = {str(k).strip(): str(v or "") for k, v in _gd_dlcs_raw.items()}
+    elif isinstance(_gd_dlcs_raw, (list, set, tuple)):
+        gd_dlcs_map = {str(d).strip(): "" for d in _gd_dlcs_raw}
+
+    def _dlc_name(dlc_id: str) -> str:
+        name = gd_dlcs_map.get(dlc_id, "")
+        if name:
+            return name
+        for meta in depots_meta.values():
+            if isinstance(meta, dict) and str(meta.get("dlcappid") or "").strip() == dlc_id:
+                desc = str(meta.get("desc") or meta.get("name") or "").strip()
+                if desc:
+                    return desc
+        if dlc_id in existing_dlc_data:
+            return existing_dlc_data[dlc_id]
+        return f"DLC {dlc_id}"
+
+    def _norm_ids(values: Any, drop_parent: bool = False) -> List[str]:
+        out: List[str] = []
+        for v in values or []:
+            s = str(v).strip()
+            if s.isdigit() and s not in out and not (drop_parent and s == appid_str):
+                out.append(s)
+        return out
+
+    exact_dlcs: Optional[List[str]] = (
+        None if selected_dlcs is None else _norm_ids(selected_dlcs, drop_parent=True)
+    )
+    exact_depots_list: Optional[List[str]] = (
+        None if desired_depot_ids is None else _norm_ids(desired_depot_ids, drop_parent=True)
+    )
+    exact_scope = exact_dlcs is not None or exact_depots_list is not None
+
+    # --- resolve the authoritative DLC-only scope ------------------------
+    pure_dlcs: Dict[str, str] = {}
+    desired_depots: Set[str] = set()
+    user_sel_set: Optional[Set[str]] = None
+    all_game_depots: Set[str] = {str(d).strip() for d in depots_meta.keys() if str(d).strip().isdigit()}
+
+    if exact_dlcs is not None and exact_depots_list is not None:
+        pure_dlcs = {aid: _dlc_name(aid) for aid in exact_dlcs}
+        desired_depots = set(exact_depots_list)
+    elif exact_dlcs is not None and not exact_dlcs:
+        # Explicit empty DLC selection with no depot scope: nothing mounts.
+        pure_dlcs = {}
+        desired_depots = set()
+    elif exact_depots_list is not None and not exact_depots_list:
+        pure_dlcs = {}
+        desired_depots = set()
+    elif exact_scope:
+        # One-sided authoritative scope: derive only the missing side
+        # from the local depot/DLC mapping (no settings, no network).
+        sel_items = list(exact_dlcs or []) + list(exact_depots_list or [])
+        resolved_apps, resolved_depots = resolve_dlc_mapping_for_selection(
+            appid_str, selected_items=sel_items, game_data=game_data
         )
-    if not user_sel:
-        saved = get_saved_depot_selection(appid_str)
-        if saved:
-            user_sel = saved
+        if exact_dlcs is not None:
+            pure_dlcs = {aid: _dlc_name(aid) for aid in exact_dlcs}
+            desired_depots = {d for d in resolved_depots if d != appid_str}
+            for did, meta in depots_meta.items():
+                if isinstance(meta, dict) and str(meta.get("dlcappid") or "").strip() in pure_dlcs:
+                    desired_depots.add(str(did).strip())
+            desired_depots |= {aid for aid in pure_dlcs if aid in depots_meta}
+        else:
+            pure_dlcs = {
+                aid: name for aid, name in resolved_apps.items() if aid != appid_str
+            }
+            for did in exact_depots_list or []:
+                meta = depots_meta.get(did)
+                aid = str(meta.get("dlcappid") or "").strip() if isinstance(meta, dict) else ""
+                if aid and aid != appid_str:
+                    pure_dlcs.setdefault(aid, _dlc_name(aid))
+                elif did in gd_dlcs_map:
+                    pure_dlcs.setdefault(did, _dlc_name(did))
+            desired_depots = set(exact_depots_list or [])
+        desired_depots.discard(appid_str)
+    else:
+        # Legacy ordinary path (non-recovery callers only): selected_depots
+        # > game_data selection > saved depot selection. The parent AppID
+        # is never kept in AdditionalApps for a DLC-only game, even when
+        # a legacy mixed selection happens to contain it.
+        user_sel = selected_depots
+        if not user_sel:
+            user_sel = game_data.get("selected_depots") or (
+                game_data.get("metadata", {}).get("selected_depots_list")
+                if isinstance(game_data.get("metadata"), dict)
+                else None
+            )
+        if not user_sel:
+            saved = get_saved_depot_selection(appid_str)
+            if saved:
+                user_sel = saved
+        user_sel_set = {str(d).strip() for d in user_sel} if user_sel else None
 
-    user_sel_set = {str(d) for d in user_sel} if user_sel else None
-
-    # Known depots for this game
-    all_game_depots = set()
-    if game_data and game_data.get("depots"):
-        d_raw = game_data["depots"]
-        all_game_depots.update(str(d) for d in (d_raw.keys() if isinstance(d_raw, dict) else d_raw))
-    try:
-        from managers.db_manager import DatabaseManager
-        db = DatabaseManager()
-        app_info = db.get_app_info(appid_str, bypass_expiration=True)
-        if app_info and app_info.get("depots"):
-            all_game_depots.update(str(d) for d in app_info["depots"].keys())
-    except Exception as e:
-        logger.debug(f"[DLCMode] known depot list limited to the in-memory data for {appid_str}: {e}")
-
-    if config_path and config_path.exists():
-        # 1. Resolve smart DLC & depot mapping
         sel_dlcappid_set, sel_dlc_depots = resolve_dlc_mapping_for_selection(
             appid_str, selected_items=user_sel_set, game_data=game_data
         )
+        pure_dlcs = {
+            aid: name for aid, name in sel_dlcappid_set.items() if aid != appid_str
+        }
+        desired_depots = {d for d in sel_dlc_depots if d != appid_str}
 
-        # Base AppID handling in AdditionalApps:
-        # If user explicitly selected/included the parent AppID, keep/add it in AdditionalApps.
-        # Otherwise, remove the base AppID from AdditionalApps.
-        if appid_str in sel_dlcappid_set:
-            parent_comment = game_name or f"App {appid_str}"
-            add_additional_app(config_path, appid_str, parent_comment)
-        else:
-            if remove_additional_app(config_path, appid_str):
-                summary["base_app_removed"] = True
-
-        pure_dlcs = {aid: dname for aid, dname in sel_dlcappid_set.items() if aid != appid_str}
-
-        # Re-scoping a game must remove DLC entitlements it no longer owns.
-        # The old code only added the current selection, so deselecting a DLC
-        # left its AppID in AdditionalApps and SLS kept serving it.
         try:
-            from utils.plugin_games import get_all_plugin_games
+            from managers.db_manager import DatabaseManager
 
-            known_dlc_ids = {
+            db = DatabaseManager()
+            app_info = db.get_app_info(appid_str, bypass_expiration=True)
+            if app_info and app_info.get("depots"):
+                all_game_depots.update(str(d) for d in app_info["depots"].keys())
+        except Exception as e:
+            logger.debug(f"[DLCMode] known depot list limited to the in-memory data for {appid_str}: {e}")
+
+    desired_depots.discard(appid_str)
+    pure_dlcs.pop(appid_str, None)
+
+    # --- knowledge used only for pruning stale entries -------------------
+    # Exact scope: local game_data + the existing config + the plugin
+    # record for this parent. Never current settings / network discovery.
+    plugin_lib: Dict[str, Any] = {}
+    try:
+        from utils.plugin_games import load_plugin_library
+
+        plugin_lib = load_plugin_library() or {}
+    except Exception as e:
+        logger.debug(f"[DLCMode] plugin library unavailable for {appid_str}: {e}")
+    parent_rec = plugin_lib.get(appid_str, {}) if isinstance(plugin_lib, dict) else {}
+    if not isinstance(parent_rec, dict):
+        parent_rec = {}
+    shared_dlc_ids = {
+        str(dlc_id)
+        for other_appid, rec in (plugin_lib.items() if isinstance(plugin_lib, dict) else [])
+        if str(other_appid) != appid_str and isinstance(rec, dict)
+        for dlc_id in (rec.get("dlc_appids") or [])
+    }
+
+    known_dlc_ids: Set[str] = set(gd_dlcs_map.keys()) | set(existing_dlc_data.keys())
+    for meta in depots_meta.values():
+        if isinstance(meta, dict):
+            aid = str(meta.get("dlcappid") or "").strip()
+            if aid.isdigit() and aid != appid_str:
+                known_dlc_ids.add(aid)
+    if exact_scope:
+        known_dlc_ids.update(_norm_ids(parent_rec.get("dlc_appids") or [], drop_parent=True))
+        # Trusted previous-selection record supplied directly by the
+        # caller/finalizer (kwarg wins over the job payload key).
+        _owned_src = owned_dlc_ids
+        if _owned_src is None and "owned_dlc_ids" in game_data:
+            _owned_src = game_data.get("owned_dlc_ids")
+        if _owned_src is not None:
+            known_dlc_ids.update(_norm_ids(_owned_src, drop_parent=True))
+        # Wrapper metadata persisted in the install dir by a previous
+        # finalization is likewise a trusted ownership record. Resume
+        # payloads carry the output dir (not a resolved game dir), so
+        # check those roots as well as the explicit install path.
+        _wrap_candidates = [
+            install_path,
+            game_data.get("install_path"),
+            game_data.get("dest_path"),
+            game_data.get("_omega_resume_output_dir"),
+            game_data.get("_omega_output_dir"),
+        ]
+        _installdir_name = str(game_data.get("installdir") or "").strip()
+        for _cand in list(_wrap_candidates):
+            if _cand and _installdir_name:
+                _wrap_candidates.append(str(Path(str(_cand)) / _installdir_name))
+        for _install_target in _wrap_candidates:
+            if not _install_target or not Path(str(_install_target)).is_dir():
+                continue
+            _meta_path = (
+                Path(str(_install_target))
+                / ".DepotDownloader"
+                / "accela_wrapper_metadata.json"
+            )
+            if _meta_path.is_file():
+                try:
+                    from utils.wrapper_metadata import load_selected_dlcs
+
+                    known_dlc_ids.update(
+                        _norm_ids(
+                            load_selected_dlcs(str(_install_target)),
+                            drop_parent=True,
+                        )
+                    )
+                except Exception as e:
+                    logger.debug(
+                        "[DLCMode] Wrapper ownership record for %s unreadable: %s",
+                        appid_str,
+                        e,
+                    )
+        all_game_depots.update(_norm_ids(parent_rec.get("depots") or []))
+        all_game_depots.update(desired_depots)
+        # Depots/keys this game previously mounted are tagged in their
+        # config comments with "(<appid>)"; those are ours to prune.
+        if config_exists:
+            try:
+                raw = _read_config_content(config_path) or ""
+                for section in ("AdditionalDepots", "DecryptionKeys"):
+                    bounds = _get_section_bounds(raw, section)
+                    if not bounds:
+                        continue
+                    sec = raw[bounds[1]:bounds[2]]
+                    for line in sec.splitlines():
+                        m = re.match(
+                            r"^[ \t]*(?:-[ \t]*)?['\"]?([0-9]+)['\"]?"
+                            r"(?:[ \t]*:[^\r\n#]*)?(?:[ \t]*#[ \t]*(.*))?$",
+                            line,
+                        )
+                        if m and f"({appid_str})" in (m.group(2) or ""):
+                            all_game_depots.add(m.group(1))
+            except Exception as e:
+                logger.debug(f"[DLCMode] tagged-depot scan for {appid_str} failed: {e}")
+    else:
+        try:
+            known_dlc_ids.update(
                 str(aid)
                 for aid in build_app_to_depots_map(appid_str, game_data=game_data)
                 if str(aid) != appid_str
-            }
-            gd_dlcs_raw = (game_data or {}).get("dlcs") or {}
-            if isinstance(gd_dlcs_raw, dict):
-                known_dlc_ids.update(str(d) for d in gd_dlcs_raw.keys() if str(d).isdigit())
-            elif isinstance(gd_dlcs_raw, (list, set, tuple)):
-                known_dlc_ids.update(str(d) for d in gd_dlcs_raw if str(d).isdigit())
-            known_dlc_ids.update(get_dlc_data(config_path, appid_str).keys())
-
-            shared_dlc_ids = {
-                str(dlc_id)
-                for other_appid, rec in get_all_plugin_games(active_only=False).items()
-                if str(other_appid) != appid_str
-                for dlc_id in (rec.get("dlc_appids") or [])
-            }
-            stale_dlc_ids = (
-                known_dlc_ids - set(pure_dlcs) - shared_dlc_ids
             )
-            for stale_id in sorted(stale_dlc_ids):
-                if remove_additional_app(config_path, stale_id):
-                    summary["dlcs_removed"].append(stale_id)
         except Exception as e:
-            logger.debug(f"[DLCMode] Could not prune stale DLC AppIDs for {appid_str}: {e}")
+            logger.debug(f"[DLCMode] Could not map known DLCs for {appid_str}: {e}")
 
-        if len(pure_dlcs) >= DLC_DATA_THRESHOLD:
-            add_dlc_data_batch(config_path, appid_str, pure_dlcs)
-            summary["dlcs_added"].extend(list(pure_dlcs.keys()))
-        else:
-            remove_dlc_data(config_path, appid_str)
-            for did, dname in pure_dlcs.items():
-                comment = f"[DLC] {dname} / {game_name}" if game_name else f"[DLC] {dname}"
-                outcome = add_additional_app_outcome(config_path, did, comment)
-                if outcome is WriteOutcome.CHANGED:
-                    summary["dlcs_added"].append(did)
-                elif outcome is WriteOutcome.ALREADY_PRESENT:
-                    summary["dlcs_already_present"].append(did)
+    stale_dlc_ids = known_dlc_ids - set(pure_dlcs) - shared_dlc_ids
 
-        # 2. AdditionalDepots: ONLY selected DLC depots, NEVER parent AppID and NEVER base game main depots!
-        sel_dlc_depots.discard(appid_str)
-        existing_depots = get_additional_depots(config_path)
-        for d in all_game_depots:
-            if d in existing_depots and d not in sel_dlc_depots:
-                if remove_additional_depot(config_path, d, excluding_appid=appid_str):
-                    summary["base_depots_removed"].append(d)
-                elif d in get_additional_depots(config_path):
-                    # Still mounted: the shared-depot guard kept it.
-                    summary["base_depots_kept"].append(d)
+    # A ``[DLC]``-tagged AdditionalApps entry in this game's own writer
+    # format that no trusted record attributes to this parent cannot be
+    # pruned (it may be another game's entitlement) -- and claiming an
+    # exact sync while it remains would be false. Preserve it and refuse
+    # before writing anything; the finalizer must supply a trusted
+    # ownership record (plugin record / DlcData / wrapper metadata /
+    # ``owned_dlc_ids``) for the previous selection.
+    if exact_scope and config_exists and game_name:
+        try:
+            raw_apps = _read_config_content(config_path) or ""
+            bounds_apps = _get_section_bounds(raw_apps, "AdditionalApps")
+            if bounds_apps:
+                apps_sec = raw_apps[bounds_apps[1]:bounds_apps[2]]
+                for line in apps_sec.splitlines():
+                    m = re.match(
+                        r"^[ \t]*-[ \t]*['\"]?([0-9]+)['\"]?[ \t]*(?:#[ \t]*(.*))?$",
+                        line,
+                    )
+                    if not m:
+                        continue
+                    comment = (m.group(2) or "").strip()
+                    if not comment.startswith("[DLC]"):
+                        continue
+                    if not comment.endswith(f"/ {game_name}"):
+                        continue
+                    cand = m.group(1)
+                    if (
+                        cand == appid_str
+                        or cand in pure_dlcs
+                        or cand in known_dlc_ids
+                        or cand in shared_dlc_ids
+                    ):
+                        continue
+                    summary["unattributed_dlc_ids"].append(cand)
+        except Exception as e:
+            logger.debug(
+                "[DLCMode] AdditionalApps ownership scan for %s failed: %s",
+                appid_str,
+                e,
+            )
+        if summary["unattributed_dlc_ids"]:
+            summary["refused"] = True
+            summary["error"] = (
+                "exact DLC-only sync refused: AdditionalApps entries "
+                f"{sorted(summary['unattributed_dlc_ids'])} are tagged for "
+                f"'{game_name}' but no trusted ownership record (plugin "
+                "record, DlcData, wrapper metadata, or owned_dlc_ids) "
+                "attributes them to this parent; preserving them rather "
+                "than guessing ownership"
+            )
+            logger.error(
+                "purge_and_sanitize_for_dlc_only: %s (appid %s)",
+                summary["error"],
+                appid_str,
+            )
+            return summary
 
-        depots_meta = game_data.get("depots") if (game_data and isinstance(game_data.get("depots"), dict)) else {}
-        depots_to_add = []
-        for d in sorted(sel_dlc_depots, key=lambda x: int(x) if x.isdigit() else 0):
-            if d == appid_str:
-                continue  # Safeguard: parent AppID is NEVER in AdditionalDepots
-            meta = depots_meta.get(d) or depots_meta.get(int(d) if d.isdigit() else d) or {}
-            desc = meta.get("desc", "") if isinstance(meta, dict) else ""
-            comment = f"{game_name} [{desc}] ({appid_str})" if desc else f"{game_name} ({appid_str})"
-            depots_to_add.append((d, comment))
-        if depots_to_add:
-            add_additional_depots_batch(config_path, depots_to_add)
+    # Decryption keys available locally for the selected scope.
+    def _valid_key_material(value: Any) -> bool:
+        s = str(value or "").strip()
+        return bool(re.fullmatch(r"[0-9a-fA-F]{64}", s)) and s.lower() != "0" * 64
 
-        # 3. DecryptionKeys: Remove unselected depot keys, then add keys for selected DLC depots
-        existing_keys = get_decryption_keys(config_path)
-        if appid_str not in sel_dlcappid_set and appid_str in existing_keys:
-            if remove_decryption_key(config_path, appid_str, excluding_appid=appid_str):
-                summary["base_keys_removed"].append(appid_str)
-            elif appid_str in get_decryption_keys(config_path):
-                summary["base_keys_kept"].append(appid_str)
-
-        for d in all_game_depots:
-            if d in existing_keys and d not in sel_dlc_depots and d not in sel_dlcappid_set:
-                if remove_decryption_key(config_path, d, excluding_appid=appid_str):
-                    summary["base_keys_removed"].append(d)
-                elif d in get_decryption_keys(config_path):
-                    summary["base_keys_kept"].append(d)
-
-        # Ensure keys for selected DLC depots and DLC AppIDs are added so Steam can decrypt DLC content
-        depot_keys = {}
-        if game_data and game_data.get("depot_keys"):
+    depot_keys: Dict[str, str] = {}
+    if not exact_scope:
+        if game_data.get("depot_keys") and isinstance(game_data.get("depot_keys"), dict):
             depot_keys.update({str(k): v for k, v in game_data["depot_keys"].items()})
-        if game_data and isinstance(game_data.get("depots"), dict):
-            for did, dinfo in game_data["depots"].items():
-                if isinstance(dinfo, dict) and dinfo.get("key"):
-                    depot_keys[str(did)] = dinfo["key"]
+        for did, dinfo in depots_meta.items():
+            if isinstance(dinfo, dict) and dinfo.get("key"):
+                depot_keys[str(did)] = dinfo["key"]
+    else:
+        # Fingerprint enforcement over EVERY candidate source. When the
+        # recovered job carries a saved SHA-1 fingerprint for a depot
+        # (game_data["_resume_key_fingerprints"], forwarded by the
+        # finalizer from the saved spec), a candidate key from depot
+        # metadata, depot_keys, resume keys, or the existing config is
+        # accepted only if its fingerprint matches; mismatches are
+        # rejected and the next source is tried. When no fingerprint
+        # was saved for a depot, the deliberate semantics mirror
+        # omega_resume.inspect/post_install: any valid 64-hex candidate
+        # is accepted (provenance is the resume payload itself). No
+        # matching candidate for a desired depot refuses the sync
+        # before anything is written.
+        import hashlib
+
+        def _key_fingerprint(value: str) -> str:
+            return hashlib.sha1(str(value).strip().encode("utf-8")).hexdigest()
+
+        _raw_fps = game_data.get("_resume_key_fingerprints")
+        _fps: Dict[str, str] = {}
+        if isinstance(_raw_fps, dict):
+            for _fk, _fv in _raw_fps.items():
+                _fp_text = str(_fv or "").strip().lower()
+                if _fp_text:
+                    _fps[str(_fk).strip()] = _fp_text
+
+        _resume_src = resume_keys
+        if _resume_src is None and is_recovery:
+            _resume_src = game_data.get("_resume_keys")
+        _resume_map = _resume_src if isinstance(_resume_src, dict) else {}
+        _gd_key_map = (
+            game_data.get("depot_keys")
+            if isinstance(game_data.get("depot_keys"), dict)
+            else {}
+        )
+
+        def _candidate_key(did: str, value: Any, source: str) -> Optional[str]:
+            if value is None:
+                return None
+            text = str(value).strip()
+            if not _valid_key_material(text):
+                logger.debug(
+                    "[DLCMode] Ignoring invalid %s key material for depot %s (appid %s)",
+                    source,
+                    did,
+                    appid_str,
+                )
+                return None
+            expected_fp = _fps.get(did, "")
+            if expected_fp and _key_fingerprint(text) != expected_fp:
+                logger.warning(
+                    "[DLCMode] Rejecting %s key for depot %s: fingerprint "
+                    "mismatch against saved spec (appid %s)",
+                    source,
+                    did,
+                    appid_str,
+                )
+                return None
+            return text
+
+        for _did in sorted(
+            desired_depots | set(pure_dlcs),
+            key=lambda x: int(x) if x.isdigit() else 0,
+        ):
+            _meta = depots_meta.get(_did)
+            _meta_key = _meta.get("key") if isinstance(_meta, dict) else None
+            _candidates = (
+                ("resume keys", _resume_map.get(_did) if _did in _resume_map else _resume_map.get(int(_did)) if _did.isdigit() else None),
+                ("depot metadata", _meta_key),
+                ("depot_keys", _gd_key_map.get(_did) if _did in _gd_key_map else _gd_key_map.get(int(_did)) if _did.isdigit() else None),
+                ("existing config", existing_keys.get(_did)),
+            )
+            for _source, _value in _candidates:
+                _chosen = _candidate_key(_did, _value, _source)
+                if _chosen is not None:
+                    depot_keys[_did] = _chosen
+                    if _source == "resume keys":
+                        summary["keys_from_resume"].append(_did)
+                    break
+
+        summary["missing_keys"] = sorted(
+            d for d in desired_depots if d not in depot_keys
+        )
+        if summary["missing_keys"]:
+            summary["refused"] = True
+            summary["error"] = (
+                "exact DLC-only sync refused: no fingerprint-validated "
+                "decryption key available for desired depot(s) "
+                f"{summary['missing_keys']} of AppID {appid_str} (checked "
+                "resume keys, depot metadata, depot_keys, and existing "
+                "config against the saved spec fingerprints where present); "
+                "refusing to mount depots without matching keys"
+            )
+            logger.error(
+                "purge_and_sanitize_for_dlc_only: %s", summary["error"]
+            )
+            return summary
+
+    if not exact_scope:
         try:
             from managers.depot_key_manager import DepotKeyManager
+
             dkm = DepotKeyManager.get_instance()
             cached_dkm = dkm.get_depot_keys(appid_str)
             if cached_dkm:
@@ -1267,47 +1610,179 @@ def purge_and_sanitize_for_dlc_only(
         except Exception as e:
             logger.debug(f"[DLCMode] Error querying DepotKeyManager for {appid_str}: {e}")
 
-        # Add decryption keys for selected DLC depots (and selected DLC appids / parent if keyed)
-        for d in (sel_dlc_depots | set(sel_dlcappid_set.keys())):
-            if str(d) in depot_keys:
-                k = depot_keys[str(d)]
-                if k:
+    # Manifest pins to drop: anything pinned for a no-longer-desired depot.
+    current_pins: Dict[str, Any] = {}
+    if config_exists and get_manifest_ids:
+        try:
+            current_pins = get_manifest_ids(config_path) or {}
+        except Exception:
+            current_pins = {}
+    pins_to_remove: List[str] = []
+    if exact_scope:
+        pins_to_remove = [
+            str(d) for d in current_pins.keys()
+            if str(d) in all_game_depots and str(d) not in desired_depots
+        ]
+    elif user_sel_set is not None:
+        pins_to_remove = [
+            d for d in all_game_depots if d in current_pins and d not in user_sel_set
+        ]
+
+    # --- apply the whole config diff in ONE batch write ------------------
+    if not config_exists:
+        summary["error"] = (
+            f"SLSsteam config not found at {config_path}; "
+            "DLC-only config sync cannot be applied"
+        )
+        logger.error("purge_and_sanitize_for_dlc_only: %s", summary["error"])
+    else:
+        write_failed = False
+        committed = False
+        try:
+            with batch_config_edit(config_path) as editor:
+                editor.ensure_plugins()
+
+                # The parent AppID never belongs in AdditionalApps for a
+                # DLC-only game, whatever a legacy selection contained.
+                if editor.remove_app(appid_str) is WriteOutcome.CHANGED:
+                    summary["base_app_removed"] = True
+
+                for stale_id in sorted(stale_dlc_ids):
+                    if editor.remove_app(stale_id) is WriteOutcome.CHANGED:
+                        summary["dlcs_removed"].append(stale_id)
+
+                if len(pure_dlcs) >= DLC_DATA_THRESHOLD:
+                    if existing_dlc_data != pure_dlcs:
+                        editor.remove_dlc(appid_str)
+                        if not editor.add_dlc_batch(appid_str, pure_dlcs):
+                            write_failed = True
+                    for did in pure_dlcs:
+                        if did in existing_dlc_data:
+                            summary["dlcs_already_present"].append(did)
+                        elif did in existing_apps:
+                            summary["dlcs_already_present"].append(did)
+                        else:
+                            summary["dlcs_added"].append(did)
+                        # DlcData replaces the AdditionalApps entitlement.
+                        if did not in shared_dlc_ids:
+                            editor.remove_app(did)
+                else:
+                    editor.remove_dlc(appid_str)
+                    for did, dname in pure_dlcs.items():
+                        comment = f"[DLC] {dname} / {game_name}" if game_name else f"[DLC] {dname}"
+                        outcome = editor.add_app(did, comment)
+                        if outcome is WriteOutcome.CHANGED:
+                            summary["dlcs_added"].append(did)
+                        elif outcome is WriteOutcome.ALREADY_PRESENT:
+                            summary["dlcs_already_present"].append(did)
+                        else:
+                            write_failed = True
+
+                # AdditionalDepots: ONLY the desired DLC depots, never the parent.
+                for d in sorted(all_game_depots, key=lambda x: int(x) if x.isdigit() else 0):
+                    if d in existing_depots and d not in desired_depots:
+                        outcome = editor.remove_depot(
+                            d, check_shared=True, excluding_appid=appid_str
+                        )
+                        if outcome is WriteOutcome.CHANGED:
+                            summary["base_depots_removed"].append(d)
+                        elif outcome is WriteOutcome.REFUSED:
+                            # Shared with another game/redist: preserved.
+                            summary["base_depots_kept"].append(d)
+
+                for d in sorted(desired_depots, key=lambda x: int(x) if x.isdigit() else 0):
+                    if d == appid_str:
+                        continue
+                    meta = depots_meta.get(d) or depots_meta.get(int(d) if d.isdigit() else d) or {}
+                    desc = meta.get("desc", "") if isinstance(meta, dict) else ""
+                    comment = f"{game_name} [{desc}] ({appid_str})" if desc else f"{game_name} ({appid_str})"
+                    outcome = editor.add_depot(d, comment, app_id=appid_str)
+                    if outcome is WriteOutcome.FAILED:
+                        write_failed = True
+                    elif outcome is WriteOutcome.REFUSED and exact_scope:
+                        write_failed = True
+                        logger.error(
+                            "[DLCMode] Refused to add desired depot %s for %s",
+                            d,
+                            appid_str,
+                        )
+
+                # DecryptionKeys: prune unselected (shared-aware), add selected.
+                for d in sorted(
+                    all_game_depots | {appid_str},
+                    key=lambda x: int(x) if x.isdigit() else 0,
+                ):
+                    if d in existing_keys and d not in desired_depots and d not in pure_dlcs:
+                        outcome = editor.remove_key(
+                            d, check_shared=True, excluding_appid=appid_str
+                        )
+                        if outcome is WriteOutcome.CHANGED:
+                            summary["base_keys_removed"].append(d)
+                        elif outcome is WriteOutcome.REFUSED:
+                            summary["base_keys_kept"].append(d)
+
+                for d in sorted(
+                    desired_depots | set(pure_dlcs),
+                    key=lambda x: int(x) if x.isdigit() else 0,
+                ):
+                    k = depot_keys.get(str(d))
+                    if not k:
+                        continue
                     meta = depots_meta.get(d) or depots_meta.get(int(d) if str(d).isdigit() else d) or {}
                     desc = meta.get("desc", "") if isinstance(meta, dict) else ""
-                    if str(d) == appid_str:
-                        comment = f"{game_name} [AppKey] ({appid_str})" if game_name else f"AppKey ({appid_str})"
-                    else:
-                        comment = f"{game_name} [{desc}] ({appid_str})" if desc else f"{game_name} ({appid_str})"
-                    if add_decryption_key(config_path, str(d), k, comment=comment):
-                        if str(d) not in summary.setdefault("keys_added", []):
+                    comment = f"{game_name} [{desc}] ({appid_str})" if desc else f"{game_name} ({appid_str})"
+                    outcome = editor.add_key(str(d), k, comment=comment)
+                    if outcome is WriteOutcome.CHANGED:
+                        if str(d) not in summary["keys_added"]:
                             summary["keys_added"].append(str(d))
+                    elif outcome is WriteOutcome.FAILED:
+                        write_failed = True
+                    elif outcome is WriteOutcome.REFUSED:
+                        logger.warning(
+                            "[DLCMode] Decryption key for depot %s refused "
+                            "by the config writer (appid %s)",
+                            d,
+                            appid_str,
+                        )
+                        if exact_scope:
+                            write_failed = True
 
-        # 4b. Sync DLC manifests to Steam depotcache so Steam does not fail on MRC
+                if editor.remove_fake_app_id(appid_str):
+                    summary["fake_app_removed"] = True
+                if editor.remove_launch_option(
+                    appid_str,
+                    markers=("netsock.so", "LD_AUDIT", "#assella-bypass"),
+                ):
+                    summary["launch_options_removed"] = True
+                for d in pins_to_remove:
+                    if editor.remove_secondary_entry("ManifestIds", d):
+                        summary["manifest_ids_removed"].append(d)
+            committed = bool(editor.committed_successfully)
+        except Exception as e:
+            logger.error(
+                "purge_and_sanitize_for_dlc_only: batch config write failed for %s: %s",
+                appid_str,
+                e,
+                exc_info=True,
+            )
+            write_failed = True
+            committed = False
+
+        summary["config_ok"] = bool(committed and not write_failed)
+        summary["ok"] = summary["config_ok"]
+        if not summary["config_ok"]:
+            summary["error"] = (
+                "batch SLSsteam config write did not commit "
+                f"(committed={committed}, write_failed={write_failed})"
+            )
+
+        # Sync DLC manifests to Steam depotcache so Steam does not fail on MRC
         try:
             from core.native_steam.native_steam_handoff import sync_manifests_to_depotcache
+
             sync_manifests_to_depotcache(appid_str)
         except Exception as e:
             logger.debug(f"[DLCMode] Error syncing manifests to depotcache: {e}")
-
-        # 5. Remove FakeAppIds for this app (disable SLSonline)
-        if remove_fake_app_id(config_path, appid_str):
-            summary["fake_app_removed"] = True
-
-        # 6. Remove launch options (disable Netsock LD_AUDIT / custom wrappers)
-        if remove_launch_option(
-            config_path,
-            appid_str,
-            markers=("netsock.so", "LD_AUDIT", "#assella-bypass"),
-        ):
-            summary["launch_options_removed"] = True
-
-        # 7. Remove any pinned ManifestIds for unselected depots of this game
-        if get_manifest_ids and remove_manifest_ids and user_sel_set is not None:
-            current_pins = get_manifest_ids(config_path)
-            pins_to_remove = [d for d in all_game_depots if d in current_pins and d not in user_sel_set]
-            if pins_to_remove:
-                if remove_manifest_ids(config_path, pins_to_remove):
-                    summary["manifest_ids_removed"].extend(pins_to_remove)
 
     # 8. Revert emulators / proxies in game install path
     target_install = install_path
@@ -1332,6 +1807,7 @@ def purge_and_sanitize_for_dlc_only(
         # B. EOS proxy remove
         try:
             from utils.eos_detector import EOSDetector
+
             status = EOSDetector.get_proxy_status(target_install)
             if status in ("active", "stale"):
                 if EOSDetector.remove_proxy(target_install):
@@ -1348,6 +1824,12 @@ def sync_dlc_only_sls_config(
     game_name: str,
     game_data: Optional[dict] = None,
     allow_network: bool = True,
+    *,
+    selected_dlcs: Optional[Any] = None,
+    desired_depot_ids: Optional[Any] = None,
+    is_dlc_only: Optional[bool] = None,
+    resume_keys: Optional[Any] = None,
+    owned_dlc_ids: Optional[Any] = None,
 ) -> bool:
     """
     Syncs a game to SLSsteam config.yaml based on DLC-only mode status.
@@ -1357,54 +1839,211 @@ def sync_dlc_only_sls_config(
       - Adds the base game AppID to AdditionalApps.
       - Removes DLC AppIDs from AdditionalApps.
       - If the game has 64 or more DLCs, adds them under DlcData to bypass Steam's 64 DLC limit.
+
+    Recovery contract: for an omega-resume job the persisted intent is
+    authoritative. ``selected_dlcs`` (DLC AppIDs) and ``desired_depot_ids``
+    may be passed directly; when omitted they are read from
+    ``game_data["_omega_install_intent"]`` (key-presence based, so an
+    explicit ``[]`` stays empty). Recovery never uses network discovery
+    or the current ``dlc_only_mode``/saved-selection settings, and a
+    legacy recovery job without that exact persisted scope is refused
+    (``False``) instead of inferred. ``resume_keys``/``owned_dlc_ids``
+    are passed straight through to purge (see its keys/ownership
+    contract); when omitted, purge falls back to the actual resume
+    payload in ``game_data`` (``_resume_keys``). Ordinary non-recovery
+    callers keep the previous behaviour (current setting +
+    local/network discovery when ``allow_network`` permits).
+
+    Returns ``True`` when the desired config state holds after the call
+    -- including when it already held and nothing had to change -- and
+    ``False`` only when the scope was refused or a write failed.
     """
     from utils.yaml_config_manager import (
         WriteOutcome,
-        add_additional_app_outcome,
-        remove_additional_app,
-        add_dlc_data_batch,
-        remove_dlc_data,
+        batch_config_edit,
+        get_dlc_data,
     )
 
     appid_str = str(appid).strip()
-    dlc_mode = is_dlc_only_mode(appid_str)
-    dlc_list = get_all_dlcs_for_app(appid_str, game_data, allow_network=dlc_mode and allow_network)
+    game_data = game_data or {}
+    intent = (
+        game_data.get("_omega_install_intent")
+        if isinstance(game_data.get("_omega_install_intent"), dict)
+        else {}
+    )
+    is_recovery = bool(game_data.get("from_omega_resume"))
+
+    # --- resolve effective scope: explicit kwargs > persisted intent >
+    # game_data keys (key-presence, never truthiness, so [] is meaningful).
+    eff_is_dlc_only = is_dlc_only
+    if eff_is_dlc_only is None and "is_dlc_only" in intent:
+        eff_is_dlc_only = bool(intent.get("is_dlc_only"))
+    if eff_is_dlc_only is None and any(
+        k in game_data for k in ("is_dlc_only", "_dlc_only", "dlc_only", "_lock_dlc_only")
+    ):
+        eff_is_dlc_only = any(
+            bool(game_data.get(k))
+            for k in ("is_dlc_only", "_dlc_only", "dlc_only", "_lock_dlc_only")
+        )
+
+    eff_selected = selected_dlcs
+    if eff_selected is None and "selected_dlcs" in intent:
+        eff_selected = intent.get("selected_dlcs")
+    if eff_selected is None and "selected_dlc_appids" in game_data:
+        eff_selected = game_data.get("selected_dlc_appids")
+    if eff_selected is None and "selected_dlcs" in game_data:
+        eff_selected = game_data.get("selected_dlcs")
+
+    eff_desired = desired_depot_ids
+    if eff_desired is None and "desired_depot_ids" in intent:
+        eff_desired = intent.get("desired_depot_ids")
+
+    if is_recovery and (
+        eff_is_dlc_only is None or eff_selected is None or eff_desired is None
+    ):
+        logger.error(
+            "sync_dlc_only_sls_config: legacy omega recovery for AppID %s lacks "
+            "authoritative persisted DLC selection (is_dlc_only/selected_dlcs/"
+            "desired_depot_ids); refusing to infer from current settings or "
+            "network -- rerun the original job so its install intent is persisted",
+            appid_str,
+        )
+        return False
+
+    if eff_is_dlc_only is not None:
+        dlc_mode = bool(eff_is_dlc_only)
+    else:
+        dlc_mode = is_dlc_only_mode(appid_str)
+
+    def _norm(values: Any, drop_parent: bool = False) -> List[str]:
+        out: List[str] = []
+        for v in values or []:
+            s = str(v).strip()
+            if s.isdigit() and s not in out and not (drop_parent and s == appid_str):
+                out.append(s)
+        return out
 
     if dlc_mode:
-        install_path = (game_data.get("install_path") or game_data.get("dest_path")) if game_data else None
+        # No DLC discovery here at all: purge receives the resolved scope
+        # directly (None/None keeps the ordinary legacy behaviour).
+        install_path = game_data.get("install_path") or game_data.get("dest_path")
         res = purge_and_sanitize_for_dlc_only(
-            appid_str, game_name, install_path=install_path, game_data=game_data, config_path=config_path
+            appid_str,
+            game_name,
+            install_path=install_path,
+            game_data=game_data,
+            config_path=config_path,
+            selected_dlcs=eff_selected,
+            desired_depot_ids=eff_desired,
+            resume_keys=resume_keys,
+            owned_dlc_ids=owned_dlc_ids,
         )
-        return bool(res.get("dlcs_added") or res.get("base_app_removed"))
-    else:
-        # Regular game mode - ensure base game in AdditionalApps. "Already
-        # present" is success here: the config already holds what we need.
-        added = add_additional_app_outcome(config_path, appid_str, game_name) in (
-            WriteOutcome.CHANGED,
-            WriteOutcome.ALREADY_PRESENT,
+        if not isinstance(res, dict):
+            return False
+        if "config_ok" in res or "ok" in res:
+            return bool(res.get("ok", True)) and bool(res.get("config_ok", True)) and not res.get("refused", False)
+        # Legacy/mocked purge results without the ok contract.
+        return bool(
+            res.get("dlcs_added")
+            or res.get("base_app_removed")
+            or res.get("dlcs_already_present")
+            or res.get("dlcs_removed")
         )
 
-        # Sync DLC entitlements based on user selection or discovered DLCs
-        selected_depots_raw = (
-            game_data.get("selected_depots_list") if game_data else None
+    # --- regular (full game) mode -----------------------------------------
+    depots_meta: Dict[str, Any] = (
+        game_data.get("depots") if isinstance(game_data.get("depots"), dict) else {}
+    )
+    gd_dlcs_map: Dict[str, str] = {}
+    _gd_dlcs_raw = game_data.get("dlcs") or {}
+    if isinstance(_gd_dlcs_raw, dict):
+        gd_dlcs_map = {str(k).strip(): str(v or "") for k, v in _gd_dlcs_raw.items()}
+    elif isinstance(_gd_dlcs_raw, (list, set, tuple)):
+        gd_dlcs_map = {str(d).strip(): "" for d in _gd_dlcs_raw}
+
+    def _dlc_name(dlc_id: str) -> str:
+        name = gd_dlcs_map.get(dlc_id, "")
+        if name:
+            return name
+        for meta in depots_meta.values():
+            if isinstance(meta, dict) and str(meta.get("dlcappid") or "").strip() == dlc_id:
+                desc = str(meta.get("desc") or meta.get("name") or "").strip()
+                if desc:
+                    return desc
+        return f"DLC {dlc_id}"
+
+    selected_entries: List[Dict[str, str]] = []
+    unselected_ids: List[str] = []
+    authoritative = is_recovery or eff_selected is not None or eff_desired is not None
+
+    if authoritative:
+        # Exact persisted scope: no settings/network discovery. DLCs
+        # shared with another registered game keep their entitlement.
+        if eff_selected is not None:
+            sel_ids = _norm(eff_selected, drop_parent=True)
+        else:
+            sel_ids = []
+            for did in _norm(eff_desired):
+                meta = depots_meta.get(did)
+                aid = str(meta.get("dlcappid") or "").strip() if isinstance(meta, dict) else ""
+                for cand in [aid] if aid and aid != appid_str else ([did] if did in gd_dlcs_map else []):
+                    if cand not in sel_ids:
+                        sel_ids.append(cand)
+        selected_entries = [
+            {"dlc_appid": aid, "dlc_name": _dlc_name(aid)} for aid in sel_ids
+        ]
+        known_ids: Set[str] = set(gd_dlcs_map.keys())
+        for meta in depots_meta.values():
+            if isinstance(meta, dict):
+                aid = str(meta.get("dlcappid") or "").strip()
+                if aid.isdigit() and aid != appid_str:
+                    known_ids.add(aid)
+        try:
+            known_ids.update(str(d) for d in (get_dlc_data(config_path, appid_str) or {}).keys())
+        except Exception as e:
+            logger.debug(
+                "[DLC Sync] Existing DlcData for AppID %s unreadable, "
+                "stale-DLC pruning limited to game_data: %s",
+                appid_str,
+                e,
+            )
+        shared_ids: Set[str] = set()
+        try:
+            from utils.plugin_games import load_plugin_library
+
+            _lib = load_plugin_library() or {}
+            _parent_rec = _lib.get(appid_str) if isinstance(_lib, dict) else None
+            if isinstance(_parent_rec, dict):
+                known_ids.update(
+                    str(d).strip()
+                    for d in (_parent_rec.get("dlc_appids") or [])
+                    if str(d).strip().isdigit() and str(d).strip() != appid_str
+                )
+            for other_appid, rec in _lib.items():
+                if str(other_appid) != appid_str and isinstance(rec, dict):
+                    shared_ids.update(str(d) for d in (rec.get("dlc_appids") or []))
+        except Exception as e:
+            logger.debug(
+                "[DLC Sync] Plugin library unavailable for AppID %s, "
+                "shared-DLC pruning limited to game_data: %s",
+                appid_str,
+                e,
+            )
+        unselected_ids = sorted(known_ids - set(sel_ids) - shared_ids)
+    else:
+        # Legacy ordinary path: discover DLCs (network only when allowed).
+        dlc_list = get_all_dlcs_for_app(
+            appid_str, game_data, allow_network=allow_network
         )
+        selected_depots_raw = game_data.get("selected_depots_list")
         selected_depots = (
             set(str(d).strip() for d in selected_depots_raw if str(d).strip().isdigit())
             if selected_depots_raw is not None
             else None
         )
-        depots_meta = game_data.get("depots") if (game_data and isinstance(game_data.get("depots"), dict)) else {}
-
-        selected_dlcs = []
-        unselected_dlcs = []
         explicit_selected_dlc_ids = None
-        if game_data and "selected_dlc_appids" in game_data:
-            raw_selected_dlc_ids = game_data.get("selected_dlc_appids") or []
-            explicit_selected_dlc_ids = {
-                str(d).strip()
-                for d in raw_selected_dlc_ids
-                if str(d).strip().isdigit() and str(d).strip() != appid_str
-            }
+        selected_dlcs_found: List[Dict[str, Any]] = []
+        unselected_dlcs: List[Dict[str, Any]] = []
         if selected_depots is not None:
             for dlc_entry in dlc_list:
                 dlc_aid = str(dlc_entry["dlc_appid"]).strip()
@@ -1416,52 +2055,88 @@ def sync_dlc_only_sls_config(
                         if str(did).strip() in selected_depots:
                             dlc_depot_selected = True
                             break
-                explicitly_selected = (
-                    explicit_selected_dlc_ids is not None
-                    and dlc_aid in explicit_selected_dlc_ids
-                )
                 if (
-                    explicitly_selected
-                    or dlc_aid in selected_depots
+                    dlc_aid in selected_depots
                     or dlc_depot_selected
                     or (explicit_selected_dlc_ids is None and not has_content_depot)
                 ):
-                    selected_dlcs.append(dlc_entry)
+                    selected_dlcs_found.append(dlc_entry)
                 else:
                     unselected_dlcs.append(dlc_entry)
         else:
-            selected_dlcs = dlc_list
-            unselected_dlcs = []
+            selected_dlcs_found = list(dlc_list)
+        selected_entries = [
+            {
+                "dlc_appid": str(d["dlc_appid"]).strip(),
+                "dlc_name": str(d.get("dlc_name") or _dlc_name(str(d["dlc_appid"]).strip())),
+            }
+            for d in selected_dlcs_found
+            if str(d.get("dlc_appid", "")).strip().isdigit()
+            and str(d.get("dlc_appid", "")).strip() != appid_str
+        ]
+        unselected_ids = [
+            str(d["dlc_appid"]).strip()
+            for d in unselected_dlcs
+            if str(d.get("dlc_appid", "")).strip() != appid_str
+        ]
 
-        # Remove unselected DLCs if previously present
-        for dlc_entry in unselected_dlcs:
-            remove_additional_app(config_path, str(dlc_entry["dlc_appid"]).strip())
+    try:
+        existing_dlc_data = dict(get_dlc_data(config_path, appid_str) or {})
+    except Exception:
+        existing_dlc_data = {}
 
-        # If 64 or more selected DLCs, bypass via DlcData
-        if len(selected_dlcs) >= DLC_DATA_THRESHOLD:
-            remove_dlc_data(config_path, appid_str)
-            dlc_dict = {str(d["dlc_appid"]): d["dlc_name"] for d in selected_dlcs}
-            add_dlc_data_batch(config_path, appid_str, dlc_dict)
-            for dlc_entry in selected_dlcs:
-                remove_additional_app(config_path, str(dlc_entry["dlc_appid"]).strip())
-        else:
-            remove_dlc_data(config_path, appid_str)
-            for dlc_entry in selected_dlcs:
-                dlc_id = str(dlc_entry["dlc_appid"]).strip()
-                dlc_name = dlc_entry.get("dlc_name") or f"DLC {dlc_id}"
-                comment = f"[DLC] {dlc_name} / {game_name}" if game_name else f"[DLC] {dlc_name}"
-                add_additional_app_outcome(config_path, dlc_id, comment)
-
-        logger.info(
-            "[DLC Sync] AppID %s: selected=%d, removed=%d, storage=%s",
+    write_failed = False
+    committed = False
+    base_outcome: Optional[WriteOutcome] = None
+    try:
+        with batch_config_edit(Path(config_path)) as editor:
+            editor.ensure_plugins()
+            base_outcome = editor.add_app(appid_str, game_name)
+            for uid in unselected_ids:
+                editor.remove_app(uid)
+            if len(selected_entries) >= DLC_DATA_THRESHOLD:
+                dlc_dict = {e["dlc_appid"]: e["dlc_name"] for e in selected_entries}
+                if existing_dlc_data != dlc_dict:
+                    editor.remove_dlc(appid_str)
+                    editor.add_dlc_batch(appid_str, dlc_dict)
+                for entry in selected_entries:
+                    editor.remove_app(entry["dlc_appid"])
+            else:
+                editor.remove_dlc(appid_str)
+                for entry in selected_entries:
+                    dlc_id = entry["dlc_appid"]
+                    comment = (
+                        f"[DLC] {entry['dlc_name']} / {game_name}"
+                        if game_name
+                        else f"[DLC] {entry['dlc_name']}"
+                    )
+                    outcome = editor.add_app(dlc_id, comment)
+                    if outcome in (WriteOutcome.REFUSED, WriteOutcome.FAILED):
+                        write_failed = True
+        committed = bool(editor.committed_successfully)
+    except Exception as e:
+        logger.error(
+            "sync_dlc_only_sls_config: batch config write failed for AppID %s: %s",
             appid_str,
-            len(selected_dlcs),
-            len(unselected_dlcs),
-            "DlcData" if len(selected_dlcs) >= DLC_DATA_THRESHOLD else "AdditionalApps",
+            e,
+            exc_info=True,
         )
-        return added
+        return False
 
-
+    added = bool(
+        committed
+        and not write_failed
+        and base_outcome in (WriteOutcome.CHANGED, WriteOutcome.ALREADY_PRESENT)
+    )
+    logger.info(
+        "[DLC Sync] AppID %s: selected=%d, removed=%d, storage=%s, ok=%s",
+        appid_str,
+        len(selected_entries),
+        len(unselected_ids),
+        "DlcData" if len(selected_entries) >= DLC_DATA_THRESHOLD else "AdditionalApps",
+        added,
+    )
+    return added
 def get_dlc_uninstall_message(game_data: dict) -> str:
     """
     Build a polished, user-friendly confirmation message for DLC-Only uninstall,

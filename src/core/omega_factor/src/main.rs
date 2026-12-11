@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use omega_factor::cdn::Server;
-use omega_factor::engine::{DepotSpec, JobRequest, OmegaEvent, ServerSource};
+use omega_factor::engine::{DepotSpec, JobRequest, OmegaEvent, ServerSource, NON_ATOMIC_REJECTED};
 use omega_factor::fetcher::Control;
 use omega_factor::{list_manifest, run_job};
 
@@ -31,7 +31,8 @@ USAGE:
                -depotkeys <file> -dir <outdir> [options]
   omega_factor list -depot <id> -manifestfile <file> -depotkeys <file> [--json]
   omega_factor servers [-cellid <n>]
-  omega_factor resume -dir <outdir> [-depotkeys <file>] [-proxy <url>] [--machine]
+  omega_factor resume -dir <outdir> [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-validate] [-cdn-server <addr>] [--machine] [-intent <file>] [-expected-intent <id>] [-expected-job <id>] [-remaining-only] [--resume-manifest <depot>=<path> ...]
+  omega_factor ack-finalized -dir <outdir> -intent <intent_id> -job <worker_job_id>
   omega_factor incomplete -dir <outdir>
 
 DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
@@ -48,7 +49,7 @@ DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
   -dir <path>            Output directory (default .)
   -max-downloads <n>     Global concurrent chunk fetches (default 16, live-adjustable in --machine)
   -auto-downloads        Enable live AIMD concurrency auto-tuning (capped at -max-downloads)
-  -non-atomic            Write directly in place instead of staging+rename (saves disk space)
+  -non-atomic            REJECTED (unsafe with moved-chunk reuse; retry atomically - kept only to fail loudly)
   -cellid <n>            Steam cell ID for CDN directory (0 = auto by geolocation)
   -use-lancache          Route via detected LAN cache (ignored when -proxy is set)
   -cdn-server <addr>     Explicit CDN server http(s)://host[:port] (repeatable; overrides discovery)
@@ -60,7 +61,12 @@ DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
                            {\"cmd\":\"pause\"|\"resume\"|\"cancel\"}
                            {\"cmd\":\"set_concurrency\",\"value\":N}
                            {\"cmd\":\"set_speed_limit\",\"value\":bytes_per_sec}
-  --allow-direct-resume  Explicitly allow resuming a previously proxied job without a proxy
+  --allow-direct-resume  Explicitly allow resuming a previously proxied job without a proxy (per-attempt only; the saved proxy requirement stays sticky)
+  -intent <file>         Staged whole-installation intent JSON outside the install dir (strict allowlist incl. intent_id + worker_job_id; persisted under .omega/install-intent.json bound to the generated worker job_id)
+  -expected-intent <id>  Resume only: caller intent_id expected under the install lease (stale dispatches are refused untouched)
+  -expected-job <id>     Resume only: previous Rust job_id expected under the install lease
+  -remaining-only        Resume only: execute only depots lacking a durable completion for the previous job+manifest; completed siblings stay in the reported/persisted scope (plain resume/-validate still validates everything)
+  --resume-manifest depot=path  Resume only (repeatable): read that depot's manifest from this existing local file instead of the saved (possibly deleted temp) path; the file's own depot/GID must match the saved spec
   --ignore-stdin-eof     Do not auto-cancel in --machine mode when stdin closes (EOF)
   --json                 JSON output for list/servers
 
@@ -92,12 +98,35 @@ struct Cli {
     machine: bool,
     ignore_stdin_eof: bool,
     allow_direct_resume: bool,
+    /// Staged intent file for download; on `resume`, an optional restaged
+    /// intent; on `ack-finalized`, the intent_id string itself (ack shares
+    /// the `-intent` spelling, parsed as a path here and read back lossily
+    /// by that command).
+    intent_file: Option<PathBuf>,
+    expected_intent: Option<String>,
+    expected_job: Option<String>,
+    remaining_only: bool,
+    manifest_only: bool,
+    /// Worker job id for `ack-finalized` (`-job`).
+    job: Option<String>,
+    /// Resume-only manifest input overrides, repeatable `depot=path`.
+    /// Only the saved input pathname is replaced; depot/GID/fingerprints
+    /// from the saved spec stay authoritative. The override file is read
+    /// once and its bytes bound into the request; the engine verifies
+    /// their depot/GID identity under the install lease before
+    /// persisting the replacement path or doing content work.
+    resume_manifests: Vec<String>,
     json: bool,
     branch: Option<String>,
     loginid: Option<String>,
     ugc: Option<String>,
     help: bool,
     version: bool,
+    /// Every flag name actually supplied on the command line (canonical
+    /// spelling as given, without dashes/`=value`). Lets `resume`
+    /// distinguish an explicit override from a parser default and reject
+    /// supplied flags the saved spec does not accept as overrides.
+    supplied: Vec<String>,
 }
 
 fn parse_num<T: std::str::FromStr>(s: &str, flag: &str) -> Result<T, String>
@@ -131,6 +160,41 @@ fn parse_cli() -> Result<Cli, String> {
             Some((n, v)) => (n, Some(v.to_owned())),
             None => (body, None),
         };
+        cli.supplied.push(name.to_owned());
+        // Boolean switches never accept an attached `=value`: silently
+        // ignoring it would turn `--allow-direct-resume=false` (or
+        // `-validate=false`) into consent/enablement. Reject loudly;
+        // omitting the flag is how a boolean stays off.
+        const BOOL_FLAGS: &[&str] = &[
+            "help",
+            "h",
+            "version",
+            "V",
+            "machine",
+            "ignore-stdin-eof",
+            "allow-direct-resume",
+            "remaining-only",
+            "recover-incomplete",
+            "json",
+            "use-lancache",
+            "lancache",
+            "probe-cdn",
+            "auto-downloads",
+            "auto-tune",
+            "non-atomic",
+            "validate",
+            "verify-all",
+            "verify",
+            "manifest-only",
+            "manifest_only",
+        ];
+        if BOOL_FLAGS.contains(&name) {
+            if let Some(v) = &inline_val {
+                return Err(format!(
+                    "flag -{name} does not take a value (got '{v}'); pass -{name} bare to enable it, or omit it entirely to leave it off"
+                ));
+            }
+        }
         let take_value = |i: &mut usize| -> Result<String, String> {
             if let Some(v) = &inline_val {
                 Ok(v.clone())
@@ -147,13 +211,32 @@ fn parse_cli() -> Result<Cli, String> {
             "machine" => cli.machine = true,
             "ignore-stdin-eof" => cli.ignore_stdin_eof = true,
             "allow-direct-resume" => cli.allow_direct_resume = true,
+            "remaining-only" | "recover-incomplete" => cli.remaining_only = true,
+            "intent" | "install-intent" => {
+                cli.intent_file = Some(PathBuf::from(take_value(&mut i)?))
+            }
+            "expected-intent" | "expected-intent-id" => {
+                cli.expected_intent = Some(take_value(&mut i)?)
+            }
+            "expected-job" | "expected-job-id" => cli.expected_job = Some(take_value(&mut i)?),
+            "job" => cli.job = Some(take_value(&mut i)?),
+            "resume-manifest" => cli.resume_manifests.push(take_value(&mut i)?),
             "json" => cli.json = true,
             "use-lancache" | "lancache" => cli.use_lancache = true,
             "probe-cdn" => {} // scored EWMA pool probes candidates natively
             "auto-downloads" | "auto-tune" => cli.auto_downloads = true,
             "non-atomic" => cli.non_atomic = true,
             "validate" | "verify-all" | "verify" => cli.verify = true,
-            "manifest-only" | "manifest_only" => cli.subcommand = "list".to_owned(),
+            // Only imply `list` when no explicit subcommand was given: an
+            // explicit `resume` stays authoritative so the resume allowlist
+            // in cmd_resume rejects this flag there instead of the parse
+            // silently switching the command to `list`.
+            "manifest-only" | "manifest_only" => {
+                cli.manifest_only = true;
+                if cli.subcommand.is_empty() {
+                    cli.subcommand = "list".to_owned()
+                }
+            }
             "app" => cli.app = Some(parse_num(&take_value(&mut i)?, "-app")?),
             "depot" => {
                 let v = take_value(&mut i)?;
@@ -195,7 +278,10 @@ fn parse_cli() -> Result<Cli, String> {
 }
 
 fn is_subcommand(s: &str) -> bool {
-    matches!(s, "download" | "list" | "servers" | "resume" | "incomplete")
+    matches!(
+        s,
+        "download" | "list" | "servers" | "resume" | "incomplete" | "ack-finalized"
+    )
 }
 
 fn parse_keys_file(path: &std::path::Path) -> Result<HashMap<u32, String>, String> {
@@ -484,6 +570,10 @@ fn spawn_stdin_commands(control: Arc<Control>, ignore_eof: bool) {
 
 async fn cmd_download(cli: Cli) -> ExitCode {
     warn_unsupported(&cli);
+    if cli.non_atomic {
+        eprintln!("error: {NON_ATOMIC_REJECTED}");
+        return ExitCode::from(1);
+    }
     let app_id = match cli.app {
         Some(a) => a,
         None => {
@@ -537,6 +627,23 @@ async fn cmd_download(cli: Cli) -> ExitCode {
     req.filelist = cli.filelist.clone();
     req.servers = servers;
     req.proxy = cli.proxy.clone();
+    // Explicit per-attempt consent (prep-fallback under a sticky intent):
+    // the saved requirement stays sticky in the spec; consent only lets
+    // this attempt run direct.
+    req.allow_direct_resume = cli.allow_direct_resume;
+    // Staged whole-installation intent (outside the install): validated
+    // strictly here, then bound under the install lease by run_job before
+    // any content work. A malformed/smuggled intent fails the launch
+    // before the install is touched.
+    if let Some(path) = &cli.intent_file {
+        match omega_factor::load_staged_intent_file(path) {
+            Ok(intent) => req.install_intent = Some(intent),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
 
     execute_job(req, cli.machine, cli.ignore_stdin_eof).await
 }
@@ -649,22 +756,132 @@ async fn cmd_incomplete(cli: &Cli) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Flags `resume` accepts as overrides of the saved request. Everything
+/// else the download parser knows must come from the saved spec: supplying
+/// it on `resume` is an error, never silently ignored (and a parser default
+/// must never overwrite a saved setting). `-validate` is the one boolean
+/// override: it is OR-ed onto the saved request in [`cmd_resume`].
+fn unsupported_resume_flags(cli: &Cli) -> Vec<String> {
+    const ALLOWED: &[&str] = &[
+        "dir",
+        "depotkeys",
+        "depotkey",
+        "proxy",
+        "cdn-server",
+        "machine",
+        "ignore-stdin-eof",
+        "allow-direct-resume",
+        "validate",
+        "verify-all",
+        "verify",
+        "intent",
+        "install-intent",
+        "expected-intent",
+        "expected-intent-id",
+        "expected-job",
+        "expected-job-id",
+        "remaining-only",
+        "recover-incomplete",
+        "resume-manifest",
+        "help",
+        "h",
+        "version",
+        "V",
+    ];
+    let mut unsupported: Vec<String> = Vec::new();
+    for flag in &cli.supplied {
+        if !ALLOWED.contains(&flag.as_str()) && !unsupported.contains(flag) {
+            unsupported.push(flag.clone());
+        }
+    }
+    unsupported
+}
+
 async fn cmd_resume(cli: Cli) -> ExitCode {
-    let mut spec = match omega_factor::load_job_spec(&cli.dir) {
+    let unsupported = unsupported_resume_flags(&cli);
+    if !unsupported.is_empty() {
+        let list = unsupported
+            .iter()
+            .map(|f| format!("-{f}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if cli.non_atomic {
+            eprintln!(
+                "error: unsupported resume flag(s): {list} - {NON_ATOMIC_REJECTED}; retry the resume without -non-atomic so it runs atomically (a saved non-atomic spec must be restarted as a new atomic job)"
+            );
+        } else {
+            eprintln!(
+                "error: unsupported resume flag(s): {list} - resume accepts only -dir, -depotkeys/-depotkey, -proxy, -cdn-server, -validate, -intent, -expected-intent, -expected-job, -remaining-only, --resume-manifest, --machine, --ignore-stdin-eof and --allow-direct-resume; all other settings come from the saved job spec (start a new job to change them)"
+            );
+        }
+        return ExitCode::from(1);
+    }
+    let spec = match omega_factor::load_job_spec(&cli.dir) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(1);
         }
     };
-    if spec.request.proxy_present && cli.proxy.is_none() {
-        if !cli.allow_direct_resume {
-            eprintln!("error: interrupted job used a proxy; pass -proxy <url> or explicitly opt in with -allow-direct-resume");
+    // Snapshot binding: this resume is ALWAYS bound to the job/intent
+    // loaded here, even when the caller omitted -expected-job/
+    // -expected-intent. The binding is carried into the request (below)
+    // and re-checked authoritatively under the install lease in run_job,
+    // so if another attempt replaces the saved spec between this load
+    // and the lease, this dispatch refuses untouched instead of executing
+    // the stale snapshot over the replacement.
+    let snapshot_job_id = spec.job_id.clone();
+    let snapshot_intent_id = spec
+        .install_intent
+        .as_ref()
+        .map(|intent| intent.intent_id.clone());
+    // Unbindable spec: with BOTH ids absent there is nothing to bind this
+    // resume to (both expected-* would copy None and the engine's
+    // lease-time checks would skip, executing a snapshot that another
+    // attempt may already have replaced). Refuse here — before keys,
+    // replacement-manifest reads, or any engine/network work — with an
+    // actionable retry. A spec carrying either id binds on that id.
+    if snapshot_job_id.as_deref().is_none_or(|id| id.is_empty())
+        && snapshot_intent_id.as_deref().is_none_or(|id| id.is_empty())
+    {
+        eprintln!(
+            "error: cannot resume job in {}: the saved spec is unbindable (it binds neither a job_id nor an install intent, so this resume cannot be bound to the loaded snapshot); start a fresh download instead of resume",
+            cli.dir.display()
+        );
+        return ExitCode::from(1);
+    }
+    // Fail-fast stale-dispatch precheck (the authoritative check runs
+    // again under the install lease in run_job): a dispatch bound to a
+    // different predecessor attempt is refused before keys, manifest
+    // parsing, or any network/content work.
+    if let Some(expected) = &cli.expected_job {
+        let current = spec.job_id.as_deref();
+        if current != Some(expected.as_str()) {
+            eprintln!(
+                "error: stale resume dispatch: expected previous job '{expected}' but the saved spec is '{}'",
+                current.unwrap_or("<none>")
+            );
             return ExitCode::from(1);
         }
-        spec.request.proxy_present = false;
-        eprintln!("warning: resuming direct per explicit -allow-direct-resume consent");
     }
+    if let Some(expected) = &cli.expected_intent {
+        let current = spec
+            .install_intent
+            .as_ref()
+            .map(|intent| intent.intent_id.as_str());
+        if current != Some(expected.as_str()) {
+            eprintln!(
+                "error: stale resume dispatch: expected intent '{expected}' but the saved spec binds '{}'",
+                current.unwrap_or("<none>")
+            );
+            return ExitCode::from(1);
+        }
+    }
+    // The proxy guard itself lives in the spec conversion below: it
+    // considers proxy_present, the sticky proxy_required, and the bound
+    // intent together, and per-attempt consent never downgrades the
+    // saved requirement. Mutating proxy_present here would erase the
+    // last-attempt record and still miss intent-only requirements.
     let mut keys: HashMap<u32, String> = HashMap::new();
     if let Some(path) = &cli.depotkeys_file {
         match parse_keys_file(path) {
@@ -680,8 +897,119 @@ async fn cmd_resume(cli: Cli) -> ExitCode {
             keys.entry(d.depot_id).or_insert_with(|| single.clone());
         }
     }
-    match spec.into_request(&keys, cli.proxy.clone()) {
+    match spec.into_request_with_direct_resume(&keys, cli.proxy.clone(), cli.allow_direct_resume) {
         Ok(mut req) => {
+            if req.proxy_required && req.proxy.is_none() {
+                eprintln!("warning: resuming direct per explicit -allow-direct-resume consent");
+            }
+            // `-validate` on resume is an explicit override, OR-ed onto the
+            // saved request: saved `verify=true` is preserved when the flag
+            // is absent, and a supplied flag can only turn validation on.
+            req.verify |= cli.verify;
+            // Attempt binding for the lease-time stale-dispatch checks and
+            // recovery-only execution scope (see engine::run_job): ALWAYS
+            // the loaded snapshot above, never merely the optional CLI
+            // flags (explicit flags were pre-checked against the same
+            // snapshot, so they agree when present).
+            req.expected_job_id = snapshot_job_id;
+            req.expected_intent_id = snapshot_intent_id;
+            req.recover_incomplete = cli.remaining_only;
+            // Resume manifest inputs: --resume-manifest replaces only the
+            // saved input pathname for the named depot. This layer owns
+            // CLI syntax (duplicates/unknown depots) and reading each
+            // input file exactly ONCE into `req.resume_manifest_bytes`;
+            // the engine — sole identity-check owner — consumes those
+            // bound bytes under the install lease and validates their
+            // depot/GID identity (present + equal) before persisting the
+            // replacement request, so there is no check-then-reopen TOCTOU
+            // and a bad replacement never reaches the durable spec.
+            {
+                let mut override_map: std::collections::HashMap<u32, std::path::PathBuf> =
+                    std::collections::HashMap::new();
+                let mut override_err: Option<String> = None;
+                for raw in &cli.resume_manifests {
+                    let Some((did_s, path_s)) = raw.split_once('=') else {
+                        override_err = Some(format!(
+                            "invalid --resume-manifest '{raw}' (expected depot=path)"
+                        ));
+                        break;
+                    };
+                    let Ok(did) = did_s.trim().parse::<u32>() else {
+                        override_err = Some(format!(
+                            "invalid --resume-manifest depot '{did_s}' (expected numeric depot id)"
+                        ));
+                        break;
+                    };
+                    if override_map.contains_key(&did) {
+                        override_err = Some(format!("duplicate --resume-manifest for depot {did}"));
+                        break;
+                    }
+                    if !req.depots.iter().any(|d| d.depot_id == did) {
+                        override_err = Some(format!(
+                            "--resume-manifest depot {did} is not in the saved job"
+                        ));
+                        break;
+                    }
+                    override_map.insert(did, std::path::PathBuf::from(path_s.trim()));
+                }
+                if override_err.is_none() {
+                    for depot in req.depots.iter_mut() {
+                        let is_override = override_map.contains_key(&depot.depot_id);
+                        if let Some(path) = override_map.get(&depot.depot_id) {
+                            depot.manifest_path = path.clone();
+                        }
+                        // Read each consumed input exactly once and bind
+                        // the bytes into the request. No identity parsing
+                        // here: run_job validates the bound bytes under
+                        // the lease before persisting the replacement
+                        // path, and consumes those same bytes.
+                        match std::fs::read(&depot.manifest_path) {
+                            Ok(bytes) => {
+                                req.resume_manifest_bytes.insert(depot.depot_id, bytes);
+                            }
+                            Err(e) => {
+                                override_err = Some(if is_override {
+                                    format!(
+                                        "resume manifest override for depot {} is unavailable at {}: {e}",
+                                        depot.depot_id,
+                                        depot.manifest_path.display()
+                                    )
+                                } else {
+                                    format!(
+                                        "saved manifest for depot {} is unavailable at {}: {e} (pass --resume-manifest {}=<existing local file>)",
+                                        depot.depot_id,
+                                        depot.manifest_path.display(),
+                                        depot.depot_id
+                                    )
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = override_err {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+            // An optionally restaged intent replaces the spec-bound one in
+            // the request; run_job refuses a mismatched id while the saved
+            // job is unfinished, so a stale restage cannot hijack it.
+            if let Some(path) = &cli.intent_file {
+                match omega_factor::load_staged_intent_file(path) {
+                    Ok(intent) => req.install_intent = Some(intent),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            if req.non_atomic {
+                eprintln!(
+                    "error: {NON_ATOMIC_REJECTED} (the saved job spec requested it); start a new job without -non-atomic to retry atomically - the saved destination was not touched"
+                );
+                return ExitCode::from(1);
+            }
             // Explicit servers can be overridden on resume (e.g. the LAN
             // cache from the interrupted run is gone).
             if !cli.cdn_servers.is_empty() {
@@ -699,6 +1027,26 @@ async fn cmd_resume(cli: Cli) -> ExitCode {
             }
             execute_job(req, cli.machine, cli.ignore_stdin_eof).await
         }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Record ASSella's finalization acknowledgement under the install lease:
+/// writes `.omega/finalization-done.json` for the exact (intent_id,
+/// worker_job_id) the saved spec binds. Wrong/missing pairs are refused
+/// before anything is written; a repeated ack for the same pair is
+/// idempotent.
+async fn cmd_ack_finalized(cli: &Cli) -> ExitCode {
+    let (Some(intent_path), Some(job_id)) = (&cli.intent_file, &cli.job) else {
+        eprintln!("error: ack-finalized requires -intent <intent_id> and -job <worker_job_id>");
+        return ExitCode::from(1);
+    };
+    let intent_id = intent_path.to_string_lossy().into_owned();
+    match omega_factor::ack_finalized(&cli.dir, &intent_id, job_id) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::from(1)
@@ -724,10 +1072,17 @@ async fn main() -> ExitCode {
         println!("omega_factor {}", omega_factor::VERSION);
         return ExitCode::SUCCESS;
     }
+    if cli.manifest_only && cli.subcommand != "resume" {
+        // Explicit `download -manifest-only` preserves the legacy listing
+        // behavior instead of silently executing a download; on `resume`
+        // the flag is rejected by the resume allowlist (untouched install).
+        return cmd_list(&cli).await;
+    }
     match cli.subcommand.as_str() {
         "servers" => cmd_servers(&cli).await,
         "list" => cmd_list(&cli).await,
         "incomplete" => cmd_incomplete(&cli).await,
+        "ack-finalized" => cmd_ack_finalized(&cli).await,
         "resume" => cmd_resume(cli).await,
         _ => cmd_download(cli).await,
     }

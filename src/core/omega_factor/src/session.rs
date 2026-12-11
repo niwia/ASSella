@@ -17,6 +17,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use steamroom::client::{LoggedIn, SteamClient};
 use steamroom::depot::{AppId, DepotId};
+use steamroom::enums::EResultError;
 use steamroom::error::{ConnectionError, Error as SteamError};
 use steamroom::transport::Transport;
 use steamroom_client::login::{LoginBuilder, PreparedLoginBuilder};
@@ -45,6 +46,49 @@ impl CachedToken {
             Some(exp) => SystemTime::now() + Duration::from_secs(60) < exp,
             None => true,
         }
+    }
+}
+
+/// How the broker must treat a `ServiceMethodFailed` EResult from
+/// `get_cdn_auth_token`. The `TokenBroker` contract encodes this split as
+/// `Ok(None)` (definitive negative — the fetcher may auth-mark the host)
+/// versus `Err(..)` (transient — the fetcher must not, and the next fetch
+/// retries the broker).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceFailureClass {
+    /// Steam answered cleanly over a healthy session and issued no token
+    /// for this `(depot, host)` (tokenless region/depot, SteamCache `Fail`,
+    /// wrong depot). Safe to cache as a brief negative.
+    DefinitiveNegative,
+    /// The CM service/session is momentarily unable to answer (Busy,
+    /// Timeout, ServiceUnavailable, rate-limited, unknown codes, ...).
+    /// Must surface as `Err(..)` with the code preserved — never cached
+    /// as a negative, or a temporary CM outage looks like a permanent
+    /// auth denial for the negative-cache TTL.
+    Transient,
+    /// The session itself is dead or replaced (NotLoggedOn & friends):
+    /// drop the client so the next token request reconnects, and surface
+    /// as `Err(..)`.
+    InvalidSession,
+}
+
+fn classify_service_failure(code: EResultError) -> ServiceFailureClass {
+    match code {
+        EResultError::Fail
+        | EResultError::AccessDenied
+        | EResultError::InsufficientPrivilege
+        | EResultError::InvalidParam
+        | EResultError::FileNotFound => ServiceFailureClass::DefinitiveNegative,
+        EResultError::NotLoggedOn
+        | EResultError::LogonSessionReplaced
+        | EResultError::LoggedInElsewhere
+        | EResultError::InvalidState
+        | EResultError::EncryptionFailure => ServiceFailureClass::InvalidSession,
+        // Busy, Timeout, ServiceUnavailable, NoConnection, LimitExceeded,
+        // RateLimitExceeded, Pending, DuplicateRequest, and anything
+        // unrecognized: an unknown code must not be misreported as a
+        // clean negative, so it stays transient with its code preserved.
+        _ => ServiceFailureClass::Transient,
     }
 }
 
@@ -265,6 +309,17 @@ async fn socks5_connect(
     Ok(())
 }
 
+/// Parse the numeric status code from a proxy CONNECT response status
+/// line (`HTTP/1.1 200 …`). Only the code is ever used: the reason phrase
+/// is proxy-controlled text that could echo credentials back into error
+/// diagnostics (which the fetcher forwards verbatim), so it must never be
+/// copied into an error string.
+fn parse_http_connect_status(first_line: &str) -> Option<u16> {
+    let mut parts = first_line.split_whitespace();
+    let _version = parts.next()?;
+    parts.next()?.parse().ok()
+}
+
 async fn http_connect(
     stream: &mut TcpStream,
     proxy: &ProxyAddr,
@@ -301,10 +356,13 @@ async fn http_connect(
     }
     let head = String::from_utf8_lossy(&buf);
     let first = head.lines().next().unwrap_or("");
-    if !first.contains(" 200") {
-        return Err(format!("http CONNECT rejected: {first}"));
+    // Report only the numeric status (or a fixed malformed-response
+    // diagnostic) — never the raw status line / reason phrase.
+    match parse_http_connect_status(first) {
+        Some(200) => Ok(()),
+        Some(status) => Err(format!("http CONNECT rejected: HTTP {status}")),
+        None => Err("http CONNECT rejected: malformed response".into()),
     }
-    Ok(())
 }
 
 /// steamroom `Transport` over a WebSocket established *inside* a proxy
@@ -580,12 +638,30 @@ impl TokenBroker for AnonymousTokenBroker {
 
             let auth = match res {
                 Ok(Ok(tok)) => tok,
-                Ok(Err(SteamError::Connection(ConnectionError::ServiceMethodFailed(_)))) => {
-                    // Steam answered cleanly over a healthy socket (e.g. SteamCache
-                    // hosts or unowned depots don't issue tokens). Cache negative
-                    // briefly and return None instead of reconnecting.
-                    self.remember_negative(cache_key).await;
-                    return Ok(None);
+                Ok(Err(SteamError::Connection(ConnectionError::ServiceMethodFailed(code)))) => {
+                    // Steam answered cleanly over a healthy socket, but not
+                    // every failure is a clean negative: only definitive
+                    // codes (e.g. SteamCache hosts or unowned depots don't
+                    // issue tokens) cache negative. Transient codes keep
+                    // their diagnostic as `Err`; invalid-session codes drop
+                    // the client so the next request reconnects.
+                    match classify_service_failure(code) {
+                        ServiceFailureClass::DefinitiveNegative => {
+                            self.remember_negative(cache_key).await;
+                            return Ok(None);
+                        }
+                        ServiceFailureClass::InvalidSession => {
+                            *client_guard = None;
+                            return Err(format!(
+                                "CM session invalid (service result {code}); will reconnect on next token request"
+                            ));
+                        }
+                        ServiceFailureClass::Transient => {
+                            return Err(format!(
+                                "CM get_cdn_auth_token failed: service method failed: {code}"
+                            ));
+                        }
+                    }
                 }
                 Ok(Err(_)) | Err(_) => {
                     // Drop potentially dead socket and try one fresh reconnect.
@@ -599,11 +675,24 @@ impl TokenBroker for AnonymousTokenBroker {
                     {
                         Ok(Ok(tok)) => tok,
                         Ok(Err(SteamError::Connection(ConnectionError::ServiceMethodFailed(
-                            _,
-                        )))) => {
-                            self.remember_negative(cache_key).await;
-                            return Ok(None);
-                        }
+                            code,
+                        )))) => match classify_service_failure(code) {
+                            ServiceFailureClass::DefinitiveNegative => {
+                                self.remember_negative(cache_key).await;
+                                return Ok(None);
+                            }
+                            ServiceFailureClass::InvalidSession => {
+                                *client_guard = None;
+                                return Err(format!(
+                                        "CM session invalid (service result {code}); will reconnect on next token request"
+                                    ));
+                            }
+                            ServiceFailureClass::Transient => {
+                                return Err(format!(
+                                    "CM get_cdn_auth_token failed: service method failed: {code}"
+                                ));
+                            }
+                        },
                         Ok(Err(e)) => return Err(format!("CM get_cdn_auth_token failed: {e}")),
                         Err(_) => return Err("CM get_cdn_auth_token timed out".to_owned()),
                     }
@@ -647,6 +736,55 @@ mod tests {
         assert_eq!(normalize_token_suffix("?__token__=abc"), "?__token__=abc");
         assert_eq!(normalize_token_suffix("__token__=abc"), "?__token__=abc");
         assert_eq!(normalize_token_suffix("  "), "");
+    }
+
+    #[test]
+    fn classifies_service_failures() {
+        // Definitive negatives: clean refusal for this (depot, host).
+        for code in [
+            EResultError::Fail,
+            EResultError::AccessDenied,
+            EResultError::InsufficientPrivilege,
+            EResultError::InvalidParam,
+            EResultError::FileNotFound,
+        ] {
+            assert_eq!(
+                classify_service_failure(code),
+                ServiceFailureClass::DefinitiveNegative,
+                "{code:?}"
+            );
+        }
+        // Transient service results must never become cached negatives.
+        for code in [
+            EResultError::Busy,
+            EResultError::Timeout,
+            EResultError::ServiceUnavailable,
+            EResultError::NoConnection,
+            EResultError::LimitExceeded,
+            EResultError::RateLimitExceeded,
+            EResultError::Pending,
+            EResultError::Unknown(999),
+        ] {
+            assert_eq!(
+                classify_service_failure(code),
+                ServiceFailureClass::Transient,
+                "{code:?}"
+            );
+        }
+        // Dead/replaced session: drop the client and reconnect next time.
+        for code in [
+            EResultError::NotLoggedOn,
+            EResultError::LogonSessionReplaced,
+            EResultError::LoggedInElsewhere,
+            EResultError::InvalidState,
+            EResultError::EncryptionFailure,
+        ] {
+            assert_eq!(
+                classify_service_failure(code),
+                ServiceFailureClass::InvalidSession,
+                "{code:?}"
+            );
+        }
     }
 
     #[test]
@@ -750,5 +888,65 @@ mod tests {
             .await
             .expect("http CONNECT tunnel establishes");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn parses_http_connect_status_code_only() {
+        assert_eq!(
+            parse_http_connect_status("HTTP/1.1 200 Connection Established"),
+            Some(200)
+        );
+        assert_eq!(
+            parse_http_connect_status("HTTP/1.1 407 Proxy Authentication Required"),
+            Some(407)
+        );
+        // Malformed lines yield no code (caller reports a fixed
+        // malformed-response diagnostic, never the raw line).
+        assert_eq!(parse_http_connect_status("garbage SECRET-MARKER"), None);
+        assert_eq!(parse_http_connect_status("HTTP/1.1"), None);
+        assert_eq!(parse_http_connect_status("HTTP/1.1 SECRET-MARKER"), None);
+        assert_eq!(parse_http_connect_status(""), None);
+    }
+
+    #[tokio::test]
+    async fn http_connect_rejection_never_echoes_proxy_status_line() {
+        // Regression: the broker error from a failed CONNECT tunnel is
+        // forwarded into fetcher diagnostics. The proxy-controlled status
+        // line (reason phrase / echoed secrets) must never appear in it —
+        // only the numeric status.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const SECRET: &str = "SECRET-MARKER-xyz";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut byte).await.unwrap();
+                buf.push(byte[0]);
+            }
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 407 {SECRET} Required\r\nProxy-Authenticate: Basic realm=\"{SECRET}\"\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+        let proxy = format!("http://127.0.0.1:{port}");
+        let err = tunnel_connect(&proxy, "example.com", 27017)
+            .await
+            .expect_err("CONNECT must be rejected with 407");
+        server.await.unwrap();
+        assert!(
+            err.contains("407"),
+            "numeric status should be reported, got: {err}"
+        );
+        assert!(
+            !err.contains(SECRET),
+            "proxy-controlled secret must never be echoed, got: {err}"
+        );
     }
 }

@@ -801,16 +801,29 @@ class MainWindow(
             depots_str = ", ".join(job.incomplete_depot_ids[:6])
             if len(job.incomplete_depot_ids) > 6:
                 depots_str += f" (+{len(job.incomplete_depot_ids) - 6} more)"
-            text = (
-                f"An interrupted download was found for '{job.game_name}' "
-                f"(AppID {job.app_id}, depot(s): {depots_str}).\n\n"
-                "Would you like to resume it now?"
-            )
+            if getattr(job, "finalization_only", False):
+                text = (
+                    f"Downloaded content was found for '{job.game_name}' "
+                    f"(AppID {job.app_id}) but installation finalization did not complete.\n\n"
+                    "Would you like to finish finalizing it now (no download needed)?"
+                )
+            else:
+                text = (
+                    f"An interrupted download was found for '{job.game_name}' "
+                    f"(AppID {job.app_id}, depot(s): {depots_str}).\n\n"
+                    "Would you like to resume it now?"
+                )
             informative_parts = [
                 "Some decryption keys are missing from cache; ASSella will attempt recovery from Hubcap."
                 if job.missing_key_depots
                 else f"Destination: {job.output_dir}"
             ]
+            if getattr(job, "proxy_present", False):
+                informative_parts.append(
+                    "The interrupted job used a stealth proxy. Choosing Resume "
+                    "does not consent to a direct connection: you will be asked "
+                    "to supply a replacement proxy or explicitly choose direct."
+                )
             if getattr(job, "filelist", None) and not getattr(
                 job, "filelist_available", False
             ):
@@ -848,7 +861,19 @@ class MainWindow(
                 self.job_queue.add_resume_job(game_data, selected_depots, dest_path)
         elif choice == "discard":
             for job in jobs:
-                dismiss_incomplete_omega_job(job.output_dir)
+                # Bind the discard to the exact attempt that was prompted:
+                # if a newer attempt replaced the spec in the meantime,
+                # its state must survive this stale prompt.
+                intent_fp = None
+                if getattr(job, "install_intent", None):
+                    from core.omega_resume import intent_fingerprint
+
+                    intent_fp = intent_fingerprint(job.install_intent) or None
+                dismiss_incomplete_omega_job(
+                    job.output_dir,
+                    expected_job_id=getattr(job, "job_id", None),
+                    expected_intent_fingerprint=intent_fp,
+                )
 
     def _queue_after_update_check(self, callback) -> None:
         """Run `callback` once, after the running (or next) update check ends.

@@ -559,7 +559,9 @@ class StealthChoice(str):
         return self == "cancel"
 
 
-def prompt_stealth_fallback(error_message: str, timeout: float = 120.0) -> StealthChoice:
+def prompt_stealth_fallback(
+    error_message: str, timeout: float = 120.0, on_timeout: str = "direct"
+) -> StealthChoice:
     """Prompt user on Qt main GUI thread when stealth proxy / VPN connection fails.
 
     Offers three choices:
@@ -577,9 +579,12 @@ def prompt_stealth_fallback(error_message: str, timeout: float = 120.0) -> Steal
       - Refreshes MainWindow system status visor
       - Returns StealthChoice("direct")
 
-    If nobody answers within ``timeout`` seconds, the prompt gives up and
-    proceeds direct for this download rather than parking the download
-    thread at a modal dialog indefinitely.
+    If nobody answers within ``timeout`` seconds, the prompt gives up rather
+    than parking the download thread at a modal dialog indefinitely. The
+    legacy default (``on_timeout="direct"``) proceeds direct for this
+    download; callers whose job carries a persisted proxy requirement pass
+    ``on_timeout="cancel"`` so silence can never be mistaken for consent to
+    drop the proxy (fail closed).
     If user selects Cancel or closes dialog:
       - Leaves settings unchanged
       - Returns StealthChoice("cancel")
@@ -623,13 +628,20 @@ def prompt_stealth_fallback(error_message: str, timeout: float = 120.0) -> Steal
         finally:
             done_event.set()
 
+    if on_timeout not in ("direct", "cancel"):
+        on_timeout = "direct"
     try:
         post_to_main_thread(_show_dialog)
         if not done_event.wait(timeout=timeout):
-            logger.warning(
-                "[Kuroko] Stealth fallback prompt timed out; proceeding direct for this download."
-            )
-            choice[0] = "direct"
+            if on_timeout == "direct":
+                logger.warning(
+                    "[Kuroko] Stealth fallback prompt timed out; proceeding direct for this download."
+                )
+            else:
+                logger.warning(
+                    "[Kuroko] Stealth fallback prompt timed out; cancelling (fail-closed: no consent inferred)."
+                )
+            choice[0] = on_timeout
     except Exception as e:
         logger.error(f"[Kuroko] Error scheduling fallback dialog on main thread: {e}")
         done_event.set()

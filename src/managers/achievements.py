@@ -94,6 +94,24 @@ class AchievementsMixin:
         logger.warning(f"Could not determine achievements status for appid {appid} due to network errors. Defaulting to True.")
         return True, 0
     def _start_achievement_generation(self):
+        # Defense in depth: recovery jobs (incl. proxy-gated resumes and
+        # local-only finalization) never start SLScheevo network work.
+        _allowed = getattr(self, "_achievements_allowed_for_job", None)
+        if callable(_allowed) and not _allowed():
+            logger.info("Achievements generation skipped for omega recovery job (no authorized network route).")
+            self._slscheevo_ran = False
+            self._slscheevo_error = False
+            self._slscheevo_completed = True
+            if self._current_active_step == "achievements":
+                self._current_active_step = None
+                self._waiting_for_achievements = False
+                self._finalize_job_logic()
+            elif getattr(self, "_waiting_for_achievements", False):
+                self._waiting_for_achievements = False
+                QMetaObject.invokeMethod(
+                    self, "_finalize_job_logic", Qt.ConnectionType.QueuedConnection
+                )
+            return
         if not self.game_data:
             self._finalize_job_logic()
             return

@@ -58,16 +58,9 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
     @patch("core.morrenus_api.generate_single_manifest", return_value=(b"dummy", None))
     @patch("utils.manifest_resolver.is_valid_manifest", return_value=True)
     def test_02_keys_path_created_with_0600_mode(self, mock_is_valid, mock_gen):
-        """mistwalker_keys.vdf must be created owner-only (0o600), even if it pre-existed with looser permissions."""
+        """Per-attempt keys file must be exclusive (mkstemp) and owner-only (0o600)."""
         temp_dir = tempfile.gettempdir()
         keys_path = os.path.join(temp_dir, "mistwalker_keys.vdf")
-        # Pre-create file with looser permissions (0o666) to test fchmod tightening
-        with open(keys_path, "w") as f:
-            f.write("stale_keys")
-        try:
-            os.chmod(keys_path, 0o666)
-        except OSError:
-            pass
 
         game_data = {
             "appid": "12345",
@@ -82,10 +75,16 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
             f.write(b"\x00" * 64)
 
         try:
-            self.task._prepare_downloads(game_data, ["12346"], "/tmp")
+            with patch("core.tasks.download_depots_task.get_dotnet_path", return_value="dotnet"):
+                commands, _skipped, _sizes = self.task._prepare_downloads(game_data, ["12346"], "/tmp")
+            self.assertTrue(commands)
+            # Keys path comes from the prepared command: per-attempt name,
+            # never the old fixed shared mistwalker_keys.vdf.
+            keys_path = commands[0][commands[0].index("-depotkeys") + 1]
+            self.assertNotEqual(os.path.basename(keys_path), "mistwalker_keys.vdf")
             self.assertTrue(os.path.exists(keys_path))
             file_mode = stat.S_IMODE(os.stat(keys_path).st_mode)
-            # In Linux, 0o600 means owner read/write only
+            # mkstemp creates 0o600: owner read/write only
             self.assertEqual(file_mode & 0o777, 0o600)
         finally:
             if os.path.exists(keys_path):

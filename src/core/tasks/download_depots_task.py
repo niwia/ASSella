@@ -74,6 +74,8 @@ class DownloadDepotsTask(QObject):
         self._log_buffer = []
         self.temp_file_list = None
         self.temp_file_lists = []
+        self._temp_keys_files = []
+        self._prep_manifest_dir = None
         self.download_dir = ""
         self._last_speed_calc_time = 0.0
         self._last_downloaded_bytes = 0.0
@@ -952,7 +954,10 @@ class DownloadDepotsTask(QObject):
             return
 
         from core.steam_helpers import find_steam_install
-        temp_manifest_dir = os.path.join(tempfile.gettempdir(), "mistwalker_manifests")
+        temp_manifest_dir = (
+            getattr(self, "_prep_manifest_dir", None)
+            or os.path.join(tempfile.gettempdir(), "mistwalker_manifests")
+        )
         if not os.path.exists(temp_manifest_dir):
             return
 
@@ -989,10 +994,19 @@ class DownloadDepotsTask(QObject):
         self._temp_files_cleaned = True
         self.progress.emit("--- Cleaning up temporary files ---")
         temp_dir = tempfile.gettempdir()
-        items_to_clean = {
-            "mistwalker_keys.vdf": os.path.join(temp_dir, "mistwalker_keys.vdf"),
-            "mistwalker_manifests": os.path.join(temp_dir, "mistwalker_manifests"),
-        }
+        items_to_clean = {}
+        _owned_manifest_dir = getattr(self, "_prep_manifest_dir", None)
+        if _owned_manifest_dir:
+            items_to_clean["mistwalker_manifests"] = _owned_manifest_dir
+            self._prep_manifest_dir = None
+
+        for keys_path in getattr(self, "_temp_keys_files", []):
+            try:
+                if keys_path and os.path.exists(keys_path):
+                    os.remove(keys_path)
+            except OSError as e:
+                self.progress.emit(f"Error removing temp keys file '{keys_path}': {e}")
+        self._temp_keys_files = []
 
         for name, path in items_to_clean.items():
             if os.path.exists(path):
@@ -1317,20 +1331,23 @@ class DownloadDepotsTask(QObject):
         Prepares the list of commands, identifies skipped depots, and gathers sizes.
         """
         temp_dir = tempfile.gettempdir()
-        keys_path = os.path.join(temp_dir, "mistwalker_keys.vdf")
-        manifest_dir = os.path.join(temp_dir, "mistwalker_manifests")
+        # Per-attempt exclusive keys file (mkstemp: O_EXCL, 0600): a fixed
+        # shared name let concurrent/leftover processes truncate each
+        # other's keys between write and worker spawn.
+        fd, keys_path = tempfile.mkstemp(prefix="mistwalker_keys_", suffix=".vdf")
+        if not hasattr(self, "_temp_keys_files") or self._temp_keys_files is None:
+            self._temp_keys_files = []
+        self._temp_keys_files.append(keys_path)
+        # Private per-attempt manifest workspace: the legacy shared
+        # mistwalker_manifests dir remains a read-only input fallback
+        # (candidates below) but is never written to or deleted here.
+        manifest_dir = tempfile.mkdtemp(prefix="mistwalker_manifests_")
+        self._prep_manifest_dir = manifest_dir
 
         self.progress.emit(f"Generating depot keys file at {keys_path}")
         appid_str = str(game_data.get("appid", ""))
         cached_dkm_keys = None
 
-        # Depot decryption keys in /tmp: create owner-only (0o600) atomically from the start
-        fd = os.open(keys_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        if hasattr(os, "fchmod"):
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError as fchmod_err:
-                logger.debug(f"[DownloadDepotsTask] fchmod error: {fchmod_err}")
         with open(fd, "w", encoding="utf-8") as f:
             for depot_id in selected_depots:
                 depots_map = game_data.get("depots", {})
@@ -1405,13 +1422,17 @@ class DownloadDepotsTask(QObject):
         self.progress.emit(f"Download destination set to: {download_dir}")
 
         # Use dotnet to run the .NET 9 DLL (multiplatform, like Steamless)
-        # Get the full path to dotnet, checking both PATH and default install location
-        dotnet_path = get_dotnet_path()
-        if not dotnet_path:
-            if require_dotnet:
+        # Get the full path to dotnet, checking both PATH and default install location.
+        # When require_dotnet is False (the Omega/Rust path, which never
+        # executes these commands), do not probe for a .NET runtime at
+        # all: the literal name only shapes the returned command lists.
+        if require_dotnet:
+            dotnet_path = get_dotnet_path()
+            if not dotnet_path:
                 raise RuntimeError(
                     "dotnet command not found. Please install .NET 9 runtime manually."
                 )
+        else:
             dotnet_path = "dotnet"
         dotnet_cmd = dotnet_path
         dll_path = resource_path(os.path.join("deps", "DepotDownloader.dll"))
@@ -1547,6 +1568,8 @@ class DownloadDepotsTask(QObject):
                     os.path.join(dest_path, "depotcache", f"{depot_id}_{manifest_id}.manifest"),
                     os.path.join(download_dir, ".DepotDownloader", f"{depot_id}_{manifest_id}.manifest"),
                     os.path.join(get_base_path(), "manifests", f"{depot_id}_{manifest_id}.manifest"),
+                    # Legacy shared temp workspace: read-only input only.
+                    os.path.join(temp_dir, "mistwalker_manifests", f"{depot_id}_{manifest_id}.manifest"),
                 ]
                 for local_mf_cand in local_candidates:
                     if os.path.isfile(local_mf_cand) and os.path.getsize(local_mf_cand) > 0:
@@ -1718,10 +1741,15 @@ class DownloadDepotsTask(QObject):
             # 5. Selective files list support (-filelist)
             selected_files = game_data.get("selected_files_list")
             if selected_files:
-                # Write filelist to temp file
-                fl_path = os.path.join(temp_dir, f"selective_filelist_{depot_id}.txt")
+                # Per-attempt exclusive filelist; a write failure is FATAL
+                # for this depot — silently continuing would download the
+                # whole depot instead of the user's selective filter.
+                fl_path = None
                 try:
-                    with open(fl_path, "w", encoding="utf-8") as fl:
+                    fd, fl_path = tempfile.mkstemp(
+                        prefix=f"selective_filelist_{depot_id}_", suffix=".txt"
+                    )
+                    with os.fdopen(fd, "w", encoding="utf-8") as fl:
                         for file_path in selected_files:
                             # Normalize paths to use forward slashes for DDM
                             fl.write(file_path.replace("\\", "/") + "\n")
@@ -1732,7 +1760,15 @@ class DownloadDepotsTask(QObject):
                     cmd_args.extend(["-filelist", fl_path])
                     self.progress.emit(f"Using selective filelist: {len(selected_files)} file(s) checked")
                 except OSError as e:
-                    self.progress.emit(f"Warning: Failed to write selective filelist: {e}")
+                    if fl_path:
+                        try:
+                            os.unlink(fl_path)
+                        except OSError as rm_err:
+                            logger.debug(f"[DownloadDepotsTask] Failed filelist cleanup skipped: {rm_err}")
+                    raise RuntimeError(
+                        f"Failed to write selective filelist for depot {depot_id}: {e}; "
+                        "refusing to download unfiltered"
+                    ) from e
 
             # Size is resolved here (not earlier) so it stays 1:1 with `commands`:
             # a depot skipped above must not leave a size behind, or every later

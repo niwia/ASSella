@@ -40,7 +40,7 @@ use crate::cdn::{
 use crate::error::{OmegaError, Result};
 use crate::fetcher::{build_client, spawn_aimd_controller, Control, FetchError, SmartFetcher};
 use crate::install_root::{ContentPath, Directory, InstallRoot};
-use crate::jobspec::save_job_spec_in;
+use crate::jobspec::{job_segment, save_job_spec_in, InstallIntent};
 use crate::journal::{
     compact_journal, file_stat_hints, incomplete_completed_files, replay, JournalWriter, Record,
 };
@@ -52,6 +52,16 @@ use crate::planner::{
     SymlinkOutcome,
 };
 use crate::session::{AnonymousTokenBroker, TokenBroker};
+
+/// Non-atomic (direct in-place) writes are rejected before any install or
+/// network work: with moved-chunk reuse the output and the source are the
+/// same inode (`[A, B] -> [B, A]`), so copying B over A destroys the source
+/// chunk still needed for the later copy, and the assembled-file SHA-1
+/// failure path then unlinks the installed destination itself. Atomic
+/// staging + rename is the only supported mode; this flag is retained only
+/// so old specs/commands fail loudly with an actionable retry instead of
+/// silently corrupting data.
+pub const NON_ATOMIC_REJECTED: &str = "-non-atomic is rejected: direct in-place writes are unsafe with moved-chunk reuse (same-inode reorder destroys source chunks and can delete the destination); retry atomically without -non-atomic (staging + rename)";
 
 const FILE_WINDOW: usize = 32;
 const CHUNK_WINDOW: usize = 48;
@@ -124,7 +134,10 @@ pub struct JobRequest {
     pub auto_concurrency: Option<(usize, usize)>,
     /// SHA-verify every chunk/file on disk, ignoring journal shortcuts.
     pub verify: bool,
-    /// Write directly into destination files instead of staging+rename.
+    /// Requested direct in-place writes instead of staging+rename.
+    /// **Always rejected** by [`run_job`] before touching the install or
+    /// network (see [`NON_ATOMIC_REJECTED`]); retained so persisted specs
+    /// carrying it fail loudly instead of silently changing semantics.
     pub non_atomic: bool,
     /// Optional filelist path (`regex:` prefixes supported by the filter).
     pub filelist: Option<PathBuf>,
@@ -143,10 +156,55 @@ pub struct JobRequest {
     /// job can resume without re-supplying keys. Default false: keys are
     /// fingerprinted only and must be re-supplied on resume.
     pub persist_keys: bool,
+    /// Optional caller whole-installation intent (staged outside the
+    /// install, validated, then persisted under `.omega` and bound into
+    /// the spec by `intent_id` + this run's generated `job_id` before any
+    /// content work). `None` keeps pre-intent behavior exactly.
+    pub install_intent: Option<InstallIntent>,
+    /// Resume guard: the *previous* saved Rust `job_id` this dispatch
+    /// expects to find. Checked under the install lease in [`run_job`]
+    /// against the on-disk spec before anything is overwritten, so a
+    /// stale dispatch (another attempt already finished) cannot mutate
+    /// the install. `None` (the default) skips the check.
+    pub expected_job_id: Option<String>,
+    /// Resume guard paired with `expected_job_id`: the caller intent id
+    /// the saved spec must bind, checked under the install lease in
+    /// [`run_job`] alongside the job-id check. `None` skips that check.
+    pub expected_intent_id: Option<String>,
+    /// Recovery-only execution: skip depots that already have a durable
+    /// `depot_completed` for the previous saved job+manifest, executing
+    /// only the missing subset, while retaining completed sibling
+    /// evidence in the new spec and compacted journal lineage. The full
+    /// requested `depots` scope is still reported and persisted.
+    pub recover_incomplete: bool,
+    /// Bound manifest bytes for resume depots, keyed by depot_id (the CLI
+    /// binds every consumed depot's bytes on `resume`, including
+    /// `--resume-manifest` replacements). When a depot has bound bytes,
+    /// [`run_job`] consumes exactly those bytes under the install lease —
+    /// it never re-opens `DepotSpec::manifest_path` for that depot (the
+    /// path is still persisted for future resumes) — and strictly
+    /// validates the bound bytes' depot/GID identity (present and equal)
+    /// before persisting the running spec, refusing unknown-depot,
+    /// unparseable, wrong-identity, or absent-identity bindings with the
+    /// saved spec untouched. Unbound depots keep the legacy tolerant
+    /// path-read + absent-identity behavior. Never persisted.
+    pub resume_manifest_bytes: HashMap<u32, Vec<u8>>,
+    /// Sticky requirement that this job must not go direct (saved spec or
+    /// install intent). Survives a per-attempt direct consent; never
+    /// persisted as consent itself.
+    pub proxy_required: bool,
+    /// Per-attempt explicit consent to resume direct despite a sticky
+    /// proxy requirement. Execution-local only; never persisted.
+    pub allow_direct_resume: bool,
 }
 
 impl std::fmt::Debug for JobRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bound_manifests: Vec<(u32, usize)> = self
+            .resume_manifest_bytes
+            .iter()
+            .map(|(depot_id, bytes)| (*depot_id, bytes.len()))
+            .collect();
         f.debug_struct("JobRequest")
             .field("app_id", &self.app_id)
             .field("depots", &self.depots)
@@ -156,6 +214,16 @@ impl std::fmt::Debug for JobRequest {
             .field("non_atomic", &self.non_atomic)
             .field("servers", &self.servers)
             .field("proxy", &self.proxy)
+            .field(
+                "install_intent_id",
+                &self.install_intent.as_ref().map(|i| &i.intent_id),
+            )
+            .field("expected_job_id", &self.expected_job_id)
+            .field("expected_intent_id", &self.expected_intent_id)
+            .field("recover_incomplete", &self.recover_incomplete)
+            .field("resume_manifest_bytes", &bound_manifests)
+            .field("proxy_required", &self.proxy_required)
+            .field("allow_direct_resume", &self.allow_direct_resume)
             .finish()
     }
 }
@@ -177,6 +245,13 @@ impl JobRequest {
             token_broker: None,
             allow_anonymous_session: true,
             persist_keys: false,
+            install_intent: None,
+            expected_job_id: None,
+            expected_intent_id: None,
+            recover_incomplete: false,
+            resume_manifest_bytes: HashMap::new(),
+            proxy_required: false,
+            allow_direct_resume: false,
         }
     }
 }
@@ -189,6 +264,11 @@ pub enum OmegaEvent {
     JobStarted {
         job_id: String,
         depots: usize,
+        /// Caller intent bound to this job, when the job carries one.
+        /// Emitted only after the intent file, journal start, and running
+        /// spec are durable. Omitted from JSON when there is no intent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent_id: Option<String>,
     },
     DepotStarted {
         depot_id: u32,
@@ -825,11 +905,130 @@ struct PreparedDepot {
     manifest: DepotManifest,
 }
 
+/// Recovery-only planning (called under the install lease): depots whose
+/// previous saved job segment already holds a durable `depot_completed`
+/// for the exact requested depot+manifest are complete and must not be
+/// re-executed. Returns (completed depot+manifest keys, seed reports for
+/// them, and their prior journal lineage records excluding the terminal
+/// completion — re-pushed under the new job so compaction retains the
+/// evidence across retries). Empty unless `req.recover_incomplete`.
+fn recovery_plan(
+    req: &JobRequest,
+    existing_spec: Option<&crate::jobspec::JobSpecFile>,
+    prior_records: &[Record],
+) -> (HashSet<(u32, u64)>, Vec<DepotReport>, Vec<Record>) {
+    let empty = || (HashSet::new(), Vec::new(), Vec::new());
+    if !req.recover_incomplete {
+        return empty();
+    }
+    let Some(previous_job_id) = req
+        .expected_job_id
+        .as_deref()
+        .or_else(|| existing_spec.and_then(|s| s.job_id.as_deref()))
+    else {
+        return empty();
+    };
+    let segment = job_segment(prior_records, previous_job_id);
+    let mut completed: HashSet<(u32, u64)> = HashSet::new();
+    for rec in segment {
+        if rec.kind == "depot_completed" {
+            if let (Some(depot_id), Some(manifest_id)) = (rec.depot_id, rec.manifest_id) {
+                completed.insert((depot_id, manifest_id));
+            }
+        }
+    }
+    if completed.is_empty() {
+        return empty();
+    }
+    let manifest_matches = |rec: &Record, depot_id: u32, manifest_id: u64| {
+        rec.depot_id == Some(depot_id)
+            && (rec.manifest_id.is_none() || rec.manifest_id == Some(manifest_id))
+    };
+    let mut seed_reports = Vec::new();
+    for depot in &req.depots {
+        if !completed.contains(&(depot.depot_id, depot.manifest_id)) {
+            continue;
+        }
+        let mut files: HashSet<&str> = HashSet::new();
+        for rec in segment {
+            if rec.kind == "file_completed"
+                && manifest_matches(rec, depot.depot_id, depot.manifest_id)
+            {
+                if let Some(name) = &rec.name {
+                    files.insert(name.as_str());
+                }
+            }
+        }
+        seed_reports.push(DepotReport {
+            depot_id: depot.depot_id,
+            manifest_id: depot.manifest_id,
+            ok: true,
+            message: String::new(),
+            files_completed: files.len() as u64,
+            files_skipped: 0,
+            files_removed: 0,
+            bytes_downloaded: 0,
+        });
+    }
+    let lineage_records: Vec<Record> = segment
+        .iter()
+        .filter(|rec| {
+            rec.kind != "depot_completed"
+                && rec.depot_id.is_some_and(|depot_id| {
+                    rec.manifest_id
+                        .is_none_or(|m| completed.contains(&(depot_id, m)))
+                        && completed.iter().any(|(d, _)| *d == depot_id)
+                })
+        })
+        .cloned()
+        .collect();
+    (completed, seed_reports, lineage_records)
+}
+
+/// Validate bound resume-manifest bytes under the install lease (the
+/// engine is the sole identity-check owner for consumed manifests; the
+/// CLI only supplies the bytes). Every bound depot must be in this job
+/// and its bytes must parse with depot/GID identity *present* and equal
+/// to the requested depot/manifest — absent identity is rejected here
+/// even though unbound legacy manifests may omit it. Called before any
+/// journal/spec persistence, so a refusal leaves the saved spec (and any
+/// prior finalization ack) untouched and the replacement path in the
+/// request is never persisted unvalidated.
+fn validate_resume_manifest_bytes(req: &JobRequest) -> Result<()> {
+    for (depot_id, bytes) in &req.resume_manifest_bytes {
+        let Some(spec) = req.depots.iter().find(|d| d.depot_id == *depot_id) else {
+            return Err(OmegaError::Config(format!(
+                "resume manifest override for depot {depot_id} is not in this job; refusing to persist an unknown replacement"
+            )));
+        };
+        let parsed = DepotManifest::parse(bytes).map_err(|e| {
+            OmegaError::Config(format!(
+                "cannot parse resume manifest override for depot {} at {}: {e}",
+                spec.depot_id,
+                spec.manifest_path.display()
+            ))
+        })?;
+        if parsed.depot_id != Some(DepotId(spec.depot_id))
+            || parsed.manifest_id != Some(ManifestId(spec.manifest_id))
+        {
+            return Err(OmegaError::Config(format!(
+                "resume manifest override for depot {} identity does not match saved depot {} manifest {} (manifest carries depot {:?} manifest {:?}; replacement manifests must carry exact depot/GID identity)",
+                spec.depot_id,
+                spec.depot_id,
+                spec.manifest_id,
+                parsed.depot_id.map(|d| d.0),
+                parsed.manifest_id.map(|m| m.0),
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Run a full job. Events are streamed on `events`; the returned report is
 /// the authoritative result. Cancellation/pause/concurrency/speed are
 /// driven through `control` while this future runs.
 pub async fn run_job(
-    req: JobRequest,
+    mut req: JobRequest,
     control: Arc<Control>,
     events: mpsc::Sender<OmegaEvent>,
 ) -> Result<JobReport> {
@@ -840,21 +1039,160 @@ pub async fn run_job(
     if req.depots.iter().any(|d| !depot_ids.insert(d.depot_id)) {
         return Err(OmegaError::Config("duplicate depot ID in job".to_owned()));
     }
+    // Reject non-atomic mode before opening the install root (install
+    // lease/private state) or creating any network fetcher: the request
+    // must leave the destination completely untouched. This also covers
+    // requests restored from a saved spec that recorded `-non-atomic`.
+    if req.non_atomic {
+        return Err(OmegaError::Config(NON_ATOMIC_REJECTED.to_owned()));
+    }
     validate_server_source(&req.servers, req.proxy.is_some())?;
+    // Sticky proxy requirement (saved spec / install intent): go direct
+    // only with a proxy in hand or explicit per-attempt consent. Pure
+    // config check, before the lease; `run_job` re-enforces what
+    // jobspec conversion already checked for resume paths.
+    let intent_proxy_required = req
+        .install_intent
+        .as_ref()
+        .is_some_and(|intent| intent.proxy_required);
+    if (req.proxy_required || intent_proxy_required)
+        && req.proxy.is_none()
+        && !req.allow_direct_resume
+    {
+        return Err(OmegaError::Config(
+            "job requires a proxy (proxy_required install intent/spec); pass a proxy or explicitly consent with --allow-direct-resume"
+                .to_owned(),
+        ));
+    }
 
     let job_id = job_id_now();
     let root = Arc::new(InstallRoot::open(&req.output_dir)?);
-    let _ = events
-        .send(OmegaEvent::JobStarted {
-            job_id: job_id.clone(),
-            depots: req.depots.len(),
-        })
-        .await;
 
-    let fetcher = Arc::new(LazyFetcher::new(&req, control.clone()));
+    // Everything below runs UNDER the install lease: expected-job and
+    // intent binding checks, recovery planning, journal start, and the
+    // durable running spec. Nothing content-facing happens before the
+    // stale-dispatch checks pass, so a racing/stale attempt cannot
+    // overwrite the saved intent/spec or touch files.
+    let existing_spec = crate::jobspec::load_job_spec_in(root.omega()).ok();
+    if req.expected_job_id.is_some() || req.expected_intent_id.is_some() {
+        if let Some(expected) = &req.expected_job_id {
+            let current = existing_spec.as_ref().and_then(|s| s.job_id.as_deref());
+            if current != Some(expected.as_str()) {
+                return Err(OmegaError::Config(format!(
+                    "stale resume dispatch: expected previous job '{expected}' but the saved spec under the install lease is '{}'; refusing to touch the install",
+                    current.unwrap_or("<none>")
+                )));
+            }
+        }
+        if let Some(expected_intent) = &req.expected_intent_id {
+            let current_intent = existing_spec
+                .as_ref()
+                .and_then(|s| s.install_intent.as_ref())
+                .map(|intent| intent.intent_id.as_str());
+            if current_intent != Some(expected_intent.as_str()) {
+                return Err(OmegaError::Config(format!(
+                    "stale resume dispatch: expected intent '{expected_intent}' but the saved spec under the install lease binds '{}'; refusing to touch the install",
+                    current_intent.unwrap_or("<none>")
+                )));
+            }
+        }
+    }
+
+    // Bound resume-manifest bytes are validated under the lease before
+    // anything is persisted: a replacement manifest whose identity is
+    // wrong/absent must never reach the durable running spec.
+    validate_resume_manifest_bytes(&req)?;
+
+    // An already-acknowledged (finalized) attempt must never be *resumed*
+    // again: the durable ack binds the exact saved job (+intent when
+    // present). Checked under the lease before any intent adoption or
+    // journal work — but only for a resume dispatch (an expected
+    // job/intent binding, or recovery-only execution of the saved
+    // attempt), never for a fresh download/verify/update. A fresh job
+    // carries no such binding and supersedes the acked attempt safely:
+    // persisting its running spec under a new job_id drops the stale ack
+    // bound to the old (intent, job) pair (see `save_job_spec_in`).
+    let is_resume_dispatch =
+        req.expected_job_id.is_some() || req.expected_intent_id.is_some() || req.recover_incomplete;
+    {
+        let ack_path = root.omega().join(crate::jobspec::FINALIZATION_ACK_FILENAME);
+        if let Ok(bytes) = crate::install_root::read_private(&ack_path) {
+            if let Ok(ack) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                let ack_job = ack.get("worker_job_id").and_then(|v| v.as_str());
+                let ack_intent = ack.get("intent_id").and_then(|v| v.as_str());
+                let spec_job = existing_spec.as_ref().and_then(|s| s.job_id.as_deref());
+                let spec_intent = existing_spec
+                    .as_ref()
+                    .and_then(|s| s.install_intent.as_ref())
+                    .map(|i| i.intent_id.as_str());
+                let matches = spec_job.is_some()
+                    && ack_job == spec_job
+                    && match (ack_intent, spec_intent) {
+                        (None, None) => true,
+                        (Some(a), Some(s)) => a == s,
+                        _ => false,
+                    };
+                if matches && is_resume_dispatch {
+                    return Err(OmegaError::Config(format!(
+                        "attempt already finalized (ack on disk for job '{}'); refusing to rerun it",
+                        spec_job.unwrap_or_default()
+                    )));
+                }
+            }
+        }
+    }
 
     let journal_path = root.omega().join("journal.log");
     let prior_records = replay(&journal_path).map(|(r, _)| r).unwrap_or_default();
+    let (recovery_completed, recovery_seed_reports, recovery_lineage_records) =
+        recovery_plan(&req, existing_spec.as_ref(), &prior_records);
+
+    // Adopt the saved intent ONLY for a *resume* of the saved attempt
+    // (`is_resume_dispatch`) when this attempt stages none — never for a
+    // fresh job superseding a completed one. A staged
+    // intent with a different id than the saved one is a
+    // stale/mismatched dispatch while that saved job is unfinished
+    // (running/failed) and must never overwrite the bound intent under
+    // the lease. A *completed* saved spec may legitimately be superseded
+    // by a fresh job — staging a new intent, or staging none (plain
+    // download/verify/update): the fresh job must NOT inherit the
+    // completed attempt's intent, whose manifest map pins the old build
+    // and would reject a changed-GID update. The new binding (if any)
+    // replaces the old atomically with the new running spec, so a crash
+    // there can never read as completed.
+    if let Some(existing_intent) = existing_spec
+        .as_ref()
+        .and_then(|s| s.install_intent.as_ref())
+    {
+        match &req.install_intent {
+            Some(staged)
+                if staged.intent_id != existing_intent.intent_id
+                    && existing_spec
+                        .as_ref()
+                        .is_some_and(|s| s.status != "completed") =>
+            {
+                return Err(OmegaError::Config(format!(
+                    "staged install intent '{}' does not match the saved intent '{}' for this install; refusing to overwrite it under the install lease",
+                    staged.intent_id, existing_intent.intent_id
+                )));
+            }
+            None if is_resume_dispatch => req.install_intent = Some(existing_intent.clone()),
+            None => {}
+            Some(_) => {}
+        }
+    }
+    if let Some(intent) = &req.install_intent {
+        intent.validate_against(&req).map_err(OmegaError::Config)?;
+    }
+    // The staged intent's worker_job_id (null/absent on fresh staging, or
+    // the previous attempt's when restaged) is never trusted as an
+    // override: bind the intent to THIS run's generated job_id.
+    if let Some(intent) = &mut req.install_intent {
+        intent.worker_job_id = Some(job_id.clone());
+    }
+
+    let fetcher = Arc::new(LazyFetcher::new(&req, control.clone()));
+
     let journal = Arc::new(Mutex::new(
         JournalWriter::create(&journal_path).map_err(OmegaError::Io)?,
     ));
@@ -863,11 +1201,26 @@ pub async fn run_job(
         j.write_record(&Record::job_started(&job_id, req.depots.len()))?;
         j.sync()?;
     }
-    // Persist the job spec so the job can be resumed after this process
-    // (or the embedding app) exits. Keys/proxy secrets are not stored
-    // unless persist_keys was opted into; see jobspec.rs.
+    // Persist the intent file (inside save_job_spec_in: 0600 atomic, before
+    // the spec) and the running spec binding intent_id + this run's
+    // worker-generated job_id, so the job can be resumed after this
+    // process (or the embedding app) exits. Keys/proxy secrets are not
+    // stored unless persist_keys was opted into; see jobspec.rs.
     save_job_spec_in(root.omega(), &req, "running", Some(job_id.clone()))
         .map_err(OmegaError::Io)?;
+    // JobStarted follows durable journal start + running spec (including
+    // the bound intent): consumers never see a started job whose durable
+    // state does not yet exist.
+    let _ = events
+        .send(OmegaEvent::JobStarted {
+            job_id: job_id.clone(),
+            depots: req.depots.len(),
+            intent_id: req
+                .install_intent
+                .as_ref()
+                .map(|intent| intent.intent_id.clone()),
+        })
+        .await;
 
     let filelist_lines: Option<Vec<String>> = match &req.filelist {
         Some(path) => {
@@ -889,8 +1242,17 @@ pub async fn run_job(
     let mut prepared: Vec<PreparedDepot> = Vec::new();
     let mut early_reports: Vec<DepotReport> = Vec::new();
     let mut chunk_counts: HashMap<ChunkCacheKey, u32> = HashMap::new();
+    // Bound resume bytes (already identity-validated under the lease
+    // above) are consumed exactly as supplied — never re-opened from
+    // `manifest_path`, so a swapped file cannot change what executes.
+    let mut bound_manifest_bytes = std::mem::take(&mut req.resume_manifest_bytes);
 
     for spec in &req.depots {
+        // Recovery-only: durably completed depots from the previous job are
+        // carried as seed reports, never re-parsed or re-executed.
+        if recovery_completed.contains(&(spec.depot_id, spec.manifest_id)) {
+            continue;
+        }
         let key = match parse_depot_key(&spec.key_hex) {
             Ok(k) => k,
             Err(e) => {
@@ -916,50 +1278,71 @@ pub async fn run_job(
                 continue;
             }
         };
-        let manifest_bytes = match std::fs::read(&spec.manifest_path) {
-            Ok(b) => b,
-            Err(e) => {
-                let msg = format!("cannot read manifest {}: {e}", spec.manifest_path.display());
-                let mut j = journal.lock().await;
-                let _ = j.write_record(&Record::depot_failed(spec.depot_id, &msg));
-                let _ = events
-                    .send(OmegaEvent::DepotFailed {
+        let bound_bytes = bound_manifest_bytes.remove(&spec.depot_id);
+        let is_bound_replacement = bound_bytes.is_some();
+        let manifest_bytes = match bound_bytes {
+            Some(b) => b,
+            None => match std::fs::read(&spec.manifest_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    let msg = format!("cannot read manifest {}: {e}", spec.manifest_path.display());
+                    let mut j = journal.lock().await;
+                    let _ = j.write_record(&Record::depot_failed(spec.depot_id, &msg));
+                    let _ = events
+                        .send(OmegaEvent::DepotFailed {
+                            depot_id: spec.depot_id,
+                            message: msg.clone(),
+                        })
+                        .await;
+                    early_reports.push(DepotReport {
                         depot_id: spec.depot_id,
-                        message: msg.clone(),
-                    })
-                    .await;
-                early_reports.push(DepotReport {
-                    depot_id: spec.depot_id,
-                    manifest_id: spec.manifest_id,
-                    ok: false,
-                    message: msg,
-                    files_completed: 0,
-                    files_skipped: 0,
-                    files_removed: 0,
-                    bytes_downloaded: 0,
-                });
-                continue;
-            }
+                        manifest_id: spec.manifest_id,
+                        ok: false,
+                        message: msg,
+                        files_completed: 0,
+                        files_skipped: 0,
+                        files_removed: 0,
+                        bytes_downloaded: 0,
+                    });
+                    continue;
+                }
+            },
         };
         // The parsed manifest must actually be the depot/GID the caller
         // asked for: a wrong or appended manifest file would otherwise
         // download with this spec's key and have its bytes saved under the
         // spec GID, poisoning later CAS/delta reuse.
         let manifest = match load_manifest(&manifest_bytes, &key).and_then(|m| {
-            if let Some(d) = m.depot_id {
-                if d.0 != spec.depot_id {
+            if is_bound_replacement {
+                // Bound replacement bytes were identity-validated under
+                // the lease before persistence; re-assert strict identity
+                // on the exact parsed manifest being consumed (absent
+                // identity is a hard mismatch here, unlike unbound legacy
+                // manifests below).
+                if m.depot_id != Some(DepotId(spec.depot_id))
+                    || m.manifest_id != Some(ManifestId(spec.manifest_id))
+                {
                     return Err(OmegaError::Manifest(format!(
-                        "manifest depot_id {} does not match requested depot {}",
-                        d.0, spec.depot_id
+                        "resume manifest override for depot {} identity does not match saved depot {} manifest {}",
+                        spec.depot_id, spec.depot_id, spec.manifest_id
                     )));
                 }
-            }
-            if let Some(g) = m.manifest_id {
-                if g.0 != spec.manifest_id {
-                    return Err(OmegaError::Manifest(format!(
-                        "manifest_id {} does not match requested manifest {}",
-                        g.0, spec.manifest_id
-                    )));
+            } else {
+                if let Some(d) = m.depot_id {
+                    if d.0 != spec.depot_id {
+                        return Err(OmegaError::Manifest(format!(
+                            "manifest depot_id {} does not match requested depot {}",
+                            d.0, spec.depot_id
+                        )));
+                    }
+                }
+                if let Some(g) = m.manifest_id {
+                    if g.0 != spec.manifest_id {
+                        return Err(OmegaError::Manifest(format!(
+                            "manifest_id {} does not match requested manifest {}",
+                            g.0, spec.manifest_id
+                        )));
+                    }
                 }
             }
             Ok(m)
@@ -1103,8 +1486,12 @@ pub async fn run_job(
         set.spawn(async move { run_depot(ctx).await });
     }
 
-    let mut reports: Vec<DepotReport> = early_reports;
+    let mut reports: Vec<DepotReport> = recovery_seed_reports;
+    reports.extend(early_reports);
     let mut compacted_records: Vec<Record> = vec![Record::job_started(&job_id, req.depots.len())];
+    // Completed-sibling lineage (prior segment records) rides into the new
+    // compacted journal so recovery evidence survives repeated retries.
+    compacted_records.extend(recovery_lineage_records);
 
     while let Some(joined) = set.join_next().await {
         match joined {
@@ -1240,43 +1627,70 @@ pub async fn run_job(
         chunks_fetched: fetcher.fetched_chunks(),
         retries: fetcher.retries(),
     };
-    let mut persist_err: Option<std::io::Error> = None;
+    // Terminal housekeeping begins here. Every depot has already reached a
+    // durable, REQUIRED outcome above: per-depot install-state persistence
+    // gates `run_depot`, and each `depot_completed`/`depot_failed` journal
+    // record is written + synced before it counts (a failure there flips
+    // the depot to failed). Journal compaction and the final job-spec save
+    // only *record* that outcome, so their failure must not retroactively
+    // fail a completed job or strand it as `running` with no incomplete
+    // depots: warn, leave the durable journal state reconciled as far as
+    // the filesystem allows, and return the report.
+    let mut housekeeping_warnings: Vec<String> = Vec::new();
     if report.success() {
         compacted_records.push(Record::job_finished(&job_id, true));
         drop(journal);
         if let Err(e) = compact_journal(&journal_path, &compacted_records) {
-            persist_err = Some(e);
+            // Fallback reconciliation: append the terminal record to the
+            // uncompacted journal so replay still sees a finished job
+            // (compaction is only bounded-size housekeeping).
+            let fallback = (|| -> std::io::Result<()> {
+                let mut writer = JournalWriter::create(&journal_path)?;
+                writer.write_record(&Record::job_finished(&job_id, true))?;
+                writer.sync()
+            })();
+            match fallback {
+                Ok(()) => housekeeping_warnings.push(format!(
+                    "terminal journal compaction failed ({e}); appended job_finished to the uncompacted journal instead - durable per-depot completions stand, no re-download needed"
+                )),
+                Err(fe) => housekeeping_warnings.push(format!(
+                    "terminal journal compaction failed ({e}) and appending job_finished also failed ({fe}); per-depot journal completions are already durable"
+                )),
+            }
         }
     } else {
         let mut j = journal.lock().await;
-        let _ = j.write_record(&Record::job_finished(&job_id, false));
-        let _ = j.sync();
-    }
-    let final_ok = report.success() && persist_err.is_none();
-    let spec_res = save_job_spec_in(
-        root.omega(),
-        &req,
-        if final_ok { "completed" } else { "failed" },
-        Some(job_id.clone()),
-    );
-    if let Err(e) = spec_res {
-        if persist_err.is_none() {
-            persist_err = Some(e);
+        let res = j
+            .write_record(&Record::job_finished(&job_id, false))
+            .and_then(|()| j.sync());
+        if let Err(e) = res {
+            housekeeping_warnings.push(format!(
+                "failed to append terminal job_failed record ({e}); per-depot journal records are already durable"
+            ));
         }
     }
-    let emitted_ok = report.success() && persist_err.is_none();
+    let spec_status = if report.success() {
+        "completed"
+    } else {
+        "failed"
+    };
+    if let Err(e) = save_job_spec_in(root.omega(), &req, spec_status, Some(job_id.clone())) {
+        housekeeping_warnings.push(format!(
+            "failed to persist final job spec (status={spec_status}: {e}); terminal housekeeping only - per-depot journal records are durable and reconcilable without re-downloading committed content"
+        ));
+    }
+    for warning in &housekeeping_warnings {
+        eprintln!("omega_factor: warning: {warning}");
+    }
     let _ = events
         .send(OmegaEvent::JobFinished {
             job_id,
-            success: emitted_ok,
+            success: report.success(),
             wire_bytes: report.wire_bytes,
             chunks_fetched: report.chunks_fetched,
             retries: report.retries,
         })
         .await;
-    if let Some(err) = persist_err {
-        return Err(OmegaError::Io(err));
-    }
     Ok(report)
 }
 

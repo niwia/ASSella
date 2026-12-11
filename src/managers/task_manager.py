@@ -160,6 +160,19 @@ class TaskManager(
         # job_finished() used to treat any non-cancelled job as successful.
         self._job_failed = False
         self._finalize_error: Optional[str] = None
+        # Required-write transaction outcome, recorded by the finalize
+        # worker thread and consumed by _finalize_job_logic. The omega
+        # lease is owned by the transaction thread (worker).
+        self._finalize_tx_done = False
+        self._finalize_tx_outcome = None
+        self._finalize_worker_active = False
+        self._omega_finalize_lease_cm = None
+        self._omega_finalize_lease_owner = None
+        self._omega_finalize_lease_dir = None
+        self._omega_ack_required = False
+        self._omega_ack_ok = True
+        self._omega_cleanup_ok = True
+        self._omega_consume_error = None
         self.current_job: Optional[str] = None
         self.current_job_metadata: Optional[Dict[str, Any]] = None
         self.game_data: Optional[Dict[str, Any]] = None
@@ -984,7 +997,14 @@ class TaskManager(
                 f"[TaskManager] Standalone custom folder game '{game_title}' — using ASSella Downloader backend"
             )
             use_native_steam = False
-        elif explicit_backend == "assella" or is_rollback_requested:
+        elif (
+            explicit_backend == "assella"
+            or is_rollback_requested
+            or (self.game_data and self.game_data.get("from_omega_resume"))
+        ):
+            # Omega resumes always stay on the ASSella/Omega pipeline: the
+            # saved Rust job (and its proxy_present guard) must be resumed,
+            # never converted into a native-steam handoff or a fresh job.
             logger.info(
                 f"[TaskManager] Job explicitly requested ASSella Downloader "
                 f"{'(Rollback/Downgrade)' if is_rollback_requested else ''} for '{game_title}'"
@@ -1424,9 +1444,7 @@ class TaskManager(
 
                 self.download_task = NativeSteamDownloadTask()
         else:
-            from core.tasks.omega_download_task import select_depot_download_task
-
-            self.download_task = select_depot_download_task(self.settings)
+            self.download_task = self._select_download_task_for_job()
         self.download_task.progress.connect(logger.info)
         self.download_task.progress_percentage.connect(
             self.main_window.progress_bar.setValue,
@@ -1462,7 +1480,11 @@ class TaskManager(
         achievements_enabled = self.settings.value(
             "generate_achievements", False, type=bool
         )
-        if achievements_enabled and not self.is_cancelling:
+        if (
+            achievements_enabled
+            and not self.is_cancelling
+            and self._achievements_allowed_for_job()
+        ):
             self._start_achievement_generation()
 
         if not self.slssteam_mode_was_active:
@@ -1569,6 +1591,25 @@ class TaskManager(
         self.main_window.ui_state.set_download_controls_visible(True)
         self.main_window.ui_state.set_pause_button_text("Pause")
 
+    # _omega_proxy_gate_pending / _achievements_allowed_for_job live in
+    # PostInstallMixin (shared with the finalize path).
+
+    def _select_download_task_for_job(self):
+        """Download task for the current job.
+
+        Omega resumes are forced onto OmegaDownloadTask regardless of the
+        engine preference: the saved Rust job (proxy guard, spec-bound
+        intent) can only be resumed by the omega pipeline, never by a
+        fresh legacy/native attempt.
+        """
+        if self.game_data and self.game_data.get("from_omega_resume"):
+            from core.tasks.omega_download_task import OmegaDownloadTask
+
+            return OmegaDownloadTask()
+        from core.tasks.omega_download_task import select_depot_download_task
+
+        return select_depot_download_task(self.settings)
+
     def start_omega_resume(self, game_data, selected_depots, dest_path):
         """Resume an interrupted omega_factor download through the standard pipeline."""
         self.is_processing = True
@@ -1585,6 +1626,17 @@ class TaskManager(
             "game_name": game_name,
             "from_omega_resume": True,
         }
+        # Seed branch/build/pin from the persisted intent (the original
+        # job's recorded choices), never from current settings: an
+        # explicit unpin (False) is a decision and is preserved as such.
+        _intent = game_data.get("_omega_install_intent")
+        if isinstance(_intent, dict):
+            if _intent.get("branch"):
+                self.current_job_metadata["branch"] = _intent["branch"]
+            if _intent.get("buildid"):
+                self.current_job_metadata["buildid"] = _intent["buildid"]
+            if _intent.get("pin_build") is not None:
+                self.current_job_metadata["pin_build"] = bool(_intent["pin_build"])
         self.game_data = dict(game_data)
         self.game_data["selected_depots_list"] = list(selected_depots)
         logger.info(
@@ -2344,6 +2396,13 @@ class TaskManager(
         self._error_reported_for_job = False
         self._job_failed = False
         self._finalize_error = None
+        self._finalize_tx_done = False
+        self._finalize_tx_outcome = None
+        self._finalize_worker_active = False
+        self._omega_ack_required = False
+        self._omega_ack_ok = True
+        self._omega_cleanup_ok = True
+        self._omega_consume_error = None
         self._delete_files_on_cancel = None
         self.active_workshop_job_id = None
 

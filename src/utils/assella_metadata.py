@@ -45,10 +45,40 @@ def write_accela_metadata(
             "size_on_disk": int(size_on_disk),
             "last_updated": game_data.get("last_updated", "") or int(time.time()),
         }
-        
-        # Add selected depots if they exist
-        if game_data.get("selected_depots_list"):
-            meta["selected_depots_list"] = game_data["selected_depots_list"]
+
+        # Selection written to metadata must describe the *desired*
+        # installation, not a resume execution subset:
+        # - full intent present: the intent's desired depots (executed
+        #   selection is merged in for completeness);
+        # - legacy omega resume without intent: merge-preserve the existing
+        #   metadata selection/buildid instead of shrinking them to the
+        #   subset being executed now (never guess a build).
+        selected = game_data.get("selected_depots_list")
+        intent = game_data.get("_omega_install_intent")
+        if isinstance(intent, dict) and intent.get("desired_depot_ids"):
+            selected = [str(d) for d in intent["desired_depot_ids"]]
+            if intent.get("buildid") and not meta["buildid"]:
+                meta["buildid"] = str(intent["buildid"])
+        elif game_data.get("from_omega_resume") and os.path.exists(metadata_path):
+            try:
+                with open(metadata_path, "r", encoding="utf-8") as existing_fh:
+                    existing_meta = json.load(existing_fh)
+            except Exception:
+                existing_meta = {}
+            if isinstance(existing_meta, dict):
+                existing_selected = [
+                    str(d) for d in (existing_meta.get("selected_depots_list") or [])
+                ]
+                merged_selected = list(existing_selected)
+                for did in [str(d) for d in (selected or [])]:
+                    if did not in merged_selected:
+                        merged_selected.append(did)
+                selected = merged_selected or selected
+                if not meta["buildid"] and existing_meta.get("buildid"):
+                    meta["buildid"] = str(existing_meta["buildid"])
+
+        if selected:
+            meta["selected_depots_list"] = selected
             
         # Atomic write: write to temp file, flush/sync, then rename to prevent truncation on crash/suspend
         tmp_metadata_path = f"{metadata_path}.tmp.{os.getpid()}"

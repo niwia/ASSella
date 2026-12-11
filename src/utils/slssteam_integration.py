@@ -906,7 +906,11 @@ def install_via_sls(
     elif already_present:
         logger.info(f"AppID {appid} is already present in SLS config")
     else:
-        logger.warning(f"Failed to write AppID {appid} to SLS config")
+        # Neither written nor already present: registration itself failed.
+        # Reporting success here would let the caller mark the install
+        # complete with no SLS registration at all — fail honestly.
+        logger.error(f"Failed to write AppID {appid} to SLS config; registration failed")
+        return False
 
     # 2. If SLSsteam/Steam is not available, stop here — config write is sufficient
     if not _is_slssteam_available():

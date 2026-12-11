@@ -234,6 +234,96 @@ class TestStaleBundleBuildid(unittest.TestCase):
         self.assertEqual(status, "update_available")
         self.assertEqual(cache.get_status("555555"), "update_available")
 
+    def test_legacy_resume_without_intent_does_not_guess_pin(self):
+        """Legacy subset resumes carry no intent: pin stays untouched."""
+        from managers.finalize.post_install import PostInstallMixin
+
+        finalizer = self._finalizer(
+            {"appid": "555555", "from_omega_resume": True, "buildid": ""},
+            {},
+        )
+        settings = _SettingsStore()
+        PostInstallMixin._apply_install_buildid_and_pin(
+            finalizer, settings, "555555", "public", "", False
+        )
+        self.assertNotIn("pin_build/555555", settings._data)
+
+    def test_intent_finalize_failure_retains_marker_and_full_selection(self):
+        """Required-write failure propagates and keeps the pending marker.
+
+        The finalizer must already see the full intent selection (A+B) even
+        though only B executed, and a failed _save_main_depot_info must
+        leave the marker for a finalization-only retry.
+        """
+        import json as _json
+
+        from managers.finalize.post_install import PostInstallMixin
+        from core.omega_resume import (
+            build_install_intent,
+            load_pending_finalization,
+            write_install_intent,
+            write_pending_finalization,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "game"
+            out_dir.mkdir()
+            intent = build_install_intent(
+                {"appid": "480", "buildid": "888", "branch": "public"},
+                ["481", "482"],
+                manifests={"481": "111", "482": "222"},
+            )
+            write_install_intent(out_dir, intent)
+            write_pending_finalization(out_dir, {"appid": "480"}, intent)
+
+            finalizer = self._finalizer(
+                {
+                    "appid": "480",
+                    "from_omega_resume": True,
+                    "_omega_install_intent": intent,
+                    "_omega_output_dir": str(out_dir),
+                    "selected_depots_list": ["482"],
+                    "manifests": {"482": "222"},
+                },
+                {},
+            )
+            finalizer.current_dest_path = str(out_dir)
+            seen = {}
+
+            def fake_create(_size):
+                seen["selected"] = list(finalizer.game_data["selected_depots_list"])
+                return True
+
+            finalizer._move_manifests_to_depotcache = lambda: None
+            finalizer._seed_ddm_delta_cache = lambda: None
+            finalizer._create_acf_file = fake_create
+            finalizer._save_main_depot_info = PostInstallMixin._save_main_depot_info
+            finalizer._consume_omega_finalization_state = (
+                lambda: PostInstallMixin._consume_omega_finalization_state(finalizer)
+            )
+            finalizer._omega_output_candidates = (
+                lambda: PostInstallMixin._omega_output_candidates(finalizer)
+            )
+
+            failing_base = Path(tmp) / "base_is_file"
+            failing_base.write_text("x", encoding="utf-8")
+            with patch(
+                "managers.finalize.post_install.get_base_path",
+                return_value=failing_base,
+            ), patch(
+                "managers.finalize.post_install.get_game_directory",
+                return_value=str(out_dir),
+            ):
+                with self.assertRaises(OSError):
+                    PostInstallMixin._finalize_acf_and_manifests(finalizer, 0)
+
+            self.assertEqual(seen["selected"], ["481", "482"])
+            self.assertIsNotNone(load_pending_finalization(out_dir))
+            marker = _json.loads(
+                (out_dir / ".omega" / "pending-finalization.json").read_text()
+            )
+            self.assertTrue(marker["has_intent"])
+
     def test_scan_scrubs_dlc_only_base_appid(self):
         """A DLC-only base AppID left in AdditionalApps is removed on scan."""
         from managers.game_manager import GameManager

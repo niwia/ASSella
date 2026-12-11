@@ -115,10 +115,7 @@ fn serialize_manifest(files: &[TestFile]) -> Vec<u8> {
     serialize_manifest_for(files, DEPOT_ID, MANIFEST_GID)
 }
 
-/// Like `serialize_manifest` but with explicit metadata depot/GID, for
-/// tests whose specs use non-default ids (the engine validates metadata
-/// against the spec, as with real manifests).
-fn serialize_manifest_for(files: &[TestFile], depot_id: u32, gid: u64) -> Vec<u8> {
+fn manifest_payload(files: &[TestFile]) -> Vec<u8> {
     let mut payload = Vec::new();
     for f in files {
         let mut mapping = Vec::new();
@@ -137,6 +134,14 @@ fn serialize_manifest_for(files: &[TestFile], depot_id: u32, gid: u64) -> Vec<u8
         }
         len_field(&mut payload, 1, &mapping);
     }
+    payload
+}
+
+/// Like `serialize_manifest` but with explicit metadata depot/GID, for
+/// tests whose specs use non-default ids (the engine validates metadata
+/// against the spec, as with real manifests).
+fn serialize_manifest_for(files: &[TestFile], depot_id: u32, gid: u64) -> Vec<u8> {
+    let payload = manifest_payload(files);
     let total: u64 = files.iter().map(|f| f.content.len() as u64).sum();
     let mut metadata = Vec::new();
     varint_field(&mut metadata, 1, depot_id as u64);
@@ -150,6 +155,18 @@ fn serialize_manifest_for(files: &[TestFile], depot_id: u32, gid: u64) -> Vec<u8
         out.extend_from_slice(&(section.len() as u32).to_le_bytes());
         out.extend_from_slice(section);
     }
+    out.extend_from_slice(&0xD64B_F064u32.to_le_bytes()); // EndOfManifest
+    out
+}
+
+/// Payload-only manifest with NO metadata section: parsed manifests carry
+/// `depot_id: None, manifest_id: None` (legacy payload-only shape).
+fn serialize_manifest_no_metadata(files: &[TestFile]) -> Vec<u8> {
+    let payload = manifest_payload(files);
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x1B81_B817u32.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
     out.extend_from_slice(&0xD64B_F064u32.to_le_bytes()); // EndOfManifest
     out
 }
@@ -2750,4 +2767,1538 @@ async fn persistence_failure_fails_depot_instead_of_reporting_success() {
     );
     let spec = omega_factor::load_job_spec(&out_dir).unwrap();
     assert_eq!(spec.status, "failed");
+}
+
+// ---------------------------------------------------------------------------
+// Priority-1 worker integrity regressions (PARITY_AUDIT findings 4-6):
+// actual CLI `resume -validate`, non-atomic same-inode reorder safety, and
+// terminal bookkeeping failures after durable per-depot completion.
+// ---------------------------------------------------------------------------
+
+fn tamper_same_size_same_mtime(path: &std::path::Path, expected: &[u8]) -> Vec<u8> {
+    let orig_mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+    let mut tampered = expected.to_vec();
+    tampered[0] ^= 0xFF;
+    {
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        use std::io::Write;
+        (&f).write_all(&tampered).unwrap();
+        f.set_modified(orig_mtime).unwrap();
+    }
+    tampered
+}
+
+fn run_cli_resume(out: &std::path::Path, extra: &[&str]) -> std::process::Output {
+    let mut args: Vec<String> = vec![
+        "resume".into(),
+        "-dir".into(),
+        out.to_str().unwrap().to_owned(),
+        "-depotkey".into(),
+        hex(&KEY),
+    ];
+    args.extend(extra.iter().map(|s| s.to_string()));
+    std::process::Command::new(env!("CARGO_BIN_EXE_omega_factor"))
+        .args(&args)
+        .output()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn priority1_cli_resume_validate_repairs_tamper_and_preserves_saved_default() {
+    let (manifest_bytes, wires, expected) = build_fixture();
+    let server = MockServer::start().await;
+    mount_chunks(&server, &wires).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path: manifest_path.clone(),
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
+    assert!(run_offline(req).await.unwrap().success());
+    assert!(
+        !omega_factor::load_job_spec(&out_dir)
+            .unwrap()
+            .request
+            .verify
+    );
+
+    let target = out_dir.join("data.bin");
+    // Baseline: plain CLI resume preserves saved verify=false, so the
+    // same-size/same-mtime tamper is skipped untouched.
+    let tampered = tamper_same_size_same_mtime(&target, &expected[1].1);
+    let plain = run_cli_resume(&out_dir, &[]);
+    assert!(
+        plain.status.success(),
+        "plain resume failed: {}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), tampered);
+
+    // Actual CLI resume -validate must apply the override to the saved
+    // request and repair the tamper.
+    let validated = run_cli_resume(&out_dir, &["-validate"]);
+    assert!(
+        validated.status.success(),
+        "resume -validate failed: {}",
+        String::from_utf8_lossy(&validated.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        expected[1].1,
+        "resume -validate must repair same-size/same-mtime corruption"
+    );
+    assert!(
+        omega_factor::load_job_spec(&out_dir)
+            .unwrap()
+            .request
+            .verify,
+        "validated resume must persist verify=true as the saved default"
+    );
+
+    // Saved default preserved: a later plain resume still validates.
+    let _tampered2 = tamper_same_size_same_mtime(&target, &expected[1].1);
+    let again = run_cli_resume(&out_dir, &[]);
+    assert!(
+        again.status.success(),
+        "plain resume after -validate failed: {}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), expected[1].1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn priority1_cli_resume_rejects_unsupported_flags_without_touching_install() {
+    let (manifest_bytes, wires, expected) = build_fixture();
+    let server = MockServer::start().await;
+    mount_chunks(&server, &wires).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path: manifest_path.clone(),
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
+    assert!(run_offline(req).await.unwrap().success());
+
+    let target = out_dir.join("data.bin");
+    let tampered = tamper_same_size_same_mtime(&target, &expected[1].1);
+    let spec_before = std::fs::read(out_dir.join(".omega/job.json")).unwrap();
+    for extra in [
+        &["-app", "480"][..],
+        &["-filelist", "/nonexistent-selection.txt"][..],
+        &["-max-downloads", "2"][..],
+        &["-cellid", "3"][..],
+        &["-non-atomic"][..],
+    ] {
+        let out = run_cli_resume(&out_dir, extra);
+        assert!(
+            !out.status.success(),
+            "unsupported resume flag {extra:?} must be rejected, not ignored"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unsupported"),
+            "stderr for {extra:?} must name the rejection as unsupported: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            tampered,
+            "rejected resume {extra:?} must not touch installed bytes"
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join(".omega/job.json")).unwrap(),
+            spec_before,
+            "rejected resume {extra:?} must not rewrite the saved spec"
+        );
+    }
+
+    // Proxy guard still enforced even when -validate (a supported flag)
+    // is supplied: no proxy and no explicit direct consent -> denied.
+    let dir2 = tempfile::tempdir().unwrap();
+    let out2 = dir2.path().join("install");
+    let mut proxied = empty_request(dir2.path(), &out2, 731, 10, &["ok.txt"]);
+    proxied.proxy = Some("socks5h://127.0.0.1:9".into());
+    assert!(run_offline(proxied).await.unwrap().success());
+    let before = std::fs::read(out2.join(".omega/job.json")).unwrap();
+    let denied = run_cli_resume(&out2, &["-validate"]);
+    assert!(
+        !denied.status.success(),
+        "resume -validate must not bypass the proxy guard"
+    );
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("proxy"),
+        "denial must mention the proxy requirement: {}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert_eq!(std::fs::read(out2.join(".omega/job.json")).unwrap(), before);
+
+    // Attached boolean values are rejected at parse time: `--allow-direct-
+    // resume=false` must NOT be treated as the bare consent flag (and must
+    // fail without launching the job at all).
+    for consent in ["--allow-direct-resume=false", "-allow-direct-resume=false"] {
+        let out = run_cli_resume(&out2, &[consent]);
+        assert!(
+            !out.status.success(),
+            "{consent} must be rejected, not treated as consent"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("does not take a value"),
+            "stderr for {consent} must reject the attached value: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read(out2.join(".omega/job.json")).unwrap(),
+            before,
+            "{consent} must fail before launching the job (spec untouched)"
+        );
+        assert_eq!(std::fs::read(out2.join("ok.txt")).unwrap(), b"");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn priority1_cli_resume_manifest_only_rejected_both_spellings_and_list_still_works() {
+    // A saved (running) spec exists, and the invocation carries inputs that
+    // are fully valid for `list` — so on the buggy parser, where
+    // `-manifest-only` overwrote the explicit `resume` subcommand, this
+    // would have run as `list` and succeeded. The explicit subcommand must
+    // stay authoritative and the flag must be rejected as unsupported.
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let req = empty_request(dir.path(), &out, DEPOT_ID, MANIFEST_GID, &["hello.txt"]);
+    omega_factor::save_job_spec(&out, &req, "running", Some("job-list".into())).unwrap();
+    let spec_before = std::fs::read(out.join(".omega/job.json")).unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    let depot_s = DEPOT_ID.to_string();
+    let gid_s = MANIFEST_GID.to_string();
+    let list_out_file = out.join(format!("manifest_{DEPOT_ID}_{MANIFEST_GID}.txt"));
+
+    for flag in ["-manifest-only", "-manifest_only"] {
+        let denied = run_cli_resume(
+            &out,
+            &[
+                "-app",
+                "480",
+                "-depot",
+                &depot_s,
+                "-manifest",
+                &gid_s,
+                "-manifestfile",
+                manifest_path.to_str().unwrap(),
+                flag,
+            ],
+        );
+        assert!(
+            !denied.status.success(),
+            "resume {flag} must be rejected, not switched to list"
+        );
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            stderr.contains("unsupported") && stderr.contains(flag),
+            "stderr for resume {flag} must name it as unsupported: {stderr}"
+        );
+        assert!(
+            !list_out_file.exists(),
+            "resume {flag} must not run list (no manifest txt written)"
+        );
+        assert_eq!(
+            std::fs::read(out.join(".omega/job.json")).unwrap(),
+            spec_before,
+            "resume {flag} must not touch the saved spec"
+        );
+    }
+
+    // Positive control: without an explicit subcommand, both spellings
+    // still mean `list` and succeed with valid inputs.
+    for flag in ["-manifest-only", "-manifest_only"] {
+        let listed = std::process::Command::new(env!("CARGO_BIN_EXE_omega_factor"))
+            .args([
+                flag,
+                "-app",
+                "480",
+                "-depot",
+                &depot_s,
+                "-manifest",
+                &gid_s,
+                "-manifestfile",
+                manifest_path.to_str().unwrap(),
+                "-depotkey",
+                &hex(&KEY),
+                "-dir",
+                out.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            listed.status.success(),
+            "bare {flag} must still list: {}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&listed.stdout).contains("hello.txt"),
+            "bare {flag} must list hello.txt: {}",
+            String::from_utf8_lossy(&listed.stdout)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_download_manifest_only_lists_without_downloading() {
+    // Explicit `download -manifest-only` must preserve the legacy listing
+    // behavior; it must never silently execute a download instead.
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    let _req = empty_request(dir.path(), &out, DEPOT_ID, MANIFEST_GID, &["hello.txt"]);
+    let depot_s = DEPOT_ID.to_string();
+    let gid_s = MANIFEST_GID.to_string();
+    for flag in ["-manifest-only", "-manifest_only"] {
+        let listed = std::process::Command::new(env!("CARGO_BIN_EXE_omega_factor"))
+            .args([
+                "download",
+                flag,
+                "-app",
+                "480",
+                "-depot",
+                &depot_s,
+                "-manifest",
+                &gid_s,
+                "-manifestfile",
+                manifest_path.to_str().unwrap(),
+                "-depotkey",
+                &hex(&KEY),
+                "-dir",
+                out.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            listed.status.success(),
+            "explicit download {flag} must list: {}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&listed.stdout).contains("hello.txt"),
+            "explicit download {flag} must list hello.txt: {}",
+            String::from_utf8_lossy(&listed.stdout)
+        );
+        assert!(
+            !out.join(".omega/job.json").exists(),
+            "explicit download {flag} must not start a download job"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_resume_manifest_overrides_and_ack_rejection() {
+    // Deleted saved (temp) manifest paths are supplied read-only via
+    // --resume-manifest; wrong-GID/duplicate/unknown overrides and
+    // missing inputs refuse before any content work, and an already
+    // acknowledged attempt is refused by the lease check in run_job.
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let mut req = empty_request(dir.path(), &out, DEPOT_ID, MANIFEST_GID, &["hello.txt"]);
+    let saved_bytes = std::fs::read(&req.depots[0].manifest_path).unwrap();
+    let gone_path = dir.path().join("gone.manifest");
+    req.depots[0].manifest_path = gone_path.clone();
+    omega_factor::save_job_spec(&out, &req, "running", Some("job-ovr".into())).unwrap();
+    let spec_before = std::fs::read(out.join(".omega/job.json")).unwrap();
+    let durable = dir.path().join("durable.manifest");
+    std::fs::write(&durable, &saved_bytes).unwrap();
+    let ovr = format!("{DEPOT_ID}={}", durable.display());
+
+    // Missing input, no override: refuse before touching the install.
+    let denied = run_cli_resume(&out, &["-cdn-server", "http://127.0.0.1:9"]);
+    assert!(
+        !denied.status.success(),
+        "missing saved manifest must refuse"
+    );
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("unavailable"),
+        "stderr: {}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert_eq!(
+        std::fs::read(out.join(".omega/job.json")).unwrap(),
+        spec_before
+    );
+
+    // Wrong-GID override file: identity mismatch refuses.
+    let wrong = dir.path().join("wrong.manifest");
+    let wrong_files = vec![TestFile {
+        name: "hello.txt".into(),
+        content: Vec::new(),
+        chunks: Vec::new(),
+    }];
+    std::fs::write(&wrong, serialize_manifest_for(&wrong_files, DEPOT_ID, 111)).unwrap();
+    let denied = run_cli_resume(
+        &out,
+        &[
+            "--resume-manifest",
+            &format!("{DEPOT_ID}={}", wrong.display()),
+            "-cdn-server",
+            "http://127.0.0.1:9",
+        ],
+    );
+    assert!(!denied.status.success(), "wrong-GID override must refuse");
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("identity does not match"),
+        "stderr: {}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert_eq!(
+        std::fs::read(out.join(".omega/job.json")).unwrap(),
+        spec_before
+    );
+
+    // Duplicate and unknown-depot overrides refuse.
+    let denied = run_cli_resume(
+        &out,
+        &["--resume-manifest", &ovr, "--resume-manifest", &ovr],
+    );
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("duplicate"));
+    let denied = run_cli_resume(&out, &["--resume-manifest", "999999=/tmp/x.manifest"]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("not in the saved job"));
+    assert_eq!(
+        std::fs::read(out.join(".omega/job.json")).unwrap(),
+        spec_before
+    );
+
+    // Exact durable override resumes and completes (empty file: no network).
+    let ok = run_cli_resume(
+        &out,
+        &[
+            "--resume-manifest",
+            &ovr,
+            "-cdn-server",
+            "http://127.0.0.1:9",
+        ],
+    );
+    assert!(
+        ok.status.success(),
+        "override resume must succeed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let spec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join(".omega/job.json")).unwrap()).unwrap();
+    assert_eq!(spec["status"], "completed");
+    let bound_job = spec["job_id"].as_str().unwrap().to_owned();
+
+    // Legacy ack (job-only) on disk: the lease check refuses a rerun.
+    std::fs::write(
+        out.join(".omega/finalization-done.json"),
+        format!("{{\"intent_id\":null,\"worker_job_id\":\"{bound_job}\"}}"),
+    )
+    .unwrap();
+    let spec_acked = std::fs::read(out.join(".omega/job.json")).unwrap();
+    let denied = run_cli_resume(
+        &out,
+        &[
+            "--resume-manifest",
+            &ovr,
+            "-cdn-server",
+            "http://127.0.0.1:9",
+        ],
+    );
+    assert!(!denied.status.success(), "acked attempt must refuse");
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("already finalized"),
+        "stderr: {}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert_eq!(
+        std::fs::read(out.join(".omega/job.json")).unwrap(),
+        spec_acked
+    );
+}
+
+fn run_worker_args(args: &[String]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_omega_factor"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn ack_regression_intent(intent_id: &str, gid: u64) -> omega_factor::jobspec::InstallIntent {
+    omega_factor::jobspec::InstallIntent {
+        intent_id: intent_id.to_owned(),
+        worker_job_id: None,
+        schema_version: omega_factor::jobspec::INSTALL_INTENT_SCHEMA,
+        appid: "480".into(),
+        game_name: "Sample".into(),
+        installdir: String::new(),
+        desired_depot_ids: vec![DEPOT_ID.to_string()],
+        manifests: std::collections::HashMap::from([(DEPOT_ID.to_string(), gid.to_string())]),
+        buildid: "1".into(),
+        branch: "public".into(),
+        pin_build: None,
+        is_rollback: false,
+        is_bundle_stale: false,
+        is_dlc_only: false,
+        selected_dlcs: Vec::new(),
+        selected_files: Vec::new(),
+        proxy_required: false,
+        is_standalone: false,
+    }
+}
+
+/// Plain fresh-download CLI args (no `resume`, no `-intent` unless the
+/// caller appends one): the public-CLI shape a user runs after an acked
+/// install to verify or update in place.
+fn plain_download_args(
+    out: &std::path::Path,
+    gid: u64,
+    manifest_path: &std::path::Path,
+    validate: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-app".into(),
+        "480".into(),
+        "-depot".into(),
+        DEPOT_ID.to_string(),
+        "-manifest".into(),
+        gid.to_string(),
+        "-manifestfile".into(),
+        manifest_path.to_str().unwrap().into(),
+        "-depotkey".into(),
+        hex(&KEY),
+        "-dir".into(),
+        out.to_str().unwrap().into(),
+    ];
+    if validate {
+        args.push("-validate".into());
+    }
+    args.push("-cdn-server".into());
+    args.push("http://127.0.0.1:9".into());
+    args
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fresh_verify_and_update_supersede_finalization_ack() {
+    // Reviewer regression: a completed+acknowledged attempt must refuse an
+    // exact *resume*, but a FRESH download/verify/update on the same output
+    // dir must supersede the prior ack (new running spec drops the stale
+    // ack) instead of failing with "attempt already finalized" — including
+    // a PLAIN CLI download with a changed GID and NO staged `-intent`,
+    // which must not inherit the completed attempt's saved intent (its
+    // manifest map pins the old GID and would reject the update).
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let mut req = empty_request(dir.path(), &out, DEPOT_ID, MANIFEST_GID, &["hello.txt"]);
+    req.install_intent = Some(ack_regression_intent("intent-ack-1", MANIFEST_GID));
+    assert!(run_offline(req).await.unwrap().success());
+    let bound_job = omega_factor::load_job_spec(&out)
+        .unwrap()
+        .job_id
+        .expect("completed job bound");
+    let ack_path = out.join(".omega/finalization-done.json");
+    let loose_intent_path = out.join(".omega/install-intent.json");
+    let acked = run_worker_args(&[
+        "ack-finalized".into(),
+        "-dir".into(),
+        out.to_str().unwrap().into(),
+        "-intent".into(),
+        "intent-ack-1".into(),
+        "-job".into(),
+        bound_job.clone(),
+    ]);
+    assert!(
+        acked.status.success(),
+        "ack-finalized must succeed: {}",
+        String::from_utf8_lossy(&acked.stderr)
+    );
+    assert!(ack_path.exists(), "ack must be durable");
+
+    // Exact resume of the acked attempt still refuses, untouched.
+    let denied = run_cli_resume(&out, &[]);
+    assert!(
+        !denied.status.success(),
+        "exact resume of acked attempt must refuse"
+    );
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("already finalized"),
+        "stderr: {}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert!(ack_path.exists(), "refused resume must not drop the ack");
+    assert!(
+        loose_intent_path.exists(),
+        "setup: acked intent-bound install must carry the loose intent sidecar"
+    );
+
+    // Plain SAME-GID fresh verify (public CLI, NO staged intent) after the
+    // ack — the reviewer repro: the new no-intent spec must retire the
+    // obsolete loose intent sidecar owned by the superseded attempt, so
+    // the old intent can never be attributed to the new job (its scope
+    // matches this same-GID spec, unlike a changed-GID update).
+    let same_gid_manifest = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    let plain_same_gid_verify = run_worker_args(&plain_download_args(
+        &out,
+        MANIFEST_GID,
+        &same_gid_manifest,
+        true,
+    ));
+    assert!(
+        plain_same_gid_verify.status.success(),
+        "plain same-GID fresh verify after ack must succeed: {}",
+        String::from_utf8_lossy(&plain_same_gid_verify.stderr)
+    );
+    let spec_same_gid = omega_factor::load_job_spec(&out).unwrap();
+    assert_eq!(spec_same_gid.status, "completed");
+    assert_eq!(
+        spec_same_gid.request.depots[0].manifest_id, MANIFEST_GID,
+        "same-GID verify keeps the GID"
+    );
+    assert!(
+        spec_same_gid.install_intent.is_none(),
+        "plain same-GID verify must not inherit the acked intent"
+    );
+    assert_ne!(
+        spec_same_gid.job_id.as_deref(),
+        Some(bound_job.as_str()),
+        "plain same-GID verify is a new attempt"
+    );
+    assert!(
+        !ack_path.exists(),
+        "plain same-GID verify drops the prior ack"
+    );
+    assert!(
+        !loose_intent_path.exists(),
+        "fresh no-intent supersede must retire the obsolete loose install-intent sidecar"
+    );
+
+    // Plain fresh update (public CLI, NO staged intent) to a changed GID
+    // after the ack: must succeed and must NOT inherit the completed
+    // attempt's intent (which pins the old GID in its manifest map).
+    let gid_v2 = MANIFEST_GID + 1;
+    let req_v2 = empty_request(dir.path(), &out, DEPOT_ID, gid_v2, &["hello2.txt"]);
+    let manifest_v2 = req_v2.depots[0].manifest_path.clone();
+    let plain_update = run_worker_args(&plain_download_args(&out, gid_v2, &manifest_v2, false));
+    assert!(
+        plain_update.status.success(),
+        "plain fresh update (changed GID, no -intent) after ack must succeed: {}",
+        String::from_utf8_lossy(&plain_update.stderr)
+    );
+    assert!(out.join("hello2.txt").exists(), "updated file must land");
+    let spec_update = omega_factor::load_job_spec(&out).unwrap();
+    assert_eq!(spec_update.status, "completed");
+    assert_eq!(spec_update.request.depots[0].manifest_id, gid_v2);
+    assert!(
+        spec_update.install_intent.is_none(),
+        "fresh superseding a completed attempt must not inherit its intent: {:?}",
+        spec_update.install_intent
+    );
+    assert!(
+        !ack_path.exists(),
+        "plain fresh update must supersede (drop) the prior attempt's ack"
+    );
+    assert!(
+        !loose_intent_path.exists(),
+        "plain fresh update keeps the retired loose intent sidecar gone"
+    );
+
+    // Plain fresh verify (no -intent) on the updated install.
+    let fresh_verify = run_worker_args(&plain_download_args(&out, gid_v2, &manifest_v2, true));
+    assert!(
+        fresh_verify.status.success(),
+        "plain fresh verify after ack must succeed: {}",
+        String::from_utf8_lossy(&fresh_verify.stderr)
+    );
+    let spec_verify = omega_factor::load_job_spec(&out).unwrap();
+    assert_eq!(spec_verify.status, "completed");
+    assert_eq!(spec_verify.request.depots[0].manifest_id, gid_v2);
+    assert!(
+        spec_verify.install_intent.is_none(),
+        "plain fresh verify must not inherit a completed attempt's intent"
+    );
+    assert!(
+        !loose_intent_path.exists(),
+        "plain fresh verify keeps the retired loose intent sidecar gone"
+    );
+
+    // A staged-intent fresh update binds a new intent that can be acked,
+    // then a plain (no -intent) fresh update to yet another GID after
+    // that ack must again succeed without inheriting the acked intent.
+    let gid_v3 = MANIFEST_GID + 2;
+    let req_v3 = empty_request(dir.path(), &out, DEPOT_ID, gid_v3, &["hello3.txt"]);
+    let manifest_v3 = req_v3.depots[0].manifest_path.clone();
+    let intent2_path = dir.path().join("intent-ack-2.json");
+    std::fs::write(
+        &intent2_path,
+        serde_json::to_string(&ack_regression_intent("intent-ack-2", gid_v3)).unwrap(),
+    )
+    .unwrap();
+    let mut staged_args = plain_download_args(&out, gid_v3, &manifest_v3, false);
+    staged_args.push("-intent".into());
+    staged_args.push(intent2_path.to_str().unwrap().into());
+    let staged_update = run_worker_args(&staged_args);
+    assert!(
+        staged_update.status.success(),
+        "staged fresh update must succeed: {}",
+        String::from_utf8_lossy(&staged_update.stderr)
+    );
+    let staged_job = omega_factor::load_job_spec(&out)
+        .unwrap()
+        .job_id
+        .expect("staged update job bound");
+    // The staged attempt's loose sidecar is current-owned: it must exist
+    // and bind exactly its (intent, job) pair.
+    let loose_staged: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&loose_intent_path).unwrap()).unwrap();
+    assert_eq!(loose_staged["intent_id"], "intent-ack-2");
+    assert_eq!(loose_staged["worker_job_id"], staged_job.as_str());
+    let acked2 = run_worker_args(&[
+        "ack-finalized".into(),
+        "-dir".into(),
+        out.to_str().unwrap().into(),
+        "-intent".into(),
+        "intent-ack-2".into(),
+        "-job".into(),
+        staged_job,
+    ]);
+    assert!(
+        acked2.status.success(),
+        "ack of staged fresh update must succeed: {}",
+        String::from_utf8_lossy(&acked2.stderr)
+    );
+    assert!(ack_path.exists());
+
+    let gid_v4 = MANIFEST_GID + 3;
+    let req_v4 = empty_request(dir.path(), &out, DEPOT_ID, gid_v4, &["hello4.txt"]);
+    let manifest_v4 = req_v4.depots[0].manifest_path.clone();
+    let plain_update2 = run_worker_args(&plain_download_args(&out, gid_v4, &manifest_v4, false));
+    assert!(
+        plain_update2.status.success(),
+        "plain fresh update (changed GID, no -intent) after staged ack must succeed: {}",
+        String::from_utf8_lossy(&plain_update2.stderr)
+    );
+    assert!(
+        out.join("hello4.txt").exists(),
+        "second updated file must land"
+    );
+    let spec_final = omega_factor::load_job_spec(&out).unwrap();
+    assert_eq!(spec_final.status, "completed");
+    assert_eq!(spec_final.request.depots[0].manifest_id, gid_v4);
+    assert!(
+        spec_final.install_intent.is_none(),
+        "plain fresh update after ack must not inherit the acked intent"
+    );
+    assert!(
+        !ack_path.exists(),
+        "plain fresh update must supersede (drop) the staged attempt's ack"
+    );
+    assert!(
+        !loose_intent_path.exists(),
+        "plain fresh update after staged ack must retire its loose intent sidecar"
+    );
+}
+
+#[cfg(unix)]
+fn make_fifo(path: &std::path::Path) {
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success(),
+        "mkfifo must succeed"
+    );
+}
+
+#[cfg(unix)]
+fn wait_for_child(child: &mut std::process::Child, secs: u64) -> std::process::ExitStatus {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("worker child did not exit within {secs}s");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn spawn_resume_with_fifo(
+    out: &std::path::Path,
+    fifo: &std::path::Path,
+    dir: &std::path::Path,
+) -> std::process::Child {
+    use std::process::{Command, Stdio};
+    let stdout = std::fs::File::create(dir.join("child-stdout.txt")).unwrap();
+    let stderr = std::fs::File::create(dir.join("child-stderr.txt")).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_omega_factor"))
+        .args([
+            "resume",
+            "-dir",
+            out.to_str().unwrap(),
+            "-depotkey",
+            &hex(&KEY),
+            "--resume-manifest",
+            &format!("{DEPOT_ID}={}", fifo.display()),
+            "-cdn-server",
+            "http://127.0.0.1:9",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_with_omitted_expected_flags_is_bound_to_loaded_snapshot() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // Reviewer regression: `resume --resume-manifest` with omitted
+    // -expected-job/-expected-intent loads spec A, but if spec B replaces
+    // it before the engine takes the install lease, the worker must refuse
+    // (bound to the loaded A snapshot) instead of executing A over B. The
+    // fifo rendezvous makes the interleaving deterministic: the writer's
+    // open returns only after the worker has loaded A and opened the
+    // replacement manifest for reading.
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let req_a = empty_request(dir.path(), &out, DEPOT_ID, MANIFEST_GID, &["hello.txt"]);
+    let valid_a = std::fs::read(&req_a.depots[0].manifest_path).unwrap();
+    omega_factor::save_job_spec(&out, &req_a, "running", Some("job-A".into())).unwrap();
+
+    let fifo = dir.path().join("resume-a.fifo");
+    make_fifo(&fifo);
+    let ready = Arc::new(AtomicBool::new(false));
+    let go = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let fifo = fifo.clone();
+        let ready = ready.clone();
+        let go = go.clone();
+        std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            ready.store(true, Ordering::SeqCst);
+            while !go.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            f.write_all(&valid_a).unwrap();
+            f.flush().unwrap();
+        })
+    };
+    let mut child = spawn_resume_with_fifo(&out, &fifo, dir.path());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.load(Ordering::SeqCst) {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("worker never opened the resume fifo (snapshot load rendezvous failed)");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // B replaces the saved spec while the worker is still blocked reading
+    // A's replacement manifest, before any install-lease work.
+    let req_b = empty_request(dir.path(), &out, DEPOT_ID, 999_999_999, &["b.txt"]);
+    omega_factor::save_job_spec(&out, &req_b, "running", Some("job-B".into())).unwrap();
+    let spec_b = std::fs::read(out.join(".omega/job.json")).unwrap();
+    go.store(true, Ordering::SeqCst);
+    writer.join().unwrap();
+    let status = wait_for_child(&mut child, 15);
+    let stderr = std::fs::read_to_string(dir.path().join("child-stderr.txt")).unwrap();
+    assert!(
+        !status.success(),
+        "stale snapshot resume must refuse after B replaced the spec; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("stale resume dispatch")
+            && stderr.contains("job-A")
+            && stderr.contains("job-B"),
+        "stderr must name stale dispatch A-vs-B: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(out.join(".omega/job.json")).unwrap(),
+        spec_b,
+        "refused stale resume must not overwrite B's spec"
+    );
+    assert!(
+        !out.join("hello.txt").exists(),
+        "stale snapshot A content must not execute over B"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_with_unbindable_spec_both_ids_absent_refuses_before_reading_inputs() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // Reviewer regression: a saved spec with BOTH job_id and intent absent
+    // cannot bind a resume dispatch (expected-* would both copy None and
+    // the engine lease checks would skip). The CLI must reject it
+    // actionably BEFORE reading any replacement/saved manifest input —
+    // proven here by a fifo that must never be opened for reading, plus
+    // no spec rewrite, no journal/lock (engine never ran, so no writes
+    // and no network).
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let req = empty_request(dir.path(), &out, DEPOT_ID, MANIFEST_GID, &["hello.txt"]);
+    let valid = std::fs::read(&req.depots[0].manifest_path).unwrap();
+    omega_factor::save_job_spec(&out, &req, "running", None).unwrap();
+    let loaded = omega_factor::load_job_spec(&out).unwrap();
+    assert!(loaded.job_id.is_none(), "fixture spec must have no job_id");
+    assert!(
+        loaded.install_intent.is_none(),
+        "fixture spec must have no intent"
+    );
+    let spec_before = std::fs::read(out.join(".omega/job.json")).unwrap();
+
+    let fifo = dir.path().join("unbindable.fifo");
+    make_fifo(&fifo);
+    let opened = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let fifo = fifo.clone();
+        let opened = opened.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true)
+                    .custom_flags((rustix::fs::OFlags::NONBLOCK).bits() as i32);
+                match opts.open(&fifo) {
+                    Ok(mut f) => {
+                        opened.store(true, Ordering::SeqCst);
+                        let _ = f.write_all(&valid);
+                        let _ = f.flush();
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+        })
+    };
+    let mut child = spawn_resume_with_fifo(&out, &fifo, dir.path());
+    let status = wait_for_child(&mut child, 15);
+    stop.store(true, Ordering::SeqCst);
+    writer.join().unwrap();
+    let stderr = std::fs::read_to_string(dir.path().join("child-stderr.txt")).unwrap();
+    assert!(
+        !status.success(),
+        "unbindable spec (both ids absent) must refuse resume; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("unbindable") && stderr.contains("fresh download"),
+        "stderr must be actionable (name unbindable spec + fresh-download retry): {stderr}"
+    );
+    assert!(
+        !opened.load(Ordering::SeqCst),
+        "replacement manifest input must never be opened/read for an unbindable spec"
+    );
+    assert_eq!(
+        std::fs::read(out.join(".omega/job.json")).unwrap(),
+        spec_before,
+        "refused unbindable resume must not rewrite the saved spec"
+    );
+    assert!(
+        !out.join(".omega/journal.log").exists() && !out.join(".omega/install.lock").exists(),
+        "engine must never run (no journal/lock writes, no network) for an unbindable spec"
+    );
+    assert!(!out.join("hello.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_manifest_replacement_bytes_are_bound_not_reread() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // Reviewer TOCTOU regression: the worker's resume pre-read sees valid
+    // identity bytes through the fifo, then a swapped-in payload-only
+    // (absent depot/GID) manifest is fed on the engine's re-read. The
+    // engine must consume exactly the bytes first read (bound), never
+    // re-open the replacement path, and land hello.txt — not evil.txt.
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let req_a = empty_request(dir.path(), &out, DEPOT_ID, MANIFEST_GID, &["hello.txt"]);
+    let valid_a = std::fs::read(&req_a.depots[0].manifest_path).unwrap();
+    omega_factor::save_job_spec(&out, &req_a, "running", Some("job-A".into())).unwrap();
+
+    let fifo = dir.path().join("resume-swap.fifo");
+    make_fifo(&fifo);
+    let mut child = spawn_resume_with_fifo(&out, &fifo, dir.path());
+
+    let valid_writer = {
+        let fifo = fifo.clone();
+        let valid_a = valid_a.clone();
+        std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            f.write_all(&valid_a).unwrap();
+            f.flush().unwrap();
+        })
+    };
+    valid_writer.join().unwrap();
+
+    let evil = serialize_manifest_no_metadata(&[TestFile {
+        name: "evil.txt".into(),
+        content: Vec::new(),
+        chunks: Vec::new(),
+    }]);
+    let stop = Arc::new(AtomicBool::new(false));
+    let evil_writer = {
+        let fifo = fifo.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Let the first read fully finish (reader closed) before
+            // polling, so this writer can only ever serve a *second*
+            // reader (the pre-fix engine re-read).
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            while !stop.load(Ordering::SeqCst) {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true)
+                    .custom_flags((rustix::fs::OFlags::NONBLOCK).bits() as i32);
+                match opts.open(&fifo) {
+                    Ok(mut f) => {
+                        let _ = f.write_all(&evil);
+                        let _ = f.flush();
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+        })
+    };
+    let status = wait_for_child(&mut child, 15);
+    stop.store(true, Ordering::SeqCst);
+    evil_writer.join().unwrap();
+    let stderr = std::fs::read_to_string(dir.path().join("child-stderr.txt")).unwrap();
+    assert!(
+        status.success(),
+        "resume with bound valid replacement bytes must succeed: {stderr}"
+    );
+    assert!(
+        out.join("hello.txt").exists(),
+        "the validated first-read manifest (hello.txt) must be the consumed one"
+    );
+    assert!(
+        !out.join("evil.txt").exists(),
+        "swapped second-read payload-only manifest must never execute"
+    );
+    let spec = omega_factor::load_job_spec(&out).unwrap();
+    assert_eq!(spec.status, "completed");
+    let persisted = &spec.request.depots[0].manifest_path;
+    assert!(
+        persisted.ends_with("resume-swap.fifo"),
+        "validated replacement path is persisted for future resumes: {persisted:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bound_resume_manifest_bytes_require_exact_identity_before_persist() {
+    // Engine ownership for replacements: bound bytes with absent or wrong
+    // depot/GID identity (or an unknown depot) refuse under the lease
+    // BEFORE the replacement request is persisted (saved spec untouched),
+    // while valid bound bytes are consumed exactly as supplied even when
+    // the on-disk replacement path holds garbage. Unbound legacy
+    // payload-only manifests keep their tolerant fresh-job behavior.
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let saved = empty_request(dir.path(), &out, DEPOT_ID, MANIFEST_GID, &["hello.txt"]);
+    let valid = std::fs::read(&saved.depots[0].manifest_path).unwrap();
+    let absent = serialize_manifest_no_metadata(&[TestFile {
+        name: "hello.txt".into(),
+        content: Vec::new(),
+        chunks: Vec::new(),
+    }]);
+    let wrong = serialize_manifest_for(
+        &[TestFile {
+            name: "hello.txt".into(),
+            content: Vec::new(),
+            chunks: Vec::new(),
+        }],
+        DEPOT_ID,
+        111,
+    );
+    omega_factor::save_job_spec(&out, &saved, "running", Some("job-bound".into())).unwrap();
+    let spec_before = std::fs::read(out.join(".omega/job.json")).unwrap();
+    let replacement_path = dir.path().join("replacement.manifest");
+
+    let mut keys = std::collections::HashMap::new();
+    keys.insert(DEPOT_ID, hex(&KEY));
+    let make_resume = |bound_depot: u32, bytes: Vec<u8>| {
+        let mut req = omega_factor::load_job_spec(&out)
+            .unwrap()
+            .into_request(&keys, None)
+            .unwrap();
+        req.depots[0].manifest_path = replacement_path.clone();
+        req.resume_manifest_bytes.insert(bound_depot, bytes);
+        req.expected_job_id = Some("job-bound".into());
+        req
+    };
+
+    for (label, bound_depot, bytes, needle) in [
+        (
+            "absent-identity",
+            DEPOT_ID,
+            absent.clone(),
+            "identity does not match",
+        ),
+        (
+            "wrong-gid",
+            DEPOT_ID,
+            wrong.clone(),
+            "identity does not match",
+        ),
+        ("unknown-depot", 999_999, valid.clone(), "not in this job"),
+    ] {
+        let err = run_offline(make_resume(bound_depot, bytes))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(needle),
+            "{label} bound bytes must refuse ({needle}): {err}"
+        );
+        assert_eq!(
+            std::fs::read(out.join(".omega/job.json")).unwrap(),
+            spec_before,
+            "{label} refusal must leave the saved spec untouched (no persisted replacement)"
+        );
+    }
+
+    // Valid bound bytes win over garbage at the on-disk replacement path:
+    // the engine consumes the bound bytes, never re-opens the path, and
+    // only then persists the replacement path.
+    std::fs::write(&replacement_path, b"not a manifest").unwrap();
+    let ok = run_offline(make_resume(DEPOT_ID, valid.clone()))
+        .await
+        .unwrap();
+    assert!(ok.success(), "valid bound bytes must execute: {ok:?}");
+    assert!(out.join("hello.txt").exists());
+    let spec = omega_factor::load_job_spec(&out).unwrap();
+    assert_eq!(spec.status, "completed");
+    assert_eq!(spec.request.depots[0].manifest_path, replacement_path);
+
+    // Unbound legacy payload-only (absent-identity) manifests remain
+    // tolerated on the fresh path.
+    let out2 = dir.path().join("install2");
+    let legacy_path = dir.path().join("legacy.manifest");
+    std::fs::write(&legacy_path, &absent).unwrap();
+    let mut fresh = JobRequest::new(480, out2.clone());
+    fresh.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path: legacy_path,
+        key_hex: hex(&KEY),
+    }];
+    assert!(
+        run_offline(fresh).await.unwrap().success(),
+        "unbound absent-identity manifest keeps legacy tolerant behavior"
+    );
+    assert!(out2.join("hello.txt").exists());
+}
+
+struct SwapFixture {
+    v1_manifest: Vec<u8>,
+    v2_manifest: Vec<u8>,
+    wires: Vec<(ChunkId, Vec<u8>)>,
+    ab: Vec<u8>,
+    ba: Vec<u8>,
+}
+
+fn swap_fixture() -> SwapFixture {
+    let a = pattern(201, 8_192);
+    let b = pattern(202, 8_192);
+    let (id_a, wire_a) = make_wire_chunk(&a);
+    let (id_b, wire_b) = make_wire_chunk(&b);
+    let chunk = |id: ChunkId, data: &[u8], offset: u64| {
+        (id, SteamAdler32::compute(data).0, data.len() as u32, offset)
+    };
+    let ab = [a.clone(), b.clone()].concat();
+    let ba = [b.clone(), a.clone()].concat();
+    let v1 = serialize_manifest_for(
+        &[TestFile {
+            name: "swap.bin".into(),
+            content: ab.clone(),
+            chunks: vec![chunk(id_a, &a, 0), chunk(id_b, &b, a.len() as u64)],
+        }],
+        DEPOT_ID,
+        111,
+    );
+    let v2 = serialize_manifest_for(
+        &[TestFile {
+            name: "swap.bin".into(),
+            content: ba.clone(),
+            chunks: vec![chunk(id_b, &b, 0), chunk(id_a, &a, b.len() as u64)],
+        }],
+        DEPOT_ID,
+        222,
+    );
+    SwapFixture {
+        v1_manifest: v1,
+        v2_manifest: v2,
+        wires: vec![(id_a, wire_a), (id_b, wire_b)],
+        ab,
+        ba,
+    }
+}
+
+fn swap_req(
+    out: &std::path::Path,
+    manifest_path: &std::path::Path,
+    gid: u64,
+    server: &MockServer,
+    non_atomic: bool,
+) -> JobRequest {
+    let mut req = JobRequest::new(480, out.to_path_buf());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: gid,
+        manifest_path: manifest_path.to_path_buf(),
+        key_hex: hex(&KEY),
+    }];
+    req.non_atomic = non_atomic;
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
+    req
+}
+
+/// Installs [A,B], then attempts the [B,A] reorder (same-inode moved-chunk
+/// reuse). Returns (destination bytes, reorder result, saved spec status).
+async fn swap_scenario(
+    non_atomic: bool,
+) -> (
+    Vec<u8>,
+    omega_factor::Result<omega_factor::JobReport>,
+    String,
+) {
+    let fx = swap_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let m1 = dir.path().join(format!("{DEPOT_ID}_111.manifest"));
+    let m2 = dir.path().join(format!("{DEPOT_ID}_222.manifest"));
+    std::fs::write(&m1, &fx.v1_manifest).unwrap();
+    std::fs::write(&m2, &fx.v2_manifest).unwrap();
+    let server = MockServer::start().await;
+    mount_chunks(&server, &fx.wires).await;
+
+    let r1 = run_offline(swap_req(&out, &m1, 111, &server, false))
+        .await
+        .unwrap();
+    assert!(r1.success(), "v1 install failed: {r1:?}");
+    assert_eq!(std::fs::read(out.join("swap.bin")).unwrap(), fx.ab);
+
+    let attempt = run_offline(swap_req(&out, &m2, 222, &server, non_atomic)).await;
+    let bytes = std::fs::read(out.join("swap.bin")).unwrap_or_default();
+    let status = omega_factor::load_job_spec(&out)
+        .map(|s| s.status)
+        .unwrap_or_else(|_| "<unreadable>".to_owned());
+    (bytes, attempt, status)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn priority1_atomic_reorder_succeeds_but_non_atomic_rejects_unchanged() {
+    let fx = swap_fixture();
+
+    let (bytes, attempt, _status) = swap_scenario(false).await;
+    let report = attempt.expect("atomic reorder must run");
+    assert!(report.success(), "atomic reorder failed: {report:?}");
+    assert_eq!(bytes, fx.ba, "atomic [A,B]->[B,A] reorder must succeed");
+
+    let (bytes, attempt, status) = swap_scenario(true).await;
+    match &attempt {
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(
+                msg.contains("non-atomic"),
+                "rejection must name -non-atomic: {msg}"
+            );
+            assert!(
+                msg.to_lowercase().contains("atomic"),
+                "rejection must explain the atomic retry: {msg}"
+            );
+        }
+        Ok(r) => {
+            panic!("non-atomic mode must be rejected before touching the install, got {r:?}")
+        }
+    }
+    assert_eq!(
+        bytes, fx.ab,
+        "rejected non-atomic reorder must leave destination bytes unchanged (not deleted/corrupt)"
+    );
+    assert_eq!(
+        status, "completed",
+        "rejected attempt must not overwrite the v1 completed spec"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn priority1_cli_resume_rejects_restored_non_atomic_spec_without_touching_install() {
+    let fx = swap_fixture();
+    let server = MockServer::start().await;
+    mount_chunks(&server, &fx.wires).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let m1 = dir.path().join(format!("{DEPOT_ID}_111.manifest"));
+    std::fs::write(&m1, &fx.v1_manifest).unwrap();
+    let r1 = run_offline(swap_req(&out, &m1, 111, &server, false))
+        .await
+        .unwrap();
+    assert!(r1.success());
+
+    let spec_path = out.join(".omega/job.json");
+    let raw = std::fs::read_to_string(&spec_path).unwrap();
+    assert!(raw.contains("\"non_atomic\": false"), "{raw}");
+    std::fs::write(
+        &spec_path,
+        raw.replace("\"non_atomic\": false", "\"non_atomic\": true"),
+    )
+    .unwrap();
+    let flipped = std::fs::read(&spec_path).unwrap();
+
+    let denied = run_cli_resume(&out, &[]);
+    assert!(
+        !denied.status.success(),
+        "restored non-atomic spec must be rejected, not executed"
+    );
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        stderr.contains("non-atomic"),
+        "stderr must name -non-atomic: {stderr}"
+    );
+    assert!(
+        stderr.to_lowercase().contains("atomic"),
+        "stderr must explain retrying atomically: {stderr}"
+    );
+    assert_eq!(std::fs::read(out.join("swap.bin")).unwrap(), fx.ab);
+    assert_eq!(
+        std::fs::read(&spec_path).unwrap(),
+        flipped,
+        "rejected restored-spec resume must not touch the saved spec"
+    );
+
+    // Supplied -non-atomic against an atomic saved spec is likewise rejected.
+    std::fs::write(
+        &spec_path,
+        String::from_utf8_lossy(&flipped).replace("\"non_atomic\": true", "\"non_atomic\": false"),
+    )
+    .unwrap();
+    let atomic_spec = std::fs::read(&spec_path).unwrap();
+    let denied2 = run_cli_resume(&out, &["-non-atomic"]);
+    assert!(
+        !denied2.status.success(),
+        "supplied -non-atomic resume must be rejected"
+    );
+    assert_eq!(std::fs::read(out.join("swap.bin")).unwrap(), fx.ab);
+    assert_eq!(std::fs::read(&spec_path).unwrap(), atomic_spec);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalObstruction {
+    CompactionTmp,
+    /// Make `.omega` read-only mid-transfer: the stale `running` spec file
+    /// written at job start is preserved untouched, but every new file the
+    /// terminal housekeeping needs (spec tmp, compaction tmp) fails.
+    OmegaDirReadonly,
+}
+
+struct ObstructTerminalOnFetch {
+    omega: PathBuf,
+    wire: Vec<u8>,
+    obstruction: TerminalObstruction,
+}
+
+impl wiremock::Respond for ObstructTerminalOnFetch {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        match self.obstruction {
+            TerminalObstruction::CompactionTmp => {
+                let _ = std::fs::create_dir(self.omega.join("journal.log.tmp"));
+            }
+            TerminalObstruction::OmegaDirReadonly => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &self.omega,
+                        std::fs::Permissions::from_mode(0o555),
+                    );
+                }
+                #[cfg(not(unix))]
+                {
+                    let p = self.omega.join("job.json");
+                    let _ = std::fs::remove_file(&p);
+                    let _ = std::fs::create_dir(&p);
+                }
+            }
+        }
+        ResponseTemplate::new(200).set_body_bytes(self.wire.clone())
+    }
+}
+
+/// One-chunk job whose CDN responder obstructs terminal housekeeping
+/// mid-transfer (after the install lease/journal are open), deterministically:
+/// either the journal compaction tmp path, or the `.omega` directory made
+/// read-only so the final spec save fails while the stale `running` spec
+/// file itself is preserved.
+async fn terminal_obstruction_scenario(
+    obstruction: TerminalObstruction,
+) -> (
+    omega_factor::Result<omega_factor::JobReport>,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<omega_factor::journal::Record>,
+    String,
+    Vec<omega_factor::IncompleteDepot>,
+) {
+    let payload = pattern(93, 4_096);
+    let (cid, wire) = make_wire_chunk(&payload);
+    let manifest_bytes = serialize_manifest(&[TestFile {
+        name: "app.bin".into(),
+        content: payload.clone(),
+        chunks: vec![(
+            cid,
+            SteamAdler32::compute(&payload).0,
+            payload.len() as u32,
+            0,
+        )],
+    }]);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/depot/{DEPOT_ID}/chunk/{cid}")))
+        .respond_with(ObstructTerminalOnFetch {
+            omega: out.join(".omega"),
+            wire,
+            obstruction,
+        })
+        .mount(&server)
+        .await;
+
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        server.address()
+    ))
+    .unwrap()]);
+
+    let result = run_offline(req).await;
+    // Restore `.omega` writability so assertions/tempdir cleanup can read
+    // and remove state regardless of the obstruction used.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ =
+            std::fs::set_permissions(out.join(".omega"), std::fs::Permissions::from_mode(0o755));
+    }
+    let bytes = std::fs::read(out.join("app.bin")).unwrap_or_default();
+    let (records, _) = journal::replay(&out.join(".omega/journal.log")).unwrap_or_default();
+    let status = omega_factor::load_job_spec(&out)
+        .map(|s| s.status)
+        .unwrap_or_else(|_| "<unreadable>".to_owned());
+    let incomplete = omega_factor::find_incomplete_jobs(&out);
+    (result, payload, bytes, records, status, incomplete)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn priority1_terminal_compaction_failure_is_warning_not_fatal_after_durable_completion() {
+    let (result, payload, bytes, records, status, incomplete) =
+        terminal_obstruction_scenario(TerminalObstruction::CompactionTmp).await;
+    let report = result.expect(
+        "compaction failure after all depots durably completed must be a warning, not fatal",
+    );
+    assert!(report.success(), "report: {report:?}");
+    assert_eq!(bytes, payload);
+    assert_eq!(status, "completed");
+    assert!(
+        records.iter().any(|r| r.kind == "depot_completed"),
+        "per-depot durable completion must be in the journal: {records:?}"
+    );
+    assert!(
+        records.iter().any(|r| r.kind == "job_finished"),
+        "fallback must leave a durable job_finished record: {records:?}"
+    );
+    assert!(
+        incomplete.is_empty(),
+        "completed depots must not resurrect as incomplete: {incomplete:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn priority1_terminal_spec_save_failure_is_warning_not_fatal_after_durable_completion() {
+    let (result, payload, bytes, records, status, incomplete) =
+        terminal_obstruction_scenario(TerminalObstruction::OmegaDirReadonly).await;
+    let report = result
+        .expect("final spec-save failure after durable completion must be a warning, not fatal");
+    assert!(report.success(), "report: {report:?}");
+    assert_eq!(bytes, payload);
+    assert_eq!(
+        status, "running",
+        "the stale running spec written at job start must be preserved (audited state: content correct, spec still running, .omega read-only blocked the final save)"
+    );
+    assert!(
+        records.iter().any(|r| r.kind == "depot_completed"),
+        "per-depot durable completion must be in the journal: {records:?}"
+    );
+    assert!(
+        records.iter().any(|r| r.kind == "job_finished"),
+        "fallback-appended journal must carry durable job_finished for reconciliation: {records:?}"
+    );
+    assert!(
+        incomplete.is_empty(),
+        "completed depots must not resurrect as incomplete: {incomplete:?}"
+    );
 }

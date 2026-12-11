@@ -659,7 +659,16 @@ impl Pool {
             let secs = (2u64 << st.failures.min(4)).min(30);
             Duration::from_secs(secs)
         });
-        st.cooldown_until = Some(Instant::now() + cooldown);
+        // The cooldown is shared pool state: a concurrent fetch may have
+        // set a longer backoff (e.g. an explicit CDN Retry-After). Never
+        // shorten an active cooldown — a zero cooldown from this failure
+        // (the transient token-broker path) applies only when no active
+        // cooldown exists.
+        let until = Instant::now() + cooldown;
+        st.cooldown_until = Some(match st.cooldown_until {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
     }
 
     /// Penalize a host whose transport succeeded but whose payload failed
@@ -674,7 +683,13 @@ impl Pool {
         };
         st.failures += 1;
         let secs = (2u64 << st.failures.min(4)).min(30);
-        st.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+        // As in `report_failure`: never shorten a concurrent fetch's
+        // active shared cooldown.
+        let until = Instant::now() + Duration::from_secs(secs);
+        st.cooldown_until = Some(match st.cooldown_until {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
     }
 
     /// A fetch succeeded on this host for this depot: any earlier auth
@@ -751,6 +766,23 @@ enum AttemptOutcome {
         latency_ms: f64,
     },
     Cancelled,
+}
+
+/// Diagnostic for a pool-wait budget expiry. A transient token-broker
+/// failure retained from earlier in the fetch is appended alongside the
+/// wait-timeout context so the outage is not lost when every host is
+/// cooling down / saturated.
+fn pool_wait_timeout_message(depot_id: u32, transient_broker_error: Option<&str>) -> String {
+    match transient_broker_error {
+        Some(diagnostic) => format!(
+            "timed out waiting for an available CDN server for depot {}: {}",
+            depot_id, diagnostic
+        ),
+        None => format!(
+            "timed out waiting for an available CDN server for depot {}",
+            depot_id
+        ),
+    }
 }
 
 pub struct SmartFetcher {
@@ -1197,6 +1229,17 @@ impl SmartFetcher {
         let mut minted_for_host: HashSet<String> = HashSet::new();
         let mut not_found_servers: HashSet<usize> = HashSet::new();
         let mut last_message = String::from("no CDN servers to try");
+        // Token-broker outcomes within this fetch, keyed by vhost. The
+        // broker contract is `Ok(Some(token))` = granted, `Ok(None)` =
+        // definitive negative (no token for this depot/host), `Err(..)` =
+        // transient transport/service failure. Only the definitive case
+        // may auth-mark the host; a transient failure must not stick, or
+        // the next fetch would hit `AllAuthRequired` at `pick` and never
+        // consult the broker again. `minted_for_host` bounds the broker
+        // to one attempt per (fetch, host) either way.
+        let mut transient_broker_for_host: HashMap<String, String> = HashMap::new();
+        let mut last_transient_broker_error: Option<String> = None;
+        let mut last_auth_diagnostic: Option<String> = None;
 
         for attempt in 0..max_attempts {
             if self.control.is_cancelled() {
@@ -1210,18 +1253,31 @@ impl SmartFetcher {
             let mut lease = loop {
                 match self.pool.pick(depot_id.0, &tried).await {
                     Pick::AllAuthRequired => {
-                        return Err(FetchError::AuthRequired(format!(
-                            "all CDN servers require an auth token for depot {}",
-                            depot_id.0
-                        )));
+                        // A transient broker failure seen earlier in this
+                        // fetch is an outage, not a denial: surface it as
+                        // Transient with its diagnostic intact instead of
+                        // misreporting it as a permanent auth failure.
+                        if let Some(diagnostic) = &last_transient_broker_error {
+                            return Err(FetchError::Transient(diagnostic.clone()));
+                        }
+                        return Err(FetchError::AuthRequired(match &last_auth_diagnostic {
+                            Some(diagnostic) => format!(
+                                "all CDN servers require an auth token for depot {}: {}",
+                                depot_id.0, diagnostic
+                            ),
+                            None => format!(
+                                "all CDN servers require an auth token for depot {}",
+                                depot_id.0
+                            ),
+                        }));
                     }
                     Pick::Ready { lease } => break lease,
                     Pick::Wait { duration } => {
                         let remaining = pick_deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {
-                            return Err(FetchError::Transient(format!(
-                                "timed out waiting for an available CDN server for depot {}",
-                                depot_id.0
+                            return Err(FetchError::Transient(pool_wait_timeout_message(
+                                depot_id.0,
+                                last_transient_broker_error.as_deref(),
                             )));
                         }
                         tokio::select! {
@@ -1278,10 +1334,21 @@ impl SmartFetcher {
                     if timed_out && latency_ms > 0.0 {
                         self.pool.record_latency(used_idx, latency_ms).await;
                     }
+                    let mut transient_broker_failure = false;
                     if auth_required {
+                        last_auth_diagnostic = Some(last_message.clone());
                         if let Some(ref broker) = self.token_broker {
                             let server = self.pool.server(used_idx).await;
-                            if !minted_for_host.contains(&server.vhost) {
+                            if let Some(diagnostic) = transient_broker_for_host.get(&server.vhost) {
+                                // The broker already failed transiently for
+                                // this host during this fetch (the minted
+                                // set bounds it to one attempt per host).
+                                // This 403 is the same outage, not a fresh
+                                // definitive denial.
+                                transient_broker_failure = true;
+                                last_transient_broker_error = Some(diagnostic.clone());
+                                last_auth_diagnostic = Some(diagnostic.clone());
+                            } else if !minted_for_host.contains(&server.vhost) {
                                 minted_for_host.insert(server.vhost.clone());
                                 let token = tokio::select! {
                                     biased;
@@ -1290,6 +1357,29 @@ impl SmartFetcher {
                                         broker.get_token(self.app_id, depot_id.0, &server.vhost)) =>
                                         token.unwrap_or_else(|_| Err("CDN token broker timed out".to_owned())),
                                 };
+                                // Classify the broker outcome before the
+                                // granted-token retry below: `Err` (incl.
+                                // timeout) is transient and must neither
+                                // auth-mark the host nor lose its diagnostic;
+                                // `Ok(None)`/empty is a definitive negative.
+                                if let Err(broker_error) = &token {
+                                    let diagnostic = format!(
+                                        "{}; CDN token broker failed for {}: {}",
+                                        last_message, server.vhost, broker_error
+                                    );
+                                    transient_broker_for_host
+                                        .insert(server.vhost.clone(), diagnostic.clone());
+                                    last_transient_broker_error = Some(diagnostic.clone());
+                                    last_auth_diagnostic = Some(diagnostic);
+                                    transient_broker_failure = true;
+                                } else if matches!(&token, Ok(None))
+                                    || matches!(&token, Ok(Some(suffix)) if suffix.is_empty())
+                                {
+                                    last_auth_diagnostic = Some(format!(
+                                        "{}; token broker returned no token for {}",
+                                        last_message, server.vhost
+                                    ));
+                                }
                                 if let Ok(Some(suffix)) = token {
                                     if !suffix.is_empty() {
                                         self.tokens.lock().await.insert(
@@ -1368,8 +1458,29 @@ impl SmartFetcher {
                     if not_found {
                         not_found_servers.insert(used_idx);
                     }
+                    // A transient broker failure must not auth-mark the
+                    // host — that mark (180s TTL) is what made the outage
+                    // sticky and blocked the next fetch from ever reaching
+                    // the broker. Cooldown: an explicit CDN Retry-After
+                    // still applies; absent one, `Some(ZERO)` requests no
+                    // *new* cooldown so the next fetch can retry the broker
+                    // immediately — `report_failure` retains any active
+                    // shared cooldown a concurrent fetch already set, so
+                    // zero applies only when neither is present. This
+                    // fetch's loop still rotates to other hosts first via
+                    // `tried`.
+                    let effective_retry_after = if transient_broker_failure {
+                        retry_after.or(Some(Duration::ZERO))
+                    } else {
+                        retry_after
+                    };
                     self.pool
-                        .report_failure(used_idx, depot_id.0, retry_after, auth_required)
+                        .report_failure(
+                            used_idx,
+                            depot_id.0,
+                            effective_retry_after,
+                            auth_required && !transient_broker_failure,
+                        )
                         .await;
                     lease.disarm();
                     if not_found && not_found_servers.len() >= pool_len {
@@ -1386,7 +1497,9 @@ impl SmartFetcher {
                 }
             }
         }
-        Err(FetchError::Transient(last_message))
+        Err(FetchError::Transient(
+            last_transient_broker_error.unwrap_or(last_message),
+        ))
     }
 }
 
@@ -1577,6 +1690,72 @@ mod tests {
                 .insert(100, Instant::now() - Duration::from_secs(1));
         }
         assert!(matches!(pool.pick(100, &[]).await, Pick::Ready { .. }));
+    }
+
+    #[tokio::test]
+    async fn report_failure_never_shortens_active_shared_cooldown() {
+        // Regression: the transient token-broker path reports a zero
+        // cooldown ("no new cooldown") when the CDN gave no Retry-After.
+        // That must not shorten a cooldown a concurrent fetch already set
+        // on the shared host state, and must not auth-mark the host.
+        let control = Control::new(4);
+        let s0 = Server::parse_explicit("http://s0.example:80").unwrap();
+        let pool = Pool::new(vec![s0], control);
+
+        // Concurrent fetch sets a long explicit backoff.
+        pool.report_failure(0, 100, Some(Duration::from_secs(30)), false)
+            .await;
+        // Transient-broker-style report: zero cooldown, not auth-required.
+        pool.report_failure(0, 100, Some(Duration::ZERO), false)
+            .await;
+
+        {
+            let inner = pool.inner.lock().await;
+            let st = &inner.states[0];
+            assert!(
+                st.auth_depots.is_empty(),
+                "transient broker failure must not auth-mark the host"
+            );
+            let remaining = st
+                .cooldown_until
+                .expect("cooldown retained")
+                .saturating_duration_since(Instant::now());
+            assert!(
+                remaining > Duration::from_secs(25),
+                "zero cooldown shortened the active shared cooldown: {remaining:?}"
+            );
+        }
+        // Host is cooling down (Wait), neither ready nor auth-blocked.
+        assert!(matches!(
+            pool.pick(100, &[]).await,
+            Pick::Wait { duration } if duration > Duration::from_secs(25)
+        ));
+
+        // An explicit longer backoff still extends the cooldown.
+        pool.report_failure(0, 100, Some(Duration::from_secs(60)), false)
+            .await;
+        let inner = pool.inner.lock().await;
+        let remaining = inner.states[0]
+            .cooldown_until
+            .expect("cooldown extended")
+            .saturating_duration_since(Instant::now());
+        assert!(
+            remaining > Duration::from_secs(50),
+            "explicit longer cooldown did not extend: {remaining:?}"
+        );
+    }
+
+    #[test]
+    fn pool_wait_timeout_message_retains_broker_diagnostic() {
+        assert_eq!(
+            pool_wait_timeout_message(731, Some("HTTP 403 from h; CDN token broker failed: boom")),
+            "timed out waiting for an available CDN server for depot 731: \
+             HTTP 403 from h; CDN token broker failed: boom"
+        );
+        assert_eq!(
+            pool_wait_timeout_message(731, None),
+            "timed out waiting for an available CDN server for depot 731"
+        );
     }
 
     #[tokio::test]

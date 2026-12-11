@@ -28,10 +28,27 @@ from core.tasks.omega_download_task import OmegaDownloadTask
 
 FAKE_WORKER = r'''
 import json, os, sys, time
+if "--help" in sys.argv or "-h" in sys.argv:
+    print("omega_factor -intent <file> -expected-intent <id> -expected-job <id> -remaining-only ack-finalized -validate --allow-direct-resume")
+    sys.exit(0)
 outdir = os.environ["FAKE_OMEGA_DIR"]
 scenario = os.environ.get("FAKE_OMEGA_SCENARIO", "success")
 with open(os.path.join(outdir, "argv.json"), "w") as f:
     json.dump(sys.argv, f)
+# Faithful worker seam: the real worker durably binds spec job_id (+intent
+# worker_job_id) under its lease BEFORE emitting job_started. Emulate that
+# persistence so marker/spec binding checks see the same state.
+try:
+    _dir = sys.argv[sys.argv.index("-dir") + 1] if "-dir" in sys.argv else None
+    _spec_path = os.path.join(_dir, ".omega", "job.json") if _dir else None
+    if _spec_path and os.path.exists(_spec_path):
+        _spec = json.load(open(_spec_path))
+        _spec["job_id"] = "fake-1"
+        if isinstance(_spec.get("install_intent"), dict):
+            _spec["install_intent"]["worker_job_id"] = "fake-1"
+        json.dump(_spec, open(_spec_path, "w"))
+except Exception:
+    pass
 def emit(obj):
     print(json.dumps(obj), flush=True)
 emit({"type":"job_started","job_id":"fake-1","depots":1})
@@ -207,11 +224,10 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertIn("481", argv)
         self.assertIn(self.manifest_file, argv)
 
-    def test_partial_skipped_depots_fail_job_despite_successful_download(self):
+    def test_partial_skipped_depots_fail_before_launch(self):
         # Audit bug: one selected depot fails manifest prep while another
-        # downloads fine. DDM errors after the valid depots so ASSella never
-        # finalizes a partial install; omega must do the same instead of
-        # emitting completed().
+        # downloads fine. Omega must fail before launching the worker so a
+        # partial install is never produced or finalized.
         task = self._start("success")
 
         def fake_prepare_partial(_self, game_data, selected, dest_path, proxy_url=None, require_dotnet=True):
@@ -236,6 +252,8 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertIs(kind, RuntimeError)
         self.assertIn("Download incomplete", msg)
         self.assertIn("482", msg)
+        # Fail-before-launch: the fake worker was never invoked.
+        self.assertFalse(Path(self.fake_dir, "argv.json").exists())
 
     def test_stop_sends_cooperative_cancel_without_immediate_terminate(self):
         from unittest.mock import MagicMock
@@ -360,6 +378,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         task.progress_percentage.connect(pcts.append)
 
         lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
             {"type": "depot_started", "depot_id": 1, "manifest_id": 10, "total_bytes": 1000, "total_compressed_bytes": 500, "total_files": 1},
             {"type": "depot_started", "depot_id": 2, "manifest_id": 20, "total_bytes": 1000, "total_compressed_bytes": 500, "total_files": 1},
             {"type": "progress", "depot_id": 1, "completed_bytes": 600, "total_bytes": 1000, "wire_bytes_total": 300, "verified_bytes": 0, "reused_bytes": 0, "planned_wire_bytes": 500},
@@ -390,6 +409,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         pcts = []
         task.progress_percentage.connect(pcts.append)
         lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
             {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 500, "total_files": 1},
             {"type": "file_plan", "depot_id": 481, "filename": "big.pck", "fetch_chunks": 4, "fetch_wire_bytes": 500, "reused_bytes": 0},
         ]
@@ -416,6 +436,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         messages = []
         task.progress.connect(messages.append)
         lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
             {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 0, "total_files": 300},
         ]
         lines += [
@@ -450,6 +471,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         task = OmegaDownloadTask()
         task.process = MagicMock()
         task.process.stdout = io.BytesIO(
+            b'{"type":"job_started","job_id":"j","depots":1}\n'
             b'{"type":"phase","depot_id":481,"filename":"big.pck","phase":"planning"}\n'
             b'{"type":"job_finished","job_id":"j","success":true,"wire_bytes":0,"chunks_fetched":0,"retries":0}\n'
         )
@@ -568,6 +590,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         os.makedirs(tmp_man_dir, exist_ok=True)
         Path(tmp_man_dir, "481_999.manifest").write_bytes(b"valid-enough-bytes")
         with patch("core.tasks.download_depots_task.get_settings", return_value=s), \
+             patch("core.tasks.download_depots_task.get_dotnet_path", return_value="dotnet"), \
              patch("tempfile.gettempdir", return_value=self.tmp), \
              patch("utils.manifest_resolver.sanitize_manifest_file"), \
              patch("utils.manifest_resolver.is_valid_manifest", return_value=True):
@@ -741,6 +764,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         # Out-of-order mix: FilePlan (2M reused, 4M planned), Progress (4M completed,
         # 4M planned), then ChunkCompleted (1M -> max stays 4M, then +2M -> 5M).
         lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
             {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 10_000_000, "total_compressed_bytes": 0, "total_files": 1},
             {"type": "file_plan", "depot_id": 481, "filename": "big.pck", "fetch_chunks": 2, "fetch_wire_bytes": 4_000_000, "reused_bytes": 2_000_000},
             {"type": "progress", "depot_id": 481, "completed_bytes": 4_000_000, "total_bytes": 10_000_000, "planned_wire_bytes": 4_000_000, "wire_bytes_total": 0},
@@ -776,6 +800,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
 
         task.progress.connect(on_progress)
         lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
             {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 500, "total_files": 3},
             {"type": "phase", "depot_id": 481, "filename": "big.pck", "phase": "hashing"},
             {"type": "file_plan", "depot_id": 481, "filename": "tiny.txt", "fetch_chunks": 1, "fetch_wire_bytes": 10, "reused_bytes": 0},
@@ -799,6 +824,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         task = OmegaDownloadTask()
         task.download_dir = self.out_dir
         lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
             {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 0, "total_files": 1},
             {"type": "phase", "depot_id": 481, "filename": "big.pck", "phase": "hashing"},
             {"type": "file_skipped", "depot_id": 481, "filename": "big.pck"},
@@ -850,6 +876,513 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertFalse(task._is_paused)
         self.assertIn(b'"cmd": "resume"', proc.stdin.getvalue())
 
+    # -- required-proxy resume gate -------------------------------------------
+
+    def _write_spec_fixture(self, job_id="j-spec", proxy_present=True, intent=None):
+        """Write a saved Rust spec matching _resume_game_data on disk."""
+        manifest482 = Path(self.tmp) / "482_888.manifest"
+        manifest482.write_bytes(b"fake-manifest-482")
+        omega_dir = Path(self.out_dir) / ".omega"
+        omega_dir.mkdir(parents=True, exist_ok=True)
+        spec = {
+            "schema_version": 1,
+            "status": "running",
+            "saved_unix": 1700000000,
+            "job_id": job_id,
+            "request": {
+                "app_id": 480,
+                "depots": [
+                    {"depot_id": 481, "manifest_id": 999,
+                     "manifest_path": self.manifest_file, "key_hex": ""},
+                    {"depot_id": 482, "manifest_id": 888,
+                     "manifest_path": str(manifest482), "key_hex": ""},
+                ],
+                "output_dir": self.out_dir,
+                "verify": False,
+                "filelist": None,
+                "proxy_present": proxy_present,
+                "proxy_required": proxy_present,
+            },
+            "key_fingerprints": {},
+            "install_intent": intent,
+        }
+        (omega_dir / "job.json").write_text(json.dumps(spec), encoding="utf-8")
+        return manifest482
+
+    def _resume_game_data(self, proxy_required=True, keys_complete=True):
+        from core.omega_resume import build_install_intent
+
+        intent = build_install_intent(
+            {"appid": "480", "game_name": "Fake", "buildid": "555"},
+            ["481", "482"],
+            manifests={"481": "999", "482": "888"},
+            proxy_required=proxy_required,
+            output_dir=self.out_dir,
+        )
+        manifest482 = self._write_spec_fixture(intent=intent, proxy_present=proxy_required)
+        return {
+            "appid": "480",
+            "game_name": "Fake",
+            "from_omega_resume": True,
+            "_omega_resume_output_dir": self.out_dir,
+            "_omega_resume_job_id": "j-spec",
+            "_omega_intent_id": intent["intent_id"],
+            "_omega_resume_proxy_required": proxy_required,
+            "_omega_proxy_gate_pending": proxy_required,
+            "_omega_install_intent": intent,
+            "_resume_keys": {"481": "ab" * 32, "482": "ab" * 32} if keys_complete else {},
+            "_omega_resume_spec_depots": [
+                {"depot_id": "481", "manifest_id": "999", "manifest_path": self.manifest_file},
+                {"depot_id": "482", "manifest_id": "888", "manifest_path": str(manifest482)},
+            ]
+            if keys_complete
+            else [],
+        }
+
+    def test_build_resume_argv_direct_flag_only_on_explicit_consent(self):
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        direct = task._build_resume_argv("/bin/omega", "keys.txt", None, allow_direct_resume=True)
+        self.assertIn("--allow-direct-resume", direct)
+        self.assertNotIn("-proxy", direct)
+        proxied = task._build_resume_argv(
+            "/bin/omega", "keys.txt", "socks5h://127.0.0.1:1080", allow_direct_resume=True
+        )
+        self.assertIn("socks5h://127.0.0.1:1080", proxied)
+        self.assertNotIn("--allow-direct-resume", proxied)
+        plain = task._build_resume_argv("/bin/omega", "keys.txt", None)
+        self.assertNotIn("--allow-direct-resume", plain)
+        self.assertTrue(all("false" not in a.lower() for a in direct))
+
+    def test_required_proxy_resume_explicit_direct_uses_rust_resume(self):
+        task = self._start("success")
+        prep_calls = []
+
+        def counting_prepare(_self, *a, **kw):
+            prep_calls.append((a, kw))
+            raise AssertionError("prep must not run when the saved spec is complete")
+
+        prompt_kwargs = {}
+
+        def fake_prompt(msg, **kw):
+            prompt_kwargs.update(kw)
+            return "direct"
+
+        from core.omega_resume import write_install_intent
+
+        game_data = self._resume_game_data()
+        write_install_intent(self.out_dir, game_data["_omega_install_intent"])
+        with patch.object(DownloadDepotsTask, "_prepare_downloads", counting_prepare), \
+             patch.object(DownloadDepotsTask, "_setup_stealth_proxy", return_value=None), \
+             patch("utils.kuroko.prompt_stealth_fallback", side_effect=fake_prompt):
+            task.run(game_data, ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 1)
+        self.assertEqual(self.events["error"], [])
+        self.assertEqual(prep_calls, [])
+        self.assertEqual(prompt_kwargs.get("on_timeout"), "cancel")
+        argv = json.loads(Path(self.fake_dir, "argv.json").read_text())
+        self.assertEqual(argv[1], "resume")
+        self.assertIn("--allow-direct-resume", argv)
+        self.assertNotIn("-proxy", argv)
+        self.assertIn("-depotkeys", argv)
+        # Exact attempt binding + recovery-only scope for Rust.
+        self.assertIn("-expected-job", argv)
+        self.assertEqual(argv[argv.index("-expected-job") + 1], "j-spec")
+        self.assertIn("-expected-intent", argv)
+        self.assertIn("-remaining-only", argv)
+        # Intent retained full desired set in payload/spec; marker written.
+        self.assertEqual(
+            game_data["_omega_install_intent"]["desired_depot_ids"], ["481", "482"]
+        )
+        self.assertTrue((Path(self.out_dir) / ".omega" / "pending-finalization.json").exists())
+
+    def test_required_proxy_resume_cancel_fails_closed_before_prep(self):
+        task = self._start("success")
+        prep_calls = []
+
+        def counting_prepare(_self, *a, **kw):
+            prep_calls.append((a, kw))
+            raise AssertionError("prep must not run without a transport decision")
+
+        with patch.object(DownloadDepotsTask, "_prepare_downloads", counting_prepare), \
+             patch.object(DownloadDepotsTask, "_setup_stealth_proxy", return_value=None), \
+             patch("utils.kuroko.prompt_stealth_fallback", return_value="cancel") as prompt_mock:
+            task.run(self._resume_game_data(), ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 0)
+        self.assertEqual(len(self.events["error"]), 1)
+        kind, msg, _ = self.events["error"][0]
+        self.assertIs(kind, InterruptedError)
+        self.assertIn("required a proxy", msg)
+        self.assertEqual(prep_calls, [])
+        self.assertFalse(Path(self.fake_dir, "argv.json").exists())
+        self.assertEqual(prompt_mock.call_args.kwargs.get("on_timeout"), "cancel")
+
+    def test_required_proxy_resume_replacement_proxy_stays_proxied(self):
+        task = self._start("success")
+        with patch.object(
+            DownloadDepotsTask, "_setup_stealth_proxy",
+            return_value="socks5h://127.0.0.1:1082",
+        ), patch("utils.kuroko.prompt_stealth_fallback") as prompt_mock:
+            task.run(self._resume_game_data(), ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 1)
+        prompt_mock.assert_not_called()
+        argv = json.loads(Path(self.fake_dir, "argv.json").read_text())
+        self.assertEqual(argv[1], "resume")
+        self.assertIn("socks5h://127.0.0.1:1082", argv)
+        self.assertNotIn("--allow-direct-resume", argv)
+
+    def test_required_proxy_resume_missing_inputs_fail_closed_no_fresh_fallback(self):
+        # ONE PATH: saved attempts never fall back to a fresh prep
+        # download — even with explicit Direct consent, missing exact
+        # keys/manifests fail closed before prep/network/spawn.
+        task = self._start("success")
+        prep_calls = []
+
+        def counting_prepare(_self, *a, **kw):
+            prep_calls.append((a, kw))
+            raise AssertionError("prep must not run for a saved attempt with missing inputs")
+
+        with patch.object(DownloadDepotsTask, "_prepare_downloads", counting_prepare), \
+             patch.object(DownloadDepotsTask, "_setup_stealth_proxy", return_value=None), \
+             patch("utils.kuroko.prompt_stealth_fallback", return_value="direct"):
+            task.run(self._resume_game_data(keys_complete=False), ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 0)
+        self.assertEqual(len(self.events["error"]), 1)
+        self.assertIn("missing locally", self.events["error"][0][1])
+        self.assertIn("Refusing to create a fresh download", self.events["error"][0][1])
+        self.assertEqual(prep_calls, [])
+        self.assertFalse(Path(self.fake_dir, "argv.json").exists())
+
+    def test_required_proxy_replacement_local_miss_fails_before_prep(self):
+        # Round-1 correction: with a replacement proxy selected, prep's
+        # Hubcap/PICS recovery would go direct (it cannot use the proxy),
+        # so a local miss must fail closed before any prep/network/spawn.
+        task = self._start("success")
+        prep_calls = []
+
+        def counting_prepare(_self, *a, **kw):
+            prep_calls.append((a, kw))
+            raise AssertionError("prep must not run on local miss with replacement proxy")
+
+        with patch.object(DownloadDepotsTask, "_prepare_downloads", counting_prepare), \
+             patch.object(
+                 DownloadDepotsTask, "_setup_stealth_proxy",
+                 return_value="socks5h://127.0.0.1:1082",
+             ), \
+             patch("utils.kuroko.prompt_stealth_fallback") as prompt_mock:
+            task.run(self._resume_game_data(keys_complete=False), ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 0)
+        self.assertEqual(len(self.events["error"]), 1)
+        kind, msg, _ = self.events["error"][0]
+        self.assertIs(kind, InterruptedError)
+        self.assertIn("missing locally", msg)
+        self.assertIn("Refusing to create a fresh download", msg)
+        prompt_mock.assert_not_called()
+        self.assertEqual(prep_calls, [])
+        self.assertFalse(Path(self.fake_dir, "argv.json").exists())
+
+    def test_stop_during_required_proxy_prompt_wins(self):
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        helper = MagicMock()
+        helper._setup_stealth_proxy.return_value = None
+        helper._kuroko_manager = None
+
+        def stop_then_direct(_msg, **_kw):
+            task._is_running = False
+            return "direct"
+
+        with patch("utils.kuroko.prompt_stealth_fallback", side_effect=stop_then_direct):
+            ok, url, direct = task._resolve_required_proxy_recovery(helper, MagicMock())
+        self.assertFalse(ok)
+        self.assertIsNone(url)
+        self.assertFalse(direct)
+        self.assertFalse(task._stealth_direct_explicit)
+
+    def test_dispatch_binding_mismatch_aborts_before_prompt(self):
+        task = self._start("success")
+        game_data = self._resume_game_data()
+        # A newer attempt replaced the spec while resume sat in the queue.
+        spec_path = Path(self.out_dir) / ".omega" / "job.json"
+        spec = json.loads(spec_path.read_text())
+        spec["job_id"] = "j-newer"
+        spec_path.write_text(json.dumps(spec))
+        with patch("utils.kuroko.prompt_stealth_fallback") as prompt_mock:
+            task.run(game_data, ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 0)
+        self.assertEqual(len(self.events["error"]), 1)
+        self.assertIn("job id mismatch", self.events["error"][0][1])
+        prompt_mock.assert_not_called()
+        self.assertFalse(Path(self.fake_dir, "argv.json").exists())
+
+    def test_dispatch_same_content_different_intent_id_refused(self):
+        # A competing attempt with identical content but a different
+        # intent_id must never dispatch against this saved spec.
+        task = self._start("success")
+        game_data = self._resume_game_data()
+        game_data["_omega_intent_id"] = "intent-competing"
+        game_data["_omega_install_intent"] = dict(game_data["_omega_install_intent"])
+        game_data["_omega_install_intent"]["intent_id"] = "intent-competing"
+        with patch("utils.kuroko.prompt_stealth_fallback") as prompt_mock:
+            task.run(game_data, ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 0)
+        self.assertEqual(len(self.events["error"]), 1)
+        self.assertIn("intent id no longer matches", self.events["error"][0][1])
+        prompt_mock.assert_not_called()
+        self.assertFalse(Path(self.fake_dir, "argv.json").exists())
+
+    def test_event_intent_mismatch_is_recorded(self):
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.game_data = {"_omega_intent_id": "intent-mine"}
+        lines = [
+            {"type": "job_started", "job_id": "j-new", "depots": 1, "intent_id": "intent-other"},
+            {"type": "job_finished", "job_id": "j-new", "success": True, "wire_bytes": 0, "chunks_fetched": 0, "retries": 0},
+        ]
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(
+            ("\n".join(json.dumps(x) for x in lines) + "\n").encode()
+        )
+        self.assertTrue(task._read_events())
+        self.assertTrue(task._intent_mismatch)
+        self.assertEqual(task._omega_worker_job_id, "j-new")
+
+    def test_resume_keys_file_is_exclusive_per_invocation(self):
+        task = OmegaDownloadTask()
+        first = task._write_resume_keys_file({"481": "ab" * 32})
+        second = task._write_resume_keys_file({"481": "ab" * 32})
+        try:
+            self.assertNotEqual(first, second)
+            self.assertTrue(Path(first).exists())
+            self.assertTrue(Path(second).exists())
+            self.assertEqual(oct(Path(first).stat().st_mode & 0o777), "0o600")
+        finally:
+            for path in (first, second):
+                Path(path).unlink(missing_ok=True)
+
+    def test_pool_prompt_timeout_legacy_direct_omega_cancel(self):
+        import utils.main_thread as mt
+        from utils.kuroko import pool
+
+        with patch.object(mt, "post_to_main_thread", lambda fn: None):
+            # Legacy default: unanswered prompt proceeds direct (unchanged).
+            self.assertEqual(pool.prompt_stealth_fallback("down", timeout=0.2), "direct")
+            # Omega fail-closed: silence is not consent.
+            self.assertEqual(
+                pool.prompt_stealth_fallback("down", timeout=0.2, on_timeout="cancel"),
+                "cancel",
+            )
+
+    def test_acquire_stealth_direct_choice_sets_explicit_flag(self):
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        helper = patch.object(DownloadDepotsTask, "_setup_stealth_proxy", side_effect=RuntimeError("down"))
+        with helper, patch(
+            "utils.kuroko.prompt_stealth_fallback", return_value="direct"
+        ) as prompt_mock:
+            ok, url = task._acquire_stealth_proxy(DownloadDepotsTask.__new__(DownloadDepotsTask), MagicMock())
+        self.assertTrue(ok)
+        self.assertIsNone(url)
+        self.assertTrue(task._stealth_direct_explicit)
+        self.assertEqual(prompt_mock.call_args.kwargs.get("on_timeout"), "cancel")
+
+    def test_fresh_job_persists_intent_and_marker_without_secrets(self):
+        task = self._start("success")
+        game_data = {
+            "appid": "480",
+            "game_name": "Fake",
+            "app_token": "SECRET-TOKEN",
+            "depots": {"481": {"key": "ab" * 32}},
+        }
+        with patch.object(
+            DownloadDepotsTask, "_setup_stealth_proxy",
+            return_value="socks5h://user:pass@127.0.0.1:1080",
+        ):
+            task.run(game_data, ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 1)
+        # Python stages outside the install; it never writes .omega state
+        # pre-worker (the fake worker does not persist it like Rust does).
+        self.assertFalse((Path(self.out_dir) / ".omega" / "install-intent.json").exists())
+        argv = json.loads(Path(self.fake_dir, "argv.json").read_text())
+        self.assertIn("-intent", argv)
+        staged_path = Path(argv[argv.index("-intent") + 1])
+        self.assertFalse(str(staged_path).startswith(os.path.abspath(self.out_dir)))
+        self.assertFalse(staged_path.exists())  # cleaned up after the run
+        intent = game_data["_omega_install_intent"]
+        blob = json.dumps(intent)
+        self.assertNotIn("SECRET-TOKEN", blob)
+        self.assertNotIn("ab" * 32, blob)
+        self.assertNotIn("pass", blob)
+        self.assertEqual(intent["schema_version"], 1)
+        self.assertTrue(intent["intent_id"])
+        self.assertEqual(intent["desired_depot_ids"], ["481"])
+        self.assertEqual(intent["manifests"], {"481": "999"})
+        self.assertTrue(intent["proxy_required"])
+        self.assertTrue((Path(self.out_dir) / ".omega" / "pending-finalization.json").exists())
+
+    def test_finalization_only_completes_without_binary(self):
+        from core.omega_resume import build_install_intent, write_pending_finalization
+
+        task = OmegaDownloadTask()
+        completed = []
+        errors = []
+        task.completed.connect(lambda: completed.append(1))
+        task.error.connect(lambda e: errors.append(e))
+        # Disk fixture: saved spec + bound marker for depot 481.
+        intent = build_install_intent(
+            {"appid": "480", "game_name": "Fake"}, ["481"], manifests={"481": "999"},
+            output_dir=self.out_dir,
+        )
+        omega_dir = Path(self.out_dir) / ".omega"
+        omega_dir.mkdir(parents=True, exist_ok=True)
+        (omega_dir / "job.json").write_text(json.dumps({
+            "schema_version": 1, "status": "completed", "saved_unix": 1700000000,
+            "job_id": "j1",
+            "request": {"app_id": 480, "depots": [
+                {"depot_id": 481, "manifest_id": 999,
+                 "manifest_path": self.manifest_file, "key_hex": ""}],
+                "output_dir": self.out_dir, "verify": False,
+                "filelist": None, "proxy_present": False, "proxy_required": False},
+            "key_fingerprints": {},
+            "install_intent": intent,
+        }), encoding="utf-8")
+        write_pending_finalization(
+            self.out_dir, {"appid": "480", "game_name": "Fake"}, intent, worker_job_id="j1"
+        )
+        game_data = {
+            "appid": "480",
+            "from_omega_resume": True,
+            "_omega_finalization_only": True,
+            "_omega_resume_output_dir": self.out_dir,
+            "_omega_resume_job_id": "j1",
+            "_omega_intent_id": intent["intent_id"],
+            "_omega_install_intent": intent,
+        }
+        with patch.object(omega_mod, "find_omega_binary", return_value=None):
+            task.run(game_data, [], self.tmp)
+        self.assertEqual(completed, [1])
+        self.assertEqual(errors, [])
+
+    def test_bundled_worker_intent_protocol_smoke(self):
+        """Real bundled worker: staged intent binds, stale resume refused, ack works.
+
+        Hermetic: the manifest file is deliberately missing so the job fails
+        during depot preparation (no network), after the worker has durably
+        bound spec+journal+intent under its lease. Skipped when no native
+        bundled binary is available on this host.
+        """
+        import subprocess
+
+        from core.omega_resume import build_install_intent, stage_install_intent
+
+        candidates = [
+            omega_mod.find_omega_binary(),
+            str(Path(__file__).resolve().parents[1] / "src" / "core" / "omega_factor" / "target" / "release" / "omega_factor"),
+            str(Path(__file__).resolve().parents[1] / "src" / "deps" / "omega_factor"),
+        ]
+        binary = next(
+            (c for c in candidates if c and Path(c).exists() and os.access(c, os.X_OK)),
+            None,
+        )
+        if not binary:
+            self.skipTest("no executable bundled omega_factor on this host")
+        try:
+            help_proc = subprocess.run(
+                [binary, "--help"], capture_output=True, text=True, timeout=15
+            )
+        except OSError as err:
+            self.skipTest(f"bundled omega_factor not runnable here: {err}")
+        help_text = help_proc.stdout + help_proc.stderr
+        if "ack-finalized" not in help_text or "-remaining-only" not in help_text:
+            self.skipTest("bundled omega_factor predates the intent protocol")
+
+        out_dir = Path(self.out_dir)
+        intent = build_install_intent(
+            {"appid": "480", "game_name": "Fake"}, ["481"],
+            manifests={"481": "999"}, output_dir=str(out_dir),
+        )
+        staged_intent, staged_path = stage_install_intent(intent, out_dir)
+        try:
+            self.assertEqual(oct(Path(staged_path).stat().st_mode & 0o777), "0o600")
+            self.assertFalse(
+                str(staged_path).startswith(os.path.abspath(str(out_dir)))
+            )
+            keys_path = Path(self.tmp) / "smoke_keys.txt"
+            keys_path.write_text("481;" + "ab" * 32 + "\n", encoding="utf-8")
+            missing_manifest = Path(self.tmp) / "481_999.manifest"
+            proc = subprocess.run(
+                [binary, "--machine", "--ignore-stdin-eof", "-app", "480",
+                 "-depot", "481", "-manifest", "999",
+                 "-manifestfile", str(missing_manifest),
+                 "-depotkeys", str(keys_path), "-dir", str(out_dir),
+                 "-intent", str(staged_path)],
+                capture_output=True, text=True, timeout=60,
+            )
+        finally:
+            Path(staged_path).unlink(missing_ok=True)
+        events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        started = [e for e in events if e.get("type") == "job_started"]
+        self.assertTrue(started, proc.stdout + proc.stderr)
+        self.assertEqual(started[0].get("intent_id"), intent["intent_id"])
+        spec = json.loads((out_dir / ".omega" / "job.json").read_text())
+        self.assertEqual(spec["install_intent"]["intent_id"], intent["intent_id"])
+        self.assertEqual(spec["install_intent"]["worker_job_id"], spec["job_id"])
+        self.assertTrue((out_dir / ".omega" / "install-intent.json").exists())
+        bound_job = spec["job_id"]
+
+        # Stale dispatch refused under the lease before touching content.
+        stale = subprocess.run(
+            [binary, "resume", "--machine", "--ignore-stdin-eof", "-dir", str(out_dir),
+             "-depotkeys", str(keys_path),
+             "-expected-intent", intent["intent_id"], "-expected-job", "bogus-job",
+             "-remaining-only"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("stale", (stale.stdout + stale.stderr).lower())
+
+        # Ack requires durable completions for the bound job (the
+        # missing-manifest fixture bound the spec but completed nothing):
+        # journal the completions a successful job would have recorded.
+        import struct as _struct
+        import zlib as _zlib
+
+        def _frame(rec):
+            payload = json.dumps(rec).encode()
+            return _struct.pack("<II", len(payload), _zlib.crc32(payload) & 0xFFFFFFFF) + payload
+
+        with open(out_dir / ".omega" / "journal.log", "ab") as fh:
+            fh.write(_frame({"kind": "depot_started", "job_id": bound_job, "depot_id": 481, "manifest_id": 999}))
+            fh.write(_frame({"kind": "depot_completed", "job_id": bound_job, "depot_id": 481, "manifest_id": 999}))
+            fh.write(_frame({"kind": "job_finished", "job_id": bound_job}))
+
+        # Ack: exact pair idempotent; wrong pair refused.
+        ack = subprocess.run(
+            [binary, "ack-finalized", "-dir", str(out_dir),
+             "-intent", intent["intent_id"], "-job", bound_job],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(ack.returncode, 0, ack.stdout + ack.stderr)
+        ack2 = subprocess.run(
+            [binary, "ack-finalized", "-dir", str(out_dir),
+             "-intent", intent["intent_id"], "-job", bound_job],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(ack2.returncode, 0, ack2.stdout + ack2.stderr)
+        done = json.loads((out_dir / ".omega" / "finalization-done.json").read_text())
+        self.assertEqual(done["intent_id"], intent["intent_id"])
+        self.assertEqual(done["worker_job_id"], bound_job)
+        bad_ack = subprocess.run(
+            [binary, "ack-finalized", "-dir", str(out_dir),
+             "-intent", intent["intent_id"], "-job", "bogus-job"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(bad_ack.returncode, 0)
+
     def test_monotonic_progress_preserved_across_resume_retries(self):
         import io
         from unittest.mock import MagicMock
@@ -860,11 +1393,13 @@ class TestOmegaDownloadTask(unittest.TestCase):
         task.progress_percentage.connect(pcts.append)
 
         attempt1 = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
             {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 1000, "total_files": 1},
             {"type": "progress", "depot_id": 481, "completed_bytes": 600, "total_bytes": 1000, "wire_bytes_total": 600},
             {"type": "job_finished", "job_id": "j1", "success": False, "wire_bytes": 600, "chunks_fetched": 1, "retries": 0},
         ]
         attempt2 = [
+            {"type": "job_started", "job_id": "j2", "depots": 1},
             {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 1000, "total_files": 1},
             {"type": "progress", "depot_id": 481, "completed_bytes": 200, "total_bytes": 1000, "wire_bytes_total": 200},
             {"type": "progress", "depot_id": 481, "completed_bytes": 800, "total_bytes": 1000, "wire_bytes_total": 800},

@@ -36,7 +36,8 @@ pub use engine::{
 pub use error::{OmegaError, Result};
 pub use fetcher::{spawn_aimd_controller, Control, FetchError};
 pub use jobspec::{
-    find_incomplete_jobs, load_job_spec, save_job_spec, IncompleteDepot, JobSpecFile,
+    ack_finalized, find_incomplete_jobs, load_job_spec, load_staged_intent_file, save_job_spec,
+    IncompleteDepot, InstallIntent, JobSpecFile,
 };
 pub use session::{AnonymousTokenBroker, TokenBroker};
 

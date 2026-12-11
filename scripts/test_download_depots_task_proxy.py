@@ -85,17 +85,19 @@ class TestDownloadDepotsTaskProxy(unittest.TestCase):
         settings.setValue("use_lancache", True)
 
         # 1. Without proxy: -use-lancache should be present
-        commands_no_proxy, _, _ = self.task._prepare_downloads(
-            game_data, [depot_id], dest_path, proxy_url=None
-        )
-        self.assertTrue(len(commands_no_proxy) > 0)
-        self.assertIn("-use-lancache", commands_no_proxy[0])
-        self.assertNotIn("-proxy", commands_no_proxy[0])
+        # (get_dotnet_path stubbed: prep hermetic without a .NET install)
+        with patch("core.tasks.download_depots_task.get_dotnet_path", return_value="dotnet"):
+            commands_no_proxy, _, _ = self.task._prepare_downloads(
+                game_data, [depot_id], dest_path, proxy_url=None
+            )
+            self.assertTrue(len(commands_no_proxy) > 0)
+            self.assertIn("-use-lancache", commands_no_proxy[0])
+            self.assertNotIn("-proxy", commands_no_proxy[0])
 
-        # 2. With proxy: -proxy should be present, and -use-lancache MUST be suppressed
-        commands_with_proxy, _, _ = self.task._prepare_downloads(
-            game_data, [depot_id], dest_path, proxy_url="socks5://127.0.0.1:11080"
-        )
+            # 2. With proxy: -proxy should be present, and -use-lancache MUST be suppressed
+            commands_with_proxy, _, _ = self.task._prepare_downloads(
+                game_data, [depot_id], dest_path, proxy_url="socks5://127.0.0.1:11080"
+            )
         self.assertTrue(len(commands_with_proxy) > 0)
         cmd = commands_with_proxy[0]
         self.assertIn("-proxy", cmd)
