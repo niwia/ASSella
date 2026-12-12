@@ -28,8 +28,17 @@ def _redact(text, proxy_url=None) -> str:
 
 
 def _proxies_for(proxy_url):
-    """Per-request ``proxies=`` mapping, or None for the legacy direct path."""
-    clean = str(proxy_url).strip() if proxy_url else ""
+    """Per-request ``proxies=`` mapping, or None for the legacy direct path.
+
+    The route is normalized here (the same gate every entrypoint already
+    runs) so no caller can hand ``requests`` a raw ``socks5://`` URL -
+    which would resolve the target hostname locally - or a malformed
+    route that silently degrades. Idempotent for the already-normalized
+    routes every current call site passes; malformed values raise
+    ValueError (fixed-reason, credential-safe messages) instead of
+    falling back to a direct connection.
+    """
+    clean = _normalize_route(proxy_url, False, "request")
     return {"http": clean, "https": clean} if clean else None
 
 
@@ -462,10 +471,20 @@ def fetch_steamcmd_info(
                         installdir = app_data.get("config", {}).get("installdir")
                         header_url = None
                         if include_header and appid_str.isdigit():
-                            try:
-                                header_url = ImageFetcher.get_header_image_url(int(appid_str))
-                            except Exception:
+                            if explicit_route:
+                                # Defensive isolation (not a proven leak:
+                                # get_header_image_url is DB/string-only
+                                # today): a routed metadata leg must not
+                                # depend on the UI artwork helper at all, so
+                                # no artwork lookup can ever bypass the
+                                # required route. This is the same generic
+                                # URL the helper's DB-miss fallback returns.
                                 header_url = f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid_str}/header.jpg"
+                            else:
+                                try:
+                                    header_url = ImageFetcher.get_header_image_url(int(appid_str))
+                                except Exception:
+                                    header_url = f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid_str}/header.jpg"
 
                         has_depots_in_dlc = depots_raw.get("hasdepotsindlc") in (1, "1", True)
                         listofdlc = (

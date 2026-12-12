@@ -34,6 +34,12 @@ class HeaderImageMixin:
     """Thumbnail fetching for the header."""
 
     def _fetch_header_image(self, app_id):
+        if getattr(self, "_require_proxy", False):
+            # Optional artwork: never start a network fetch (or tunnel)
+            # for decoration under a required route.
+            self.fetcher = None
+            self._show_no_image()
+            return
         self._current_app_id = app_id
         url = ImageFetcher.get_header_image_url(app_id)
         self.fetcher = ImageFetcher(url, ephemeral=True)
@@ -61,6 +67,9 @@ class HeaderImageMixin:
         """
         Fetch the correct header URL from Steam API asynchronously without blocking GUI.
         """
+        if getattr(self, "_require_proxy", False):
+            self._show_no_image()
+            return
         app_id = getattr(self, "_current_app_id", None)
         if not app_id:
             self._show_no_image()

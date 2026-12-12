@@ -18,6 +18,7 @@ Chain under test (no mocks of the units under test):
 Private HOME/XDG throughout: no developer config, Steam, or network.
 """
 
+import atexit
 import hashlib
 import json
 import os
@@ -32,7 +33,69 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 # Private HOME/cache must be in place before any src module reads paths.
-_E2E_ROOT = tempfile.mkdtemp(prefix="omega-recovery-e2e-")
+# The root is owned by a TemporaryDirectory that is cleaned up at
+# process exit (after the DB singleton is closed); per-test case dirs
+# under it are registered with addCleanup in setUp so they are removed
+# even when setUp itself fails part-way (tearDown would not run).
+_E2E_TMP = tempfile.TemporaryDirectory(prefix="omega-recovery-e2e-")
+_E2E_ROOT = Path(_E2E_TMP.name)
+
+
+def _close_db_singleton():
+    """Close the DatabaseManager singleton (if imported) before the
+    owned fixture root is destroyed; safe to call at exit."""
+    import sys as _sys
+
+    mod = _sys.modules.get("managers.db_manager")
+    cls = getattr(mod, "DatabaseManager", None) if mod is not None else None
+    inst = getattr(cls, "_instance", None) if cls is not None else None
+    if inst is None:
+        return
+    conn = getattr(inst, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    try:
+        cls._instance = None
+    except Exception:
+        pass
+
+
+def _make_tree_writable(root):
+    """Chmod the owned fixture tree writable so cleanup can unlink
+    read-only DB/config files and dirs left by a failing test.
+    Symlinks are never followed or chmodded."""
+    root = Path(root)
+    if not root.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                continue
+            try:
+                os.chmod(path, 0o700 if path.is_dir() else 0o600)
+            except OSError:
+                pass
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+
+
+def _cleanup_e2e_root():
+    _close_db_singleton()
+    _make_tree_writable(_E2E_ROOT)
+    try:
+        _E2E_TMP.cleanup()
+    except Exception:
+        pass
+
+
+atexit.register(_cleanup_e2e_root)
+
 _HOME = Path(_E2E_ROOT) / "home"
 (_HOME / ".local" / "share").mkdir(parents=True)
 (_HOME / ".config").mkdir(parents=True)
@@ -48,7 +111,10 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from compression import zstd as _zstd  # noqa: E402
+# zstandard (pinned in requirements.txt) replaces the Python 3.14-only
+# stdlib compression.zstd; it emits standard zstd frames the worker
+# decompresses identically, and exists on the Python 3.13 CI runner.
+import zstandard as _zstandard  # noqa: E402
 from PyQt6.QtCore import QObject  # noqa: E402
 from managers.emulation.chmod import ChmodMixin  # noqa: E402
 from managers.emulation.goldberg import GoldbergMixin  # noqa: E402
@@ -99,7 +165,7 @@ def _steam_adler(data: bytes) -> int:
 
 
 def _make_wire_chunk(plain: bytes, key: bytes):
-    compressed = _zstd.compress(plain, 3)
+    compressed = _zstandard.ZstdCompressor(level=3).compress(plain)
     crc = zlib.crc32(compressed) & 0xFFFFFFFF
     frame = b"VSZa" + struct.pack("<I", crc) + compressed
     frame += struct.pack("<I", crc) + struct.pack("<Q", len(plain)) + b"zsv"
@@ -178,8 +244,10 @@ class _CDNServer(ThreadingHTTPServer):
 
 class _CDNHandler(BaseHTTPRequestHandler):
     routes = {}
+    hits = []
 
     def do_GET(self):
+        type(self).hits.append(self.path)
         body = self.routes.get(self.path)
         if body is None:
             # Delay 482's failures so depot 481 deterministically completes
@@ -274,7 +342,15 @@ class TestOmegaRecoveryE2E(unittest.TestCase):
         cls.db_manager_cls._instance = None
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="omega-e2e-case-", dir=_E2E_ROOT))
+        self.server = None
+        self.server_thread = None
+        self._tmpdir = tempfile.TemporaryDirectory(
+            prefix="omega-e2e-case-", dir=_E2E_ROOT
+        )
+        self.tmp = Path(self._tmpdir.name)
+        # Registered immediately: addCleanup runs even when a later
+        # setUp step (or the test itself) fails, unlike tearDown.
+        self.addCleanup(self._cleanup_case)
         self.lib = self.tmp / "lib"
         (self.lib / "depotcache").mkdir(parents=True)
         self.game_dir = self.lib / "steamapps" / "common" / "E2EGame"
@@ -287,20 +363,35 @@ class TestOmegaRecoveryE2E(unittest.TestCase):
         self.wires481 = {f"/depot/481/chunk/{h}": b for h, b in w481.items()}
         self.wires482 = {f"/depot/482/chunk/{h}": b for h, b in w482.items()}
         _CDNHandler.routes = dict(self.wires481)
+        _CDNHandler.hits = []
         self.server = _CDNServer(("127.0.0.1", 0), _CDNHandler)
+        # LIFO cleanup order: server stops before the case dir is deleted.
+        self.addCleanup(self._stop_server)
         self.port = self.server.server_address[1]
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
 
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        for root, dirs, files in os.walk(self.tmp):
-            for fname in files:
-                try:
-                    os.chmod(Path(root) / fname, 0o644)
-                except OSError:
-                    pass
+    def _stop_server(self):
+        server, thread = self.server, self.server_thread
+        self.server = None
+        self.server_thread = None
+        if server is None:
+            return
+        if thread is not None and thread.is_alive():
+            server.shutdown()
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        if thread is not None:
+            thread.join(timeout=5)
+
+    def _cleanup_case(self):
+        _make_tree_writable(self.tmp)
+        try:
+            self._tmpdir.cleanup()
+        except Exception:
+            pass
 
     def _new_task(self):
         from core.tasks.omega_download_task import OmegaDownloadTask
@@ -618,6 +709,109 @@ class TestOmegaRecoveryE2E(unittest.TestCase):
         self.assertIsNotNone(load_finalization_ack(self.game_dir))
         self.assertIsNone(load_pending_finalization(self.game_dir))
         self.assertIsNone(inspect_omega_job(str(self.game_dir), key_lookup=key_lookup))
+
+    def test_fresh_required_explicit_direct_sticky_then_resume_cancel(self):
+        # Fresh required job + explicit Direct consent is PER-ATTEMPT: the
+        # real worker runs depot 481 direct (it would reject a sticky
+        # proxy_required intent with no proxy and no consent flag), yet
+        # the saved spec/intent keep proxy_required sticky with no URL.
+        # A later resume must route or re-consent - here the prompt is
+        # cancelled, so it must fail before prep/launch with zero
+        # additional CDN requests.
+        from unittest.mock import patch
+
+        from core.omega_resume import (
+            build_resume_game_data,
+            inspect_omega_job,
+            load_install_intent,
+        )
+        from core.tasks.download_depots_task import DownloadDepotsTask
+
+        class _StealthOffSettings:
+            def value(self, _key, default=None, type=None):
+                if type is bool:
+                    return bool(default)
+                return default
+
+        stealth_off = _StealthOffSettings()
+        game_data = {
+            "appid": "480",
+            "game_name": "E2E Game",
+            "source": "Steam",
+            "installdir": "E2EGame",
+            "buildid": "555",
+            "branch": "public",
+            "manifests": {"481": "999", "482": "888"},
+            "depots": {
+                "481": {"key": KEYS["481"].hex(), "size": str(len(self.content481))},
+                "482": {"key": KEYS["482"].hex(), "size": str(len(self.content482))},
+            },
+            "cdn_servers": [f"http://127.0.0.1:{self.port}"],
+            "_require_proxy": True,
+        }
+
+        # --- Run 1: fresh, stealth OFF, user explicitly chooses Direct.
+        with patch("utils.settings.get_settings", return_value=stealth_off), \
+             patch(
+                 "core.tasks.download_depots_task.get_settings",
+                 return_value=stealth_off,
+             ), \
+             patch(
+                 "utils.kuroko.prompt_stealth_fallback",
+                 return_value="direct",
+             ) as prompt1:
+            events1 = self._run_task(game_data, ["481", "482"])
+        self.assertEqual(prompt1.call_args.kwargs.get("on_timeout"), "cancel")
+        self.assertEqual(events1["completed"], 0, events1["progress"][-5:])
+        self.assertEqual(len(events1["error"]), 1, events1["error"])
+        # The consented direct attempt really ran: depot 481 completed.
+        self.assertEqual((self.game_dir / "a.txt").read_bytes(), self.content481)
+        self.assertFalse((self.game_dir / "b.txt").exists())
+
+        # Sticky requirement survived the consented attempt: staged intent
+        # AND worker-persisted spec both require a proxy, with no URL.
+        intent = load_install_intent(self.game_dir)
+        self.assertIsNotNone(intent)
+        self.assertTrue(intent["proxy_required"])
+        spec = json.loads((self.game_dir / ".omega" / "job.json").read_text())
+        self.assertTrue(spec["install_intent"]["proxy_required"])
+        self.assertIs(spec["request"]["proxy_required"], True)
+        self.assertFalse(spec["request"].get("proxy"))
+        key_lookup = lambda _appid: dict(KEYS_HEX)  # noqa: E731
+        job = inspect_omega_job(str(self.game_dir), key_lookup=key_lookup)
+        self.assertIsNotNone(job, "interrupted consented-direct job must rediscover")
+        self.assertEqual(job.incomplete_depot_ids, ["482"])
+        self.assertTrue(job.proxy_present)
+
+        # --- Run 2 (restart): resume must re-consent; cancel = fail
+        # closed before prep, worker launch, or any further CDN request.
+        resume_gd, selected, _dest = build_resume_game_data(job)
+        self.assertEqual(selected, ["482"])
+        self.assertTrue(resume_gd.get("_omega_resume_proxy_required"))
+        hits_before = len(_CDNHandler.hits)
+        prep_calls = []
+        with patch("utils.settings.get_settings", return_value=stealth_off), \
+             patch(
+                 "core.tasks.download_depots_task.get_settings",
+                 return_value=stealth_off,
+             ), \
+             patch(
+                 "utils.kuroko.prompt_stealth_fallback",
+                 return_value="cancel",
+             ) as prompt2, \
+             patch.object(
+                 DownloadDepotsTask,
+                 "_prepare_downloads",
+                 lambda _s, *a, **k: prep_calls.append(k),
+             ):
+            events2 = self._run_task(resume_gd, ["482"])
+        self.assertEqual(prompt2.call_count, 1)
+        self.assertEqual(prompt2.call_args.kwargs.get("on_timeout"), "cancel")
+        self.assertEqual(prep_calls, [])
+        self.assertEqual(len(_CDNHandler.hits), hits_before)
+        self.assertEqual(events2["completed"], 0, events2["progress"][-5:])
+        self.assertEqual(len(events2["error"]), 1, events2["error"])
+        self.assertFalse((self.game_dir / "b.txt").exists())
 
     def test_custom_standalone_registered_and_discovered_without_db_row(self):
         from core.omega_resume import (

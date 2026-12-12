@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from ui.dialogs.depot_selection._mixins.branch_build import _capture_public_baseline, _normalize_manifest_targets
 from ui.dialogs.themed_message_box import ThemedMessageBox
 
 from utils.depot_selection_store import load_depot_selection
@@ -127,7 +128,7 @@ class DepotSelectionDialog(
         library_path=None, refetched_depots=None, branch="public",
         branches=None, current_build_id="", lock_storage=False,
         dlc_only_mode=False, lock_dlc_only=False, is_atom_mode=False,
-        dlc_catalog=None, editions=None, **kwargs,
+        dlc_catalog=None, editions=None, require_proxy: bool = False, manifest_targets=None, **kwargs,
     ):
         super().__init__(parent)
         self._init_state(
@@ -141,6 +142,7 @@ class DepotSelectionDialog(
             dlc_catalog=dlc_catalog or kwargs.pop("dlc_catalog", None) or {},
             editions=editions or kwargs.pop("editions", None),
             is_atom_mode=is_atom_mode or kwargs.pop("is_atom_mode", False),
+            require_proxy=require_proxy or kwargs.pop("require_proxy", False), manifest_targets=manifest_targets or kwargs.pop("manifest_targets", None),
             **kwargs,
         )
         self.resize(700, 540)
@@ -205,6 +207,8 @@ class DepotSelectionDialog(
         dlc_catalog: dict = None,
         editions: dict = None,
         is_atom_mode: bool = False,
+        require_proxy: bool = False,
+        manifest_targets=None,
         **kwargs,
     ) -> None:
         """Store every constructor argument and wire up signals and timers.
@@ -218,7 +222,10 @@ class DepotSelectionDialog(
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setWindowTitle("Select Depots to Download")
         self.app_id = app_id
-        self.depots = {k: v for k, v in (depots or {}).items() if str(k) != str(app_id)}
+        # Immutable job policy (bool only): established before any builder runs.
+        self._require_proxy = bool(require_proxy or kwargs.get("require_proxy", False))
+        self._manifest_targets = _normalize_manifest_targets(manifest_targets or kwargs.get("manifest_targets"), branch); self._require_proxy = bool(self._require_proxy or (self._manifest_targets or {}).get("require_proxy"))
+        self.depots = {k: v for k, v in (depots or {}).items() if str(k) != str(app_id)}; self._baseline_public_targets = _capture_public_baseline(self.depots, self.app_id); self._accepted_selection = None; self._pending_accepted_selection = None
         self.game_name = game_name
         self.header_url = header_url
         self.selected_depots = selected_depots
@@ -236,12 +243,12 @@ class DepotSelectionDialog(
         )
         self.refetched_depots = [str(d) for d in (refetched_depots or []) if str(d).strip()]
         self.branch = str(branch or "public")
-        self.branches = dict(branches or {"public": {}})
+        self.branches = dict(branches or {"public": {}}); self.branches.setdefault(self.branch, {})
         self.is_bundle_stale = bool(kwargs.get("is_bundle_stale", False))
         self.stale_depots = kwargs.get("stale_depots") or []
         self.current_build_id = str(current_build_id or "").strip()
-        if not self.current_build_id and not self.is_bundle_stale:
-            self.current_build_id = self._resolve_local_buildid()
+        if not self.current_build_id and not self.is_bundle_stale and not (self._require_proxy and self._manifest_targets is not None and not self._manifest_targets.get("build_id")):
+            self.current_build_id = self._resolve_local_buildid()  # never stale-installed fallback for required unknown-build jobs
         if not self.current_build_id and self.depots and not self.is_bundle_stale:
             for d_data in self.depots.values():
                 if isinstance(d_data, dict) and d_data.get("buildid"):
@@ -250,7 +257,7 @@ class DepotSelectionDialog(
         self._selected_build_id = self.current_build_id
         if self.is_bundle_stale and not self.current_build_id:
             self._try_resolve_historical_buildid_async()
-        self._is_build_pinned = False
+        self._is_build_pinned = bool((self._manifest_targets or {}).get("pinned"))
         self._manifest_overrides: Dict[str, str] = {}
         self._recovered_depots_map: Dict[str, str] = {}
         self._is_checking_missing_contents = False
@@ -402,6 +409,12 @@ class DepotSelectionDialog(
             ThemedMessageBox.warning(self, "No Depots Selected", "Please select at least one depot or DLC to proceed.")
             return
 
+        if getattr(self, "_require_proxy", False):
+            _pre = self._required_accept_preflight(selected_depots, checked_dlcs)
+            if _pre is None:
+                return
+            selected_depots, checked_dlcs = _pre
+
         # In DLC-only mode, ensure the base AppID never enters AdditionalApps and persist dlc_only_mode
         if getattr(self, "_dlc_only_mode", False):
             try:
@@ -435,7 +448,7 @@ class DepotSelectionDialog(
                 f"✓ Injected {len(checked_dlcs)} DLC(s) into SLSsteam config.\n"
                 f"No downloads were queued because no downloadable depot files were selected.",
             )
-            super().accept()
+            self._publish_pending_accepted_selection(); super().accept()
             return
 
         # 0. On-demand manifest generation for any selected recovered depots that lack files on disk
@@ -477,12 +490,10 @@ class DepotSelectionDialog(
                         logger.warning(f"[DepotSelection] Failed to generate manifest for recovered depot {r_did}: {g_err}")
                 progress.close()
 
-        # 1b. Missing executable pre-flight guard
-        if not self._verify_executable_selection(selected_depots):
-            return
-
-        # Re-fetch selected depots in case user chose to add the executable depot
-        selected_depots = self.get_selected_depots()
+        if not getattr(self, "_require_proxy", False):  # 1b legacy exe guard position
+            if not self._verify_executable_selection(selected_depots):
+                return
+            selected_depots = self.get_selected_depots()
 
         # 2. Validate storage selection if enabled
         if self.show_storage:
@@ -516,7 +527,7 @@ class DepotSelectionDialog(
                 remember_library(chosen, self._settings)
                 logger.info(f"[DepotSelection] Remembered default storage library: {chosen}")
 
-        super().accept()
+        self._publish_pending_accepted_selection(); super().accept()
 
     def closeEvent(self, a0):
         """Ensure image fetch and animation timer are cleaned up when dialog closes."""

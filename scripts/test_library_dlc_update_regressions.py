@@ -50,6 +50,184 @@ class TestLibraryRegressions(unittest.TestCase):
         self.assertEqual(metadata["job_type"], "download")
         self.assertEqual(metadata["install_path"], original["install_path"])
 
+    def _run_recommended_case(self, *, prompt, pin_game, cache_depots,
+                              parsed_manifests=None, parsed_buildid="777"):
+        import types as _types
+
+        import ui.dialogs.library.actions as actions_mod
+
+        pins = []
+        warnings = []
+
+        class _Settings:
+            def value(self, key, default=None, type=None):  # noqa: A002
+                return default
+
+            def setValue(self, key, val):
+                pins.append((key, val))
+
+        settings = _Settings()
+        cache_calls = []
+        scraper_calls = []
+
+        class _FakeCache:
+            def get_build_depots(self, rec_bid):
+                cache_calls.append(rec_bid)
+                return dict(cache_depots)
+
+        class _FakeScraper:
+            def get_patch_depots(self, rec_bid):
+                scraper_calls.append(rec_bid)
+                return {}
+
+        constructions = []
+        applied = []
+
+        class _FakeDlg:
+            def __init__(self, *a, **kw):
+                constructions.append(kw)
+                self.depots = a[2] if len(a) > 2 else {}
+                self._overrides = {}
+                self._pinned = False
+
+            def _apply_build_selection(self, bid, patch):
+                applied.append((bid, patch))
+                self._pinned = True
+                self._overrides = {
+                    str(k): (v.get("manifest_id") if isinstance(v, dict) else str(v))
+                    for k, v in (patch or {}).items()
+                }
+
+            def exec(self):
+                return 1
+
+            def get_selected_depots(self):
+                return ["10"]
+
+            def get_selected_dlc_data(self):
+                return {}
+
+            def get_selected_storage(self):
+                return None
+
+            def is_build_pinned(self):
+                return self._pinned
+
+            def get_selected_build(self):
+                return "555" if self._pinned else "777"
+
+            def get_manifest_overrides(self):
+                return dict(self._overrides)
+
+            def get_accepted_selection(self):
+                return {"branch": "public", "build_id": "777",
+                        "targets": {"10": "999"},
+                        "require_proxy": True, "pinned": False}
+
+        class _FakeTMB:
+            @staticmethod
+            def warning(parent, title, text, *a, **kw):
+                warnings.append((title, text))
+                return None
+
+        host = MagicMock()
+        host._active_fetches = set()
+        host.settings = settings
+        host._resolve_depot_selection = lambda **kw: _types.SimpleNamespace(
+            selected_depots=["10"], cached_selected=[],
+            should_prompt=prompt, auto_skip=not prompt,
+        )
+        resets = []
+        host._reset_smart_button = lambda dialog=None, app_id="": resets.append(app_id)
+
+        parsed = {"appid": "42", "game_name": "G",
+                  "depots": {"10": {"desc": "x"}}, "_smart_update": True,
+                  "_require_proxy": True, "buildid": parsed_buildid,
+                  "manifests": dict(parsed_manifests or {})}
+        game = {"appid": "42", "game_name": "G", "_smart_update": True,
+                "_recommended_build_id": "555", "branch": "public"}
+        if pin_game:
+            game["_pin_build"] = True
+
+        with patch("ui.dialogs.depotselection.DepotSelectionDialog", _FakeDlg), \
+             patch("utils.settings.get_settings", lambda: settings), \
+             patch("core.steamdb_scraper.SteamDBBuildsCache", _FakeCache), \
+             patch("core.steamdb_scraper.SteamDBScraper", _FakeScraper), \
+             patch.object(actions_mod, "ThemedMessageBox", _FakeTMB), \
+             patch.object(actions_mod, "save_depot_selection", lambda *a, **kw: None):
+            LibraryActionsMixin._on_zip_parse_complete(
+                host, parsed, "/tmp/x.zip", game, MagicMock())
+        add_calls = host.main_window.job_queue.add_job.call_args_list
+        return {"constructions": constructions, "applied": applied,
+                "add_calls": add_calls, "pins": pins, "warnings": warnings,
+                "cache_calls": cache_calls, "scraper_calls": scraper_calls,
+                "resets": resets}
+
+    def test_recommended_required_prompt_cache_miss_refuses_before_dialog(self):
+        out = self._run_recommended_case(prompt=True, pin_game=False, cache_depots={})
+        self.assertEqual(out["constructions"], [])
+        self.assertEqual(out["add_calls"], [])
+        self.assertEqual(out["pins"], [])
+        self.assertEqual(out["scraper_calls"], [])
+        self.assertEqual(len(out["cache_calls"]), 1)
+        self.assertTrue(any("Recommended Build Unavailable" in t for t, _ in out["warnings"]))
+
+    def test_recommended_required_autoskip_cache_miss_refuses_before_pin(self):
+        out = self._run_recommended_case(prompt=False, pin_game=True, cache_depots={})
+        self.assertEqual(out["constructions"], [])
+        self.assertEqual(out["add_calls"], [], "auto-skip path must not queue a silent pin")
+        self.assertEqual(out["pins"], [], "auto-skip path must not persist pin_build")
+        self.assertEqual(out["scraper_calls"], [])
+
+    def test_recommended_required_autoskip_valid_cache_pins_and_queues(self):
+        cache = {"10": {"manifest_id": "999"}}
+        out = self._run_recommended_case(prompt=False, pin_game=True, cache_depots=cache)
+        self.assertEqual(len(out["add_calls"]), 1)
+        metadata = out["add_calls"][0].args[1]
+        self.assertTrue(metadata.get("pin_build"))
+        self.assertEqual(metadata.get("pinned_build_id"), "555")
+        # Canonical gid map (shared snapshot contract), not raw cache rows.
+        self.assertEqual(metadata.get("manifest_overrides"), {"10": "999"})
+        self.assertIn(("pin_build/42", True), out["pins"])
+
+    def test_recommended_required_prompt_valid_cache_applies_and_queues(self):
+        cache = {"10": {"manifest_id": "999"}}
+        out = self._run_recommended_case(prompt=True, pin_game=False, cache_depots=cache)
+        self.assertEqual(len(out["constructions"]), 1)
+        self.assertIs(out["constructions"][0].get("require_proxy"), True)
+        self.assertEqual(out["constructions"][0].get("manifest_targets"),
+                         {"branch": "public", "build_id": "777", "targets": {},
+                          "require_proxy": True, "pinned": False})
+        self.assertEqual(out["applied"], [("555", cache)])
+        self.assertEqual(len(out["add_calls"]), 1)
+        metadata = out["add_calls"][0].args[1]
+        self.assertEqual(metadata.get("manifest_overrides"), {"10": "999"})
+
+    def test_required_autoskip_unknown_build_refuses_without_queue(self):
+        out = self._run_recommended_case(
+            prompt=False, pin_game=False, cache_depots={},
+            parsed_manifests={"10": "999"}, parsed_buildid="")
+        self.assertEqual(out["constructions"], [])
+        self.assertEqual(out["add_calls"], [], "unknown build: no queue even with no modal")
+        self.assertEqual(out["pins"], [])
+        self.assertTrue(any("Build Identity Unavailable" in t for t, _ in out["warnings"]))
+
+    def test_required_autoskip_valid202_freezes_and_queues_exact_map(self):
+        out = self._run_recommended_case(
+            prompt=False, pin_game=False, cache_depots={},
+            parsed_manifests={"10": "999"}, parsed_buildid="202")
+        self.assertEqual(out["constructions"], [], "no dialog on the remembered path")
+        self.assertEqual(len(out["add_calls"]), 1)
+        metadata = out["add_calls"][0].args[1]
+        self.assertEqual(metadata.get("buildid"), "202")
+        self.assertEqual(metadata.get("manifest_overrides"), {"10": "999"})
+        self.assertEqual(metadata.get("_live_gids"), {"10": "999"})
+        self.assertEqual(metadata.get("selected_depots_list"), ["10"])
+        self.assertIs(metadata.get("_require_proxy"), True)
+        self.assertEqual(metadata.get("_accepted_selection", {}).get("build_id"), "202")
+        self.assertEqual(metadata.get("_accepted_selection", {}).get("targets"), {"10": "999"})
+        self.assertIn(("pin_build/42", False), out["pins"])
+
     def test_manifest_only_verify_uses_installed_targets(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

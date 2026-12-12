@@ -213,6 +213,11 @@ class MainWindowUpdateAllMixin:
             from core.tasks.process_zip_task import ProcessZipTask
             from ui.dialogs.gamelibrary import format_game_display_name
             from utils.settings import get_settings
+            from utils.download_selection import (
+                apply_accepted_selection,
+                build_selection_snapshot,
+                freeze_accepted_selection,
+            )
 
             settings = get_settings()
             queued = 0
@@ -272,13 +277,23 @@ class MainWindowUpdateAllMixin:
                     from managers.depot_key_manager import DepotKeyManager
                     dkm = DepotKeyManager()
 
+                    # Immutable per-game policy snapshot, taken once before
+                    # either preparation path: SmartTask, the classic
+                    # fallback lease, and the queued job's parser flag all
+                    # carry this same bool (never re-read mid-game).
+                    job_require_proxy = bool(
+                        settings.value("enable_stealth_proxy", False, type=bool)
+                    )
+
                     # 1. Try Smart Update Path. It is provider-neutral and
                     # handles missing keys itself; the classic path is only a
                     # fallback when keys are genuinely unavailable, never when
                     # the configured provider failed.
                     if dkm.has_depot_keys(appid):
                         from core.tasks.smart_update_task import SmartUpdateTask
-                        task = SmartUpdateTask(appid, name, branch=branch)
+                        task = SmartUpdateTask(
+                            appid, name, branch=branch, require_proxy=job_require_proxy
+                        )
 
                         def on_finished(assembled):
                             nonlocal parsed_data
@@ -295,6 +310,7 @@ class MainWindowUpdateAllMixin:
                         task.finished.connect(on_finished)
                         task.provider_error.connect(on_provider_error)
                         task.pics_error.connect(on_provider_error)
+                        task.error.connect(on_provider_error)
                         task.needs_keys.connect(on_needs_keys)
                         task.progress.connect(lambda msg: logger.info(f"[Update All] {msg}"))
                         try:
@@ -334,32 +350,74 @@ class MainWindowUpdateAllMixin:
                                 f.endswith(".manifest") for f in names
                             )
 
-                        if not local_path or not is_usable_bundle(local_path):
-                            logger.info(f"Update All: Fetching classic manifest for {name} (branch={branch})")
-                            if local_path and Path(local_path).exists():
-                                Path(local_path).unlink()  # Delete an unreadable/empty zip
-                            fpath_val, error = _api.download_manifest(appid, branch=branch)
-                            if error or not fpath_val:
-                                logger.warning(f"Update All: manifest download failed for {name}: {error}")
+                        # Same preparation lease as SmartUpdate, held across
+                        # BOTH the bundle fetch and the zip parse (released
+                        # in the finally after the parser completes), so no
+                        # preparation network leg in this classic path can
+                        # bypass the required route. Acquire failure fails
+                        # closed per game (no implicit direct fetch/parse).
+                        proxy_mgr = None
+                        _release = None
+                        try:
+                            from core.tasks.smart_update_task import (
+                                acquire_preparation_proxy,
+                                release_preparation_proxy,
+                            )
+                            from utils.kuroko.redact import redact_proxy_text
+
+                            _release = release_preparation_proxy
+                            try:
+                                proxy_url, proxy_mgr, require_proxy = acquire_preparation_proxy(
+                                    job_require_proxy
+                                )
+                            except Exception as e:
+                                logger.warning(
+                                    "Update All: manifest download not attempted "
+                                    f"for {name}: {redact_proxy_text(e)}"
+                                )
                                 skipped_names.append(name)
                                 continue
-                            local_path = str(fpath_val)
-                            settings.setValue(f"manifest_is_fresh/{appid}", True)
 
-                        zip_task = ProcessZipTask()
-                        parse_metadata = {
-                            "appid": appid,
-                            "branch": branch,
-                            "game_name": name,
-                        }
-                        if parsed_data and parsed_data.get("_live_gids"):
-                            parse_metadata["_live_gids"] = dict(parsed_data["_live_gids"])
-                        try:
-                            parsed_data = zip_task.run(local_path, parse_metadata)
-                        except Exception as e:
-                            logger.error(f"Update All: Failed to process zip for {name}: {e}")
-                            skipped_names.append(name)
-                            continue
+                            if not local_path or not is_usable_bundle(local_path):
+                                logger.info(f"Update All: Fetching classic manifest for {name} (branch={branch})")
+                                if local_path and Path(local_path).exists():
+                                    Path(local_path).unlink()  # Delete an unreadable/empty zip
+                                fpath_val, error = _api.download_manifest(
+                                    appid, branch=branch,
+                                    proxy_url=proxy_url, require_proxy=require_proxy,
+                                )
+                                if error:
+                                    error = redact_proxy_text(error, proxy_url=proxy_url)
+                                if error or not fpath_val:
+                                    logger.warning(f"Update All: manifest download failed for {name}: {error}")
+                                    skipped_names.append(name)
+                                    continue
+                                local_path = str(fpath_val)
+                                settings.setValue(f"manifest_is_fresh/{appid}", True)
+
+                            zip_task = ProcessZipTask()
+                            parse_metadata = {
+                                "appid": appid,
+                                "branch": branch,
+                                "game_name": name,
+                            }
+                            if parsed_data and parsed_data.get("_live_gids"):
+                                parse_metadata["_live_gids"] = dict(parsed_data["_live_gids"])
+                            try:
+                                parsed_data = zip_task.run(
+                                    local_path, parse_metadata,
+                                    proxy_url=proxy_url, require_proxy=require_proxy,
+                                )
+                            except Exception as e:
+                                logger.error(
+                                    f"Update All: Failed to process zip for {name}: "
+                                    f"{redact_proxy_text(e, proxy_url=proxy_url)}"
+                                )
+                                skipped_names.append(name)
+                                continue
+                        finally:
+                            if _release is not None:
+                                _release(proxy_mgr)
 
                     metadata = dict(game_data)
                     metadata.update({
@@ -369,6 +427,76 @@ class MainWindowUpdateAllMixin:
                         "game_name": name,
                         "branch": branch,
                     })
+                    # Carry Smart Update's boolean route snapshot (never the
+                    # URL) into the queued job so the parser reacquires its
+                    # own lease on its worker instead of going direct.
+                    if job_require_proxy or (
+                        parsed_data and parsed_data.get("_require_proxy")
+                    ):
+                        metadata["_require_proxy"] = True
+
+                    def _freeze_auto_snapshot(_selected):
+                        _virtual = {}
+                        if game_data.get("_pin_build") and game_data.get(
+                            "_recommended_build_id"
+                        ):
+                            _virtual = {
+                                "branch": branch,
+                                "buildid": game_data["_recommended_build_id"],
+                                "pinned_build_id": game_data["_recommended_build_id"],
+                                "_pin_build": True,
+                                "manifest_overrides": dict(
+                                    game_data.get("_rec_overrides") or {}
+                                ),
+                            }
+                        try:
+                            _snap_in = (
+                                build_selection_snapshot(game_data, parsed_data, _virtual)
+                                if _virtual
+                                else build_selection_snapshot(game_data, parsed_data)
+                            )
+                        except ValueError:
+                            logger.warning(
+                                f"Update All: prepared targets malformed for {name}; skipping"
+                            )
+                            return None
+                        _wanted = [str(d) for d in (_selected or [])]
+                        _subset = {
+                            d: _snap_in["targets"][d]
+                            for d in dict.fromkeys(_wanted)
+                            if d in _snap_in["targets"]
+                        }
+                        if len(_subset) != len(set(_wanted)):
+                            logger.warning(
+                                f"Update All: no validated target for selected "
+                                f"depot(s) of {name}; skipping"
+                            )
+                            return None
+                        try:
+                            return freeze_accepted_selection(
+                                branch=_snap_in["branch"],
+                                targets=_subset,
+                                build_id=_snap_in["build_id"],
+                                pinned=_snap_in["pinned"],
+                                require_proxy=True,
+                            )
+                        except ValueError:
+                            logger.warning(
+                                f"Update All: unknown build identity for {name}; skipping"
+                            )
+                            return None
+
+                    def _apply_auto_snapshot(_frozen):
+                        nonlocal metadata, parsed_data
+                        metadata = apply_accepted_selection(metadata, _frozen)
+                        if isinstance(parsed_data, dict):
+                            parsed_data = apply_accepted_selection(
+                                parsed_data, _frozen
+                            )
+                        settings.setValue(
+                            f"pin_build/{appid}",
+                            True if _frozen.get("pinned") else False,
+                        )
 
                     if parsed_data and parsed_data.get("depots"):
                         depots = parsed_data.get("depots")
@@ -392,17 +520,53 @@ class MainWindowUpdateAllMixin:
                                 ]
                                 if selected_depots:
                                     should_prompt = False
+                                    if job_require_proxy:
+                                        _frozen_auto = _freeze_auto_snapshot(
+                                            selected_depots
+                                        )
+                                        if _frozen_auto is None:
+                                            skipped_names.append(name)
+                                            continue
+                                        _apply_auto_snapshot(_frozen_auto)
 
                         if should_prompt:
                             auto_skip = settings.value("auto_skip_single_choice", True, type=bool)
                             from utils.dlc_helpers import is_dlc_only_context
                             if auto_skip and len(depots) == 1 and not is_dlc_only_context(appid):
                                 selected_depots = list(depots.keys())
+                                if job_require_proxy:
+                                    _frozen_auto = _freeze_auto_snapshot(selected_depots)
+                                    if _frozen_auto is None:
+                                        skipped_names.append(name)
+                                        continue
+                                    _apply_auto_snapshot(_frozen_auto)
                             else:
                                 # Depot dialog must run on the main thread
                                 from ui.dialogs.depotselection import DepotSelectionDialog
-                                result_holder = [None, None]
+                                result_holder = [None, None, {}, None, None, False]
                                 done_event = threading.Event()
+                                try:
+                                    _bound_snapshot = build_selection_snapshot(
+                                        game_data, parsed_data
+                                    )
+                                except ValueError:
+                                    _bound_snapshot = {
+                                        "branch": str(
+                                            parsed_data.get("branch") or branch or "public"
+                                        ),
+                                        "build_id": None,
+                                        "targets": {},
+                                        "require_proxy": bool(
+                                            job_require_proxy
+                                            or (parsed_data or {}).get("_require_proxy")
+                                        ),
+                                        "pinned": False,
+                                    }
+                                _bound_current_bid = (
+                                    _bound_snapshot.get("build_id") or ""
+                                    if job_require_proxy
+                                    else ""
+                                )
 
                                 # Bind every loop-scoped value as a default
                                 # argument. The emit below is a queued
@@ -423,6 +587,12 @@ class MainWindowUpdateAllMixin:
                                     _lib_path=game_data.get("library_path") or game_data.get("install_path"),
                                     _result_holder=result_holder,
                                     _done_event=done_event,
+                                    _require=bool(
+                                        job_require_proxy
+                                        or (parsed_data or {}).get("_require_proxy")
+                                    ),
+                                    _manifest_targets=_bound_snapshot,
+                                    _current_bid=_bound_current_bid,
                                 ):
                                     try:
                                         depot_dialog = DepotSelectionDialog(
@@ -438,12 +608,21 @@ class MainWindowUpdateAllMixin:
                                             refetched_depots=_refetched,
                                             library_path=_lib_path,
                                             lock_storage=True,
+                                            branch=_manifest_targets["branch"],
+                                            current_build_id=_current_bid,
+                                            require_proxy=_require,
+                                            manifest_targets=_manifest_targets,
                                         )
                                         if depot_dialog.exec():
                                             _result_holder[0] = depot_dialog.get_selected_depots()
                                             _result_holder[1] = list(
                                                 depot_dialog.get_selected_dlc_data().keys()
                                             )
+                                            _snap_fn = getattr(
+                                                depot_dialog, "get_accepted_selection", None
+                                            )
+                                            if callable(_snap_fn):
+                                                _result_holder[2] = _snap_fn()
                                     except Exception as err:
                                         logger.error(
                                             f"Error displaying depot selection dialog for {_appid} "
@@ -471,6 +650,31 @@ class MainWindowUpdateAllMixin:
                                 else:
                                     selected_depots = result_holder[0]
                                     selected_dlc_appids = result_holder[1] or []
+                                    if job_require_proxy and selected_depots:
+                                        # Authority pair: the ONE frozen
+                                        # accepted snapshot outranks the
+                                        # initial job map for this queued job.
+                                        _accepted_snapshot = result_holder[2]
+                                        if _accepted_snapshot is None:
+                                            logger.warning(
+                                                f"Update All: no accepted snapshot for {name}; skipping"
+                                            )
+                                            skipped_names.append(name)
+                                            continue
+                                        metadata = apply_accepted_selection(
+                                            metadata, _accepted_snapshot
+                                        )
+                                        if isinstance(parsed_data, dict):
+                                            parsed_data = apply_accepted_selection(
+                                                parsed_data, _accepted_snapshot
+                                            )
+                                        settings.setValue(
+                                            f"pin_build/{appid}",
+                                            True if _accepted_snapshot.get("pinned") else False,
+                                        )
+                                        selected_depots = list(
+                                            _accepted_snapshot["targets"].keys()
+                                        )
 
                         if not selected_depots:
                             logger.info(f"Update All: skipping {name} — depot selection cancelled or no depots selected")

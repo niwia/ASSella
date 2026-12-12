@@ -10,6 +10,21 @@ class MigrationMixin:
 
     def _handle_move_to_atom_clicked(self):
         """Registers checked depots / DLC entitlements into SLSsteam AT0-M plugin mode."""
+        if getattr(self, "_require_proxy", False):
+            # Migration refetches depot keys over the network inside
+            # plugin_games, bypassing the queue's routed preparation.
+            # Refuse before any plan/migration/config call.
+            from ui.dialogs.themed_message_box import ThemedMessageBox
+
+            ThemedMessageBox.warning(
+                self,
+                "AT0-M Migration Unavailable",
+                "Moving to AT0-M mode refetches depot keys over the "
+                "network, which cannot honor this job's required Stealth "
+                "route. Nothing was changed. Run the move from a job "
+                "dispatched without the required route.",
+            )
+            return
         selected_depots = self.get_selected_depots()
         checked_dlcs = self.get_selected_dlc_data()
 

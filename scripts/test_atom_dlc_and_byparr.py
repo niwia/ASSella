@@ -599,6 +599,13 @@ Lobster = {
         fake_tm.game_data = {"appid": "5039370", "game_name": "SubSurvival"}
         fake_tm.settings = MagicMock()
         fake_tm.settings.value.return_value = True
+        # Bind the real required-route helpers: MagicMock auto-attributes
+        # are truthy and would make the dispatch guard refuse this
+        # unflagged legacy handoff job.
+        fake_tm._job_require_proxy = lambda: TaskManager._job_require_proxy(fake_tm)
+        fake_tm._fail_required_route_unsupported = (
+            lambda label: TaskManager._fail_required_route_unsupported(fake_tm, label)
+        )
         with patch("ui.dialogs.platform_mismatch_dialog.PlatformMismatchDialog") as mock_dlg_cls, \
              patch("core.steam_helpers.get_steam_libraries", return_value=["/tmp/steamlib"]), \
              patch("core.steam_helpers.is_path_in_steam_library", return_value=False), \
@@ -735,6 +742,12 @@ Lobster = {
         live.is_processing = True
         live.is_cancelling = False
         live.job_finished = MagicMock()
+        # Bind the real required-route helpers (see test_11): unflagged
+        # MagicMock carriers must keep the legacy dispatch path.
+        live._job_require_proxy = lambda: TaskManager._job_require_proxy(live)
+        live._fail_required_route_unsupported = (
+            lambda label: TaskManager._fail_required_route_unsupported(live, label)
+        )
         with patch("managers.task_manager.TaskRunner"):
             TaskManager._continue_start_download(live, **_kwargs())
         live.job_finished.assert_not_called()

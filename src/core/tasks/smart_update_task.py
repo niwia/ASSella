@@ -34,6 +34,82 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def acquire_preparation_proxy(required: Optional[bool] = None):
+    """Acquire the request-scoped stealth route for one preparation run.
+
+    ``required`` is the logical job's immutable policy snapshot, taken once
+    at dispatch (see ``SmartUpdateTask``/``_handle_smart_update``):
+
+    * ``None`` (legacy callers) -> snapshot current settings here, once;
+    * ``True`` -> a route is mandatory: fails closed if Stealth is now
+      disabled or no endpoint is available, never silently direct;
+    * ``False`` (explicitly unrequired job) -> ``(None, None, False)``
+      without reading settings at all.
+
+    Returns ``(proxy_url, manager, require_proxy)``. Enabled-but-unrouted —
+    including a resolver returning an empty URL — raises RuntimeError
+    (credential-redacted message) *before* any network access. The caller
+    owns ``manager`` (when not None) and must pass it to
+    :func:`release_preparation_proxy` exactly once. Must be called from a
+    worker thread: resolving a tunnel can take seconds.
+    """
+    from utils.kuroko.redact import redact_proxy_text
+
+    if required is False:
+        return None, None, False
+    if required is None:
+        enabled = bool(get_settings().value("enable_stealth_proxy", False, type=bool))
+        if not enabled:
+            return None, None, False
+
+    # Join an in-flight warm-up with a bounded wait instead of racing it
+    # (same first step as DownloadDepotsTask._setup_stealth_proxy).
+    try:
+        from utils.kuroko import ensure_stealth_started
+
+        ensure_stealth_started(timeout=10.0)
+    except Exception as e:
+        logger.debug(f"[SmartUpdate] Stealth warm-up join skipped: {redact_proxy_text(e)}")
+
+    from utils.kuroko import resolve_stealth_proxy_url
+
+    try:
+        proxy_url, manager = resolve_stealth_proxy_url()
+    except Exception as e:
+        raise RuntimeError(
+            "Stealth proxy is enabled but no endpoint could be started "
+            f"({redact_proxy_text(e)}); refusing direct network access for "
+            "this preparation. Retry, or disable Stealth proxy in Settings."
+        ) from None
+    if not proxy_url or not str(proxy_url).strip():
+        release_preparation_proxy(manager)
+        raise RuntimeError(
+            "Stealth proxy is enabled but no proxy endpoint is available; "
+            "refusing direct network access for this preparation. Retry, "
+            "or disable Stealth proxy in Settings."
+        )
+    return str(proxy_url).strip(), manager, True
+
+
+def release_preparation_proxy(manager) -> None:
+    """Release a manager from :func:`acquire_preparation_proxy` exactly once.
+
+    A shared-tunnel handle's ``stop()`` is a no-op by design (the warm
+    tunnel stays up for other jobs); a rotation manager's ``stop()`` tears
+    down only its own wireproxy. ``None`` (disabled/custom) is a no-op.
+    """
+    if manager is None:
+        return
+    try:
+        manager.stop()
+    except Exception as e:
+        from utils.kuroko.redact import redact_proxy_text
+
+        logger.debug(
+            f"[SmartUpdate] Error stopping preparation proxy manager: {redact_proxy_text(e)}"
+        )
+
+
 class SmartUpdateTask(QObject):
     """Assemble a complete game_data dict from live PICS + cached keys.
 
@@ -45,6 +121,8 @@ class SmartUpdateTask(QObject):
         provider_error(str)    — Manifest generation failed through every
                                  configured provider
         pics_error(str)        — Live Steam PICS lookup failed
+        error(str)             — Unexpected failure / no stealth route; the
+                                 run ended without any other terminal signal
     """
 
     progress = pyqtSignal(str)
@@ -52,12 +130,19 @@ class SmartUpdateTask(QObject):
     needs_keys = pyqtSignal(list)
     provider_error = pyqtSignal(str)
     pics_error = pyqtSignal(str)
+    error = pyqtSignal(str)
 
-    def __init__(self, appid: str, game_name: str = "", branch: str = "public"):
+    def __init__(self, appid: str, game_name: str = "", branch: str = "public",
+                 *, require_proxy: Optional[bool] = None):
         super().__init__()
         self.appid = str(appid)
         self.game_name = game_name or f"App {appid}"
         self.branch = branch or "public"
+        # Immutable job policy snapshot (bool only, never a URL): `None`
+        # snapshots current settings at acquire time (legacy callers);
+        # True/False pin the dispatch-time decision for every leg of this
+        # logical job, including needs_keys/key-repair/retry continuations.
+        self._job_require_proxy = require_proxy
 
     @staticmethod
     def _extract_manifest_gid(manifests_dict: Optional[dict], branch: str = "public") -> Optional[str]:
@@ -96,8 +181,13 @@ class SmartUpdateTask(QObject):
         try:
             self._execute()
         except Exception as e:
-            logger.error(f"[SmartUpdate] Unexpected error for AppID {self.appid}: {e}", exc_info=True)
-            self.error.emit(f"Smart update failed: {e}")
+            # Redact before logging/emitting: transport exceptions can embed
+            # a credentialed proxy URL, and exc_info would print it raw.
+            from utils.kuroko.redact import redact_proxy_text
+
+            msg = redact_proxy_text(e)
+            logger.error(f"[SmartUpdate] Unexpected error for AppID {self.appid}: {msg}")
+            self.error.emit(f"Smart update failed: {msg}")
 
     def _execute(self) -> None:
         dkm = DepotKeyManager()
@@ -129,14 +219,56 @@ class SmartUpdateTask(QObject):
             logger.debug(f"[SmartUpdate] No AppToken cached for AppID {self.appid} (may not be required)")
             self.progress.emit("[Smart Update] No AppToken cached (may be OK for public games).")
 
+        # ── Preparation proxy lease (STEP 2 onwards touches the network) ─────
+        # Acquired here, on the worker thread running this task, only once a
+        # network leg is actually needed: the key-cache checks above are
+        # local and may end in needs_keys without ever building a tunnel.
+        # The (proxy_url, require_proxy) snapshot governs every remote call
+        # below; the manager is released exactly once in the finally, on
+        # every terminal path (finished / pics_error / provider_error /
+        # needs_keys / unexpected exception).
+        try:
+            proxy_url, proxy_mgr, require_proxy = acquire_preparation_proxy(
+                self._job_require_proxy
+            )
+        except Exception as e:
+            # Fail closed: acquire errors are already credential-redacted by
+            # the helper; redact again so no raw URL can reach the signal.
+            from utils.kuroko.redact import redact_proxy_text
+
+            msg = redact_proxy_text(e)
+            logger.error(
+                f"[SmartUpdate] Preparation proxy unavailable for AppID {self.appid}: {msg}"
+            )
+            self.error.emit(f"Smart Update preparation failed: {msg}")
+            return
+        if proxy_url:
+            from utils.kuroko.redact import redact_proxy_url
+
+            self.progress.emit(
+                "[Smart Update] Routing preparation through stealth proxy "
+                f"({redact_proxy_url(proxy_url)})..."
+            )
+        try:
+            self._execute_online(proxy_url, require_proxy, cached_keys, cached_token)
+        finally:
+            release_preparation_proxy(proxy_mgr)
+
+    def _execute_online(self, proxy_url, require_proxy, cached_keys, cached_token) -> None:
+        from utils.kuroko.redact import redact_proxy_text
+
         # ── STEP 2: Fetch live Steam PICS data ─────────────────────────────────
         self.progress.emit("[Smart Update] Step 2/4: Fetching live PICS data from Steam...")
         t0 = time.time()
         try:
-            pics_data = get_depot_info_from_api(int(self.appid), force_refresh=True)
+            pics_data = get_depot_info_from_api(
+                int(self.appid), force_refresh=True,
+                proxy_url=proxy_url, require_proxy=require_proxy,
+            )
         except Exception as e:
-            logger.error(f"[SmartUpdate] PICS fetch failed for AppID {self.appid}: {e}")
-            self.pics_error.emit(f"Steam PICS lookup failed: {e}")
+            msg = redact_proxy_text(e, proxy_url=proxy_url)
+            logger.error(f"[SmartUpdate] PICS fetch failed for AppID {self.appid}: {msg}")
+            self.pics_error.emit(f"Steam PICS lookup failed: {msg}")
             return
 
         if not pics_data:
@@ -255,13 +387,19 @@ class SmartUpdateTask(QObject):
                 for d_id, d_gid in target_depots.items():
                     logger.info(f"[SmartUpdate] Generating Depot {d_id} (GID {d_gid})...")
                     d_key = cached_keys.get(d_id)
-                    raw_bytes, s_err = morrenus_api.generate_single_manifest(d_id, d_gid, depot_key=d_key)
+                    raw_bytes, s_err = morrenus_api.generate_single_manifest(
+                        d_id, d_gid, depot_key=d_key,
+                        proxy_url=proxy_url, require_proxy=require_proxy,
+                    )
                     if raw_bytes and not s_err:
                         zf.writestr(f"{d_id}_{d_gid}.manifest", raw_bytes)
                         gen_mapping[d_id] = d_gid
                     else:
                         fail_reason = s_err or f"Failed to generate manifest for depot {d_id}"
-                        logger.warning(f"[SmartUpdate] Manifest generation failed for Depot {d_id}: {fail_reason}")
+                        logger.warning(
+                            f"[SmartUpdate] Manifest generation failed for Depot {d_id}: "
+                            f"{redact_proxy_text(fail_reason, proxy_url=proxy_url)}"
+                        )
                         all_singles_ok = False
                         break
 
@@ -272,7 +410,8 @@ class SmartUpdateTask(QObject):
             else:
                 reason = (
                     f"Could not generate manifests for AppID {self.appid} through the "
-                    f"configured provider: {fail_reason or 'unknown error'}"
+                    f"configured provider: "
+                    f"{redact_proxy_text(fail_reason, proxy_url=proxy_url) or 'unknown error'}"
                 )
                 logger.error(f"[SmartUpdate] {reason}")
                 self.progress.emit(f"[Smart Update] ERROR: {reason}")
@@ -337,6 +476,10 @@ class SmartUpdateTask(QObject):
             "zip_path": str(save_path),
             "_smart_update": True,
             "_live_gids": dict(manifest_mapping),
+            # Job-snapshot policy flag ONLY (never the credentialed URL):
+            # the queued zip parse reacquires its own lease under this
+            # snapshot on its worker thread (see ProcessZipTask.run).
+            "_require_proxy": bool(require_proxy),
         }
 
         if buildid:

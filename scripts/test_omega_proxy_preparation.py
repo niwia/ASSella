@@ -1023,6 +1023,107 @@ class TestSteamApi(unittest.TestCase):
             {"http": PROXY_HTTP, "https": PROXY_HTTP},
         )
 
+    def _steamcmd_payload(self):
+        return {
+            "status": "success",
+            "data": {
+                "730": {
+                    "common": {"name": "Game"},
+                    "config": {},
+                    "extended": {},
+                    "depots": {
+                        "731": {
+                            "config": {},
+                            "manifests": {"public": {"gid": "111", "size": "100"}},
+                        },
+                        "branches": {"public": {"buildid": "42"}},
+                    },
+                }
+            },
+        }
+
+    def test_fetch_steamcmd_routed_header_skips_image_fetcher(self):
+        # Routed leg: no ImageFetcher call at all (patched to raise), the
+        # generic CDN header URL is returned directly, and a raw socks5
+        # route reaches requests canonicalized to socks5h (remote DNS).
+        from core import steam_api as sa
+
+        raw_socks = f"socks5://user:{SECRET}@127.0.0.1:1080"
+        canonical = f"socks5h://user:{SECRET}@127.0.0.1:1080"
+        with patch(
+            "requests.get",
+            return_value=FakeResp(200, json_data=self._steamcmd_payload()),
+        ) as mock_get, patch.object(
+            sa.ImageFetcher,
+            "get_header_image_url",
+            side_effect=AssertionError("routed leg must not call ImageFetcher"),
+        ) as mock_header:
+            out = sa.fetch_steamcmd_info(
+                "730", proxy_url=raw_socks, require_proxy=True
+            )
+        mock_header.assert_not_called()
+        self.assertEqual(
+            out["header_url"],
+            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/730/header.jpg",
+        )
+        self.assertEqual(
+            mock_get.call_args.kwargs["proxies"],
+            {"http": canonical, "https": canonical},
+        )
+        self.assertNotIn(SECRET, str(out))
+
+    def test_fetch_steamcmd_direct_header_uses_image_fetcher_legacy(self):
+        from core import steam_api as sa
+
+        sentinel = "https://sentinel.example/header.jpg"
+        with patch(
+            "requests.get",
+            return_value=FakeResp(200, json_data=self._steamcmd_payload()),
+        ) as mock_get, patch.object(
+            sa.ImageFetcher, "get_header_image_url", return_value=sentinel
+        ) as mock_header:
+            out = sa.fetch_steamcmd_info("730")
+        mock_header.assert_called_once_with(730)
+        self.assertEqual(out["header_url"], sentinel)
+        self.assertIsNone(mock_get.call_args.kwargs["proxies"])
+
+    def test_fetch_steamcmd_malformed_required_no_request_no_secret(self):
+        from core import steam_api as sa
+
+        bad = f"socks5://user:{SECRET}@bad host:1080"
+        with patch("requests.get") as mock_get, \
+             self.assertLogs(sa.logger, level="WARNING") as cm:
+            out = sa.fetch_steamcmd_info(
+                "730", proxy_url=bad, require_proxy=True
+            )
+        self.assertEqual(out, {})
+        mock_get.assert_not_called()
+        self.assertNotIn(SECRET, "\n".join(cm.output))
+
+    def test_proxies_for_normalizes_canonical_and_rejects_malformed(self):
+        from core import steam_api as sa
+
+        self.assertIsNone(sa._proxies_for(None))
+        self.assertIsNone(sa._proxies_for(""))
+        self.assertEqual(
+            sa._proxies_for(PROXY_HTTP),
+            {"http": PROXY_HTTP, "https": PROXY_HTTP},
+        )
+        raw_socks = f"socks5://user:{SECRET}@127.0.0.1:1080"
+        canonical = f"socks5h://user:{SECRET}@127.0.0.1:1080"
+        expected = {"http": canonical, "https": canonical}
+        self.assertEqual(sa._proxies_for(raw_socks), expected)
+        # Idempotent on an already-canonical route (what every current
+        # steam_api call site passes after its own entry normalization).
+        self.assertEqual(sa._proxies_for(canonical), expected)
+        with self.assertRaises(ValueError) as ctx:
+            sa._proxies_for(f"socks5://user:{SECRET}@bad host:1080")
+        self.assertNotIn(SECRET, str(ctx.exception))
+        # Whitespace-only is a malformed intended route, never a silent
+        # direct fallback.
+        with self.assertRaises(ValueError):
+            sa._proxies_for("   ")
+
     def test_get_depot_info_require_no_proxy_raises_no_network(self):
         from core import steam_api as sa
 

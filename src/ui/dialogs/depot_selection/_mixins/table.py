@@ -130,6 +130,12 @@ class DepotTableMixin:
         """
         if getattr(self, "_release_check_started", False):
             return
+        if getattr(self, "_require_proxy", False):
+            # Release-state verification needs live PICS/Store lookups:
+            # under a required route the scheduler never starts (no
+            # thread, no network); rows keep their locally cached
+            # release-state UI exactly as-is.
+            return
         unverified = [
             d for d in catalog_ids
             if d.isdigit() and d != str(self.app_id) and not (enrichments.get(d) or {}).get("release_src")

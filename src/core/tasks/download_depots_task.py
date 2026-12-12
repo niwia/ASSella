@@ -164,6 +164,25 @@ class DownloadDepotsTask(QObject):
         current_cmd: Optional[List[str]] = None
 
         try:
+            # Required-route jobs cannot be honoured by this backend: the
+            # .NET bootstrap below may fetch before any proxy exists, prep
+            # legs run unrequired, and the stealth fallback prompt times
+            # out to direct. Fail closed HERE - before dotnet setup, proxy
+            # setup, or prep - exactly once (the finally still cleans up
+            # the absent proxy manager). Unflagged jobs are untouched.
+            if isinstance(game_data, dict) and game_data.get("_require_proxy"):
+                _req_msg = (
+                    "This job was prepared under a required stealth route, but the "
+                    "DepotDownloaderMod backend cannot honour a required proxy "
+                    "route; refusing to download directly. Retry this update with "
+                    "the ASSella (Omega) download backend, or start a new update "
+                    "from the library. No direct download was attempted."
+                )
+                logger.error(f"[DownloadDepotsTask] {_req_msg}")
+                self.progress.emit(f"ERROR: {_req_msg}")
+                self._emit_error((RuntimeError, _req_msg, None))
+                return
+
             # Check for .NET 9 availability before proceeding (will attempt auto-install if missing)
             self.progress.emit("Checking .NET 9 runtime availability...")
             if not ensure_dotnet_availability():

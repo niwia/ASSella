@@ -46,6 +46,18 @@ class FileCustomisationMixin:
         return result
 
     def _on_select_files_clicked(self):
+        if getattr(self, "_require_proxy", False):
+            # Browse Files needs a manifest listing over the network; under
+            # a required route it is refused upfront (no dump runner, no
+            # unrouted fetch) rather than silently degraded.
+            ThemedMessageBox.warning(
+                self,
+                "Browse Files Unavailable",
+                "Browsing depot files requires a network manifest listing, "
+                "which is unavailable under this job's required Stealth "
+                "route. Continue without custom file selection.",
+            )
+            return
         checked = self._checked_downloadable_depots()
         if not checked:
             ThemedMessageBox.warning(self, "Warning", "Please select at least one depot first.")

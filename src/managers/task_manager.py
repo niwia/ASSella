@@ -379,9 +379,97 @@ class TaskManager(
         self.main_window.progress_bar.setRange(0, 100)
         self.main_window.progress_bar.setValue(100)
 
+        # Accepted-record anchor: capture + validate the frozen record
+        # BEFORE any parser merge can touch identity fields. The record
+        # (written by apply_accepted_selection at dialog accept) is the
+        # authoritative branch/build/targets/pin/route for this job;
+        # parser enrichment may add keys/names/sizes but must never
+        # override it. Invalid records fail closed with no dispatch.
+        accepted_record = None
+        _parser_identity_mismatch = False
+        # Resume precedence: a saved resume's canonical intent/spec owns
+        # branch/build/targets/remaining scope. An old UI
+        # ``_accepted_selection`` record retained on queued metadata
+        # must never override it (or re-expand remaining depots to the
+        # full accepted selection) - skip the record entirely here,
+        # mirroring the _job_require_proxy resume exemption.
+        _is_resume_job = (
+            isinstance(game_data, dict) and game_data.get("from_omega_resume")
+        ) or (
+            isinstance(self.current_job_metadata, dict)
+            and self.current_job_metadata.get("from_omega_resume")
+        )
+        if (
+            not _is_resume_job
+            and isinstance(self.current_job_metadata, dict)
+            and "_accepted_selection" in self.current_job_metadata
+        ):
+            from utils.download_selection import freeze_accepted_selection
+
+            _raw_record = self.current_job_metadata.get("_accepted_selection")
+            try:
+                if not isinstance(_raw_record, dict):
+                    raise ValueError("invalid accepted download selection")
+                accepted_record = freeze_accepted_selection(
+                    branch=_raw_record.get("branch"),
+                    targets=_raw_record.get("targets"),
+                    build_id=_raw_record.get("build_id"),
+                    pinned=_raw_record.get("pinned"),
+                    require_proxy=bool(
+                        _raw_record.get("require_proxy")
+                        or self.current_job_metadata.get("require_proxy")
+                        or self.current_job_metadata.get("_require_proxy")
+                    ),
+                )
+                # Parser identity mismatch is judged NOW, before the
+                # legacy merge/pin blocks can relabel the merged dict's
+                # build back to the frozen one (which would make foreign
+                # reparsed GIDs look same-identity to the shared apply).
+                from utils.download_selection import positive_uint64_id
+
+                _parser_build = (
+                    positive_uint64_id(game_data.get("buildid"))
+                    if isinstance(game_data, dict)
+                    else None
+                )
+                _parser_branch = (
+                    game_data.get("branch").strip()
+                    if isinstance(game_data, dict)
+                    and isinstance(game_data.get("branch"), str)
+                    and game_data.get("branch").strip()
+                    else None
+                )
+                _parser_identity_mismatch = bool(
+                    (
+                        _parser_build is not None
+                        and accepted_record["build_id"] is not None
+                        and _parser_build != accepted_record["build_id"]
+                    )
+                    or (
+                        _parser_branch is not None
+                        and _parser_branch != accepted_record["branch"]
+                    )
+                )
+            except Exception:
+                _record_msg = (
+                    "This job carries an invalid accepted depot selection "
+                    "snapshot; refusing to download with stale or guessed "
+                    "manifest targets. Retry the update. No direct "
+                    "download was attempted."
+                )
+                logger.error(f"[TaskManager] {_record_msg}")
+                self._handle_task_error((RuntimeError, _record_msg, None))
+                return
+
         # Merge pre-assembled metadata (from SmartUpdateTask or JobQueueManager) if present
         if self.current_job_metadata:
             merged = dict(self.current_job_metadata)
+            if accepted_record is not None and isinstance(
+                merged.get("manifests"), dict
+            ):
+                # Detach the nested map so the legacy merge below cannot
+                # pollute the queued metadata identity in place.
+                merged["manifests"] = dict(merged["manifests"])
             if game_data:
                 if "manifests" in game_data:
                     if not merged.get("_smart_update"):
@@ -463,6 +551,47 @@ class TaskManager(
                     game_data["_is_rollback"] = True
 
         self.game_data = game_data
+
+        if accepted_record is not None:
+            # Reapply the frozen accepted record over the parser merge:
+            # enrichment fields (depot keys/names/sizes) survive, but
+            # branch/build/targets/pin/route/selected IDs are exactly
+            # the accepted selection on BOTH actual job dicts - a
+            # reparsed newer build or foreign GIDs never relabel them.
+            from utils.download_selection import apply_accepted_selection
+
+            try:
+                for _carrier in (
+                    self.game_data,
+                    self.current_job_metadata,
+                ):
+                    if not isinstance(_carrier, dict):
+                        continue
+                    if _parser_identity_mismatch and isinstance(
+                        _carrier.get("manifests"), dict
+                    ):
+                        # Foreign-build GIDs merged in by the parser are
+                        # not same-identity enrichment: drop them from
+                        # the authoritative map before applying, so the
+                        # shared apply cannot preserve-relabeled them.
+                        _carrier["manifests"] = dict(
+                            accepted_record["targets"]
+                        )
+                    _updated = apply_accepted_selection(
+                        _carrier, accepted_record
+                    )
+                    _carrier.clear()
+                    _carrier.update(_updated)
+            except Exception:
+                _record_msg = (
+                    "This job carries an invalid accepted depot selection "
+                    "snapshot; refusing to download with stale or guessed "
+                    "manifest targets. Retry the update. No direct "
+                    "download was attempted."
+                )
+                logger.error(f"[TaskManager] {_record_msg}")
+                self._handle_task_error((RuntimeError, _record_msg, None))
+                return
 
         if self.game_data and self.game_data.get("depots"):
             pre_selected = (self.current_job_metadata or {}).get(
@@ -626,6 +755,27 @@ class TaskManager(
                 )
         except Exception as e:
             logger.debug(f"[TaskManager] storage lock check failed: {e}")
+        # Compute the job's authoritative target snapshot ONCE: the dialog
+        # must open on the JOB's branch (not its public default) carrying
+        # the transported targets, and the accepted branch/map are read
+        # back after exec below. The effective branch comes from the job
+        # carriers only - never re-read from settings.
+        target_snapshot = self._depot_manifest_targets()
+        _snap_branch = (
+            target_snapshot.get("branch")
+            if isinstance(target_snapshot, dict)
+            else None
+        )
+        dialog_branch = (
+            _snap_branch.strip()
+            if isinstance(_snap_branch, str) and _snap_branch.strip()
+            else "public"
+        )
+        dialog_build_id = (
+            (target_snapshot.get("build_id") or "")
+            if isinstance(target_snapshot, dict)
+            else ""
+        )
         self.main_window.ui_state.depot_dialog = DepotSelectionDialog(
             game_data["appid"],
             game_data["game_name"],
@@ -642,6 +792,10 @@ class TaskManager(
             refetched_depots=(self.game_data or {}).get("refetched_depots"),
             show_storage=show_storage,
             lock_storage=lock_storage_tm,
+            require_proxy=self._job_require_proxy(),
+            branch=dialog_branch,
+            current_build_id=dialog_build_id,
+            manifest_targets=target_snapshot,
         )
 
         if self.main_window.ui_state.depot_dialog.exec():
@@ -663,6 +817,21 @@ class TaskManager(
                     from utils.library_choice import remember_library
                     remember_library(selected_storage, self.settings)
                     logger.info(f"[TaskManager] Remembered storage library: {selected_storage}")
+            if self._job_require_proxy():
+                # Required-contract jobs only: capture the dialog's ONE
+                # accepted snapshot after exec, derive the dispatch
+                # selection from its target keys (frozen insertion
+                # order - the separate get_selected_depots() value
+                # above may diverge and is not authoritative here), and
+                # apply it to the exact job dicts
+                # _start_download/_prepare consume, replacing any
+                # source-bundle GIDs. Missing/invalid snapshot fails the
+                # job closed here, before any dispatch below. Unflagged
+                # legacy jobs keep their existing behavior untouched.
+                accepted = self._apply_accepted_depot_targets(depot_dlg)
+                if accepted is False:
+                    return
+                selected_depots = list(accepted["targets"].keys())
             if self.game_data:
                 self.game_data["selected_depots_list"] = selected_depots
                 self.game_data["selected_dlc_appids"] = list(
@@ -1122,6 +1291,13 @@ class TaskManager(
                 type=str,
             )
 
+        # Required-route jobs must never reach the native backend: refuse
+        # HERE, before the platform-compatibility probe below (which makes
+        # its own direct metadata requests) and before any native dialog.
+        # Unflagged jobs are untouched.
+        if use_native_steam and self._fail_required_route_unsupported("Native Steam"):
+            return
+
         if not use_native_steam:
             self._continue_start_download(
                 dest_path=dest_path,
@@ -1237,6 +1413,13 @@ class TaskManager(
             if self.is_processing:
                 self._job_failed = True
                 self.job_finished()
+            return
+
+        # Defense for direct continuation entry: a required-route job must
+        # not reach the native mismatch dialog, handoff, or tracked
+        # download from here either (the _start_download guard normally
+        # refuses before the compat probe ever runs).
+        if use_native_steam and self._fail_required_route_unsupported("Native Steam"):
             return
 
         force_add_only_mismatch = False
@@ -1453,6 +1636,23 @@ class TaskManager(
                 logger.error(f"[TaskManager] Download engine selection failed: {selection_err}")
                 self._handle_task_error((RuntimeError, str(selection_err), None))
                 return
+            if self._job_require_proxy():
+                # Required-route job: only the ACTUAL resolved Omega task
+                # may run (explicit DDM selection, or Omega-missing falling
+                # back to DDM, must refuse here - before signals, runner,
+                # .NET bootstrap, prep, or any download). The resolved
+                # instance type is authoritative, never settings text.
+                from core.tasks.omega_download_task import OmegaDownloadTask
+
+                if not isinstance(self.download_task, OmegaDownloadTask):
+                    self._fail_required_route_unsupported("DepotDownloaderMod")
+                    return
+                # The flag may exist only on current_job_metadata (merge
+                # order can drop the parsed True): stamp the exact dict
+                # handed to the worker so its fresh-run gate sees the
+                # job's effective policy, not a re-read setting.
+                if isinstance(self.game_data, dict):
+                    self.game_data["_require_proxy"] = True
         self.download_task.progress.connect(logger.info)
         self.download_task.progress_percentage.connect(
             self.main_window.progress_bar.setValue,
@@ -1608,6 +1808,134 @@ class TaskManager(
 
     # _omega_proxy_gate_pending / _achievements_allowed_for_job live in
     # PostInstallMixin (shared with the finalize path).
+
+    def _job_require_proxy(self) -> bool:
+        """Effective required-route policy for the current logical job.
+
+        Logical OR of the boolean snapshots carried on ``game_data`` and
+        ``current_job_metadata`` (either may be the only carrier depending
+        on entrypoint/merge order - the merge at _on_zip_processed keeps a
+        metadata ``False`` over a parsed ``True``, so neither dict alone
+        is authoritative). Non-dict carriers (e.g. attribute doubles in
+        tests) never count as a snapshot. Omega resumes are exempt: the
+        saved spec gate inside OmegaDownloadTask owns their policy.
+        """
+        game_data = getattr(self, "game_data", None)
+        if isinstance(game_data, dict) and game_data.get("from_omega_resume"):
+            return False
+        for carrier in (game_data, getattr(self, "current_job_metadata", None)):
+            if isinstance(carrier, dict) and carrier.get("_require_proxy"):
+                return True
+        return False
+
+    def _depot_manifest_targets(self):
+        """Canonical selection snapshot for the depot dialog (thin wrapper).
+
+        Delegates entirely to the shared contract
+        (``utils.download_selection.build_selection_snapshot``) over the
+        two job carriers, low-to-high priority: ``game_data`` then
+        ``current_job_metadata``. Non-dict carriers (attribute doubles
+        included) contribute nothing. The whole canonical snapshot —
+        branch, build_id, targets, require_proxy, pinned — is passed
+        to the dialog as ``manifest_targets`` and its branch/build_id
+        seed the dialog's initial branch/current build, so a keys-only
+        beta job can never open as public/old-installed-build.
+        """
+        from utils.download_selection import build_selection_snapshot
+
+        game_data = getattr(self, "game_data", None)
+        metadata = getattr(self, "current_job_metadata", None)
+        return build_selection_snapshot(
+            game_data if isinstance(game_data, dict) else {},
+            metadata if isinstance(metadata, dict) else {},
+        )
+
+    def _apply_accepted_depot_targets(self, depot_dlg):
+        """Apply the dialog's ONE accepted snapshot to both job carriers.
+
+        Reads ``get_accepted_selection()`` (the frozen canonical
+        snapshot the dialog returns on successful accept), re-freezes
+        it under required semantics via the shared contract, and stamps
+        it onto copies of ``game_data`` and ``current_job_metadata``
+        through ``apply_accepted_selection`` (in-place identity kept):
+        exact branch/targets, known build always, pin flags true or
+        explicit false with stale pinned id removed, independent
+        rollback markers preserved, required never weakened.
+
+        Returns the frozen snapshot on success (caller derives the
+        dispatch selection from its target keys, in frozen insertion
+        order), or False when the job was failed closed (caller must
+        not start the download): a missing/invalid snapshot — including
+        unknown build identity for a non-empty required selection —
+        never falls back to stale bundle/installed IDs. A config-only
+        empty-target snapshot is valid and returns frozen with no
+        targets (no download follows).
+        """
+        from utils.download_selection import (
+            apply_accepted_selection,
+            freeze_accepted_selection,
+        )
+
+        selection = None
+        get_accepted = getattr(depot_dlg, "get_accepted_selection", None)
+        if callable(get_accepted):
+            try:
+                selection = get_accepted()
+            except Exception:
+                selection = None
+        try:
+            if not isinstance(selection, dict):
+                raise ValueError("invalid accepted download selection")
+            frozen = freeze_accepted_selection(
+                branch=selection.get("branch"),
+                targets=selection.get("targets"),
+                build_id=selection.get("build_id"),
+                pinned=selection.get("pinned"),
+                require_proxy=True,
+            )
+        except Exception:
+            msg = (
+                "This job was prepared under a required stealth route, but the "
+                "depot selection did not return a valid accepted selection "
+                "snapshot; refusing to download with stale or guessed manifest "
+                "targets. Retry the update. No direct download was attempted."
+            )
+            logger.error(f"[TaskManager] {msg}")
+            self._handle_task_error((RuntimeError, msg, None))
+            return False
+        for carrier in (
+            getattr(self, "game_data", None),
+            getattr(self, "current_job_metadata", None),
+        ):
+            if not isinstance(carrier, dict):
+                continue
+            updated = apply_accepted_selection(carrier, frozen)
+            carrier.clear()
+            carrier.update(updated)
+        return frozen
+
+    def _fail_required_route_unsupported(self, backend_label: str) -> bool:
+        """Refuse a required-route job on a backend that cannot honour it.
+
+        Returns True when the job was refused (already failed through the
+        normal task-error lifecycle: ``_job_failed`` set, no completed
+        counter/success history). Returns False for unflagged jobs, which
+        keep their exact legacy dispatch. No new prompt and no automatic
+        backend change: the remedy is an explicit retry with the Omega
+        backend, which is the only backend that can honour the route.
+        """
+        if not self._job_require_proxy():
+            return False
+        msg = (
+            f"This job was prepared under a required stealth route, but the "
+            f"{backend_label} backend cannot honour a required proxy route; "
+            f"refusing to download directly. Retry this update with the "
+            f"ASSella (Omega) download backend, or start a new update from "
+            f"the library. No direct download was attempted."
+        )
+        logger.error(f"[TaskManager] {msg}")
+        self._handle_task_error((RuntimeError, msg, None))
+        return True
 
     def _select_download_task_for_job(self):
         """Download task for the current job.

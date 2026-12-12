@@ -79,6 +79,10 @@ _WORKER_PROTOCOL_TOKENS = (
     "-expected-intent",
     "-remaining-only",
     "-speed-limit",
+    # Per-attempt explicit-Direct consent: probed whenever present in
+    # argv so a stale worker fails the capability gate instead of
+    # silently dropping (or rejecting) the consent flag.
+    "--allow-direct-resume",
 )
 
 
@@ -1037,7 +1041,29 @@ class OmegaDownloadTask(QObject):
                 _snapshot_bps, _snapshot_cell, region_not_applicable=_snapshot_region_na
             )
             explicit_direct = False
+            # Initial-job required-route snapshot (fresh jobs only; the
+            # resume branch above keys off the saved spec). This bool -
+            # OR a proxy actually acquired for this attempt - is what
+            # gets staged into the install intent below, so an explicit
+            # Direct consent stays per-attempt and a later resume of an
+            # interrupted job must route or re-consent.
+            job_required = bool(game_data.get("_require_proxy"))
             if resume_proxy_required:
+                ok, proxy_url, explicit_direct = self._resolve_required_proxy_recovery(
+                    helper, settings
+                )
+                if not ok:
+                    return
+            elif job_required:
+                # Fresh job prepared under a required route (boolean
+                # snapshot only; stamped by TaskManager dispatch): the
+                # SAME recovery gate as a proxied resume - acquire a
+                # route, accept only an explicit Direct choice at the
+                # existing prompt, or fail closed - all BEFORE any
+                # preparation or worker launch. Live settings are never
+                # treated as consent: stealth now disabled still reaches
+                # the prompt (setup itself makes no network call when
+                # disabled), and a replacement URL keeps the job proxied.
                 ok, proxy_url, explicit_direct = self._resolve_required_proxy_recovery(
                     helper, settings
                 )
@@ -1207,10 +1233,20 @@ class OmegaDownloadTask(QObject):
                 intent, staged_intent_path = self._stage_intent_before_launch(
                     game_data, selected_depots, commands, proxy_url,
                     is_resume=False,
+                    # Initial required snapshot stays sticky in the staged
+                    # intent even when this attempt runs direct on the
+                    # user's explicit consent below.
+                    proxy_required_sticky=job_required,
                 )
                 argv = self._build_argv(
                     binary, game_data, commands, proxy_url, settings,
                     intent_path=staged_intent_path,
+                    # Per-attempt consent ONLY: real explicit Direct from
+                    # the required-route gate for this fresh attempt. The
+                    # capability gate below probes this token, so a stale
+                    # worker fails closed instead of dropping it. Legacy
+                    # unflagged direct launches keep their exact argv.
+                    allow_direct_resume=bool(job_required and explicit_direct),
                     speed_limit_bps=self._configured_speed_limit_bps,
                 )
             # Capability gate: never hand protocol flags to a worker that
@@ -1758,7 +1794,10 @@ class OmegaDownloadTask(QObject):
             game_data.pop("_omega_intent_id", None)
         return existing
 
-    def _stage_intent_before_launch(self, game_data, selected_depots, commands, proxy_url, *, is_resume):
+    def _stage_intent_before_launch(
+        self, game_data, selected_depots, commands, proxy_url, *, is_resume,
+        proxy_required_sticky: bool = False,
+    ):
         """Stage the full intent outside the install for Rust `--install-intent`.
 
         Production Python never writes `.omega` intent state pre-worker:
@@ -1799,7 +1838,12 @@ class OmegaDownloadTask(QObject):
             game_data,
             selected_depots,
             manifests=merged,
-            proxy_required=bool(proxy_url),
+            # Sticky requirement = the job's initial required snapshot OR
+            # a proxy actually present for this attempt. An explicit
+            # Direct consent (proxy_url=None) therefore still stages
+            # proxy_required=True for a required job; consent travels
+            # only as the per-attempt --allow-direct-resume argv flag.
+            proxy_required=bool(proxy_url) or bool(proxy_required_sticky),
             output_dir=self.download_dir,
         )
         staged_intent, staged_path = stage_install_intent(intent, self.download_dir)

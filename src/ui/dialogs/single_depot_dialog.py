@@ -61,6 +61,8 @@ class SingleDepotSelectionDialog(QDialog):
         branches=None,
         current_build_id="",
         lock_storage=False,
+        require_proxy: bool = False,
+        manifest_targets=None,
         **kwargs,
     ):
         super().__init__(parent)
@@ -77,6 +79,22 @@ class SingleDepotSelectionDialog(QDialog):
         self.is_single_depot = True
         self.preferred_library_path = library_path
         self.lock_storage = lock_storage or kwargs.get("lock_storage", False)
+        # Immutable job policy (bool only, never a URL), established before
+        # any builder/network start below.
+        self._require_proxy = bool(require_proxy or kwargs.get("require_proxy", False))
+        from ui.dialogs.depot_selection._mixins.branch_build import (
+            _normalize_manifest_targets,
+        )
+
+        self._manifest_targets = _normalize_manifest_targets(
+            manifest_targets or kwargs.get("manifest_targets"), branch
+        )
+        # Canonical snapshot require joins the ctor flag (OR, never weaken).
+        self._require_proxy = bool(
+            self._require_proxy or (self._manifest_targets or {}).get("require_proxy")
+        )
+        self._accepted_selection = None
+        self._pending_accepted_selection = None
         self.refetched_depots = [str(d) for d in (refetched_depots or []) if str(d).strip()]
         self.selected_storage_path: Optional[str] = None
 
@@ -124,15 +142,30 @@ class SingleDepotSelectionDialog(QDialog):
             self.single_depot_id = self.app_id
             self.single_depot_data = {}
 
+        from ui.dialogs.depot_selection._mixins.branch_build import (
+            _capture_public_baseline,
+        )
+
+        self._baseline_public_targets = _capture_public_baseline(
+            self.depots
+            if getattr(self, "depots", None)
+            else {str(self.single_depot_id): self.single_depot_data},
+            self.app_id,
+        )
         self.branch = str(branch or "public")
         self.branches = dict(branches or {"public": {}})
+        self.branches.setdefault(self.branch, {})
         self.current_build_id = str(current_build_id or self.single_depot_data.get("buildid") or "").strip()
-        if not self.current_build_id and not self.is_bundle_stale:
+        if not self.current_build_id and not self.is_bundle_stale and not (
+            getattr(self, "_require_proxy", False)
+            and getattr(self, "_manifest_targets", None) is not None
+            and not self._manifest_targets.get("build_id")
+        ):
             self.current_build_id = self._resolve_local_buildid()
         self._selected_build_id = self.current_build_id
         if self.is_bundle_stale and not self.current_build_id:
             self._try_resolve_historical_buildid_async()
-        self._is_build_pinned = False
+        self._is_build_pinned = bool((getattr(self, "_manifest_targets", None) or {}).get("pinned"))
         self._manifest_overrides: Dict[str, str] = {}
 
         # Determine pre-checked state
@@ -712,6 +745,10 @@ class SingleDepotSelectionDialog(QDialog):
         layout.addWidget(combo, 1)
 
     def _fetch_header_image(self, app_id):
+        if getattr(self, "_require_proxy", False):
+            self.fetcher = None
+            self._show_no_image()
+            return
         self._current_app_id = app_id
         url = ImageFetcher.get_header_image_url(app_id)
         self.fetcher = ImageFetcher(url, ephemeral=True)
@@ -750,6 +787,15 @@ class SingleDepotSelectionDialog(QDialog):
             pass
 
     def _on_select_files_clicked(self):
+        if getattr(self, "_require_proxy", False):
+            ThemedMessageBox.warning(
+                self,
+                "Browse Files Unavailable",
+                "Browsing depot files requires a network manifest listing, "
+                "which is unavailable under this job's required Stealth "
+                "route. Continue without custom file selection.",
+            )
+            return
         if not self.depot_checkbox.isChecked():
             ThemedMessageBox.warning(self, "Warning", "Please check the depot first before selecting files.")
             return
@@ -820,6 +866,11 @@ class SingleDepotSelectionDialog(QDialog):
             except Exception:
                 pass
 
+            if getattr(self, "_require_proxy", False):
+                # Local DB tiers above are the whole enrichment under a
+                # required route; PICS/SteamDB tiers never start.
+                return {}
+
             # 2. Query via steam_api (PICS / SteamCMD)
             try:
                 info = get_depot_info_from_api(app_id_int)
@@ -876,6 +927,56 @@ class SingleDepotSelectionDialog(QDialog):
         if not self.depot_checkbox.isChecked():
             ThemedMessageBox.warning(self, "No Depots Selected", "Please select the depot to proceed with download.")
             return
+        if getattr(self, "_require_proxy", False):
+            from ui.dialogs.depot_selection._mixins.branch_build import (
+                _validated_final_targets,
+            )
+
+            _source = self.depots if getattr(self, "depots", None) else {
+                str(getattr(self, "single_depot_id", "")): getattr(self, "single_depot_data", {})
+            }
+            _branch_now = getattr(self, "branch", "public") or "public"
+            _job = getattr(self, "_manifest_targets", None) or {}
+            _final, _invalid = _validated_final_targets(
+                _source, _branch_now, self.app_id, self.get_selected_depots(),
+                job_targets=_job.get("targets"), job_branch=_job.get("branch"),
+                existing_overrides=getattr(self, "_manifest_overrides", None),
+                recovered=getattr(self, "_recovered_depots_map", None),
+                baseline_public=getattr(self, "_baseline_public_targets", None),
+                job_build_id=_job.get("build_id"),
+                accepted_build_id=self.get_selected_build(),
+                authoritative=getattr(self, "_manifest_targets", None) is not None,
+            )
+            if _invalid:
+                ThemedMessageBox.warning(
+                    self,
+                    "Branch Manifests Unavailable",
+                    f"Depot(s) {', '.join(_invalid)} have no usable manifest "
+                    f"for branch '{_branch_now}' under this job's required "
+                    "Stealth route. Deselect them to continue.",
+                )
+                return
+            try:
+                from utils.download_selection import freeze_accepted_selection
+
+                self._pending_accepted_selection = freeze_accepted_selection(
+                    branch=_branch_now,
+                    targets=_final,
+                    build_id=self.get_selected_build(),
+                    pinned=self.is_build_pinned(),
+                    require_proxy=True,
+                )
+            except ValueError:
+                ThemedMessageBox.warning(
+                    self,
+                    "Build Identity Unavailable",
+                    "The build ID for the selected branch is not known "
+                    "locally, so this selection cannot be stamped under "
+                    "the required Stealth route. Choose a branch with a "
+                    "known build ID.",
+                )
+                return
+            self._manifest_overrides = dict(_final)
         if self.show_storage and not self.selected_storage_path:
             if self.lock_storage:
                 ThemedMessageBox.warning(self, "Install Location Unavailable", "Could not determine the existing install location. Refresh the library and try again.")
@@ -896,6 +997,9 @@ class SingleDepotSelectionDialog(QDialog):
 
                 remember_library(chosen, self._settings)
                 logger.info(f"[SingleDepot] Remembered default storage library: {chosen}")
+        _pending = getattr(self, "_pending_accepted_selection", None)
+        if isinstance(_pending, dict):
+            self._accepted_selection = {**_pending, "targets": dict(_pending.get("targets") or {})}
         self.accept()
 
     def should_remember_storage(self) -> bool:
@@ -1000,6 +1104,12 @@ class SingleDepotSelectionDialog(QDialog):
     def get_selected_build(self) -> Optional[str]:
         return getattr(self, "_selected_build_id", None) or self.current_build_id
 
+    def get_accepted_selection(self):
+        snap = getattr(self, "_accepted_selection", None)
+        if not isinstance(snap, dict):
+            return None
+        return {**snap, "targets": dict(snap.get("targets") or {})}
+
     def is_build_pinned(self) -> bool:
         return getattr(self, "_is_build_pinned", False)
 
@@ -1009,16 +1119,74 @@ class SingleDepotSelectionDialog(QDialog):
     def _on_branch_changed(self, new_branch: str):
         if not new_branch:
             return
+        _validated_targets = None
+        if getattr(self, "_require_proxy", False):
+            from ui.dialogs.depot_selection._mixins.branch_build import (
+                _usable_uint64,
+                _validated_branch_targets,
+            )
+
+            _local_source = self.depots if getattr(self, "depots", None) else {
+                str(getattr(self, "single_depot_id", "")): getattr(self, "single_depot_data", {})
+            }
+            try:
+                _checked_now = self.get_selected_depots()
+            except Exception:
+                _checked_now = list(_local_source.keys())
+            # All-available validated map (legacy loop semantics): checked
+            # depots must be covered; the map itself is applied below.
+            _validated_targets, _all_invalid = _validated_branch_targets(
+                _local_source, new_branch, self.app_id, None,
+                baseline_public=getattr(self, "_baseline_public_targets", None),
+            )
+            _invalid_targets = [
+                str(d) for d in _checked_now if str(d) not in _validated_targets
+            ]
+            _branch_info = (getattr(self, "branches", {}) or {}).get(new_branch)
+            _known_bid = _branch_info.get("buildid") if isinstance(_branch_info, dict) else None
+            _snap_now = getattr(self, "_manifest_targets", None) or {}
+            if _snap_now.get("branch") == new_branch and _usable_uint64(_snap_now.get("build_id")):
+                _known_bid = _snap_now.get("build_id")
+            _bid_known = _usable_uint64(_known_bid)
+            if _invalid_targets or not _bid_known:
+                if hasattr(self, "branch_combo") and self.branch_combo is not None:
+                    _prev_branch = getattr(self, "branch", "public") or "public"
+                    self.branch_combo.blockSignals(True)
+                    try:
+                        _idx = self.branch_combo.findText(_prev_branch)
+                        if _idx >= 0:
+                            self.branch_combo.setCurrentIndex(_idx)
+                    finally:
+                        self.branch_combo.blockSignals(False)
+                if _invalid_targets:
+                    _refusal_text = (
+                        f"Depot(s) {', '.join(_invalid_targets)} have no usable "
+                        f"manifest for branch '{new_branch}', and the live lookup "
+                        "is unavailable under this job's required Stealth route. "
+                        f"Staying on branch '{getattr(self, 'branch', 'public')}'."
+                    )
+                else:
+                    _refusal_text = (
+                        f"The build ID for branch '{new_branch}' is not known "
+                        "locally, so it cannot be presented as that branch's "
+                        "build under this job's required Stealth route. "
+                        f"Staying on branch '{getattr(self, 'branch', 'public')}'."
+                    )
+                ThemedMessageBox.warning(self, "Branch Change Unavailable", _refusal_text)
+                return
         self.branch = new_branch
         b_info = self.branches.get(new_branch)
         new_bid = ""
         if isinstance(b_info, dict) and b_info.get("buildid"):
             new_bid = str(b_info["buildid"]).strip()
-            if new_bid:
-                self.current_build_id = new_bid
-                self._selected_build_id = new_bid
-                if hasattr(self, "builds_btn") and self.builds_btn is not None:
-                    self.builds_btn.setText(f"Build: {new_bid}")
+        _snap_now = getattr(self, "_manifest_targets", None) or {}
+        if _snap_now.get("branch") == new_branch and _usable_uint64(_snap_now.get("build_id")):
+            new_bid = str(_snap_now.get("build_id"))
+        if new_bid:
+            self.current_build_id = new_bid
+            self._selected_build_id = new_bid
+            if hasattr(self, "builds_btn") and self.builds_btn is not None:
+                self.builds_btn.setText(f"Build: {new_bid}")
 
         self._is_build_pinned = (new_branch != "public")
         if hasattr(self, "builds_btn") and self.builds_btn is not None:
@@ -1032,7 +1200,7 @@ class SingleDepotSelectionDialog(QDialog):
         has_branch_manifests = any(
             isinstance(d, dict) and "manifests" in d for d in depots_source.values()
         )
-        if not has_branch_manifests and self.app_id:
+        if not has_branch_manifests and self.app_id and not getattr(self, "_require_proxy", False):
             try:
                 from core.steam_api import get_depot_info_from_api
                 pics_info = get_depot_info_from_api(self.app_id)
@@ -1043,7 +1211,15 @@ class SingleDepotSelectionDialog(QDialog):
             except Exception as e:
                 logger.debug(f"[SingleDepot] Could not fetch PICS depot info for branch manifests: {e}")
 
-        if new_branch != "public":
+        if _validated_targets is not None:
+            for did, gid in _validated_targets.items():
+                self._manifest_overrides[str(did)] = gid
+                if str(did) == str(self.single_depot_id):
+                    self.single_depot_data["manifest_id"] = gid
+                if str(did) in self.depots and isinstance(self.depots[str(did)], dict):
+                    self.depots[str(did)]["manifest_id"] = gid
+            logger.info(f"[SingleDepot] Branch '{new_branch}' (Build {new_bid}) manifest overrides: {self._manifest_overrides}")
+        elif new_branch != "public":
             for did, d_info in depots_source.items():
                 if str(did) == str(self.app_id) and len(depots_source) > 1:
                     continue
@@ -1141,6 +1317,15 @@ class SingleDepotSelectionDialog(QDialog):
                         logger.info(f"[SingleDepot] Overrode depot {did} manifest to {mid} for build {selected_bid}")
 
     def _on_builds_clicked(self):
+        if getattr(self, "_require_proxy", False):
+            ThemedMessageBox.warning(
+                self,
+                "Browse Builds Unavailable",
+                "Browsing historical builds requires network lookups that "
+                "cannot honor this job's required Stealth route. Staying on "
+                "the current build.",
+            )
+            return
         active_bid = getattr(self, "_selected_build_id", None) or self.current_build_id
 
         from ui.dialogs.build_selection_dialog import BuildSelectionDialog

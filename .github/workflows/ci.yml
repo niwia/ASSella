@@ -30,8 +30,34 @@ jobs:
       - name: Test optimized engine
         if: matrix.os == 'ubuntu-24.04'
         run: cargo +stable test --locked --release --all-targets
+      # The Python behavioural loop drives the REAL worker in
+      # test_omega_recovery_e2e, but src/deps/omega_factor is gitignored,
+      # so a clean checkout never contains it. Build the worker explicitly
+      # (reusing the deps/build cache the gates above just exercised - the
+      # test step already built this debug binary), stage a stripped copy
+      # for the artifact, and hand it to the lint-and-validate job, which
+      # `needs` this job and downloads the artifact for its own OS/arch.
+      - name: Build omega_factor worker binary
+        run: cargo +stable build --locked --bin omega_factor
+      - name: Stage stripped worker copy for artifact
+        run: |
+          mkdir -p worker-artifact
+          cp target/debug/omega_factor worker-artifact/omega_factor
+          strip worker-artifact/omega_factor
+          chmod +x worker-artifact/omega_factor
+      - name: Upload omega_factor worker
+        uses: actions/upload-artifact@v4
+        with:
+          name: omega_factor-${{ matrix.os }}
+          path: src/core/omega_factor/worker-artifact/omega_factor
+          if-no-files-found: error
 
   lint-and-validate:
+    # Runs only once every omega-engine matrix leg has succeeded, so the
+    # per-OS worker artifact below always exists by construction; if the
+    # artifact is somehow missing the download/install steps fail loudly
+    # instead of the recovery suite being skipped.
+    needs: omega-engine
     strategy:
       fail-fast: false
       matrix:
@@ -45,6 +71,23 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+
+      # Real omega_factor worker for test_omega_recovery_e2e, built by the
+      # omega-engine leg for this same OS/arch (matrix.os values match:
+      # ubuntu-24.04 <-> ubuntu-24.04, ubuntu-24.04-arm <-> ubuntu-24.04-arm).
+      # The artifact holds a single file named omega_factor, so extracting
+      # into src/deps puts it exactly where find_omega_binary looks for the
+      # host-architecture ELF. Missing artifact or binary fails this step.
+      - name: Download omega_factor worker
+        uses: actions/download-artifact@v4
+        with:
+          name: omega_factor-${{ matrix.os }}
+          path: src/deps
+
+      - name: Install omega_factor worker
+        run: |
+          chmod +x src/deps/omega_factor
+          test -x src/deps/omega_factor
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -205,6 +248,11 @@ jobs:
       # Each prints a [FAIL] line and exits non-zero on failure. Suites needing
       # local data (the cached_luas corpus sweep) skip explicitly rather than
       # pretending to pass.
+      #
+      # test_omega_recovery_e2e drives the REAL omega_factor worker. It runs
+      # unconditionally here because the omega-engine job built the worker
+      # for this OS/arch and the steps above installed the artifact into
+      # src/deps (failing the job if it was missing).
       - name: Behavioural Test Suites
         run: |
           set -e
@@ -258,6 +306,13 @@ jobs:
                        test_nixos_and_gating_fixes test_wipe_sls_only \
                        test_deintegration \
                        test_omega_download_task test_omega_resume \
+                       test_download_policy_settings test_omega_launch_policy \
+                       test_omega_proxy_preparation test_omega_intent_contract \
+                       test_omega_finalize_transaction test_omega_recovery_e2e \
+                       test_omega_dlc_recovery_scope test_smart_update_threading \
+                       test_library_dlc_update_regressions \
+                       test_required_proxy_dispatch test_depot_selection_privacy \
+                       test_download_selection_snapshot \
                        test_stealth_proxy_callers test_pics_unavailable; do
             echo "::group::$suite"
             # Bound hangs (especially offscreen modal dialogs) per suite.

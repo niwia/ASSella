@@ -20,6 +20,7 @@ Covered blockers:
   (C) required finalization IO + ack must not run on the Qt thread.
 """
 
+import atexit
 import json
 import os
 import struct
@@ -32,8 +33,69 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 # Private HOME before any src module reads paths (same pattern as the
-# omega recovery e2e script).
-_TX_ROOT = tempfile.mkdtemp(prefix="omega-finalize-tx-")
+# omega recovery e2e script). The root is owned by a TemporaryDirectory
+# cleaned up at process exit (after the DB singleton is closed);
+# per-test case dirs under it are registered with addCleanup in setUp
+# so they are removed even when setUp itself fails part-way.
+_TX_TMP = tempfile.TemporaryDirectory(prefix="omega-finalize-tx-")
+_TX_ROOT = Path(_TX_TMP.name)
+
+
+def _close_db_singleton():
+    """Close the DatabaseManager singleton (if imported) before the
+    owned fixture root is destroyed; safe to call at exit."""
+    import sys as _sys
+
+    mod = _sys.modules.get("managers.db_manager")
+    cls = getattr(mod, "DatabaseManager", None) if mod is not None else None
+    inst = getattr(cls, "_instance", None) if cls is not None else None
+    if inst is None:
+        return
+    conn = getattr(inst, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    try:
+        cls._instance = None
+    except Exception:
+        pass
+
+
+def _make_tree_writable(root):
+    """Chmod the owned fixture tree writable so cleanup can unlink
+    read-only DB/config files and dirs left by a failing test.
+    Symlinks are never followed or chmodded."""
+    root = Path(root)
+    if not root.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                continue
+            try:
+                os.chmod(path, 0o700 if path.is_dir() else 0o600)
+            except OSError:
+                pass
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+
+
+def _cleanup_tx_root():
+    _close_db_singleton()
+    _make_tree_writable(_TX_ROOT)
+    try:
+        _TX_TMP.cleanup()
+    except Exception:
+        pass
+
+
+atexit.register(_cleanup_tx_root)
+
 _HOME = Path(_TX_ROOT) / "home"
 (_HOME / ".local" / "share").mkdir(parents=True)
 (_HOME / ".config").mkdir(parents=True)
@@ -137,7 +199,13 @@ class TestOmegaFinalizeTransaction(unittest.TestCase):
         cls.db_manager_cls._instance = None
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="omega-tx-case-", dir=_TX_ROOT))
+        self._tmpdir = tempfile.TemporaryDirectory(
+            prefix="omega-tx-case-", dir=_TX_ROOT
+        )
+        self.tmp = Path(self._tmpdir.name)
+        # Registered immediately: addCleanup runs even when a later
+        # setUp step (or the test itself) fails, unlike tearDown.
+        self.addCleanup(self._cleanup_case)
         self.lib = self.tmp / "lib"
         self.game_dir = self.lib / "steamapps" / "common" / "Game"
         self.game_dir.mkdir(parents=True)
@@ -153,6 +221,13 @@ class TestOmegaFinalizeTransaction(unittest.TestCase):
         }
         self._orig_upsert = self.db_manager_cls.upsert_app_info
         self._orig_ack = None  # captured lazily in wrappers via module attr
+
+    def _cleanup_case(self):
+        _make_tree_writable(self.tmp)
+        try:
+            self._tmpdir.cleanup()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------- fixtures
 

@@ -263,7 +263,7 @@ def restore_all_game_symlinks(install_dir: Union[str, Path]) -> List[Tuple[str, 
     return total_restored
 
 
-def resolve_appid_from_depot(depot_id: str | int) -> Tuple[Optional[str], Optional[str]]:
+def resolve_appid_from_depot(depot_id: str | int, *, proxy_url: Optional[str] = None, require_proxy: bool = False) -> Tuple[Optional[str], Optional[str]]:
     """Resolves the parent game AppID and game title from a Steam Depot ID.
     
     Checks in order:
@@ -332,11 +332,36 @@ def resolve_appid_from_depot(depot_id: str | int) -> Tuple[Optional[str], Option
         if cand > 0 and cand not in candidates:
             candidates.append(cand)
 
+    # Network tiers below must honour a required route: normalize FIRST
+    # (socks5 -> socks5h for remote DNS, malformed routes refuse here).
+    # An invalid/unusable route falls back to the local tiers above with
+    # ZERO network requests — never a direct Store/PICS call.
+    from utils.kuroko.redact import normalize_proxy_route
+
+    try:
+        proxy_url = normalize_proxy_route(
+            proxy_url, require_proxy=require_proxy, what="depot resolution"
+        )
+    except Exception:
+        logger.debug(
+            "[ManifestResolver] Depot resolution route is unusable; "
+            "skipping Store/PICS network tiers"
+        )
+        return None, None
+    if require_proxy and not str(proxy_url or "").strip():
+        logger.debug(
+            "[ManifestResolver] Depot resolution requires a proxy route but "
+            "none was supplied; skipping Store/PICS network tiers"
+        )
+        return None, None
+    _proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    _proxy_kw = {"proxies": _proxies} if proxy_url else {}
+
     import requests
     for cand in candidates:
         try:
             url = f"https://store.steampowered.com/api/appdetails?appids={cand}"
-            resp = requests.get(url, timeout=3.5).json()
+            resp = requests.get(url, timeout=3.5, **_proxy_kw).json()
             cand_str = str(cand)
             if resp.get(cand_str, {}).get("success"):
                 data = resp[cand_str].get("data", {})
@@ -351,15 +376,25 @@ def resolve_appid_from_depot(depot_id: str | int) -> Tuple[Optional[str], Option
     # 4. Steam PICS Query
     try:
         from core.steam_api import get_depot_info_from_api
+        _route_kw = (
+            {"proxy_url": proxy_url, "require_proxy": require_proxy}
+            if (proxy_url or require_proxy)
+            else {}
+        )
         for cand in candidates[:3]:
-            info = get_depot_info_from_api(str(cand))
+            info = get_depot_info_from_api(str(cand), **_route_kw)
             if info and info.get("name"):
                 depots = info.get("depots") or {}
                 if depot_str in depots or cand == depot_int:
                     logger.info(f"[ManifestResolver] Resolved Depot {depot_str} -> AppID {cand} ({info['name']}) via PICS")
                     return str(cand), info["name"]
     except Exception as e:
-        logger.debug(f"[ManifestResolver] PICS query for depot {depot_str} failed: {e}")
+        from utils.kuroko.redact import redact_proxy_text
+
+        logger.debug(
+            f"[ManifestResolver] PICS query for depot {depot_str} failed: "
+            f"{redact_proxy_text(e, proxy_url=proxy_url)}"
+        )
 
     return None, None
 
@@ -421,7 +456,7 @@ def inspect_manifest_file(manifest_path: str | Path) -> Dict[str, Any]:
     return result
 
 
-def ensure_depot_keys_for_app(appid: str, depot_id: Optional[str] = None) -> Tuple[Dict[str, str], Optional[str], Dict[str, str]]:
+def ensure_depot_keys_for_app(appid: str, depot_id: Optional[str] = None, *, proxy_url: Optional[str] = None, require_proxy: bool = False) -> Tuple[Dict[str, str], Optional[str], Dict[str, str]]:
     """Ensures depot keys and app token are stored locally for the given AppID.
     
     If missing, downloads the current bundle from Hubcap to acquire the depot keys,
@@ -475,7 +510,29 @@ def ensure_depot_keys_for_app(appid: str, depot_id: Optional[str] = None) -> Tup
         logger.info(f"[ManifestResolver] Depot keys for AppID {appid} already satisfied locally ({len(keys)} keys). Skipping Hubcap API download.")
         return keys, token, latest_manifests
 
-    # 3. Only if keys are missing locally, fetch current bundle from Hubcap via morrenus_api
+    # 3. Only if keys are missing locally, fetch current bundle from Hubcap via morrenus_api.
+    # A required route with no URL fails closed to the local tiers above:
+    # never fall back to an unrouted bundle download.
+    if require_proxy and not str(proxy_url or "").strip():
+        logger.warning(
+            "[ManifestResolver] Depot-key bundle fetch requires a proxy route "
+            "but none was supplied; skipping network fetch"
+        )
+        return keys, token, latest_manifests
+    # Normalize before the network tier (socks5 -> socks5h); a malformed
+    # route falls back to the local tiers above with no bundle request.
+    from utils.kuroko.redact import normalize_proxy_route
+
+    try:
+        proxy_url = normalize_proxy_route(
+            proxy_url, require_proxy=require_proxy, what="depot key bundle fetch"
+        )
+    except Exception:
+        logger.warning(
+            "[ManifestResolver] Depot-key bundle route is unusable; "
+            "skipping network fetch"
+        )
+        return keys, token, latest_manifests
     if not keys or (depot_id and str(depot_id) not in keys):
         try:
             from core import morrenus_api
@@ -485,7 +542,14 @@ def ensure_depot_keys_for_app(appid: str, depot_id: Optional[str] = None) -> Tup
             # the branch the user has selected for this game, not public.
             branch = morrenus_api.get_selected_branch(appid)
             logger.info(f"[ManifestResolver] Requesting manifest bundle from Hubcap for AppID {appid} (branch={branch}) to acquire depot keys & live manifests...")
-            zip_path, err = morrenus_api.download_manifest(appid, branch=branch)
+            _route_kw = (
+                {"proxy_url": proxy_url, "require_proxy": require_proxy}
+                if (proxy_url or require_proxy)
+                else {}
+            )
+            zip_path, err = morrenus_api.download_manifest(
+                appid, branch=branch, **_route_kw
+            )
             if zip_path and os.path.exists(zip_path):
                 with zipfile.ZipFile(zip_path, "r") as zf:
                     lua_files = [f for f in zf.namelist() if f.endswith(".lua")]
@@ -536,7 +600,12 @@ def ensure_depot_keys_for_app(appid: str, depot_id: Optional[str] = None) -> Tup
             else:
                 logger.warning(f"[ManifestResolver] Hubcap download_manifest failed for AppID {appid}: {err}")
         except Exception as e:
-            logger.error(f"[ManifestResolver] Failed to fetch companion bundle from Hubcap: {e}")
+            from utils.kuroko.redact import redact_proxy_text
+
+            logger.error(
+                "[ManifestResolver] Failed to fetch companion bundle from Hubcap: "
+                f"{redact_proxy_text(e, proxy_url=proxy_url)}"
+            )
 
     return keys, token, latest_manifests
 

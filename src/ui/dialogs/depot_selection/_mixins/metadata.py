@@ -14,6 +14,7 @@ from PyQt6.QtGui import QColor, QPalette
 
 from ui.dialogs.depot_selection import depot_metadata
 from ui.dialogs.depot_selection.rules import format_size
+from ui.dialogs.themed_message_box import ThemedMessageBox
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +86,7 @@ class DepotMetadataMixin:
             if not current.get("name") or not current.get("size"):
                 missing_to_fetch.append(did_str)
 
-        if missing_to_fetch:
+        if missing_to_fetch and not getattr(self, "_require_proxy", False):
             self._start_missing_depots_fetch_async(missing_to_fetch)
 
     def _start_missing_depots_fetch_async(self, dids: list):
@@ -162,6 +163,15 @@ class DepotMetadataMixin:
     def _check_missing_contents_async(self):
         """Asynchronously checks provider /contents (0-quota) in the background to see if missing depots are now available."""
         if not self.missing_hubcap_depots:
+            return
+
+        if getattr(self, "_require_proxy", False):
+            # Optional recovery discovery stays local-only under a required
+            # route: settle the checking/spinner state (rows render as
+            # [Missing]) instead of starting the network worker.
+            self._is_checking_missing_contents = False
+            if hasattr(self, "_spinner_timer") and self._spinner_timer.isActive():
+                self._spinner_timer.stop()
             return
 
         from core.manifest_provider import providers_with, Capability
@@ -453,6 +463,131 @@ class DepotMetadataMixin:
         self._update_table_headers()
         self.table_widget.viewport().update()
 
+    def _validate_required_final_targets(self, selected_depots):
+        """Exact validated target map for the FINAL selection, or None.
+
+        One authoritative resolution (see ``_validated_final_targets``):
+        explicit overrides > same-branch job map > recovered GIDs >
+        current-branch row data. Depot rows from SmartUpdate carry only
+        keys/display — their GIDs live in the job map. Warns and returns
+        None when any checked depot has no usable target; the caller
+        commits the returned map to ``_manifest_overrides`` for the queue.
+        """
+        if not getattr(self, "_require_proxy", False):
+            return {}
+        from ui.dialogs.depot_selection._mixins.branch_build import (
+            _validated_final_targets,
+        )
+
+        _branch = getattr(self, "branch", "public") or "public"
+        _job = getattr(self, "_manifest_targets", None) or {}
+        _targets, _invalid = _validated_final_targets(
+            getattr(self, "depots", {}) or {},
+            _branch,
+            self.app_id,
+            selected_depots,
+            job_targets=_job.get("targets"),
+            job_branch=_job.get("branch"),
+            existing_overrides=getattr(self, "_manifest_overrides", None),
+            recovered=getattr(self, "_recovered_depots_map", None),
+            baseline_public=getattr(self, "_baseline_public_targets", None),
+            job_build_id=_job.get("build_id"),
+            accepted_build_id=self.get_selected_build(),
+            authoritative=getattr(self, "_manifest_targets", None) is not None,
+        )
+        if _invalid:
+            ThemedMessageBox.warning(
+                self,
+                "Branch Manifests Unavailable",
+                f"Depot(s) {', '.join(_invalid)} have no usable manifest "
+                f"for branch '{_branch}' under this job's required Stealth "
+                "route. Deselect them to continue.",
+            )
+            return None
+        return _targets
+
+    def _required_accept_preflight(self, selected_depots, checked_dlcs):
+        """Required accept order: executable guard -> final reread ->
+        exact target validation+commit -> recovered-generation refusal.
+
+        Returns ``(selected_depots, checked_dlcs)`` to proceed or None to
+        abort. Runs before any DLC-config/storage/generation side effect.
+        """
+        if not self._verify_executable_selection(selected_depots):
+            return None
+        selected_depots = self.get_selected_depots()
+        checked_dlcs = self.get_selected_dlc_data()
+        if not selected_depots and not checked_dlcs:
+            ThemedMessageBox.warning(self, "No Depots Selected", "Please select at least one depot or DLC to proceed.")
+            return None
+        _final = self._validate_required_final_targets(selected_depots)
+        if _final is None:
+            return None
+        # Freeze the pending accepted snapshot BEFORE committing overrides
+        # or any config side effect: unknown build identity for a required
+        # file job (or pinned selection) refuses here, never falling back
+        # to a stale installed build. Published only on successful accept.
+        try:
+            from utils.download_selection import freeze_accepted_selection
+
+            self._pending_accepted_selection = freeze_accepted_selection(
+                branch=getattr(self, "branch", "public") or "public",
+                targets=_final,
+                build_id=self.get_selected_build(),
+                pinned=self.is_build_pinned(),
+                require_proxy=True,
+            )
+        except ValueError:
+            ThemedMessageBox.warning(
+                self,
+                "Build Identity Unavailable",
+                "The build ID for the selected branch is not known locally, "
+                "so this selection cannot be stamped under the required "
+                "Stealth route. Choose a branch with a known build ID.",
+            )
+            return None
+        self._manifest_overrides = dict(_final)
+        if self._refuse_required_recovered_generation(selected_depots):
+            return None
+        return selected_depots, checked_dlcs
+
+    def _publish_pending_accepted_selection(self) -> None:
+        _pending = getattr(self, "_pending_accepted_selection", None)
+        if isinstance(_pending, dict):
+            self._accepted_selection = {
+                **_pending,
+                "targets": dict(_pending.get("targets") or {}),
+            }
+
+    def _refuse_required_recovered_generation(self, selected_depots) -> bool:
+        """True (after warning) when accept must stop under a required route.
+
+        A selected recovered depot whose manifest file is not on disk would
+        need network generation on the GUI thread in ``accept`` — that must
+        never run unrouted. Selection stays intact; deselect to proceed.
+        Call only after final-target validation has committed the map.
+        """
+        if not getattr(self, "_require_proxy", False):
+            return False
+        recovered = getattr(self, "_recovered_depots_map", None) or {}
+        if not recovered:
+            return False
+        needs_gen = [
+            did for did in selected_depots
+            if did in recovered and not self._is_manifest_on_disk(did, recovered[did])
+        ]
+        if not needs_gen:
+            return False
+        ThemedMessageBox.warning(
+            self,
+            "Manifest Generation Unavailable",
+            "Recovered depot(s) " + ", ".join(str(d) for d in needs_gen)
+            + " still need their manifests generated, which requires network "
+            "generation. That is unavailable under this job's required "
+            "Stealth route. Deselect those depots to continue.",
+        )
+        return True
+
     def _is_manifest_on_disk(self, did: str, mid: str) -> bool:
         """Checks if the .manifest file is already saved in persistent or temporary manifests directory."""
         return depot_metadata.manifest_on_disk(did, mid)
@@ -491,6 +626,11 @@ class DepotMetadataMixin:
                     return
         except Exception as e:
             logger.debug(f"[DepotSelection] DB cache enrichment lookup error: {e}")
+
+        if getattr(self, "_require_proxy", False):
+            # Local DB tier above is the whole enrichment under a required
+            # route; the SteamDB/Store background thread never starts.
+            return
 
         # Snapshot the placeholder depots up front (main thread): the Store
         # child-app resolver below must only run for depots that still come

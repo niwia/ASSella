@@ -10,7 +10,6 @@ fabricated DDM-style argv, which is exactly the seam the omega task parses.
 import atexit
 import json
 import os
-import shutil
 import stat
 import sys
 import tempfile
@@ -20,8 +19,67 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-_OMEGA_TASK_TEST_ROOT = tempfile.mkdtemp(prefix="omega-task-env-")
-atexit.register(lambda: shutil.rmtree(_OMEGA_TASK_TEST_ROOT, ignore_errors=True))
+# Owned by a TemporaryDirectory cleaned up at process exit (after the
+# DB singleton, if any test path created one, is closed). Per-test case
+# dirs under it are registered with addCleanup in setUp so they are
+# removed even when setUp itself fails part-way (tearDown would not run).
+_OMEGA_TASK_TMP = tempfile.TemporaryDirectory(prefix="omega-task-env-")
+_OMEGA_TASK_TEST_ROOT = _OMEGA_TASK_TMP.name
+
+
+def _close_db_singleton():
+    """Close the DatabaseManager singleton (if imported) before the
+    owned fixture root is destroyed; safe to call at exit."""
+    mod = sys.modules.get("managers.db_manager")
+    cls = getattr(mod, "DatabaseManager", None) if mod is not None else None
+    inst = getattr(cls, "_instance", None) if cls is not None else None
+    if inst is None:
+        return
+    conn = getattr(inst, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    try:
+        cls._instance = None
+    except Exception:
+        pass
+
+
+def _make_tree_writable(root):
+    """Chmod the owned fixture tree writable so cleanup can unlink
+    read-only files and dirs left by a failing test. Symlinks are
+    never followed or chmodded."""
+    root = Path(root)
+    if not root.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                continue
+            try:
+                os.chmod(path, 0o700 if path.is_dir() else 0o600)
+            except OSError:
+                pass
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+
+
+def _cleanup_omega_task_root():
+    _close_db_singleton()
+    _make_tree_writable(_OMEGA_TASK_TEST_ROOT)
+    try:
+        _OMEGA_TASK_TMP.cleanup()
+    except Exception:
+        pass
+
+
+atexit.register(_cleanup_omega_task_root)
+
 _OMEGA_TASK_HOME = Path(_OMEGA_TASK_TEST_ROOT) / "home"
 (_OMEGA_TASK_HOME / ".local" / "share").mkdir(parents=True, exist_ok=True)
 (_OMEGA_TASK_HOME / ".config").mkdir(parents=True, exist_ok=True)
@@ -125,7 +183,16 @@ class TestOmegaDownloadTask(unittest.TestCase):
         from PyQt6.QtWidgets import QApplication
 
         self.app = QApplication.instance() or QApplication([])
-        self.tmp = tempfile.mkdtemp(prefix="omega-task-test-")
+        self._patchers = []
+        self._tmpdir = tempfile.TemporaryDirectory(
+            prefix="omega-task-test-", dir=_OMEGA_TASK_TEST_ROOT
+        )
+        self.tmp = self._tmpdir.name
+        # Registered immediately (patchers stopped first, LIFO): these
+        # run even when a later setUp step (or the test itself) fails,
+        # unlike tearDown.
+        self.addCleanup(self._cleanup_case)
+        self.addCleanup(self._stop_patchers)
         self.fake_dir = os.path.join(self.tmp, "fake")
         os.makedirs(self.fake_dir)
         self.fake_bin = os.path.join(self.tmp, "omega_factor_fake")
@@ -137,11 +204,18 @@ class TestOmegaDownloadTask(unittest.TestCase):
         Path(self.keys_file).write_text("481;" + "ab" * 32 + "\n")
         self.out_dir = os.path.join(self.tmp, "game")
         os.makedirs(self.out_dir)
-        self._patchers = []
 
-    def tearDown(self):
-        for p in self._patchers:
+    def _stop_patchers(self):
+        patchers, self._patchers = self._patchers, []
+        for p in patchers:
             p.stop()
+
+    def _cleanup_case(self):
+        _make_tree_writable(self.tmp)
+        try:
+            self._tmpdir.cleanup()
+        except Exception:
+            pass
 
     def _start(self, scenario):
         os.environ["FAKE_OMEGA_DIR"] = self.fake_dir
@@ -202,10 +276,20 @@ class TestOmegaDownloadTask(unittest.TestCase):
         # The x86_64 source tarball ships deps/omega_factor; on aarch64 the
         # bare-name fallback must not select that x86_64 ELF (Exec format
         # error) — it should fall through to the DDM fallback instead.
+        #
+        # Isolate EVERY candidate source (resource_path results, the
+        # module-relative src/deps fallback via download_engine.__file__,
+        # and PATH): on a real aarch64 host - CI now installs the genuine
+        # ARM worker artifact into src/deps - an un-isolated module-relative
+        # fallback would select that real ARM ELF and make assertIsNone
+        # host-dependent. Candidates are fake ELF headers only; the finder
+        # reads header bytes and never executes them.
         from core import download_engine
 
-        def fake_elf(name, e_machine):
-            p = Path(self.tmp) / name
+        def fake_elf(dirpath, name, e_machine):
+            dirpath = Path(dirpath)
+            dirpath.mkdir(parents=True, exist_ok=True)
+            p = dirpath / name
             header = bytearray(20)
             header[:4] = b"\x7fELF"
             header[5] = 1  # little-endian
@@ -214,14 +298,41 @@ class TestOmegaDownloadTask(unittest.TestCase):
             os.chmod(p, 0o755)
             return p
 
-        x86_elf = fake_elf("omega_factor", 62)
-        with patch("utils.helpers.resource_path", return_value=x86_elf), \
-             patch("core.download_engine.platform.machine", return_value="aarch64"), \
-             patch("core.download_engine.shutil.which", return_value=None):
-            # Module-relative fallback finds the real x86_64 dev binary too;
-            # the arch guard must skip it as well.
+        x86_elf = fake_elf(self.tmp, "omega_factor", 62)
+        arm_elf = fake_elf(self.tmp, "omega_factor-arm", 183)
+        # Isolated module-relative deps dir: src_dir is derived from
+        # download_engine.__file__, so <iso>/core/download_engine.py makes
+        # the fallback candidates <iso>/deps/omega_factor{-aarch64,} only.
+        iso_deps = Path(self.tmp) / "iso" / "deps"
+        fake_module = Path(self.tmp) / "iso" / "core" / "download_engine.py"
+
+        def isolate(resource_candidate):
+            return (
+                patch("utils.helpers.resource_path", return_value=resource_candidate),
+                patch.object(download_engine, "__file__", str(fake_module)),
+                patch("core.download_engine.shutil.which", return_value=None),
+            )
+
+        # Simulated aarch64 host, x86_64 ELF at every candidate: rejected.
+        fake_elf(iso_deps, "omega_factor-aarch64", 62)
+        fake_elf(iso_deps, "omega_factor", 62)
+        rp, mf, which = isolate(x86_elf)
+        with rp, mf, which, \
+             patch("core.download_engine.platform.machine", return_value="aarch64"):
             self.assertIsNone(download_engine.find_omega_binary())
-        with patch("utils.helpers.resource_path", return_value=x86_elf), \
+
+        # Simulated aarch64 host with a genuine ARM ELF: accepted (presence
+        # simulated by header only - nothing is executed).
+        fake_elf(iso_deps, "omega_factor-aarch64", 183)
+        fake_elf(iso_deps, "omega_factor", 183)
+        rp, mf, which = isolate(arm_elf)
+        with rp, mf, which, \
+             patch("core.download_engine.platform.machine", return_value="aarch64"):
+            self.assertEqual(download_engine.find_omega_binary(), str(arm_elf))
+
+        # Simulated x86_64 host with an x86_64 ELF: accepted.
+        rp, mf, which = isolate(x86_elf)
+        with rp, mf, which, \
              patch("core.download_engine.platform.machine", return_value="x86_64"):
             self.assertEqual(download_engine.find_omega_binary(), str(x86_elf))
 

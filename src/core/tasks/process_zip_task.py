@@ -227,12 +227,86 @@ class ProcessZipTask:
             logger.error(f"Failed to extract/configure app token: {e}", exc_info=True)
             return None
 
-    def run(self, zip_path, metadata=None, *, progress=None):
+    def run(self, zip_path, metadata=None, *, progress=None, proxy_url=None, require_proxy=False):
+        """Parse a bundle zip, optionally under a required stealth route.
+
+        Route policy (one immutable logical-job snapshot for the whole
+        parse): effective-require is the explicit ``require_proxy`` arg OR
+        the job flag in metadata (``_require_proxy=True``, stamped by Smart
+        Update submission — a bool only; a credentialed URL must never be
+        persisted into game_data/job intent/DB/history); neither source can
+        weaken the other. An explicit URL is normalized (e.g. socks5 ->
+        socks5h) BEFORE any parsing/mutation. Explicit
+        ``require_proxy=True`` with no URL fails closed with zero network
+        access; metadata-required with no URL reacquires a lease here, on
+        this worker thread, via ``acquire_preparation_proxy(True)``. No
+        requirement from either source preserves legacy behaviour exactly.
+        """
+        metadata = metadata or {}
+        job_required = bool(metadata.get("_require_proxy"))
+        if proxy_url is not None and not str(proxy_url).strip():
+            proxy_url = None
+        if require_proxy and not proxy_url:
+            raise RuntimeError(
+                "Refusing to process zip under a required stealth route "
+                "with no proxy_url supplied; no network access attempted."
+            )
+        if proxy_url:
+            from utils.kuroko.redact import normalize_proxy_route, redact_proxy_text
+
+            effective_require = bool(require_proxy or job_required)
+            try:
+                proxy_url = normalize_proxy_route(
+                    proxy_url, require_proxy=effective_require, what="zip processing"
+                )
+            except Exception as e:
+                raise RuntimeError(redact_proxy_text(e, proxy_url=proxy_url)) from None
+            return self._run_inner(
+                zip_path, metadata, progress=progress,
+                proxy_url=proxy_url, require_proxy=effective_require,
+            )
+        if job_required:
+            from core.tasks.smart_update_task import (
+                acquire_preparation_proxy,
+                release_preparation_proxy,
+            )
+
+            proxy_url, _route_mgr, acquired_require = acquire_preparation_proxy(True)
+            try:
+                if not acquired_require:
+                    # Defensive: a required acquire either returns a route
+                    # or raises; never parse unrouted under a job snapshot.
+                    raise RuntimeError(
+                        "This job was prepared under a required stealth route "
+                        "but no route could be acquired; refusing unrouted "
+                        "zip processing. Retry the update to regenerate the route."
+                    )
+                return self._run_inner(
+                    zip_path, metadata, progress=progress,
+                    proxy_url=proxy_url, require_proxy=True,
+                )
+            finally:
+                release_preparation_proxy(_route_mgr)
+        return self._run_inner(
+            zip_path, metadata, progress=progress,
+            proxy_url=None, require_proxy=False,
+        )
+
+    def _run_inner(self, zip_path, metadata=None, *, progress=None, proxy_url=None, require_proxy=False):
         logger.info(f"Starting zip processing task for: {zip_path}")
         metadata = metadata or {}
 
         # Imported lazily (not at module import) to keep startup light.
         from core.steam_api import get_depot_info_from_api
+        from utils.kuroko.redact import redact_proxy_text
+
+        # Forward the route snapshot only when one is active: with no route
+        # every leg below keeps its exact legacy call shape (and defaults).
+        _route_kw = (
+            {"proxy_url": proxy_url, "require_proxy": require_proxy}
+            if (proxy_url or require_proxy)
+            else {}
+        )
 
 
         try:
@@ -449,13 +523,15 @@ class ProcessZipTask:
                         try:
                             from utils.manifest_resolver import resolve_appid_from_depot
                             first_did = next(iter(game_data["manifests"].keys()))
-                            resolved_aid, resolved_name = resolve_appid_from_depot(first_did)
+                            resolved_aid, resolved_name = resolve_appid_from_depot(
+                                first_did, **_route_kw
+                            )
                             if resolved_aid:
                                 inferred_appid = resolved_aid
                                 if resolved_name and not game_data.get("game_name"):
                                     game_data["game_name"] = resolved_name
                         except Exception as _res_err:
-                            logger.debug(f"[ProcessZipTask] Depot resolution failed: {_res_err}")
+                            logger.debug(f"[ProcessZipTask] Depot resolution failed: {redact_proxy_text(_res_err, proxy_url=proxy_url)}")
 
                     if inferred_appid and inferred_appid not in ("0", "unknown"):
                         game_data["appid"] = inferred_appid
@@ -468,11 +544,14 @@ class ProcessZipTask:
                         try:
                             from utils.manifest_resolver import ensure_depot_keys_for_app
                             first_did = next(iter(game_data.get("manifests", {}).keys())) if game_data.get("manifests") else None
-                            d_keys, d_token, latest_mfs = ensure_depot_keys_for_app(inferred_appid, first_did)
+                            d_keys, d_token, latest_mfs = ensure_depot_keys_for_app(
+                                inferred_appid, first_did,
+                                **_route_kw,
+                            )
                             if d_token and not game_data.get("app_token"):
                                 game_data["app_token"] = d_token
                         except Exception as _k_err:
-                            logger.debug(f"[ProcessZipTask] Failed to ensure depot keys: {_k_err}")
+                            logger.debug(f"[ProcessZipTask] Failed to ensure depot keys: {redact_proxy_text(_k_err, proxy_url=proxy_url)}")
 
                         # Check user build preference: Latest Live Build vs Dropped Manifest Build
                         if metadata and metadata.get("use_latest_build") and latest_mfs:
@@ -599,7 +678,8 @@ class ProcessZipTask:
                     else:
                         api_data = (
                             get_depot_info_from_api(
-                                game_data["appid"], game_data.get("app_token")
+                                game_data["appid"], game_data.get("app_token"),
+                                **_route_kw,
                             )
                             if game_data.get("appid")
                             else {}
@@ -675,12 +755,13 @@ class ProcessZipTask:
                                 try:
                                     from core.steam_api import resolve_unresolved_depot_names
                                     resolved_enrichments = resolve_unresolved_depot_names(
-                                        game_data.get("appid"), placeholder_depots
+                                        game_data.get("appid"), placeholder_depots,
+                                        **_route_kw,
                                     ) or {}
                                 except Exception as e:
                                     logger.debug(
                                         f"[ProcessZipTask] placeholder depot resolution failed "
-                                        f"for {game_data.get('appid')}: {e}"
+                                        f"for {game_data.get('appid')}: {redact_proxy_text(e, proxy_url=proxy_url)}"
                                     )
 
                             unresolved_missing = [
@@ -699,7 +780,8 @@ class ProcessZipTask:
                                     f"(missing={missing_from_api[:3]}). Refreshing Steam API with DLC expansion..."
                                 )
                                 fresh_api = get_depot_info_from_api(
-                                    game_data["appid"], game_data.get("app_token"), force_refresh=True
+                                    game_data["appid"], game_data.get("app_token"), force_refresh=True,
+                                    **_route_kw,
                                 )
                                 if fresh_api and fresh_api.get("depots"):
                                     api_data = fresh_api
@@ -825,12 +907,15 @@ class ProcessZipTask:
                                 # 2. Fallback to Steam PICS buildid matching
                                 try:
                                     from core.steam_api import find_branch_for_buildid
-                                    pics_branch = find_branch_for_buildid(game_data["appid"], game_data["buildid"])
+                                    pics_branch = find_branch_for_buildid(
+                                        game_data["appid"], game_data["buildid"],
+                                        **_route_kw,
+                                    )
                                     if pics_branch:
                                         game_data["branch"] = pics_branch
                                         logger.info(f"[ProcessZipTask] Steam PICS matched buildid {game_data['buildid']} -> branch '{pics_branch}'")
                                 except Exception as _pb_err:
-                                    logger.debug(f"PICS branch match failed: {_pb_err}")
+                                    logger.debug(f"PICS branch match failed: {redact_proxy_text(_pb_err, proxy_url=proxy_url)}")
 
                             # If still no branch resolved, fall back to what the user currently has selected in the UI, else "public"
                             if not game_data.get("branch"):
@@ -1026,11 +1111,12 @@ class ProcessZipTask:
                                             "Attempting at0-m fetch..."
                                         )
                                         raw_bytes, g_err = morrenus_api.generate_single_manifest(
-                                            f_did, f_mid, depot_key=f_key
+                                            f_did, f_mid, depot_key=f_key,
+                                            **_route_kw,
                                         )
                                         return f_did, f_mid, raw_bytes, g_err
                                     except Exception as _v_err:
-                                        return f_did, f_mid, None, str(_v_err)
+                                        return f_did, f_mid, None, redact_proxy_text(_v_err, proxy_url=proxy_url)
 
                                 max_workers = min(4, total_to_fetch)
                                 with concurrent.futures.ThreadPoolExecutor(
@@ -1405,8 +1491,22 @@ class ProcessZipTask:
                     with open(os.path.join(manifest_dir, name), "wb") as f:
                         f.write(content)
 
+            if require_proxy:
+                # Retain the boolean job policy (never the URL) so ANY
+                # queued reparse of this result reacquires its own lease
+                # instead of going direct.
+                game_data["_require_proxy"] = True
             logger.info("Zip processing task completed successfully.")
             return game_data
         except Exception as e:
+            if require_proxy:
+                # Sanitized boundary: log only the redacted message and
+                # raise a NEW exception carrying it. Re-raising the original
+                # would let TaskRunner/caller tracebacks (exc_info,
+                # format_exc) print a credentialed proxy URL from the
+                # original exception/context chain.
+                msg = redact_proxy_text(e, proxy_url=proxy_url)
+                logger.error(f"Zip processing failed: {msg}")
+                raise RuntimeError(msg) from None
             logger.error(f"Zip processing failed: {e}", exc_info=True)
             raise

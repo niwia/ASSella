@@ -45,6 +45,41 @@ def _is_verify_request(game_data: dict) -> bool:
     return bool(game_data.get("_is_verify") or game_data.get("_operation") == "verify")
 
 
+def _job_manifest_targets(parsed_data, game_data):
+    """Thin shared snapshot producer for DepotSelectionDialog carriers.
+
+    One owner (``utils.download_selection.build_selection_snapshot``):
+    game_data low, parsed_data high; per-depot merge manifests <
+    _live_gids < manifest_overrides; branch/build from the same job
+    source; require ORs. Depot rows may carry only keys/display
+    (SmartUpdate) — GIDs come from the top-level carrier maps. No URL
+    is ever carried. A malformed carrier target degrades to an
+    empty-target snapshot (branch/require/build preserved) so the
+    required accept refuses actionably instead of crashing this slot.
+    """
+    from utils.download_selection import build_selection_snapshot, positive_uint64_id
+
+    try:
+        return build_selection_snapshot(game_data, parsed_data)
+    except ValueError:
+        parsed = parsed_data if isinstance(parsed_data, dict) else {}
+        game = game_data if isinstance(game_data, dict) else {}
+        return {
+            "branch": str(parsed.get("branch") or game.get("branch") or "public"),
+            "build_id": positive_uint64_id(
+                parsed.get("pinned_build_id")
+                if (parsed.get("_pin_build") or parsed.get("pin_build"))
+                else parsed.get("buildid") or game.get("buildid")
+            ),
+            "targets": {},
+            "require_proxy": bool(
+                parsed.get("_require_proxy") or parsed.get("require_proxy")
+                or game.get("_require_proxy") or game.get("require_proxy")
+            ),
+            "pinned": bool(parsed.get("_pin_build") or parsed.get("pin_build")),
+        }
+
+
 def _resolve_verify_install_dir(parent: Any, app_id: str, game_data: Optional[dict]) -> Optional[str]:
     """Return the existing on-disk game install directory for Verify, or None.
 
@@ -1643,18 +1678,26 @@ class LibraryActionsMixin:
                     def _show_depot_dialog():
                         try:
                             parent_widget = self if isinstance(self, QWidget) else getattr(self, "main_window", None)
+                            _dialog_targets = _job_manifest_targets(parsed_data, game_data)
                             depot_dialog = DepotSelectionDialog(
                                 parsed_data["appid"],
                                 parsed_data.get("game_name", name),
                                 depots,
                                 parsed_data.get("header_url"),
                                 parent_widget,
+                                branch=_dialog_targets["branch"],
+                                branches=parsed_data.get("branches") or game_data.get("branches"),
+                                require_proxy=bool(
+                                    parsed_data.get("_require_proxy")
+                                    or game_data.get("_require_proxy")
+                                ),
+                                manifest_targets=_dialog_targets,
                                 selected_depots=cached_selected,
                                 is_single_depot=(len(depots) == 1),
                                 missing_hubcap_depots=parsed_data.get("missing_depots_from_hubcap"),
                                 missing_depots_info=parsed_data.get("missing_depots_info"),
                                 refetched_depots=game_data.get("_recovered_depot_ids") or parsed_data.get("refetched_depots"),
-                                current_build_id=str(game_data.get("buildid") or "").strip() if isinstance(game_data, dict) else "",
+                                current_build_id=str(_dialog_targets.get("build_id") or ("" if _dialog_targets.get("require_proxy") else (parsed_data.get("buildid") or game_data.get("buildid") or ""))).strip(),
                                 library_path=game_data.get("library_path") or game_data.get("install_path"),
                                 lock_storage=True,
                                 editions=parsed_data.get("editions") or game_data.get("editions"),
@@ -2292,10 +2335,16 @@ class LibraryActionsMixin:
         progress = ThemedProgressDialog(f"Loading depots for {name}...", None, 0, 0, self._dialog_parent())
         progress.show()
 
+        _parse_metadata = (
+            {"_require_proxy": True} if game_data.get("_require_proxy") else None
+        )
+
         def _parse_worker():
             try:
                 from core.tasks.process_zip_task import ProcessZipTask
                 zip_task = ProcessZipTask()
+                if _parse_metadata is not None:
+                    return zip_task.run(filepath, _parse_metadata)
                 return zip_task.run(filepath)
             except Exception as e:
                 logger.error(f"[Library] Error parsing zip {filepath}: {e}", exc_info=True)
@@ -2333,18 +2382,25 @@ class LibraryActionsMixin:
                     load_depot_selection(appid, self.settings).selected
                 ) or None
 
+                _dialog_targets = _job_manifest_targets(parsed_data, game_data)
                 depot_dialog = DepotSelectionDialog(
                     parsed_data["appid"],
                     parsed_data.get("game_name", ""),
                     depots,
                     parsed_data.get("header_url"),
                     self._dialog_parent(),
+                    branch=_dialog_targets["branch"],
+                    require_proxy=bool(
+                        parsed_data.get("_require_proxy") or game_data.get("_require_proxy")
+                    ),
+                    manifest_targets=_dialog_targets,
+                    branches=parsed_data.get("branches") or game_data.get("branches"),
                     selected_depots=selected_depots,
                     is_single_depot=(len(depots) == 1),
                     missing_hubcap_depots=parsed_data.get("missing_depots_from_hubcap"),
                     missing_depots_info=parsed_data.get("missing_depots_info"),
                     refetched_depots=game_data.get("_recovered_depot_ids") or parsed_data.get("refetched_depots"),
-                    current_build_id=str(game_data.get("buildid") or "").strip() if isinstance(game_data, dict) else "",
+                    current_build_id=str(_dialog_targets.get("build_id") or ("" if _dialog_targets.get("require_proxy") else (parsed_data.get("buildid") or game_data.get("buildid") or ""))).strip(),
                     library_path=game_data.get("library_path") or game_data.get("install_path"),
                     show_storage=True,
                     lock_storage=True,
@@ -2455,6 +2511,14 @@ class LibraryActionsMixin:
             return
         self._active_fetches.add(app_id)
 
+        # Immutable job policy snapshot for this update entry, taken ONCE
+        # here — before branch selection, the Voices prompt, and the
+        # recovered-depots preflight below (which must go local-only when
+        # required). An existing True in game_data is never weakened.
+        job_require_proxy = bool(game_data.get("_require_proxy")) or bool(
+            self.settings.value("enable_stealth_proxy", False, type=bool)
+        )
+
         name = game_data.get("game_name", "Unknown")
         status = game_data.get("update_status")
 
@@ -2464,6 +2528,12 @@ class LibraryActionsMixin:
 
         game_data = dict(game_data)
         game_data["branch"] = branch
+        if job_require_proxy and not is_verify:
+            # Normal-update job snapshot (bool only, never a URL): the
+            # local-ZIP reuse branch below submits this game_data to the
+            # queue, whose parser reacquires under this flag. Verify keeps
+            # its own session policy and is deliberately not stamped here.
+            game_data["_require_proxy"] = True
         if is_verify:
             game_data["_is_verify"] = True
             game_data["_operation"] = "verify"
@@ -2529,6 +2599,23 @@ class LibraryActionsMixin:
                             game_data["_rec_overrides"] = rec.get("manifest_overrides", {})
                             logger.info(f"[LibraryActions] User chose recommended build {rec_bid} for {name} ({app_id})")
                         elif action == ACTION_BROWSE:
+                            if job_require_proxy:
+                                # Build browsing launches unrouted network
+                                # lookups: refuse unsupported under a
+                                # required route (full rewrite out of scope).
+                                ThemedMessageBox.warning(
+                                    self,
+                                    "Browse Builds Unavailable",
+                                    "Browsing historical builds requires "
+                                    "unrouted network lookups, which are "
+                                    "unavailable under this job's required "
+                                    "Stealth route. Choose the recommended "
+                                    "or latest build instead.",
+                                )
+                                if hasattr(self, "_active_fetches"):
+                                    self._active_fetches.discard(app_id)
+                                _reset_btn()
+                                return
                             from ui.dialogs.build_selection_dialog import BuildSelectionDialog
                             dlg = BuildSelectionDialog(
                                 parent=self._dialog_parent(),
@@ -2570,10 +2657,20 @@ class LibraryActionsMixin:
                 from managers.db_manager import DatabaseManager
                 db_missing = DatabaseManager().get_missing_hubcap_depots(app_id)
                 if db_missing:
-                    hubcap_keys = morrenus_api.get_hubcap_depot_keys(allow_network=True)
-                    existing_keys = hubcap_keys.get("existing_depot_ids", set()) if isinstance(hubcap_keys, dict) else set()
-                    contents_data = morrenus_api.get_manifest_contents(app_id, branch=branch)
-                    hubcap_manifests = contents_data.get("depot_ids", set()) if isinstance(contents_data, dict) else set()
+                    if job_require_proxy:
+                        # Required route: local cache only. The key index
+                        # supports allow_network=False; manifest contents
+                        # has no local-only interface, so that remote lookup
+                        # is skipped entirely (a cold cache simply reports
+                        # nothing recovered on this pass).
+                        hubcap_keys = morrenus_api.get_hubcap_depot_keys(allow_network=False)
+                        existing_keys = hubcap_keys.get("existing_depot_ids", set()) if isinstance(hubcap_keys, dict) else set()
+                        hubcap_manifests = set()
+                    else:
+                        hubcap_keys = morrenus_api.get_hubcap_depot_keys(allow_network=True)
+                        existing_keys = hubcap_keys.get("existing_depot_ids", set()) if isinstance(hubcap_keys, dict) else set()
+                        contents_data = morrenus_api.get_manifest_contents(app_id, branch=branch)
+                        hubcap_manifests = contents_data.get("depot_ids", set()) if isinstance(contents_data, dict) else set()
 
                     recovered_dids = []
                     for entry in db_missing:
@@ -2632,7 +2729,10 @@ class LibraryActionsMixin:
         # must be shown, not replaced with a possibly stale full zip.
         if not is_rollback and not download_only and status == "update_available":
             logger.info(f"[Smart Update] Routing {name} ({app_id}) branch '{branch}' through SmartUpdateTask")
-            self._handle_smart_update(app_id, name, game_data, dialog, branch=branch)
+            self._handle_smart_update(
+                app_id, name, game_data, dialog, branch=branch,
+                require_proxy=job_require_proxy,
+            )
             return
 
         if not local_path:
@@ -2692,7 +2792,7 @@ class LibraryActionsMixin:
 
     def _handle_smart_update(
         self, app_id: str, name: str, game_data: dict, dialog, branch: str = None,
-        allow_key_repair: bool = True,
+        allow_key_repair: bool = True, require_proxy: bool = None,
     ) -> None:
         """Assemble a live manifest plan from cached keys + PICS, then submit it.
 
@@ -2705,13 +2805,23 @@ class LibraryActionsMixin:
         from utils.main_thread import post_to_main_thread
 
         app_id = str(app_id)
+        # Immutable job policy: snapshot the Stealth setting ONCE at
+        # dispatch. needs_keys, key repair, and the retry all carry this
+        # same bool — a later settings flip must never weaken the route
+        # mid-job (reading a bool setting here is local, no network).
+        if require_proxy is None:
+            _settings = getattr(self, "settings", None)
+            if _settings is not None:
+                require_proxy = bool(
+                    _settings.value("enable_stealth_proxy", False, type=bool)
+                )
         branch = branch or game_data.get("branch") or morrenus_api.get_selected_branch(app_id)
         if not hasattr(self, "_smart_runners"):
             self._smart_runners = {}
         if not hasattr(self, "_smart_key_retry_apps"):
             self._smart_key_retry_apps = set()
 
-        task = SmartUpdateTask(app_id, name, branch=branch)
+        task = SmartUpdateTask(app_id, name, branch=branch, require_proxy=require_proxy)
         self._smart_runners[app_id] = task
 
         terminal_seen = threading.Event()
@@ -2759,7 +2869,10 @@ class LibraryActionsMixin:
                 self._smart_keys_unavailable(name, dialog, ids, app_id=app_id)
                 return
             self._smart_key_retry_apps.add(app_id)
-            self._repair_smart_keys(app_id, name, game_data, dialog, branch, ids)
+            self._repair_smart_keys(
+                app_id, name, game_data, dialog, branch, ids,
+                require_proxy=require_proxy,
+            )
 
         def _on_provider_error(message: str) -> None:
             _drop_runner()
@@ -2802,11 +2915,19 @@ class LibraryActionsMixin:
             terminal_seen.set()
             post_to_main_thread(_on_pics_error, message)
 
+        def _post_error(message: str) -> None:
+            # Unexpected task failure (incl. no stealth route): reuse the
+            # crash handler; terminal_seen suppresses the _run_task wrapper's
+            # duplicate crash post for the same failure.
+            terminal_seen.set()
+            post_to_main_thread(_on_crash, message)
+
         task.progress.connect(_post_progress)
         task.finished.connect(_post_finished)
         task.needs_keys.connect(_post_needs_keys)
         task.provider_error.connect(_post_provider_error)
         task.pics_error.connect(_post_pics_error)
+        task.error.connect(_post_error)
 
         def _run_task() -> None:
             try:
@@ -2827,7 +2948,7 @@ class LibraryActionsMixin:
 
     def _repair_smart_keys(
         self, app_id: str, name: str, game_data: dict, dialog, branch: str,
-        missing_ids: list,
+        missing_ids: list, require_proxy: bool = None,
     ) -> None:
         """Fetch the selected provider bundle, import its keys, and retry once."""
         from utils.main_thread import post_to_main_thread
@@ -2845,24 +2966,74 @@ class LibraryActionsMixin:
 
         def _worker():
             fpath, error = None, ""
+            proxy_mgr = None
+            _release = None
             try:
-                fpath, error = morrenus_api.download_manifest(app_id, branch=branch)
-                if fpath and not error:
-                    try:
-                        from core.tasks.process_zip_task import ProcessZipTask
-                        ProcessZipTask().run(fpath)
-                    except Exception as e:
-                        logger.error(
-                            f"[Smart Update] Could not import keys from {provider_label} bundle: {e}",
-                            exc_info=True,
-                        )
-                        error = f"The downloaded key bundle could not be parsed: {e}"
-            except Exception as e:
-                logger.error(
-                    f"[Smart Update] Key fetch from {provider_label} failed for AppID {app_id}: {e}",
-                    exc_info=True,
+                # Acquire on this worker thread (never the GUI thread above):
+                # same owner/helper SmartUpdateTask uses, snapshot once.
+                from core.tasks.smart_update_task import (
+                    acquire_preparation_proxy,
+                    release_preparation_proxy,
                 )
-                error = f"The provider key fetch failed: {e}"
+
+                _release = release_preparation_proxy
+                from utils.kuroko.redact import redact_proxy_text, redact_proxy_url
+
+                try:
+                    # NOTE: distinct target name — assigning to
+                    # `require_proxy` here would make it worker-local and
+                    # shadow the enclosing job snapshot on the RHS read.
+                    proxy_url, proxy_mgr, acquired_require = acquire_preparation_proxy(
+                        require_proxy
+                    )
+                except Exception as e:
+                    # Fail closed (no implicit direct consent): the bundle
+                    # fetch is not attempted at all without the route.
+                    error = (
+                        "Stealth proxy unavailable, so the provider key fetch "
+                        f"was not attempted: {redact_proxy_text(e)}"
+                    )
+                    logger.error(
+                        f"[Smart Update] Key repair proxy acquire failed for AppID {app_id}: {error}"
+                    )
+                else:
+                    if proxy_url:
+                        logger.info(
+                            "[Smart Update] Key repair routing through stealth proxy "
+                            f"({redact_proxy_url(proxy_url)}) for AppID {app_id}"
+                        )
+                    fpath, error = morrenus_api.download_manifest(
+                        app_id, branch=branch,
+                        proxy_url=proxy_url, require_proxy=acquired_require,
+                    )
+                    if error:
+                        error = redact_proxy_text(error, proxy_url=proxy_url)
+                    if fpath and not error:
+                        try:
+                            from core.tasks.process_zip_task import ProcessZipTask
+                            # Lease stays held until the parser completes
+                            # (released in this worker's finally below).
+                            ProcessZipTask().run(
+                                fpath, proxy_url=proxy_url, require_proxy=acquired_require
+                            )
+                        except Exception as e:
+                            logger.error(
+                                f"[Smart Update] Could not import keys from {provider_label} bundle: "
+                                f"{redact_proxy_text(e)}"
+                            )
+                            error = (
+                                "The downloaded key bundle could not be parsed: "
+                                f"{redact_proxy_text(e)}"
+                            )
+            except Exception as e:
+                safe = redact_proxy_text(e) if "redact_proxy_text" in locals() else str(e)
+                logger.error(
+                    f"[Smart Update] Key fetch from {provider_label} failed for AppID {app_id}: {safe}"
+                )
+                error = f"The provider key fetch failed: {safe}"
+            finally:
+                if _release is not None:
+                    _release(proxy_mgr)
             post_to_main_thread(_on_keys_ready, fpath, error)
 
         def _on_keys_ready(fpath: str, error: str) -> None:
@@ -2899,6 +3070,7 @@ class LibraryActionsMixin:
             )
             self._handle_smart_update(
                 app_id, name, game_data, dialog, branch=branch, allow_key_repair=False,
+                require_proxy=require_proxy,
             )
 
         self.executor.submit(_worker)
@@ -3107,11 +3279,22 @@ class LibraryActionsMixin:
         else:
             parse_progress = None
 
+        # Immutable job flag captured BEFORE dispatch: this first
+        # (pre-selection) parse must not go direct when the job was
+        # dispatched as required. The parser reacquires its own lease on
+        # the worker thread under this bool; off-path keeps the old call.
+        _first_parse_metadata = (
+            {"_require_proxy": True} if game_data.get("_require_proxy") else None
+        )
+
         def _parse_in_background():
             try:
                 from core.tasks.process_zip_task import ProcessZipTask
                 zip_task = ProcessZipTask()
-                parsed = zip_task.run(filepath)
+                if _first_parse_metadata is not None:
+                    parsed = zip_task.run(filepath, _first_parse_metadata)
+                else:
+                    parsed = zip_task.run(filepath)
             except Exception as e:
                 logger.warning(f"Failed to pre-parse zip for depot selection: {e}", exc_info=True)
                 parsed = None
@@ -3271,6 +3454,123 @@ class LibraryActionsMixin:
             metadata["install_path"] = verified_dir
             metadata["library_path"] = locked_library
 
+        _dialog_require = bool(game_data.get("_require_proxy")) or bool(
+            parsed_data.get("_require_proxy") if isinstance(parsed_data, dict) else False
+        )
+        _rec_patch_depots: dict = {}
+        _snapshot_applied = False
+
+        def _refuse_unavailable_recommended() -> bool:
+            self._reset_smart_button(dialog, app_id=appid)
+            self._dismiss_steam_loading_overlay()
+            ThemedMessageBox.warning(
+                self,
+                "Recommended Build Unavailable",
+                "No locally cached depot overrides exist for the "
+                "recommended build, and resolving them needs a "
+                "network lookup that is unavailable under this "
+                "job's required Stealth route. The update was "
+                "not queued. Retry the update without the "
+                "recommended build.",
+            )
+            return True
+
+        def _freeze_required_auto_snapshot(_selected):
+            """Freeze a required NO-DIALOG selection from prepared carriers.
+
+            The recommended pin (when present) is materialized as a
+            virtual highest carrier carrying its resolved local overrides,
+            so shared build qualification excludes old-build targets for
+            uncovered IDs instead of falling back to them. Returns the
+            frozen snapshot, or None after an actionable refusal.
+            """
+            from utils.download_selection import (
+                build_selection_snapshot,
+                freeze_accepted_selection,
+            )
+
+            _virtual = {}
+            if game_data.get("_pin_build") and game_data.get("_recommended_build_id"):
+                # SteamDB cache rows are depot-metadata dicts
+                # ({"manifest_id": gid, ...}), not a gid map: normalize
+                # to the gid map the shared snapshot contract consumes.
+                # Other raw values pass through untouched so malformed
+                # entries still fail shared validation closed.
+                _raw_rec = (
+                    _rec_patch_depots or game_data.get("_rec_overrides") or {}
+                )
+                _rec_gids = {}
+                if isinstance(_raw_rec, dict):
+                    for _did, _val in _raw_rec.items():
+                        _gid = (
+                            _val.get("manifest_id")
+                            if isinstance(_val, dict)
+                            else _val
+                        )
+                        if _gid is not None:
+                            _rec_gids[str(_did)] = _gid
+                _virtual = {
+                    "branch": target_branch,
+                    "buildid": game_data["_recommended_build_id"],
+                    "pinned_build_id": game_data["_recommended_build_id"],
+                    "_pin_build": True,
+                    "manifest_overrides": _rec_gids,
+                }
+            try:
+                _input_snap = (
+                    build_selection_snapshot(game_data, parsed_data, _virtual)
+                    if _virtual
+                    else build_selection_snapshot(game_data, parsed_data)
+                )
+            except ValueError:
+                self._reset_smart_button(dialog, app_id=appid)
+                self._dismiss_steam_loading_overlay()
+                ThemedMessageBox.warning(
+                    self,
+                    "Accepted Selection Unavailable",
+                    "The prepared manifest targets for this job are "
+                    "malformed, so the selection cannot be validated under "
+                    "the required Stealth route. The update was not queued.",
+                )
+                return None
+            _wanted = [str(d) for d in (_selected or [])]
+            _subset = {
+                d: _input_snap["targets"][d]
+                for d in dict.fromkeys(_wanted)
+                if d in _input_snap["targets"]
+            }
+            if len(_subset) != len(set(_wanted)):
+                _missing = [d for d in dict.fromkeys(_wanted) if d not in _subset]
+                self._reset_smart_button(dialog, app_id=appid)
+                self._dismiss_steam_loading_overlay()
+                ThemedMessageBox.warning(
+                    self,
+                    "Accepted Selection Unavailable",
+                    f"Depot(s) {', '.join(_missing)} have no validated target "
+                    "in the prepared job under the required Stealth route. "
+                    "The update was not queued.",
+                )
+                return None
+            try:
+                return freeze_accepted_selection(
+                    branch=_input_snap["branch"],
+                    targets=_subset,
+                    build_id=_input_snap["build_id"],
+                    pinned=_input_snap["pinned"],
+                    require_proxy=True,
+                )
+            except ValueError:
+                self._reset_smart_button(dialog, app_id=appid)
+                self._dismiss_steam_loading_overlay()
+                ThemedMessageBox.warning(
+                    self,
+                    "Build Identity Unavailable",
+                    "The build ID for this selection is not known from the "
+                    "prepared job, so it cannot be stamped under the "
+                    "required Stealth route. The update was not queued.",
+                )
+                return None
+
         if parsed_data and parsed_data.get("depots"):
             from ui.dialogs.depotselection import DepotSelectionDialog
             from utils.settings import get_settings
@@ -3296,6 +3596,52 @@ class LibraryActionsMixin:
                 cached_selected = list(verify_targets)
             config_only_saved = False
 
+            # Recommended-build target resolution, owned ONCE here for
+            # every pinning path below (prompt dialog, auto-skip, and the
+            # remembered-selection queue pin): a required job may pin the
+            # recommended build only with accurate LOCAL overrides
+            # (game_data rec overrides or the SteamDB local cache).
+            _rec_bid = game_data.get("_recommended_build_id")
+            _will_pin_recommended = bool(
+                _rec_bid
+                and (
+                    game_data.get("_pin_build")
+                    or (selection.should_prompt and not selection.auto_skip)
+                )
+            )
+            if _dialog_require and _will_pin_recommended:
+                _rec_patch_depots = dict(game_data.get("_rec_overrides") or {})
+                if not _rec_patch_depots:
+                    try:
+                        from core.steamdb_scraper import SteamDBBuildsCache
+
+                        _rec_patch_depots = (
+                            SteamDBBuildsCache().get_build_depots(_rec_bid) or {}
+                        )
+                    except Exception as _e:
+                        logger.warning(
+                            f"Failed to resolve SteamDB depots for {_rec_bid}: {_e}"
+                        )
+                        _rec_patch_depots = {}
+                if not _rec_patch_depots and _refuse_unavailable_recommended():
+                    return
+
+            if _dialog_require and not (
+                selection.should_prompt and not selection.auto_skip
+            ):
+                _frozen_auto = _freeze_required_auto_snapshot(
+                    list(selected_depots or [])
+                )
+                if _frozen_auto is None:
+                    return
+                from utils.download_selection import apply_accepted_selection
+
+                metadata = apply_accepted_selection(metadata, _frozen_auto)
+                _snapshot_applied = True
+                settings.setValue(
+                    f"pin_build/{appid}", True if _frozen_auto.get("pinned") else False
+                )
+
             if selection.should_prompt and not selection.auto_skip:
                 self._dismiss_steam_loading_overlay()
                 parent_widget = self if isinstance(self, QWidget) else getattr(self, "main_window", None)
@@ -3306,6 +3652,26 @@ class LibraryActionsMixin:
 
                 is_atom_dlc = bool(game_data.get("_is_atom_dlc"))
                 if is_atom_dlc:
+                    if bool(
+                        parsed_data.get("_require_proxy") or game_data.get("_require_proxy")
+                    ):
+                        # The AT0-M DLC panel auto-starts Hubcap quota,
+                        # release-state, and enrichment network threads on
+                        # construction — all unrouted. Refuse the routed job
+                        # before constructing it; DLC selection/config are
+                        # untouched (nothing is written on this path).
+                        self._reset_smart_button(dialog, app_id=appid)
+                        self._dismiss_steam_loading_overlay()
+                        ThemedMessageBox.warning(
+                            self,
+                            "AT0-M DLC Setup Unavailable",
+                            "AT0-M DLC setup performs automatic online "
+                            "lookups that cannot honor this job's required "
+                            "Stealth route, so it was not opened. No DLC "
+                            "selection or configuration was changed. Retry "
+                            "the update without the required route.",
+                        )
+                        return
                     # Config-only setup in the same panel as Game Details > Depots
                     from ui.dialogs.atom_dlc_setup_dialog import AtomDlcSetupDialog
                     accent_color = getattr(self, "accent_color", "#6c5ce7")
@@ -3339,12 +3705,17 @@ class LibraryActionsMixin:
                         logger.debug("[actions] _on_zip_parse_complete: ignored %s", _silent_err, exc_info=False)
                     return
 
+                _dialog_targets = _job_manifest_targets(parsed_data, game_data)
                 depot_dialog = DepotSelectionDialog(
                     parsed_data["appid"],
                     parsed_data.get("game_name", ""),
                     depots,
                     parsed_data.get("header_url"),
                     parent_widget,
+                    branch=_dialog_targets["branch"],
+                    require_proxy=_dialog_require,
+                    manifest_targets=_dialog_targets,
+                    branches=parsed_data.get("branches") or game_data.get("branches"),
                     selected_depots=cached_selected,
                     is_single_depot=(len(depots) == 1),
                     missing_hubcap_depots=parsed_data.get("missing_depots_from_hubcap"),
@@ -3352,7 +3723,7 @@ class LibraryActionsMixin:
                     library_path=(game_info.get("library_path") or game_data.get("library_path")
                                   or game_info.get("install_path") or game_data.get("install_path")),
                     refetched_depots=game_data.get("_recovered_depot_ids") or parsed_data.get("refetched_depots"),
-                    current_build_id=str(game_info.get("buildid") or "").strip() if isinstance(game_info, dict) else "",
+                    current_build_id=str(_dialog_targets.get("build_id") or ("" if _dialog_require else (parsed_data.get("buildid") or (game_info.get("buildid") if isinstance(game_info, dict) else "") or ""))).strip(),
                     lock_storage=lock_storage,
                     dlc_only_mode=dlc_only_mode,
                     lock_dlc_only=lock_dlc_only,
@@ -3361,25 +3732,52 @@ class LibraryActionsMixin:
                     is_atom_mode=bool(game_data.get("_is_atom_dlc")),
                 )
 
-                # Apply recommended build selection if set
+                # Apply recommended build selection if set. Under a
+                # required route the overrides were resolved once above
+                # (non-empty, or this entry already refused).
                 if game_data.get("_recommended_build_id"):
                     rec_bid = game_data["_recommended_build_id"]
-                    patch_depots = game_data.get("_rec_overrides") or {}
-                    if not patch_depots:
-                        try:
-                            from core.steamdb_scraper import SteamDBBuildsCache, SteamDBScraper
-                            cache = SteamDBBuildsCache()
-                            c_depots = cache.get_build_depots(rec_bid)
-                            if c_depots:
-                                patch_depots = c_depots
-                            else:
-                                patch_depots = SteamDBScraper().get_patch_depots(rec_bid) or {}
-                        except Exception as _e:
-                            logger.warning(f"Failed to resolve SteamDB depots for {rec_bid}: {_e}")
+                    if _dialog_require:
+                        patch_depots = dict(_rec_patch_depots)
+                    else:
+                        patch_depots = game_data.get("_rec_overrides") or {}
+                        if not patch_depots:
+                            try:
+                                from core.steamdb_scraper import SteamDBBuildsCache, SteamDBScraper
+                                cache = SteamDBBuildsCache()
+                                c_depots = cache.get_build_depots(rec_bid)
+                                if c_depots:
+                                    patch_depots = c_depots
+                                else:
+                                    patch_depots = SteamDBScraper().get_patch_depots(rec_bid) or {}
+                            except Exception as _e:
+                                logger.warning(f"Failed to resolve SteamDB depots for {rec_bid}: {_e}")
                     depot_dialog._apply_build_selection(rec_bid, patch_depots)
 
                 if depot_dialog.exec():
-                    selected_depots = depot_dialog.get_selected_depots()
+                    _accepted_snapshot = None
+                    if _dialog_require:
+                        _accepted_snapshot = (
+                            depot_dialog.get_accepted_selection()
+                            if hasattr(depot_dialog, "get_accepted_selection")
+                            else None
+                        )
+                        if _accepted_snapshot is None:
+                            self._reset_smart_button(dialog, app_id=appid)
+                            self._dismiss_steam_loading_overlay()
+                            ThemedMessageBox.warning(
+                                self,
+                                "Accepted Selection Unavailable",
+                                "The selection dialog did not produce a validated "
+                                "accepted selection under the required Stealth "
+                                "route. The update was not queued.",
+                            )
+                            return
+                    selected_depots = (
+                        list(_accepted_snapshot["targets"].keys())
+                        if _accepted_snapshot is not None
+                        else depot_dialog.get_selected_depots()
+                    )
                     selected_dlc_data = depot_dialog.get_selected_dlc_data()
                     metadata["selected_dlc_appids"] = list(selected_dlc_data.keys())
                     selected_storage = depot_dialog.get_selected_storage()
@@ -3391,7 +3789,17 @@ class LibraryActionsMixin:
                             remember_library(selected_storage, settings)
                             logger.info(f"[LibraryActions] Remembered default storage library: {selected_storage}")
 
-                    if hasattr(depot_dialog, "is_build_pinned") and depot_dialog.is_build_pinned():
+                    if _accepted_snapshot is not None:
+                        from utils.download_selection import apply_accepted_selection
+
+                        metadata = apply_accepted_selection(metadata, _accepted_snapshot)
+                        _snapshot_applied = True
+                        if appid:
+                            settings.setValue(
+                                f"pin_build/{appid}",
+                                True if _accepted_snapshot.get("pinned") else False,
+                            )
+                    elif hasattr(depot_dialog, "is_build_pinned") and depot_dialog.is_build_pinned():
                         pinned_bid = depot_dialog.get_selected_build()
                         metadata["pin_build"] = True
                         metadata["pinned_build_id"] = pinned_bid
@@ -3410,7 +3818,7 @@ class LibraryActionsMixin:
                             appid, game_data, depot_dialog
                         )
 
-                    if hasattr(depot_dialog, "get_manifest_overrides"):
+                    if _accepted_snapshot is None and hasattr(depot_dialog, "get_manifest_overrides"):
                         overrides = depot_dialog.get_manifest_overrides()
                         if overrides:
                             metadata["manifest_overrides"] = overrides
@@ -3420,16 +3828,28 @@ class LibraryActionsMixin:
                             metadata["depots"] = {}
                         metadata["depots"].update(depot_dialog.depots)
 
-            if game_data.get("_pin_build"):
+            if game_data.get("_pin_build") and not _snapshot_applied:
                 rec_bid = game_data.get("_recommended_build_id")
                 if rec_bid:
+                    if (
+                        _dialog_require
+                        and not _rec_patch_depots
+                        and not game_data.get("_rec_overrides")
+                        and not metadata.get("manifest_overrides")
+                    ):
+                        # Same single resolution owner as above: no accurate
+                        # local overrides anywhere for this pin.
+                        if _refuse_unavailable_recommended():
+                            return
                     metadata["pin_build"] = True
                     metadata["pinned_build_id"] = rec_bid
                     metadata["buildid"] = rec_bid
                     metadata["is_rollback"] = True
                     if appid:
                         settings.setValue(f"pin_build/{appid}", True)
-                if game_data.get("_rec_overrides"):
+                if _dialog_require and _rec_patch_depots:
+                    metadata.setdefault("manifest_overrides", {}).update(_rec_patch_depots)
+                elif game_data.get("_rec_overrides"):
                     metadata.setdefault("manifest_overrides", {}).update(game_data["_rec_overrides"])
 
             if selected_depots and verify_targets:

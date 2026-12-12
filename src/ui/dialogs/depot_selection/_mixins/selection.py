@@ -385,6 +385,10 @@ class SelectionMixin:
 
     def _start_edition_prefetch(self) -> None:
         """Ask the store for its edition tiers once, off the UI thread."""
+        if getattr(self, "_require_proxy", False):
+            # Optional store tiers stay local-only under a required route:
+            # the offline editions resolved at build time are the menu.
+            return
         if getattr(self, "_edition_prefetch_started", False):
             return
         if getattr(self, "_editions_store_ready", False):
