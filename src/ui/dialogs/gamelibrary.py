@@ -103,6 +103,15 @@ class GameLibraryDialog(
         self._items_by_appid = {}
         self._manifest_mtimes = {}
         self._pending_image_fetches = []
+        # Deferred-enrichment / chunk-stream state (owned by filter_sort):
+        # the not-yet-added tail, the full sorted dataset for the current
+        # generation, installed-only tab counts, and the generation whose
+        # enrichment has already been applied.
+        self._chunk_remaining = []
+        self._sorted_dataset = []
+        self._base_tab_counts = {}
+        self._deferred_enrichment_gen = None
+        self._prewarmed_ws_keys = None
         self._dialog_open = False
         self._refreshing = False
         self._closing = False

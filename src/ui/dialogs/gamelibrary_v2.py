@@ -170,6 +170,14 @@ class GameDetailsDialogV2(QDialog):
         self.builds_cache = SteamDBBuildsCache()
         self.steamdb_scraper = SteamDBScraper()
         self._cached_build_depots = {}
+        # Lazy-page state: hidden tabs stay empty holders until first selected
+        # (see _setup_ui/_ensure_page_built). _cached_builds stays None until
+        # the Builds tab first reads the cache in _ensure_builds_loaded.
+        self._lazy_pages = {}
+        self._building_page_index = None
+        self._cached_builds = None
+        self._cache_age = -1
+        self._builds_fetch_requested = False
         self.builds_loaded.connect(self._on_builds_loaded)
         self.builds_error.connect(self._on_builds_error)
         self.build_depots_loaded.connect(self._on_build_depots_loaded)
@@ -197,7 +205,7 @@ class GameDetailsDialogV2(QDialog):
         self.resize(680, 540)
         self.setModal(True)
 
-        # Workshop tab is shown only if game has workshop AND has downloaded content
+        # Workshop tab showability (local settings conditions; refined in _setup_ui)
         self._has_workshop = False
 
         self._apply_stylesheet()
@@ -206,35 +214,10 @@ class GameDetailsDialogV2(QDialog):
         from core.ratings import subscribe_ratings
         subscribe_ratings(self._on_rating_updated)
 
-        # Check workshop availability and downloaded content in background thread (only if enabled)
-        if self.settings.value("enable_workshop_downloader", False, type=bool):
-            from utils.workshop_helpers import check_game_workshop_available_async
-            check_game_workshop_available_async(self.appid, self.game_data, callback=self.workshop_check_finished.emit)
-
-        # Check lua.tools fixes availability asynchronously (only if unlocked & authenticated)
-        if self._is_luatools_available():
-            self._check_luafix_async()
-
-        # Initial cached builds status for instant display (scraping is deferred until user clicks Builds tab)
-        aid = int(self.appid) if self.appid.isdigit() else 0
-        self._cached_builds, self._cache_age = self.builds_cache.get_builds_with_age(aid)
-        self._builds_fetch_requested = False
-
-        try:
-            from core.steamdb_scraper import ByparrManager, has_curl_cffi
-            has_solver = (ByparrManager.find_byparr_dir() is not None) or ByparrManager.is_custom_service() or has_curl_cffi()
-        except Exception:
-            has_solver = False
-
-        if self._cached_builds:
-            self._populate_builds_cards(self._cached_builds)
-            self.builds_center_stack.setCurrentIndex(1)
-            if hasattr(self, "builds_bottom_bar") and self.builds_bottom_bar:
-                self.builds_bottom_bar.setVisible(True)
-        else:
-            self.builds_center_stack.setCurrentIndex(0 if has_solver else 2)
-            if hasattr(self, "builds_bottom_bar") and self.builds_bottom_bar:
-                self.builds_bottom_bar.setVisible(has_solver)
+        # Deferred to first selection of their tab: workshop availability/scan,
+        # the lua.tools fixes fetch, the SteamDB builds cache read, the solver
+        # probe, and every hidden page build (see _switch_tab/_ensure_*_loaded).
+        # Tab-button visibility uses local settings/auth state only.
 
         if self.parent():
             from ui.dialogs.dialog_raiser import DialogRaiser
@@ -462,11 +445,20 @@ class GameDetailsDialogV2(QDialog):
             if label == "Workshop":
                 self.ws_tab_btn = btn
                 from utils.dlc_helpers import is_dlc_only_mode
-                if is_dlc_only_mode(self.appid) or not self._has_workshop or is_atom:
+                # Local conditions only; availability/scan work is deferred to
+                # first selection. _has_workshop now means "tab showable here"
+                # (the Info DLC-only toggle re-shows the button from it).
+                self._has_workshop = bool(
+                    self.settings.value("enable_workshop_downloader", False, type=bool)
+                    and not is_atom
+                    and not is_dlc_only_mode(self.appid)
+                )
+                if not self._has_workshop:
                     btn.setVisible(False)
             elif label == "LuaFix":
+                # Shown whenever lua.tools is available (the condition that put
+                # it in `pages`); the fixes fetch waits for first selection.
                 self.luafix_tab_btn = btn
-                btn.setVisible(False)
 
         tab_bar_layout.addStretch()
 
@@ -491,20 +483,43 @@ class GameDetailsDialogV2(QDialog):
 
         root.addWidget(tab_bar_frame)
 
-        # Stacked content
+        # Stacked content: Info is eager; every hidden page gets an empty
+        # holder at its stable index and is built on first selection
+        # (mirrors Settings' lazy holders). Builders still append their page
+        # to the stack; _ensure_page_built relocates it into the holder.
         self.stacked = QStackedWidget()
         self.stacked.setStyleSheet("background: transparent;")
         self._init_info_tab()
-        if has_depots:
-            self._init_depots_tab()
-        self._init_builds_tab()
-        self._init_tools_tab()
-        if has_cheevos:
-            self._init_achievements_tab()
-        self._init_workshop_tab()
-        self._init_tickets_tab()
-        if self._is_luatools_available():
-            self._init_luafix_tab()
+        # Tier gating for the Info tiles used to ride along with the eager
+        # Tools build: its refresh disables the sls/netsock/eos tiles for
+        # catalog/DLC-only games (record-flag aware, unlike the
+        # settings-only checks in Info). Tools is lazy now, so apply that
+        # refresh immediately after Info; it is fully guarded for absent
+        # Tools widgets, and the Tools builder re-applies it on first open.
+        self._refresh_drm_emulation_state()
+        _lazy_builders = {
+            "depots": self._init_depots_tab,
+            "builds": self._init_builds_tab,
+            "tools": self._init_tools_tab,
+            "achievements": self._init_achievements_tab,
+            "workshop": self._init_workshop_tab,
+            "tickets": self._init_tickets_tab,
+            "luafix": self._init_luafix_tab,
+        }
+        _key_by_idx = {idx: key for idx, (_label, key) in enumerate(pages)}
+        for _label, idx in self._pages_info[1:]:
+            holder = QWidget()
+            holder.setStyleSheet("background: transparent;")
+            _holder_layout = QVBoxLayout(holder)
+            _holder_layout.setContentsMargins(0, 0, 0, 0)
+            _holder_layout.setSpacing(0)
+            self.stacked.addWidget(holder)
+            self._lazy_pages[idx] = {
+                "key": _key_by_idx[idx],
+                "holder": holder,
+                "build": _lazy_builders[_key_by_idx[idx]],
+                "built": False,
+            }
         root.addWidget(self.stacked, 1)
 
         self._switch_tab(0)
@@ -512,6 +527,7 @@ class GameDetailsDialogV2(QDialog):
         adapt_child_stylesheets(self)
 
     def _switch_tab(self, index):
+        self._ensure_page_built(index)
         self.stacked.setCurrentIndex(index)
         if getattr(self, "_fitted_once", False):
             self._fit_height_for_tab(index)
@@ -546,11 +562,85 @@ class GameDetailsDialogV2(QDialog):
             self._ensure_achievements_loaded()
         elif hasattr(self, "ws_page_index") and index == self.ws_page_index:
             self._ensure_workshop_loaded()
+        elif hasattr(self, "luafix_page_index") and index == self.luafix_page_index:
+            self._ensure_luafix_loaded()
+
+    def _page_is_built(self, index) -> bool:
+        """True for the eager Info page and for lazy pages already built."""
+        if index is None:
+            return True
+        entry = getattr(self, "_lazy_pages", {}).get(index)
+        return entry is None or entry["built"]
+
+    def _ensure_page_built(self, index) -> bool:
+        """Build a lazy page on first selection, keeping its stacked index stable.
+
+        The page builders append their page to ``self.stacked``; relocate the
+        appended page into the holder registered for ``index`` so indices
+        never shift. A failed build discards the partial page, leaves the
+        holder empty, and stays registered so a later selection can retry.
+        """
+        entry = getattr(self, "_lazy_pages", {}).get(index)
+        if entry is None or entry["built"]:
+            return True
+        if getattr(self, "_building_page_index", None) is not None:
+            return False
+        holder = entry["holder"]
+        if sip.isdeleted(holder):
+            return False
+        before = self.stacked.count()
+        built = False
+        self._building_page_index = index
+        try:
+            entry["build"]()
+            built = True
+        except Exception:
+            logger.exception("[GameDetails] Building %s tab failed", entry["key"])
+        finally:
+            self._building_page_index = None
+        for _ in range(self.stacked.count() - before):
+            page = self.stacked.widget(before)
+            if page is None:
+                break
+            self.stacked.removeWidget(page)
+            if built:
+                layout = holder.layout()
+                if layout is not None:
+                    layout.addWidget(page)
+                else:
+                    page.deleteLater()
+            else:
+                page.deleteLater()
+        if built:
+            entry["built"] = True
+        return built
+
+    def _ensure_builds_page(self) -> bool:
+        """Build the Builds page if a callback reaches it before first selection."""
+        idx = getattr(self, "builds_page_index", None)
+        if idx is not None and not self._page_is_built(idx):
+            self._ensure_page_built(idx)
+        return self._page_is_built(idx)
 
     def _ensure_builds_loaded(self):
+        if sip.isdeleted(self):
+            return
+        if not self._ensure_builds_page():
+            return
         if getattr(self, "_builds_fetch_requested", False):
             return
         self._builds_fetch_requested = True
+
+        # Deferred cache read + card populate (previously done eagerly in
+        # __init__); cached cards are ready before the solver check below.
+        aid = int(self.appid) if self.appid.isdigit() else 0
+        self._cached_builds, self._cache_age = self.builds_cache.get_builds_with_age(aid)
+        if self._cached_builds:
+            self._populate_builds_cards(self._cached_builds)
+            self.builds_center_stack.setCurrentIndex(1)
+            if hasattr(self, "builds_bottom_bar") and self.builds_bottom_bar:
+                self.builds_bottom_bar.setVisible(True)
+
         try:
             from core.steamdb_scraper import ByparrManager, has_curl_cffi
             has_solver = (ByparrManager.find_byparr_dir() is not None) or ByparrManager.is_custom_service() or has_curl_cffi()
@@ -597,8 +687,25 @@ class GameDetailsDialogV2(QDialog):
             return
         if getattr(self, "_workshop_scanned", False):
             return
+        if not hasattr(self, "ws_layout"):
+            # Workshop disabled for this game: the holder contains the dummy
+            # page, so there is nothing to scan.
+            return
         self._workshop_scanned = True
         self._scan_workshop_mods_async()
+
+    def _ensure_luafix_loaded(self):
+        """Start the lua.tools fixes fetch on first LuaFix selection only."""
+        if sip.isdeleted(self):
+            return
+        if getattr(self, "_luafix_fetch_requested", False):
+            return
+        self._luafix_fetch_requested = True
+        if getattr(self, "_cached_luafix_res", None):
+            # Already fetched (e.g. by the Refresh button); the builder
+            # renders the cached result when it runs.
+            return
+        self._check_luafix_async()
 
     @pyqtSlot(bool)
     def _on_workshop_check_finished(self, has_ws: bool):
@@ -767,37 +874,44 @@ class GameDetailsDialogV2(QDialog):
     def _populate_builds_cards(self, data: list):
         if sip.isdeleted(self):
             return
-        populate_builds_cards(self, data)
+        if self._ensure_builds_page():
+            populate_builds_cards(self, data)
 
     def _on_builds_loaded(self, builds: list):
         if sip.isdeleted(self):
             return
-        on_builds_loaded(self, builds)
+        if self._ensure_builds_page():
+            on_builds_loaded(self, builds)
 
     def _on_builds_error(self, err_msg: str):
         if sip.isdeleted(self):
             return
-        on_builds_error(self, err_msg)
+        if self._ensure_builds_page():
+            on_builds_error(self, err_msg)
 
     def _on_build_depots_loaded(self, build_id: str, depots: dict):
         if sip.isdeleted(self):
             return
-        on_build_depots_loaded(self, build_id, depots)
+        if self._ensure_builds_page():
+            on_build_depots_loaded(self, build_id, depots)
 
     def _on_build_depots_error(self, err_msg: str):
         if sip.isdeleted(self):
             return
-        on_build_depots_error(self, err_msg)
+        if self._ensure_builds_page():
+            on_build_depots_error(self, err_msg)
 
     def _on_build_card_clicked(self, idx: int):
         if sip.isdeleted(self):
             return
-        on_build_card_clicked(self, idx)
+        if self._ensure_builds_page():
+            on_build_card_clicked(self, idx)
 
     def _on_builds_download_clicked(self):
         if sip.isdeleted(self):
             return
-        on_builds_download_clicked(self)
+        if self._ensure_builds_page():
+            on_builds_download_clicked(self)
 
     # ──────────────────────────────────────────
     #  Tools Tab Delegations
@@ -839,6 +953,11 @@ class GameDetailsDialogV2(QDialog):
     def _ensure_achievements_loaded(self):
         if not self.settings.value("enable_slsah_cheevos", False, type=bool):
             return
+        idx = getattr(self, "achievements_page_index", None)
+        if idx is not None and not self._page_is_built(idx):
+            self._ensure_page_built(idx)
+        if not hasattr(self, "achievements_center_stack"):
+            return
         ensure_achievements_loaded(self)
 
     # ──────────────────────────────────────────
@@ -858,6 +977,11 @@ class GameDetailsDialogV2(QDialog):
 
     @pyqtSlot(list)
     def _on_workshop_mods_scanned(self, ws_mods: list):
+        if sip.isdeleted(self):
+            return
+        idx = getattr(self, "ws_page_index", None)
+        if idx is not None and not self._page_is_built(idx):
+            self._ensure_page_built(idx)
         on_workshop_mods_scanned(self, ws_mods)
 
     def _delete_workshop_item_dialog(self, wid: str, mod_path: str, title: str):
@@ -945,13 +1069,18 @@ class GameDetailsDialogV2(QDialog):
 
     @pyqtSlot(bool, object)
     def _on_luafix_check_finished(self, has_fixes: bool, res_data: object):
+        if sip.isdeleted(self):
+            return
         if not self._is_luatools_available():
             if hasattr(self, "luafix_tab_btn") and self.luafix_tab_btn:
                 self.luafix_tab_btn.setVisible(False)
             return
         if hasattr(self, "luafix_tab_btn") and self.luafix_tab_btn:
-            self.luafix_tab_btn.setVisible(has_fixes)
-        if has_fixes and res_data:
+            self.luafix_tab_btn.setVisible(True)
+        # Cache and render whatever arrived (including an empty/failed
+        # result) so a first-selection fetch never leaves a blank page; if
+        # the page builds later, init_luafix_tab renders this cache.
+        if res_data:
             self._cached_luafix_res = res_data
             if hasattr(self, "_luafix_bridge"):
                 self._luafix_bridge.loaded.emit(res_data)

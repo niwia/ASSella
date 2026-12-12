@@ -2,6 +2,8 @@ import json
 import logging
 import os
 import tempfile
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, Optional
 from PyQt6.QtCore import Qt, QTimer, QCoreApplication
@@ -392,6 +394,23 @@ def get_grayscale_color(hex_color: str) -> str:
         return "#9E9E9E"
 
 
+# Bounded LRU cache for make_svg_icon renders. Repeated dashboard/library
+# refreshes re-request the same (file, theme colour, size) icons dozens of
+# times; re-reading and re-rasterising the SVG every time is pure waste.
+# Keys carry the normalised colour, the pixel size AND the source file's
+# (mtime_ns, size) signature, so a theme change, a size change or an edited
+# SVG on disk can never be served a stale icon. Failures are never cached.
+_SVG_ICON_CACHE_MAX = 64
+_SVG_ICON_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
+_SVG_ICON_CACHE_LOCK = threading.Lock()
+
+
+def clear_svg_icon_cache() -> None:
+    """Drop every cached SVG icon render (mainly for tests/theme resets)."""
+    with _SVG_ICON_CACHE_LOCK:
+        _SVG_ICON_CACHE.clear()
+
+
 def make_svg_icon(svg_path: str, color: str, size: int = 20):
     """
     Renders an SVG file with `currentColor` replaced by `color` and returns a
@@ -400,6 +419,9 @@ def make_svg_icon(svg_path: str, color: str, size: int = 20):
     `color` can be any value accepted by QColor (hex, named colour, or even
     CSS rgba() — it will be normalised to a plain hex string before being
     written into the SVG, because SVG stroke/fill do NOT support rgba()).
+
+    Identical requests (same file signature, normalised colour and size) are
+    served from a bounded LRU cache instead of re-rasterising the SVG.
 
     Usage:
         icon = make_svg_icon("/path/to/icon.svg", "#C06C84", size=20)
@@ -437,18 +459,52 @@ def make_svg_icon(svg_path: str, color: str, size: int = 20):
             hex_color = "#FFFFFF"
         # --------------------------------------------------------------------
 
+        try:
+            size_int = max(1, int(size))
+        except (TypeError, ValueError):
+            size_int = 20
+
+        # Theme/size-aware cache key, stamped with the source file's identity
+        # so an edited SVG is never served stale. A file that cannot be
+        # stat'ed simply misses the cache and renders (or fails) as before.
+        cache_key = None
+        try:
+            st = os.stat(svg_path)
+            cache_key = (
+                os.path.abspath(str(svg_path)),
+                hex_color.lower(),
+                size_int,
+                st.st_mtime_ns,
+                st.st_size,
+            )
+        except Exception:
+            cache_key = None
+        if cache_key is not None:
+            with _SVG_ICON_CACHE_LOCK:
+                cached = _SVG_ICON_CACHE.get(cache_key)
+                if cached is not None:
+                    _SVG_ICON_CACHE.move_to_end(cache_key)
+                    return cached
+
         with open(svg_path, "r", encoding="utf-8") as f:
             svg_data = f.read()
 
         colored_svg = svg_data.replace("currentColor", hex_color)
 
         renderer = QSvgRenderer(QByteArray(colored_svg.encode("utf-8")))
-        pix = QPixmap(QSize(size, size))
+        pix = QPixmap(QSize(size_int, size_int))
         pix.fill(QColor(0, 0, 0, 0))   # transparent background
         painter = QPainter(pix)
         renderer.render(painter)
         painter.end()
-        return QIcon(pix)
+        icon = QIcon(pix)
+        if cache_key is not None:
+            with _SVG_ICON_CACHE_LOCK:
+                _SVG_ICON_CACHE[cache_key] = icon
+                _SVG_ICON_CACHE.move_to_end(cache_key)
+                while len(_SVG_ICON_CACHE) > _SVG_ICON_CACHE_MAX:
+                    _SVG_ICON_CACHE.popitem(last=False)
+        return icon
     except Exception as e:
         logger.warning(f"make_svg_icon: failed to render '{svg_path}': {e}")
         from PyQt6.QtGui import QIcon

@@ -38,6 +38,12 @@ class SimplifiedTerminalWidget(QWidget):
         self.settings = main_window.settings
         self.installation_history = []
         self._total_updates = 0
+        # Reconciliation state: key -> live row widget, so refreshes reuse
+        # unchanged rows instead of clear+rebuild (see _reconcile_layout).
+        self._update_rows = {}
+        self._history_rows = {}
+        self._updates_placeholder = None
+        self._history_placeholder = None
 
         self._stats_timer = QTimer(self)
         self._stats_timer.setSingleShot(True)
@@ -289,6 +295,78 @@ class SimplifiedTerminalWidget(QWidget):
             if not self._stats_timer.isActive():
                 self._stats_timer.start(500)
 
+    @staticmethod
+    def _live_widget(widget) -> bool:
+        """True when `widget` is a usable, non-deleted Qt widget."""
+        if widget is None:
+            return False
+        try:
+            return not sip.isdeleted(widget)
+        except Exception:
+            return True
+
+    def _reconcile_layout(self, layout, desired, keep_detached=()):
+        """Make `layout` hold exactly `desired` widgets (plus a trailing stretch).
+
+        Widgets already in the layout are detached with takeAt() and re-added
+        in the wanted order, so surviving rows keep their identity (and any
+        artwork/state they already hold) across refreshes. Widgets that are
+        no longer wanted are hidden, unparented and deleted — except those
+        listed in `keep_detached`, which are only detached so the caller can
+        re-add the very same placeholder object later.
+        """
+        keep_ids = {id(w) for w in keep_detached}
+        desired_ids = {id(w) for w in desired}
+
+        current = []
+        while layout.count():
+            item = layout.takeAt(0)
+            if item is None:
+                continue
+            widget = item.widget()
+            if widget is not None:
+                current.append(widget)
+            else:
+                sub_layout = item.layout()
+                if sub_layout is not None:
+                    clear_layout(sub_layout)
+                    sub_layout.deleteLater()
+                # Spacer items (the trailing stretch) are dropped and recreated.
+
+        for widget in current:
+            if id(widget) in desired_ids:
+                continue
+            widget.hide()
+            widget.setParent(None)
+            if id(widget) not in keep_ids:
+                widget.deleteLater()
+
+        for widget in desired:
+            layout.addWidget(widget)
+        layout.addStretch()
+
+    def _updates_placeholder_widget(self, text: str) -> QLabel:
+        """The single reusable 'no updates / scanning' row for the updates list."""
+        placeholder = getattr(self, "_updates_placeholder", None)
+        if not self._live_widget(placeholder):
+            placeholder = QLabel(text)
+            placeholder.setStyleSheet("color: #888888; font-style: italic; font-size: 9pt;")
+            placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._updates_placeholder = placeholder
+        elif placeholder.text() != text:
+            placeholder.setText(text)
+        return placeholder
+
+    def _history_placeholder_widget(self) -> QLabel:
+        """The single reusable empty-state row for the history list."""
+        placeholder = getattr(self, "_history_placeholder", None)
+        if not self._live_widget(placeholder):
+            placeholder = QLabel("No recent installation activity")
+            placeholder.setStyleSheet("color: #888888; font-style: italic; font-size: 9pt;")
+            placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._history_placeholder = placeholder
+        return placeholder
+
     def _do_update_stats(self):
         if sip.isdeleted(self):
             return
@@ -308,11 +386,11 @@ class SimplifiedTerminalWidget(QWidget):
         # If scan is currently running and no games have been populated yet
         is_scanning = getattr(gm, "is_scanning", False)
         if total_games == 0 and is_scanning:
-            clear_layout(self.updates_scroll_layout)
-            lbl = QLabel("Scanning installed games...")
-            lbl.setStyleSheet("color: #888888; font-style: italic; font-size: 9pt;")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.updates_scroll_layout.addWidget(lbl)
+            placeholder = self._updates_placeholder_widget("Scanning installed games...")
+            self._update_rows = {}
+            self._reconcile_layout(
+                self.updates_scroll_layout, [placeholder], keep_detached=(placeholder,)
+            )
             return
 
         # Split the pending work by who owns it:
@@ -458,93 +536,190 @@ class SimplifiedTerminalWidget(QWidget):
         # Trigger positioning layout check
         self.main_window.position_update_all_btn()
 
-        # Clear existing updates list
-        clear_layout(self.updates_scroll_layout)
-
         self._total_updates = total_updates
         if hasattr(self, "panel_mid") and self.panel_mid:
             self.panel_mid.update()
 
         if total_downloads + total_key_syncs == 0:
             msg = "No actionable updates (waiting for depot keys)" if has_key_pending else "All games up-to-date"
-            lbl = QLabel(msg)
-            lbl.setStyleSheet("color: #888888; font-style: italic; font-size: 9pt;")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.updates_scroll_layout.addWidget(lbl)
-        else:
-            accent = getattr(self.main_window, "accent_color", "#C06C84") or "#C06C84"
+            placeholder = self._updates_placeholder_widget(msg)
+            self._update_rows = {}
+            self._reconcile_layout(
+                self.updates_scroll_layout, [placeholder], keep_detached=(placeholder,)
+            )
+            return
 
-            def _row_label(g):
-                name = g.get("game_name", "Unknown Game")
-                appid = str(g.get("appid", ""))
-                from utils.dlc_helpers import is_dlc_only_mode
-                if appid and is_dlc_only_mode(appid):
-                    name = f"{name} [DLC MODE]"
-                return name
+        accent = getattr(self.main_window, "accent_color", "#C06C84") or "#C06C84"
+        sync_callback = getattr(self.main_window, "sync_at0m_keys", None)
+        running_appids = getattr(self.main_window, "_at0m_key_syncs_running", None) or set()
+        action_tooltip = (
+            "Fetch the decryption keys from the configured provider and add them to "
+            "SLSsteam. Steam downloads the game itself."
+        )
 
-            def _make_row(g, badge_text, badge_color, action_text="", action_callback=None):
-                return UpdateItemWidget(
-                    str(g.get("appid", "")),
-                    _row_label(g),
-                    accent,
-                    self,
-                    badge_text=badge_text,
-                    badge_color=badge_color,
-                    action_text=action_text,
-                    action_callback=action_callback,
-                    action_tooltip=(
-                        "Fetch the decryption keys from the configured provider and add them to "
-                        "SLSsteam. Steam downloads the game itself."
-                        if action_text else ""
-                    ),
-                )
+        def _row_label(g):
+            name = g.get("game_name", "Unknown Game")
+            appid = str(g.get("appid", ""))
+            from utils.dlc_helpers import is_dlc_only_mode
+            if appid and is_dlc_only_mode(appid):
+                name = f"{name} [DLC MODE]"
+            return name
 
-            for g in download_games:
-                self.updates_scroll_layout.addWidget(_make_row(g, "", "#CE93D8"))
+        def _make_row(g, badge_text, badge_color, action_text="", action_callback=None):
+            return UpdateItemWidget(
+                str(g.get("appid", "")),
+                _row_label(g),
+                accent,
+                self,
+                badge_text=badge_text,
+                badge_color=badge_color,
+                action_text=action_text,
+                action_callback=action_callback,
+                action_tooltip=(
+                    action_tooltip if action_text else ""
+                ),
+            )
 
-            for g in at0m_key_ready:
+        # Reconcile instead of clear+rebuild: a row is keyed by
+        # (appid, kind, accent) — the kind fixes which badge/action the row
+        # was built with, so a surviving row never needs its chrome swapped.
+        # Unchanged rows keep their widget (and artwork); changed labels,
+        # running state and callbacks are refreshed in place; vanished rows
+        # are removed by _reconcile_layout.
+        existing_rows = getattr(self, "_update_rows", None) or {}
+        new_rows = {}
+        desired_rows = []
+
+        def _reconcile_row(g, kind, badge_text, action_text, action_callback):
+            appid = str(g.get("appid", ""))
+            key = (appid, kind, accent)
+            label = _row_label(g)
+            running = kind == "at0m" and appid in running_appids
+            row = existing_rows.get(key)
+            if not self._live_widget(row):
                 row = _make_row(
-                    g,
-                    "AT0-M",
-                    "#CE93D8",
-                    action_text="Sync Keys",
-                    action_callback=getattr(self.main_window, "sync_at0m_keys", None),
+                    g, badge_text, "#CE93D8",
+                    action_text=action_text, action_callback=action_callback,
                 )
-                running = getattr(self.main_window, "_at0m_key_syncs_running", None) or set()
-                if str(g.get("appid", "")) in running:
-                    row.action_btn.setEnabled(False)
-                    row.action_btn.setText("Syncing…")
-                self.updates_scroll_layout.addWidget(row)
-        self.updates_scroll_layout.addStretch()
+                row._recon_callback = action_callback
+            else:
+                row.appid = appid
+                row.name = label
+                row.accent_color = accent
+
+            if getattr(row, "lbl", None) is not None and row.lbl.text() != label:
+                row.lbl.setText(label)
+            badge = getattr(row, "badge", None)
+            if badge is not None and badge.text() != badge_text:
+                badge.setText(badge_text)
+            btn = getattr(row, "action_btn", None)
+            if btn is not None:
+                want_text = "Syncing…" if running else action_text
+                if btn.text() != want_text:
+                    btn.setText(want_text)
+                if btn.isEnabled() == running:
+                    btn.setEnabled(not running)
+                want_tooltip = action_tooltip if action_text else ""
+                if btn.toolTip() != want_tooltip:
+                    btn.setToolTip(want_tooltip)
+                if getattr(row, "_recon_callback", None) != action_callback:
+                    row._recon_callback = action_callback
+                    try:
+                        btn.clicked.disconnect()
+                    except TypeError:
+                        logger.debug("Dashboard button had no previous click handler", exc_info=True)
+                    if action_callback is not None:
+                        btn.clicked.connect(
+                            lambda _checked=False, cb=action_callback, aid=appid: cb(aid)
+                        )
+            new_rows[key] = row
+            desired_rows.append(row)
+
+        for g in download_games:
+            _reconcile_row(g, "download", "", "", None)
+        for g in at0m_key_ready:
+            _reconcile_row(g, "at0m", "AT0-M", "Sync Keys", sync_callback)
+
+        self._update_rows = new_rows
+        placeholder = getattr(self, "_updates_placeholder", None)
+        keep = (placeholder,) if self._live_widget(placeholder) else ()
+        self._reconcile_layout(self.updates_scroll_layout, desired_rows, keep_detached=keep)
 
     def add_history_entry(self, entry):
         from utils.history_cache import get_history_cache
         get_history_cache().add_entry(entry)
         self.update_history_display()
 
+    @staticmethod
+    def _history_entry_key(entry) -> tuple:
+        """Stable content key for one history entry.
+
+        Every field participates, so an unchanged entry always maps to the
+        same widget across refreshes (even when newer entries push it down),
+        while an entry whose content actually changed is rebuilt rather
+        than left showing stale text.
+        """
+        if not isinstance(entry, dict):
+            return (repr(entry),)
+        parts = []
+        for field in sorted(entry.keys(), key=lambda k: str(k)):
+            value = entry[field]
+            if not isinstance(value, (str, int, float, bool, type(None))):
+                value = repr(value)
+            parts.append((str(field), value))
+        return tuple(parts)
+
     def update_history_display(self):
         from utils.history_cache import get_history_cache
         history = get_history_cache().get_history()
 
-        clear_layout(self.history_scroll_layout)
-
         if not history:
-            lbl = QLabel("No recent installation activity")
-            lbl.setStyleSheet("color: #888888; font-style: italic; font-size: 9pt;")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.history_scroll_layout.addWidget(lbl)
-        else:
-            for i, entry in enumerate(history):
-                item_widget = RecentActivityItemWidget(entry, parent_terminal=self)
-                self.history_scroll_layout.addWidget(item_widget)
+            placeholder = self._history_placeholder_widget()
+            self._history_rows = {}
+            self._reconcile_layout(self.history_scroll_layout, [placeholder])
+            return
 
-                if i < len(history) - 1:
+        # Reuse the separators already in the layout (they are stateless);
+        # extras are dropped by _reconcile_layout with the removed rows.
+        separators = []
+        for index in range(self.history_scroll_layout.count()):
+            item = self.history_scroll_layout.itemAt(index)
+            widget = item.widget() if item is not None else None
+            if widget is not None and getattr(widget, "_history_separator", False):
+                separators.append(widget)
+
+        # Reconcile instead of clear+rebuild: entries are keyed by content
+        # (+ occurrence index for exact duplicates), so prepending a new
+        # entry moves the surviving widgets down instead of recreating them.
+        existing_rows = getattr(self, "_history_rows", None) or {}
+        new_rows = {}
+        desired = []
+        occurrences = {}
+        for index, entry in enumerate(history):
+            base_key = self._history_entry_key(entry)
+            occurrence = occurrences.get(base_key, 0)
+            occurrences[base_key] = occurrence + 1
+            key = (base_key, occurrence)
+
+            item_widget = existing_rows.get(key)
+            if not self._live_widget(item_widget):
+                item_widget = RecentActivityItemWidget(entry, parent_terminal=self)
+            new_rows[key] = item_widget
+            desired.append(item_widget)
+
+            if index < len(history) - 1:
+                if separators:
+                    line = separators.pop(0)
+                else:
                     line = QFrame()
                     line.setFrameShape(QFrame.Shape.HLine)
                     line.setFrameShadow(QFrame.Shadow.Sunken)
                     line.setStyleSheet("background-color: rgba(255, 255, 255, 0.05); border: none; height: 1px;")
-                    self.history_scroll_layout.addWidget(line)
-        self.history_scroll_layout.addStretch()
+                    line._history_separator = True
+                desired.append(line)
+
+        self._history_rows = new_rows
+        self._reconcile_layout(self.history_scroll_layout, desired)
 
     def _open_game_details(self, appid: str):
         """Open Game Details page for a game clicked in the recent activity list."""

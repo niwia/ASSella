@@ -255,31 +255,20 @@ class LibraryFilterSortMixin:
             except Exception as e:
                 logger.warning(f"Failed to populate settings caches: {e}")
 
-        # Pre-warm workshop keys in a single pass across DB, workshop_keys.txt, and config.yaml
-        try:
-            from utils.workshop_helpers import build_prewarmed_workshop_keys
-            self._prewarmed_ws_keys = build_prewarmed_workshop_keys()
-        except Exception as e:
-            logger.debug(f"Failed to prewarm workshop keys: {e}")
-            self._prewarmed_ws_keys = None
-
-        # Pre-scan manifests directory for mtimes
+        # Deferred enrichment (workshop-key prewarm + hubcap manifest scan):
+        # both walk DBs/files/config before a single row paints, but neither
+        # changes which installed games belong on the tab. They run on the
+        # dialog's managed executor after the initial chunk (see
+        # _submit_deferred_enrichment) and are applied in place, guarded by
+        # the load generation. Until then rows use the widget-level
+        # fallbacks, exactly as a cache miss did before.
+        self._prewarmed_ws_keys = None
+        manifests_dir = None
         try:
             from utils.helpers import get_base_path
             manifests_dir = get_base_path() / "hubcap_manifests"
-            if manifests_dir.exists():
-                with os.scandir(manifests_dir) as entries:
-                    for entry in entries:
-                        if entry.is_file() and entry.name.startswith("accela_fetch_") and entry.name.endswith(".zip"):
-                            parts = entry.name.split("_")
-                            if len(parts) >= 3:
-                                appid_part = parts[2].split(".")[0]
-                                try:
-                                    self._manifest_mtimes[appid_part] = entry.stat().st_mtime
-                                except Exception:
-                                    pass
         except Exception as e:
-            logger.warning(f"Failed to pre-scan hubcap_manifests: {e}")
+            logger.debug(f"Failed to locate hubcap_manifests: {e}")
 
         active_tab = getattr(self, "_active_tab", TAB_ACCELA)
         all_manager_games = self.game_manager.get_all_games() if self.game_manager else []
@@ -291,6 +280,7 @@ class LibraryFilterSortMixin:
         }
 
         additional_apps = set()
+        cfg_path = None
         try:
             from utils.yaml_config_manager import get_user_config_path
             from utils.yaml.apps import get_additional_apps
@@ -399,30 +389,13 @@ class LibraryFilterSortMixin:
                     steam_unmanaged.append(prepared)
                     seen_steam_aids.add(aid)
 
-        # AT0-M games that are registered but not on disk yet (added / queued in Steam).
-        try:
-            from utils.atom_pending import get_pending_atom_games
-            installed_aids = {str(g.get("appid", "")).strip() for g in all_manager_games}
-            pending_atom = get_pending_atom_games(installed_aids, plugin_lib=plugin_lib)
-        except Exception as e:
-            logger.debug(f"[Library] Pending AT0-M games unavailable: {e}")
-            pending_atom = []
-        self._pending_atom_games = pending_atom
-
-        # ASSella games that are in AdditionalApps but not on disk yet.
-        try:
-            from utils.assella_pending import get_pending_assella_games
-            installed_aids = {str(g.get("appid", "")).strip() for g in all_manager_games}
-            pending_assella = get_pending_assella_games(
-                installed_aids,
-                cfg_path=cfg_path,
-                plugin_lib=plugin_lib,
-                dlc_only_cache=self._dlc_only_cache,
-            )
-        except Exception as e:
-            logger.debug(f"[Library] Pending ASSella games unavailable: {e}")
-            pending_assella = []
-        self._pending_assella_games = pending_assella
+        # Pending (registered-but-not-downloaded) games are computed with the
+        # deferred enrichment below: their scans (Steam libraries, appmanifest
+        # reads, config.yaml, name lookups) must not block the first paint.
+        # Installed-game counts are exact already; the tab totals are topped
+        # up with the pending counts when the enrichment lands.
+        self._pending_atom_games = []
+        self._pending_assella_games = []
 
         accela_total = sum(
             1
@@ -430,13 +403,18 @@ class LibraryFilterSortMixin:
             if g.get("is_accela_install")
             and not game_is_dlc_only(g)
             and not (g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game"))
-        ) + len(pending_assella)
+        )
         atom_total = sum(
             1
             for g in all_manager_games
             if g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game")
-        ) + len(pending_atom)
+        )
         steam_total = len(steam_unmanaged)
+        self._base_tab_counts = {
+            "accela": accela_total,
+            "atom": atom_total,
+            "steam": steam_total,
+        }
 
         if hasattr(self, "tab_bar"):
             self.tab_bar.update_counts(accela=accela_total, atom=atom_total, steam=steam_total)
@@ -451,7 +429,7 @@ class LibraryFilterSortMixin:
                 g
                 for g in all_manager_games
                 if g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game")
-            ] + list(pending_atom)
+            ]
         else:
             games = [
                 g
@@ -459,7 +437,9 @@ class LibraryFilterSortMixin:
                 if g.get("is_accela_install")
                 and not game_is_dlc_only(g)
                 and not (g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game"))
-            ] + list(pending_assella)
+            ]
+        # Pending games for this tab are merged into `games` (in sort order)
+        # by _apply_deferred_enrichment when the background scan lands.
         
         games = self._sort_games(games)
 
@@ -474,6 +454,14 @@ class LibraryFilterSortMixin:
         initial_chunk = games[:INITIAL_CHUNK_SIZE]
         remaining_games = games[INITIAL_CHUNK_SIZE:]
         self._is_chunking = bool(remaining_games)
+        # Authoritative dataset/tail for this generation. The deferred
+        # enrichment merges pending games into these (see
+        # _apply_deferred_enrichment) instead of rebuilding the list, and
+        # _process_next_game_chunk always re-reads _chunk_remaining so a
+        # merge that lands mid-stream is picked up by the next chunk tick.
+        self._sorted_dataset = list(games)
+        self._chunk_remaining = list(remaining_games)
+        self._deferred_enrichment_gen = None
 
         # Optimize: freeze widget repaints during batch insertion of initial viewport slice
         self.games_list.setUpdatesEnabled(False)
@@ -504,6 +492,285 @@ class LibraryFilterSortMixin:
             if active_tab != TAB_STEAM:
                 QTimer.singleShot(250, self._populate_ratings_badges)
 
+        # First paint is on screen (initial chunk above); now hand the slow
+        # pre-scans to the managed worker. The snapshot is plain data copied
+        # on this thread — the worker never touches Qt widgets or QSettings.
+        self._submit_deferred_enrichment(
+            current_gen,
+            {
+                "installed_aids": [
+                    str(g.get("appid", "")).strip() for g in all_manager_games
+                ],
+                "plugin_lib": plugin_lib,
+                "cfg_path": cfg_path,
+                "dlc_only_cache": dict(self._dlc_only_cache),
+                "manifests_dir": str(manifests_dir) if manifests_dir is not None else None,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Deferred enrichment: workshop keys, manifest mtimes and pending-game
+    # scans. Computed off the GUI thread from a plain-data snapshot, then
+    # applied on the GUI thread under the load-generation guard so a stale
+    # result (tab/sort/search refresh or close in between) is discarded.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _compute_deferred_enrichment(snapshot: dict) -> dict:
+        """The slow pre-scans, as a pure function of `snapshot`.
+
+        Runs on the dialog's managed executor: filesystem, SQLite and
+        config.yaml work only — no Qt widgets, no QSettings object (every
+        input the scans need was copied into the snapshot on the GUI
+        thread), so there is nothing thread-unsafe to touch.
+        """
+        ws_keys = None
+        try:
+            from utils.workshop_helpers import build_prewarmed_workshop_keys
+            ws_keys = build_prewarmed_workshop_keys()
+        except Exception as e:
+            logger.debug(f"Failed to prewarm workshop keys: {e}")
+
+        manifest_mtimes: dict = {}
+        try:
+            manifests_dir = snapshot.get("manifests_dir")
+            if manifests_dir and Path(manifests_dir).exists():
+                with os.scandir(manifests_dir) as entries:
+                    for entry in entries:
+                        if entry.is_file() and entry.name.startswith("accela_fetch_") and entry.name.endswith(".zip"):
+                            parts = entry.name.split("_")
+                            if len(parts) >= 3:
+                                appid_part = parts[2].split(".")[0]
+                                try:
+                                    manifest_mtimes[appid_part] = entry.stat().st_mtime
+                                except Exception:
+                                    pass
+        except Exception as e:
+            logger.warning(f"Failed to pre-scan hubcap_manifests: {e}")
+
+        installed_aids = snapshot.get("installed_aids") or []
+
+        pending_atom: list = []
+        try:
+            from utils.atom_pending import get_pending_atom_games
+            pending_atom = get_pending_atom_games(
+                installed_aids, plugin_lib=snapshot.get("plugin_lib")
+            ) or []
+        except Exception as e:
+            logger.debug(f"[Library] Pending AT0-M games unavailable: {e}")
+
+        pending_assella: list = []
+        try:
+            from utils.assella_pending import get_pending_assella_games
+            pending_assella = get_pending_assella_games(
+                installed_aids,
+                cfg_path=snapshot.get("cfg_path"),
+                plugin_lib=snapshot.get("plugin_lib"),
+                dlc_only_cache=snapshot.get("dlc_only_cache"),
+            ) or []
+        except Exception as e:
+            logger.debug(f"[Library] Pending ASSella games unavailable: {e}")
+
+        return {
+            "ws_keys": ws_keys,
+            "manifest_mtimes": manifest_mtimes,
+            "pending_atom": pending_atom,
+            "pending_assella": pending_assella,
+        }
+
+    def _run_deferred_enrichment(self, gen: int, snapshot: dict) -> None:
+        """Executor entry point: compute off-thread, deliver on the GUI thread."""
+        try:
+            result = self._compute_deferred_enrichment(snapshot)
+        except Exception:
+            logger.exception("[Library] Deferred enrichment failed")
+            result = {
+                "ws_keys": None,
+                "manifest_mtimes": {},
+                "pending_atom": [],
+                "pending_assella": [],
+            }
+        from utils.main_thread import post_to_main_thread
+        post_to_main_thread(self._apply_deferred_enrichment, gen, result)
+
+    def _submit_deferred_enrichment(self, gen: int, snapshot: dict) -> None:
+        executor = getattr(self, "executor", None)
+        if executor is not None:
+            try:
+                executor.submit(self._run_deferred_enrichment, gen, snapshot)
+                return
+            except RuntimeError:
+                # Executor already shut down (dialog closing): the
+                # generation/closing guard would discard the result anyway.
+                logger.debug("[Library] Deferred enrichment executor unavailable")
+                return
+        # Hosts without a managed worker (headless tests): still defer past
+        # the first paint and still generation-check the apply.
+        QTimer.singleShot(
+            0,
+            lambda gen=gen, snapshot=snapshot: self._apply_deferred_enrichment(
+                gen, self._compute_deferred_enrichment(snapshot)
+            ),
+        )
+
+    def _apply_deferred_enrichment(self, gen: int, result: dict) -> None:
+        """Apply one generation's enrichment to the already-painted rows."""
+        if getattr(self, "_closing", False):
+            return
+        if gen != getattr(self, "_load_generation", 0):
+            return  # Stale: a newer refresh (or close) superseded this scan.
+        if getattr(self, "_deferred_enrichment_gen", None) == gen:
+            return  # Idempotent: never merge the same scan twice.
+        self._deferred_enrichment_gen = gen
+
+        result = result or {}
+        if result.get("ws_keys") is not None:
+            self._prewarmed_ws_keys = result["ws_keys"]
+        if result.get("manifest_mtimes") is not None:
+            self._manifest_mtimes = dict(result["manifest_mtimes"])
+
+        pending_atom = list(result.get("pending_atom") or [])
+        pending_assella = list(result.get("pending_assella") or [])
+        self._pending_atom_games = pending_atom
+        self._pending_assella_games = pending_assella
+
+        active_tab = getattr(self, "_active_tab", TAB_ACCELA)
+        games_list = getattr(self, "games_list", None)
+
+        # Refresh badges/manifest labels in place on rows that painted
+        # before the caches landed. Widget identity (and therefore image,
+        # selection and scroll state) is preserved; the Steam tab shows
+        # neither, mirroring _populate_ratings_badges.
+        if games_list is not None and active_tab != TAB_STEAM:
+            for i in range(games_list.count()):
+                item = games_list.item(i)
+                if not item:
+                    continue
+                widget = games_list.itemWidget(item)
+                if not isinstance(widget, GameItemWidget):
+                    continue
+                try:
+                    widget.update_status(
+                        widget.game_data.get("update_status", "cannot_determine")
+                    )
+                except Exception as e:
+                    logger.debug(f"[Library] Deferred badge refresh failed: {e}")
+
+        # Tab counts were published without pending games; top them up now
+        # that the scans have landed (both tabs, whichever is showing).
+        base_counts = getattr(self, "_base_tab_counts", None)
+        if base_counts and hasattr(self, "tab_bar"):
+            try:
+                self.tab_bar.update_counts(
+                    accela=base_counts.get("accela", 0) + len(pending_assella),
+                    atom=base_counts.get("atom", 0) + len(pending_atom),
+                    steam=base_counts.get("steam"),
+                )
+            except Exception as e:
+                logger.debug(f"[Library] Deferred count update failed: {e}")
+
+        if active_tab == TAB_ATOM:
+            pending_for_tab = pending_atom
+        elif active_tab == TAB_STEAM:
+            pending_for_tab = []
+        else:
+            pending_for_tab = pending_assella
+        if not pending_for_tab:
+            return
+
+        dataset = list(getattr(self, "_sorted_dataset", []) or [])
+        present_appids = {str(g.get("appid", "")).strip() for g in dataset}
+        new_pending = [
+            g for g in pending_for_tab
+            if str(g.get("appid", "")).strip() not in present_appids
+        ]
+        if not new_pending:
+            return
+
+        combined = self._sort_games(dataset + new_pending)
+        self._sorted_dataset = combined
+        self._tab_total_games_count = len(combined)
+        self._tab_total_games_size = sum(
+            int(g.get("size_on_disk") or 0) for g in combined
+        )
+
+        if getattr(self, "_is_chunking", False):
+            # Rows are still streaming in. The boundary is the combined-order
+            # index of the *last already-loaded row*: pending games sorted
+            # before it are inserted there now (insertItem shifts the loaded
+            # rows down; their widgets are untouched), and everything after
+            # it — pending games included — is the true remaining suffix the
+            # chunk processor streams next. Comparing against the loaded
+            # *count* instead would misplace a pending game that sorts after
+            # the count-th loaded row but before the last loaded row (its
+            # combined index is inflated by earlier pending inserts).
+            # NOTE: item.data() hands back a *copy* of the game dict (QVariant
+            # round-trip), so identity matching against `combined` can never
+            # work. Match the on-screen AppIDs onto `combined` as a
+            # subsequence in screen order instead: occurrence order handles
+            # duplicate AppIDs, and pending AppIDs never collide with dataset
+            # AppIDs (filtered above), so the match is unambiguous.
+            loaded_appids: list = []
+            if games_list is not None:
+                for i in range(games_list.count()):
+                    item = games_list.item(i)
+                    if not item:
+                        continue
+                    data = item.data(Qt.ItemDataRole.UserRole)
+                    if isinstance(data, dict):
+                        loaded_appids.append(str(data.get("appid", "")).strip())
+
+            boundary = -1
+            matched = 0
+            for idx, game in enumerate(combined):
+                if matched >= len(loaded_appids):
+                    break
+                if str(game.get("appid", "")).strip() == loaded_appids[matched]:
+                    boundary = idx
+                    matched += 1
+
+            new_ids = {id(g) for g in new_pending}
+            insert_now = [
+                (idx, g) for idx, g in enumerate(combined)
+                if id(g) in new_ids and idx < boundary
+            ]
+            if games_list is not None and insert_now:
+                games_list.setUpdatesEnabled(False)
+                try:
+                    for idx, game in insert_now:
+                        self._add_game_to_list(game, row=idx)
+                finally:
+                    games_list.setUpdatesEnabled(True)
+                starter = getattr(self, "_start_pending_image_fetches", None)
+                if starter is not None:
+                    QTimer.singleShot(40, starter)
+
+            self._chunk_remaining = list(combined[boundary + 1:])
+            if insert_now:
+                self._apply_search_filter()
+            return
+
+        if games_list is None:
+            return
+
+        # All rows are on screen: insert the pending rows at their sorted
+        # positions (ascending, so earlier inserts don't shift later ones).
+        new_ids = {id(g) for g in new_pending}
+        games_list.setUpdatesEnabled(False)
+        try:
+            for row, game in enumerate(combined):
+                if id(game) in new_ids:
+                    self._add_game_to_list(game, row=row)
+        finally:
+            games_list.setUpdatesEnabled(True)
+
+        starter = getattr(self, "_start_pending_image_fetches", None)
+        if starter is not None:
+            QTimer.singleShot(40, starter)
+        # Re-apply the live search filter so pending rows honour (and are
+        # counted by) whatever query is currently in the box.
+        self._apply_search_filter()
+
     def _process_next_game_chunk(
         self,
         remaining_games: list,
@@ -514,8 +781,15 @@ class LibraryFilterSortMixin:
         if getattr(self, "_closing", False) or getattr(self, "_load_generation", 0) != gen:
             return
 
+        # The tracked tail is authoritative: deferred enrichment may have
+        # merged pending games into it since this tick was scheduled.
+        tracked = getattr(self, "_chunk_remaining", None)
+        if tracked is not None:
+            remaining_games = tracked
+
         chunk = remaining_games[:SUBSEQUENT_CHUNK_SIZE]
         rest = remaining_games[SUBSEQUENT_CHUNK_SIZE:]
+        self._chunk_remaining = rest
 
         query = self.search_input.text().strip().lower() if hasattr(self, "search_input") else ""
 
@@ -551,8 +825,13 @@ class LibraryFilterSortMixin:
             if active_tab != TAB_STEAM:
                 QTimer.singleShot(150, self._populate_ratings_badges)
 
-    def _add_game_to_list(self, game: dict) -> int:
-        """Creates and adds a single game widget to the list. Returns size."""
+    def _add_game_to_list(self, game: dict, row=None) -> int:
+        """Creates and adds a single game widget to the list. Returns size.
+
+        `row` inserts at that index instead of appending (used to slot
+        deferred pending games into their sorted position); the default
+        appends, preserving the streaming-chunk behaviour.
+        """
         size = game.get("size_on_disk", 0)
         appid = str(game.get("appid", "0"))
         is_selected = appid in self._selected_appids
@@ -571,7 +850,10 @@ class LibraryFilterSortMixin:
         item = QListWidgetItem()
         item.setData(Qt.ItemDataRole.UserRole, game)
         item.setSizeHint(widget.sizeHint())
-        self.games_list.addItem(item)
+        if row is None or row >= self.games_list.count():
+            self.games_list.addItem(item)
+        else:
+            self.games_list.insertItem(row, item)
         self.games_list.setItemWidget(item, widget)
 
         # Save to lookup index

@@ -511,6 +511,7 @@ class TestDLCOnlyUX(unittest.TestCase):
                     assert not dlg.remove_from_vapor_btn.isEnabled()
                     assert not dlg.uninstall_tile.isEnabled(), "Uninstall must be disabled"
                     assert not dlg.sls_tile.isEnabled()
+                    dlg._switch_tab(dict(dlg._pages_info)["Tools"])
                     assert not dlg.b_steamless_aio.isEnabled()
             finally:
                 dlg.close()
