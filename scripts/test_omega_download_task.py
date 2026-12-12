@@ -4,7 +4,8 @@
 The fake worker speaks the real --machine NDJSON/stdin-control protocol:
 scenarios are selected via FAKE_OMEGA_SCENARIO (success | fail | pause).
 Input resolution (DownloadDepotsTask._prepare_downloads) is stubbed to
-fabricated DDM-style argv, which is exactly the seam the omega task parses.
+fabricated structured PreparedDownload records, exactly the seam the
+omega task consumes.
 """
 
 import atexit
@@ -97,6 +98,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from core.tasks.download_depots_task import DownloadDepotsTask
 import core.tasks.omega_download_task as omega_mod
 from core.tasks.omega_download_task import OmegaDownloadTask
+from core.tasks.prepared_download import PreparedDepot, PreparedDownload
 
 FAKE_WORKER = r'''
 import json, os, sys, time
@@ -225,15 +227,21 @@ class TestOmegaDownloadTask(unittest.TestCase):
             _self.download_dir = self.out_dir
             _self.temp_file_list = None
             _self.temp_file_lists = []
-            cmd = [
-                "dotnet", "DepotDownloader.dll",
-                "-app", "480", "-depot", "481", "-manifest", "999",
-                "-manifestfile", self.manifest_file,
-                "-depotkeys", self.keys_file,
-                "-max-downloads", "8",
-                "-dir", self.out_dir,
-            ]
-            return [cmd], [], [1000]
+            return PreparedDownload(
+                depots=(
+                    PreparedDepot(
+                        depot_id="481",
+                        manifest_id="999",
+                        manifest_file_path=self.manifest_file,
+                        depot_keys_path=self.keys_file,
+                        download_dir=self.out_dir,
+                        size=1000,
+                        max_downloads=8,
+                    ),
+                ),
+                app_id="480",
+                download_dir=self.out_dir,
+            )
 
         for patcher in (
             patch.object(DownloadDepotsTask, "_prepare_downloads", fake_prepare),
@@ -368,15 +376,22 @@ class TestOmegaDownloadTask(unittest.TestCase):
             _self.download_dir = self.out_dir
             _self.temp_file_list = None
             _self.temp_file_lists = []
-            cmd = [
-                "dotnet", "DepotDownloader.dll",
-                "-app", "480", "-depot", "481", "-manifest", "999",
-                "-manifestfile", self.manifest_file,
-                "-depotkeys", self.keys_file,
-                "-max-downloads", "8",
-                "-dir", self.out_dir,
-            ]
-            return [cmd], ["482"], [1000]
+            return PreparedDownload(
+                depots=(
+                    PreparedDepot(
+                        depot_id="481",
+                        manifest_id="999",
+                        manifest_file_path=self.manifest_file,
+                        depot_keys_path=self.keys_file,
+                        download_dir=self.out_dir,
+                        size=1000,
+                        max_downloads=8,
+                    ),
+                ),
+                skipped_depots=("482",),
+                app_id="480",
+                download_dir=self.out_dir,
+            )
 
         with patch.object(DownloadDepotsTask, "_prepare_downloads", fake_prepare_partial):
             task.run(self.game_data, ["481", "482"], self.tmp)
@@ -453,12 +468,20 @@ class TestOmegaDownloadTask(unittest.TestCase):
         argv = task._build_argv(
             "omega_factor",
             {"appid": "480"},
-            [[
-                "dotnet", "DDM.dll", "-app", "480", "-depot", "481",
-                "-manifest", "999", "-manifestfile", self.manifest_file,
-                "-depotkeys", self.keys_file, "-max-downloads", "13",
-                "-dir", self.out_dir,
-            ]],
+            PreparedDownload(
+                depots=(
+                    PreparedDepot(
+                        depot_id="481",
+                        manifest_id="999",
+                        manifest_file_path=self.manifest_file,
+                        depot_keys_path=self.keys_file,
+                        download_dir=self.out_dir,
+                        max_downloads=13,
+                    ),
+                ),
+                app_id="480",
+                download_dir=self.out_dir,
+            ),
             None,
             settings=None,
         )
@@ -722,10 +745,22 @@ class TestOmegaDownloadTask(unittest.TestCase):
         task.download_dir = self.out_dir
         settings = MagicMock()
         settings.value.return_value = False
-        cmds = [
-            ["dotnet", "DDM.dll", "-app", "480", "-depot", "481", "-manifestfile", "a.manifest", "-cellid", "42"],
-            ["dotnet", "DDM.dll", "-app", "480", "-depot", "482", "-manifest", "777", "-manifestfile", "b.manifest"],
-        ]
+        cmds = PreparedDownload(
+            depots=(
+                PreparedDepot(
+                    depot_id="481",
+                    manifest_file_path="a.manifest",
+                    cell_id=42,
+                ),
+                PreparedDepot(
+                    depot_id="482",
+                    manifest_id="777",
+                    manifest_file_path="b.manifest",
+                ),
+            ),
+            app_id="480",
+            download_dir=self.out_dir,
+        )
         argv = task._build_argv("omega_factor", {"appid": "480"}, cmds, None, settings)
         manifests = [argv[i + 1] for i, v in enumerate(argv) if v == "-manifest"]
         self.assertEqual(manifests, ["0", "777"])

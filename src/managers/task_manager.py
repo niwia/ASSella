@@ -35,6 +35,7 @@ except ImportError:
     psutil = None
 
 from core import steam_helpers
+from core.download_status import DownloadStatusSession
 from managers.achievements import AchievementsMixin
 from managers.emulation.chmod import ChmodMixin
 from managers.emulation.goldberg import GoldbergMixin
@@ -98,6 +99,29 @@ def _job_continuation(method):
         return None
 
     return wrapper
+
+
+class _DownloadStatusHostAdapter:
+    """Adapt a Qt presenter (UIStateManager API) to the session host API."""
+
+    def __init__(self, presenter, message_box_resolver=None):
+        self._presenter = presenter
+        self._resolve_message_box = message_box_resolver
+
+    def _sync_message_box(self):
+        if self._resolve_message_box is not None:
+            self._presenter.message_box_class = self._resolve_message_box()
+
+    def render(self, state):
+        self._presenter.render_download_status(state)
+
+    def ask(self, prompt):
+        self._sync_message_box()
+        return self._presenter.ask_download_prompt(prompt)
+
+    def show_error(self, title, message):
+        self._sync_message_box()
+        self._presenter.show_download_error(title, message)
 
 
 class TaskManager(
@@ -224,6 +248,9 @@ class TaskManager(
         self._last_download_avg_speed = 0.0
 
         self._delete_files_on_cancel: Optional[bool] = None
+        # Lazily built by _download_status_session() (bare __new__ test
+        # doubles never run __init__; the adapter binds on first use).
+        self._download_status = None
 
         # Guards for post-download finalization
         self._current_active_step = None
@@ -1093,8 +1120,12 @@ class TaskManager(
 
         logger.debug(f"{action_verb} started; GIF animation removed.")
         self._update_status_button_color()
-        self.main_window.drop_text_label.setText(
-            f"{action_verb}: {self.game_data.get('game_name', '')}"
+        self._download_status_session().start(
+            self.game_data.get("game_name", ""),
+            job_type=job_type,
+            job_label=os.path.basename(self.current_job or "")
+            if self.current_job
+            else (self.game_data.get("game_name", "") or ""),
         )
 
         self._init_simplified_stages(selected_depots)
@@ -1110,10 +1141,6 @@ class TaskManager(
             appid_val = str(self.game_data.get("appid") or "")
             st.set_stage_status("download", "in_progress")
             st.show_active_job(game_name, appid=appid_val)
-
-        self.main_window.progress_bar.setVisible(True)
-        self.main_window.progress_bar.setValue(0)
-        self.main_window.speed_label.setVisible(True)
 
         # ── Choose download backend ──────────────────────────────────────────
         enable_at0m = sys.platform == "linux" and self.settings.value(
@@ -1322,13 +1349,9 @@ class TaskManager(
             return
         self._download_probe_in_flight = True
 
-        if (
-            self.main_window
-            and hasattr(self.main_window, "speed_label")
-            and self.main_window.speed_label
-        ):
-            self.main_window.speed_label.setVisible(True)
-            self.main_window.speed_label.setText("Checking platform compatibility...")
+        self._download_status_session().set_speed(
+            "Checking platform compatibility..."
+        )
 
         def _probe_download_mismatch():
             try:
@@ -1653,13 +1676,14 @@ class TaskManager(
                 # job's effective policy, not a re-read setting.
                 if isinstance(self.game_data, dict):
                     self.game_data["_require_proxy"] = True
+        self._ensure_download_status_started(game_title)
         self.download_task.progress.connect(logger.info)
         self.download_task.progress_percentage.connect(
-            self.main_window.progress_bar.setValue,
+            self._on_download_progress,
             Qt.ConnectionType.QueuedConnection,
         )
         self.download_task.speed_update.connect(
-            self.main_window.speed_label.setText,
+            self._on_download_speed,
             Qt.ConnectionType.QueuedConnection,
         )
         self.download_task.completed.connect(
@@ -1681,8 +1705,7 @@ class TaskManager(
 
         self._start_speed_monitor()
         self.is_download_paused = False
-        self.main_window.ui_state.set_pause_button_text("Pause")
-        self.main_window.ui_state.set_download_controls_visible(True)
+        self._download_status_session().show_controls()
 
         # Start achievement generation in parallel if enabled
         achievements_enabled = self.settings.value(
@@ -1707,16 +1730,94 @@ class TaskManager(
                 except OSError as e:
                     logger.error(f"Failed to write app token: {e}")
 
+    def _download_status_session(self):
+        """The one download-status session, bound to the Qt adapter lazily.
+
+        Real windows expose a ``UIStateManager`` (the Qt host); shells and
+        ``__new__`` test doubles do not, so a UIStateManager-shaped
+        presenter is bound to the same main window instead, resolving
+        ``ThemedMessageBox`` through this module at prompt time so doubles
+        patching ``managers.task_manager.ThemedMessageBox`` still work.
+        """
+        store = self.__dict__
+        session = store.get("_download_status")
+        if session is not None:
+            return session
+        mw = store.get("main_window")
+        ui_state = getattr(mw, "ui_state", None) if mw is not None else None
+        if ui_state is not None and hasattr(
+            type(ui_state), "render_download_status"
+        ):
+            presenter = ui_state
+            host = _DownloadStatusHostAdapter(presenter)
+        else:
+            from managers.ui_state_manager import UIStateManager
+
+            presenter = UIStateManager.__new__(UIStateManager)
+            presenter.main_window = mw
+            presenter.settings = store.get("settings") or getattr(
+                mw, "settings", None
+            )
+            presenter.pause_button = None
+            presenter.cancel_button = None
+            host = _DownloadStatusHostAdapter(
+                presenter,
+                message_box_resolver=lambda: globals().get("ThemedMessageBox"),
+            )
+        session = DownloadStatusSession(host)
+        store["_download_status"] = session
+        return session
+
+    def _ensure_download_status_started(self, label: str = ""):
+        """Start the session if a dispatch path bypassed ``_start_download``.
+
+        Normal flow starts in ``_start_download``; direct
+        ``_continue_start_download`` entry (and bare test doubles) arrive
+        with no session state, and progress/speed must still render.
+        """
+        session = self._download_status_session()
+        if session.state.phase != "idle":
+            return session
+        store = self.__dict__
+        game_data = store.get("game_data")
+        job_type = (
+            game_data.get("job_type", "download")
+            if isinstance(game_data, dict)
+            else "download"
+        )
+        current_job = store.get("current_job")
+        session.start(
+            label,
+            job_type=job_type,
+            job_label=os.path.basename(current_job) if current_job else label,
+        )
+        return session
+
+    # Plain methods (not @pyqtSlot): queued connections to bound methods
+    # also work on the bare __new__ doubles used by existing tests.
+    def _on_download_progress(self, percent):
+        self._download_status_session().set_progress(percent)
+
+    def _on_download_speed(self, text):
+        self._download_status_session().set_speed(text)
+
+    def _on_download_complete(self):
+        # Status transition first (100% / cancelling), then the inherited
+        # finalisation phase unchanged (PostInstallMixin).
+        task = self.__dict__.get("download_task")
+        stopped = (
+            task is not None
+            and getattr(task, "is_running_flag", True) is False
+        )
+        cancelled = bool(self.__dict__.get("is_cancelling", False) or stopped)
+        self._download_status_session().complete(cancelled=cancelled)
+        PostInstallMixin._on_download_complete(self)
+
     def _start_speed_monitor(self):
         pass
 
     def _stop_speed_monitor(self):
-        if (
-            self.main_window
-            and hasattr(self.main_window, "speed_label")
-            and self.main_window.speed_label
-        ):
-            self.main_window.speed_label.setText("")
+        self._download_status_session().set_speed("")
         self.is_awaiting_speed_monitor_stop = False
 
     def _on_speed_monitor_stopped(self):
@@ -2563,11 +2664,10 @@ class TaskManager(
         ) or isinstance(error_value, InterruptedError):
             self.is_cancelling = True
             self._job_failed = True
+            self._download_status_session().mark_cancelling()
             self.job_finished()
             return
-        ThemedMessageBox.critical(
-            self.main_window, "Error", f"An error occurred: {error_value}"
-        )
+        self._download_status_session().fail(error_value)
         if not self.is_cancelling:
             self.job_finished()
 
@@ -2683,8 +2783,7 @@ class TaskManager(
                 )
 
         logger.debug("Job finished; GIF animation removed.")
-        self.main_window.progress_bar.setVisible(False)
-        self.main_window.speed_label.setVisible(False)
+        self._download_status_session().reset()
         self.game_data = None
         self.current_dest_path = None
         self._pre_download_entries = set()
@@ -2731,7 +2830,6 @@ class TaskManager(
         self.current_job = None
 
         self.is_download_paused = False
-        self.main_window.ui_state.set_download_controls_visible(False)
         self.download_task = None
         self.is_cancelling = False
         self._download_probe_in_flight = False
@@ -2819,32 +2917,21 @@ class TaskManager(
         if not self.download_task:
             return
 
-        self.is_download_paused = not self.is_download_paused
-
-        try:
-            self.download_task.toggle_pause(self.is_download_paused)
-            if self.is_download_paused:
-                self.main_window.ui_state.set_pause_button_text("Resume")
-                self.main_window.drop_text_label.setText(
-                    f"Paused: {os.path.basename(self.current_job)}"
-                )
+        def _apply_toggle(paused):
+            self.download_task.toggle_pause(paused)
+            if paused:
                 self._stop_speed_monitor()
             else:
-                self.main_window.ui_state.set_pause_button_text("Pause")
-                job_type = (
-                    self.game_data.get("job_type", "download")
-                    if self.game_data
-                    else "download"
-                )
-                action_verb = (
-                    "Validating" if job_type == "verify" else "Downloading"
-                )
-                self.main_window.drop_text_label.setText(
-                    f"{action_verb}: {os.path.basename(self.current_job)}"
-                )
                 self._start_speed_monitor()
+
+        try:
+            session = self._ensure_download_status_started()
+            paused = session.toggle_pause(_apply_toggle)
         except Exception as e:
             logger.error(f"Failed to toggle pause: {e}")
+            return
+        if paused is not None:
+            self.is_download_paused = paused
 
     def cancel_current_job(self):
         if self.workshop_task and self.current_job:
@@ -2881,17 +2968,88 @@ class TaskManager(
         if not display_name and self.current_job:
             display_name = os.path.basename(self.current_job)
 
-        reply = ThemedMessageBox.question(
-            self.main_window,
-            "Cancel Job",
-            f"Are you sure you want to cancel the download for '{display_name}'?",
-            ThemedMessageBox.StandardButton.Yes
-            | ThemedMessageBox.StandardButton.No,
-            ThemedMessageBox.StandardButton.No,
-        )
+        existing_install = getattr(self, "_pre_existing_install", False)
+        session = self._download_status_session()
 
-        if reply == ThemedMessageBox.StandardButton.No:
-            return
+        # Identity of the job being cancelled, captured before the first
+        # modal. Task/session objects are compared by identity (a
+        # replacement job may reuse the same current_job path) and the
+        # session generation catches a reset/restart while prompting.
+        def _identity_snapshot():
+            return (
+                session,
+                getattr(session, "generation", None),
+                self.__dict__.get("download_task"),
+                self.__dict__.get("zip_task"),
+                self.__dict__.get("download_runner"),
+                self.__dict__.get("zip_task_runner"),
+                self.__dict__.get("game_data"),
+                self.__dict__.get("current_job"),
+                self.__dict__.get("current_dest_path"),
+                bool(self.__dict__.get("is_processing", False)),
+            )
+
+        _identity_before_prompt = _identity_snapshot()
+
+        def _job_is_current():
+            now = _identity_snapshot()
+            return (
+                now[1] == _identity_before_prompt[1]
+                and all(
+                    now[i] is _identity_before_prompt[i] for i in range(7)
+                )
+                and now[7:] == _identity_before_prompt[7:]
+                and self.__dict__.get("_download_status", session) is session
+            )
+
+        def _mark_cancelling_now():
+            # Runs after the user confirms the cancel and before the
+            # delete question: a completion arriving during that modal
+            # must already read as a cancellation (default: keep files).
+            if not _job_is_current():
+                return False
+            self.is_cancelling = True
+            self._finalize_cancel_event.set()
+            if getattr(self, "download_runner", None) is not None:
+                self.is_awaiting_download_stop = True
+            self._delete_files_on_cancel = False
+            return True
+
+        if session.state.phase in ("running", "paused"):
+            decision = session.request_cancel(
+                display_name, existing_install=existing_install,
+                on_confirmed=_mark_cancelling_now,
+            )
+            if not decision.confirmed:
+                return
+            if not _job_is_current():
+                return
+            delete_on_cancel = decision.delete_on_cancel
+        else:
+            # Pre-download phase (e.g. zip extraction) or a bare test
+            # double that never started the session: keep the original
+            # prompt order in TaskManager, with the delete prompt still
+            # routed through the status host.
+            reply = ThemedMessageBox.question(
+                self.main_window,
+                "Cancel Job",
+                f"Are you sure you want to cancel the download for '{display_name}'?",
+                ThemedMessageBox.StandardButton.Yes
+                | ThemedMessageBox.StandardButton.No,
+                ThemedMessageBox.StandardButton.No,
+            )
+            if reply == ThemedMessageBox.StandardButton.No:
+                return
+            if not _mark_cancelling_now():
+                return
+            session.mark_cancelling()
+            delete_on_cancel = (
+                False
+                if existing_install
+                else self._confirm_delete_on_cancel(existing_install)
+            )
+            if not _job_is_current():
+                return
 
         logger.info(
             f"--- Cancelling job: {os.path.basename(self.current_job)} ---"
@@ -2901,13 +3059,7 @@ class TaskManager(
         if self.download_runner is not None:
             self.is_awaiting_download_stop = True
 
-        existing_install = getattr(self, "_pre_existing_install", False)
-        if existing_install:
-            self._delete_files_on_cancel = False
-        else:
-            self._delete_files_on_cancel = self._confirm_delete_on_cancel(
-                existing_install
-            )
+        self._delete_files_on_cancel = delete_on_cancel
 
         if self.download_task:
             self.download_task.stop()
@@ -2968,22 +3120,11 @@ class TaskManager(
         return False
 
     def _confirm_delete_on_cancel(self, existing_install: bool) -> bool:
-        if existing_install:
-            message = "Existing installation detected. Delete files for this canceled job?"
-            default_button = ThemedMessageBox.StandardButton.No
-        else:
-            message = "Delete partially downloaded files for this job?"
-            default_button = ThemedMessageBox.StandardButton.Yes
-
-        reply = ThemedMessageBox.question(
-            self.main_window,
-            "Cancel Download",
-            message,
-            ThemedMessageBox.StandardButton.Yes
-            | ThemedMessageBox.StandardButton.No,
-            default_button,
+        # Prompt wording/defaults live in the download-status session; the
+        # Qt adapter (or the fallback host for test doubles) asks it.
+        return self._download_status_session().ask_delete_on_cancel(
+            existing_install
         )
-        return reply == ThemedMessageBox.StandardButton.Yes
 
     def _kill_download_process(self, target_proc=None):
         proc = (

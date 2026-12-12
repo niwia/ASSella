@@ -39,6 +39,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from core.tasks.prepared_download import PreparedDownload  # noqa: E402
+
 
 class FakeSettings:
     def __init__(self, values=None):
@@ -1061,6 +1063,7 @@ class TestRequiredProxyDispatch(unittest.TestCase):
             }
         )
         tm._job_steps_completed = set()
+        tm.current_job = "Game"
         with patch("managers.task_manager.ThemedMessageBox") as dlg, \
              patch(
                  "managers.task_manager.is_slssteam_mode_enabled",
@@ -1207,7 +1210,7 @@ class TestOmegaFreshRequiredGate(unittest.TestCase):
 
         def fake_prep(_self, *args, **kwargs):
             prep_calls.append(kwargs)
-            return [], [], [0]
+            return PreparedDownload()
 
         game_data = {"appid": "480", "game_name": "Game"}
         if flagged:
@@ -1284,7 +1287,7 @@ class TestOmegaFreshRequiredGate(unittest.TestCase):
         task.download_dir = str(out_dir)
         gd = {"appid": "480", "manifests": {"481": "999"}}
         intent, staged = task._stage_intent_before_launch(
-            gd, ["481"], [], None, is_resume=False, proxy_required_sticky=True
+            gd, ["481"], PreparedDownload(), None, is_resume=False, proxy_required_sticky=True
         )
         self.assertTrue(intent["proxy_required"])
         on_disk = json.loads(Path(staged).read_text())
@@ -1292,7 +1295,7 @@ class TestOmegaFreshRequiredGate(unittest.TestCase):
 
         gd2 = {"appid": "480", "manifests": {"481": "999"}}
         intent2, _staged2 = task._stage_intent_before_launch(
-            gd2, ["481"], [], None, is_resume=False
+            gd2, ["481"], PreparedDownload(), None, is_resume=False
         )
         self.assertFalse(intent2["proxy_required"])
 
@@ -1304,15 +1307,15 @@ class TestOmegaFreshRequiredGate(unittest.TestCase):
         fs = FakeSettings({"download_speed_limit_mbps": 0})
         gd = {"appid": "480"}
         consented = task._build_argv(
-            "/bin/omega_factor", gd, [], None, fs, allow_direct_resume=True
+            "/bin/omega_factor", gd, PreparedDownload(), None, fs, allow_direct_resume=True
         )
         self.assertIn("--allow-direct-resume", consented)
         legacy = task._build_argv(
-            "/bin/omega_factor", gd, [], None, fs, allow_direct_resume=False
+            "/bin/omega_factor", gd, PreparedDownload(), None, fs, allow_direct_resume=False
         )
         self.assertNotIn("--allow-direct-resume", legacy)
         proxied = task._build_argv(
-            "/bin/omega_factor", gd, [], "socks5h://127.0.0.1:1080", fs,
+            "/bin/omega_factor", gd, PreparedDownload(), "socks5h://127.0.0.1:1080", fs,
             allow_direct_resume=True,
         )
         self.assertIn("-proxy", proxied)

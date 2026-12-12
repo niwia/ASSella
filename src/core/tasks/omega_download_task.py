@@ -7,9 +7,11 @@ the `use_omega_factor` QSettings toggle:
 
 - Input resolution (depot keys, manifest files/GIDs, sizes, skipped
   depots, stealth proxy setup) is reused verbatim from
-  DownloadDepotsTask._prepare_downloads / _setup_stealth_proxy, by parsing
-  the DDM argv it builds. This keeps one source of truth for manifest/key
-  recovery while the download execution itself moves to omega_factor.
+  DownloadDepotsTask._prepare_downloads / _setup_stealth_proxy via the
+  structured ``PreparedDownload`` records it captures. This keeps one
+  source of truth for manifest/key recovery while the download execution
+  itself moves to omega_factor; the Omega backend never reverse-parses
+  DDM argv (DDM commands are rendered only at the DDM edge).
 - Execution spawns the static `omega_factor --machine` worker and speaks
   NDJSON events on stdout / JSON control commands on stdin.
 - Pause/resume/cancel go through the control channel (no psutil SIGSTOP).
@@ -50,6 +52,7 @@ from core.download_engine import (
     shutdown_process as _shutdown_process_shared,
     speed_cap_suffix as _cap_suffix,
 )
+from core.tasks.prepared_download import PreparedDownload
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +107,22 @@ def _flag_value(cmd, name):
         return None
     idx = cmd.index(name)
     return cmd[idx + 1] if idx + 1 < len(cmd) else None
+
+
+def _require_prepared(prepared) -> PreparedDownload:
+    """Structured prepared inputs for the Omega fresh path (no argv parsing).
+
+    Production prep returns ``PreparedDownload`` records; anything else
+    (e.g. legacy DDM argv lists) is rejected loudly instead of being
+    reverse-parsed as a fallback.
+    """
+    if not isinstance(prepared, PreparedDownload):
+        raise TypeError(
+            "Omega fresh execution requires structured PreparedDownload "
+            f"records from _prepare_downloads, got {type(prepared).__name__}; "
+            "DDM argv reverse-parsing is not supported"
+        )
+    return prepared
 
 
 def _fmt_speed(bps: float) -> str:
@@ -1162,22 +1181,29 @@ class OmegaDownloadTask(QObject):
                 self._emit_error((InterruptedError, err_msg, None))
                 return
             else:
-                # Fresh job: shared input resolution via prep.
-                commands, skipped_depots, depot_sizes = helper._prepare_downloads(
-                    game_data,
-                    list(selected_depots),
-                    dest_path,
-                    proxy_url=proxy_url,
-                    require_dotnet=False,
-                    for_omega=True,
-                    # Request-scoped transport for prep's own network
-                    # fallbacks: required exactly when this run acquired a
-                    # proxy (explicit-direct/disabled stays unrequired).
-                    require_proxy=bool(proxy_url),
+                # Fresh job: shared input resolution via prep. The
+                # structured records drive every consumer below
+                # (execution argv, durable snapshots, intent, keys);
+                # DDM argv is never rendered or reverse-parsed here.
+                prepared = _require_prepared(
+                    helper._prepare_downloads(
+                        game_data,
+                        list(selected_depots),
+                        dest_path,
+                        proxy_url=proxy_url,
+                        require_dotnet=False,
+                        for_omega=True,
+                        # Request-scoped transport for prep's own network
+                        # fallbacks: required exactly when this run acquired a
+                        # proxy (explicit-direct/disabled stays unrequired).
+                        require_proxy=bool(proxy_url),
+                    )
                 )
+                skipped_depots = list(prepared.skipped_depots)
+                depot_sizes = prepared.depot_sizes
                 self.download_dir = helper.download_dir
 
-                if not commands:
+                if not prepared.depots:
                     if skipped_depots:
                         err_msg = (
                             f"Download aborted: Unable to obtain valid manifests for depot(s): {', '.join(skipped_depots)}. "
@@ -1223,15 +1249,15 @@ class OmegaDownloadTask(QObject):
                     except Exception as disk_err:
                         logger.debug(f"[OmegaTask] Disk-space pre-check skipped: {disk_err}")
 
-                keys_path = self._extract_keys_path(commands)
+                keys_path = self._extract_keys_path(prepared)
                 # Publish VALIDATED manifests to the ONE durable cache
                 # BEFORE prep cleanup deletes the per-attempt workspace.
-                self._snapshot_manifests_durable(commands=commands)
+                self._snapshot_manifests_durable(prepared=prepared)
                 # Stage the full installation intent outside the install
                 # BEFORE the first worker launch; Rust validates + persists
                 # + binds it under its lease before mutating content.
                 intent, staged_intent_path = self._stage_intent_before_launch(
-                    game_data, selected_depots, commands, proxy_url,
+                    game_data, selected_depots, prepared, proxy_url,
                     is_resume=False,
                     # Initial required snapshot stays sticky in the staged
                     # intent even when this attempt runs direct on the
@@ -1239,7 +1265,7 @@ class OmegaDownloadTask(QObject):
                     proxy_required_sticky=job_required,
                 )
                 argv = self._build_argv(
-                    binary, game_data, commands, proxy_url, settings,
+                    binary, game_data, prepared, proxy_url, settings,
                     intent_path=staged_intent_path,
                     # Per-attempt consent ONLY: real explicit Direct from
                     # the required-route gate for this fresh attempt. The
@@ -1705,24 +1731,22 @@ class OmegaDownloadTask(QObject):
                 missing.append(did)
         return overrides, missing
 
-    def _snapshot_manifests_durable(self, commands=None, spec_entries=None, overrides=None) -> None:
+    def _snapshot_manifests_durable(self, prepared=None, spec_entries=None, overrides=None) -> None:
         """Publish VALIDATED manifests to the ONE durable cache atomically.
 
         Destination is only ``<base>/manifests/<depot>_<gid>.manifest``
         (tmp-in-dir + replace). Prep's per-attempt workspace is the
         source; the shared legacy temp dir is read-only input, never a
-        publish target here.
+        publish target here. Fresh pairs come from the structured
+        ``PreparedDownload`` records (never DDM argv parsing).
         """
         pairs = []
-        for cmd in commands or []:
-            mf = _flag_value(cmd, "-manifestfile")
-            depot = _flag_value(cmd, "-depot")
-            gid = _flag_value(cmd, "-manifest")
-            if mf and depot:
-                if not gid or str(gid) == "0":
-                    bits = Path(str(mf)).stem.split("_")
-                    gid = bits[1] if len(bits) == 2 and bits[1].isdigit() else gid
-                if gid and str(gid) != "0":
+        if prepared is not None:
+            for depot_rec in _require_prepared(prepared).depots:
+                mf = depot_rec.manifest_file_path
+                depot = depot_rec.depot_id
+                gid = depot_rec.manifest_id
+                if mf and depot and gid and str(gid) != "0":
                     pairs.append((str(depot), str(gid), str(mf)))
         overrides = overrides or {}
         for entry in spec_entries or []:
@@ -1795,7 +1819,7 @@ class OmegaDownloadTask(QObject):
         return existing
 
     def _stage_intent_before_launch(
-        self, game_data, selected_depots, commands, proxy_url, *, is_resume,
+        self, game_data, selected_depots, prepared, proxy_url, *, is_resume,
         proxy_required_sticky: bool = False,
     ):
         """Stage the full intent outside the install for Rust `--install-intent`.
@@ -1824,12 +1848,13 @@ class OmegaDownloadTask(QObject):
             game_data["_omega_install_intent"] = staged_intent
             self._staged_intent_path = str(staged_path)
             return staged_intent, str(staged_path)
-        cmd_manifests: Dict[str, str] = {}
-        for cmd in commands or []:
-            depot = _flag_value(cmd, "-depot")
-            gid = _flag_value(cmd, "-manifest")
-            if depot and gid and str(gid) not in ("0", ""):
-                cmd_manifests[str(depot)] = str(gid)
+        # Structured records only: prepared GIDs win over the game_data
+        # mirror below, exactly as the legacy argv extraction did.
+        cmd_manifests: Dict[str, str] = (
+            _require_prepared(prepared).manifests_by_depot
+            if prepared is not None
+            else {}
+        )
         merged: Dict[str, str] = {
             str(k): str(v) for k, v in (game_data.get("manifests") or {}).items() if v
         }
@@ -1859,12 +1884,9 @@ class OmegaDownloadTask(QObject):
         return staged_intent, str(staged_path)
 
     @staticmethod
-    def _extract_keys_path(commands):
-        for cmd in commands:
-            val = _flag_value(cmd, "-depotkeys")
-            if val:
-                return val
-        return None
+    def _extract_keys_path(prepared):
+        """Shared prep keys file from the structured records (first depot's)."""
+        return _require_prepared(prepared).keys_path
 
     def _build_resume_argv(
         self, binary, keys_path, proxy_url, allow_direct_resume=False, resume_dir=None,
@@ -1906,13 +1928,13 @@ class OmegaDownloadTask(QObject):
         return argv
 
     def _build_argv(
-        self, binary, game_data, commands, proxy_url, settings, intent_path=None,
+        self, binary, game_data, prepared, proxy_url, settings, intent_path=None,
         allow_direct_resume=False, speed_limit_bps=None,
     ):
         # Omega launch policy (shared helper): internal worker AIMD defaults
         # via -auto-downloads and NEVER a settings/prep -max-downloads. Any
-        # -max-downloads present in the prepared DDM-style commands is
-        # deliberately not read, passed, or trained on. ``speed_limit_bps``
+        # max_downloads captured on the prepared records is deliberately
+        # not read, passed, or trained on. ``speed_limit_bps``
         # is the run-start snapshot (run() passes it explicitly); when a
         # direct caller omits it, settings are consulted once here — with
         # settings=None that means the unlimited explicit 0.
@@ -1920,36 +1942,34 @@ class OmegaDownloadTask(QObject):
             speed_limit_bps = (
                 get_download_speed_limit_bps(settings) if settings is not None else 0
             )
+        prepared = _require_prepared(prepared)
         appid = str(game_data.get("appid", ""))
         argv = [binary, "--machine", "-app", appid]
-        depot_triples = []
-        keys_path = None
-        filelist = None
-        cellid = None
-        validate = False
-        use_lancache = False
-        for cmd in commands:
-            depot = _flag_value(cmd, "-depot")
-            manifest = _flag_value(cmd, "-manifest")
-            manifestfile = _flag_value(cmd, "-manifestfile")
-            if depot is not None or manifestfile is not None or manifest is not None:
-                depot_triples.append((depot, manifest, manifestfile))
-            keys_path = keys_path or _flag_value(cmd, "-depotkeys")
-            filelist = filelist or _flag_value(cmd, "-filelist")
-            cellid = cellid or _flag_value(cmd, "-cellid")
-            if "-validate" in cmd:
-                validate = True
-            if "-use-lancache" in cmd:
-                use_lancache = True
-        any_manifest = any(m is not None for _, m, _ in depot_triples)
-        for depot, manifest, manifestfile in depot_triples:
-            if depot is not None:
-                argv += ["-depot", depot]
+        # Structured records drive the worker argv directly; the
+        # first-truthy aggregation below mirrors the legacy scan order
+        # (shared keys/filelist, first requested cell, any validate /
+        # lancache).
+        keys_path = prepared.keys_path
+        filelist = next(
+            (d.filelist_path for d in prepared.depots if d.filelist_path), None
+        )
+        cellid = next((d.cell_id for d in prepared.depots if d.cell_id), 0)
+        validate = any(d.validate for d in prepared.depots)
+        use_lancache = any(d.use_lancache for d in prepared.depots)
+        any_manifest = any(d.manifest_id is not None for d in prepared.depots)
+        for depot_rec in prepared.depots:
+            if depot_rec.depot_id is not None:
+                argv += ["-depot", str(depot_rec.depot_id)]
             if any_manifest:
                 # Preserve strict positional alignment with -depot (`0` = auto-infer GID).
-                argv += ["-manifest", manifest if manifest is not None else "0"]
-            if manifestfile is not None:
-                argv += ["-manifestfile", manifestfile]
+                argv += [
+                    "-manifest",
+                    str(depot_rec.manifest_id)
+                    if depot_rec.manifest_id is not None
+                    else "0",
+                ]
+            if depot_rec.manifest_file_path is not None:
+                argv += ["-manifestfile", str(depot_rec.manifest_file_path)]
         if keys_path:
             argv += ["-depotkeys", keys_path]
         argv += ["-dir", self.download_dir]

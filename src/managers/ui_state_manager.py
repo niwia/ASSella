@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QFrame,
 )
 
+from ui.dialogs.themed_message_box import ThemedMessageBox
 from utils.helpers import get_base_path
 from utils.paths import Paths, get_jumpscare_gif
 
@@ -197,6 +198,56 @@ class UIStateManager:
         if hasattr(self.main_window, "media_pause_button") and self.main_window.media_pause_button:
             self.main_window.media_pause_button.setText(text)
             self.main_window.media_pause_button.setToolTip("")
+
+    # -- DownloadStatusHost (Qt adapter for core.download_status) ----------
+
+    def _download_message_box(self):
+        # Injectable so TaskManager test doubles that patch their own
+        # module-level ThemedMessageBox keep working via the fallback host.
+        return getattr(self, "message_box_class", None) or ThemedMessageBox
+
+    def render_download_status(self, state) -> None:
+        """Paint one immutable ``DownloadStatusState`` onto the widgets."""
+        mw = self.main_window
+        if mw is None:
+            return
+        if state.status_text:
+            drop = getattr(mw, "drop_text_label", None)
+            if drop is not None:
+                drop.setText(state.status_text)
+        bar = getattr(mw, "progress_bar", None)
+        if bar is not None:
+            bar.setVisible(state.progress_visible)
+            if state.progress is not None:
+                bar.setValue(state.progress)
+        speed = getattr(mw, "speed_label", None)
+        if speed is not None:
+            speed.setVisible(state.speed_visible)
+            speed.setText(state.speed_text)
+        self.set_download_controls_visible(state.controls_visible)
+        self.set_pause_button_text(state.pause_label)
+
+    def ask_download_prompt(self, prompt) -> str:
+        """Answer a ``DownloadPrompt`` with its winning choice value."""
+        box = self._download_message_box()
+        default = (
+            box.StandardButton.Yes
+            if prompt.default == "yes"
+            else box.StandardButton.No
+        )
+        reply = box.question(
+            self.main_window,
+            prompt.title,
+            prompt.message,
+            box.StandardButton.Yes | box.StandardButton.No,
+            default,
+        )
+        return "yes" if reply == box.StandardButton.Yes else "no"
+
+    def show_download_error(self, title: str, message: str) -> None:
+        self._download_message_box().critical(
+            self.main_window, title, message
+        )
 
     def _apply_queue_styles(self, beta: bool) -> None:
         accent = self.main_window.accent_color or "#C06C84"

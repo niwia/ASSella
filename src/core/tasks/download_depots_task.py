@@ -30,6 +30,7 @@ from core.download_engine import (
     redact_proxy_url,
     region_suffix,
 )
+from core.tasks.prepared_download import PreparedDepot, PreparedDownload
 
 # Third-party imports
 try:
@@ -1329,13 +1330,21 @@ class DownloadDepotsTask(QObject):
         require_dotnet: bool = True,
         for_omega: Optional[bool] = None,
         require_proxy: bool = False,
-    ) -> Tuple[List[List[str]], List[str], List[int]]:
+    ) -> PreparedDownload:
         """
-        Prepares the list of commands, identifies skipped depots, and gathers sizes.
+        Resolves keys/manifests/sizes into structured prepared records.
 
-        ``for_omega`` selects the launch policy for the returned commands:
-        DDM commands carry the fixed ``max_downloads`` setting, while Omega
-        commands carry NO ``-max-downloads`` at all (the Omega builder adds
+        Returns a :class:`PreparedDownload` capturing every per-depot
+        input (manifest GID/file, keys file, size, validate/branch/route
+        flags, filelist, requested cell, launch policy) plus the skipped
+        depots, in selection order. The legacy DDM argv is rendered from
+        these records only at the DDM edge (``PreparedDownload.commands``,
+        reached by unpacking the return value); the Omega backend
+        consumes the records directly and never reverse-parses argv.
+
+        ``for_omega`` selects the launch policy captured in the records:
+        DDM records carry the fixed ``max_downloads`` setting, while Omega
+        records carry NO ``-max-downloads`` at all (the Omega builder adds
         the worker's internal ``-auto-downloads`` defaults and must never
         read or reverse-parse a legacy settings value). ``None`` infers the
         policy from ``require_dotnet`` (the historical Omega-prep signal).
@@ -1474,9 +1483,8 @@ class DownloadDepotsTask(QObject):
         max_downloads = None if for_omega else get_fixed_max_downloads(settings)
         self._requested_cell_id = 0
 
-        commands = []
+        prepared_depots: List[PreparedDepot] = []
         skipped_depots = []
-        depot_sizes = []
 
         for depot_id in selected_depots:
             depot_id_str = str(depot_id)
@@ -1733,55 +1741,39 @@ class DownloadDepotsTask(QObject):
                     skipped_depots.append(str(depot_id))
                     continue
 
-            cmd_args = [
-                dotnet_cmd,
-                dll_path,
-                "-app",
-                appid_str,
-                "-depot",
-                str(depot_id),
-                "-manifest",
-                str(manifest_id),
-                "-manifestfile",
-                manifest_file_path,
-                "-depotkeys",
-                keys_path,
-                "-dir",
-                download_dir,
-            ]
-            if not for_omega:
-                # DDM fixed concurrency (the Omega builder never sees this
-                # flag: Omega prep omits it entirely, by policy above).
-                _md_idx = cmd_args.index("-dir")
-                cmd_args[_md_idx:_md_idx] = ["-max-downloads", str(max_downloads)]
+            # Structured capture: every field the backends need is recorded
+            # here; DDM argv is rendered from the record only at the DDM
+            # edge (see PreparedDepot.to_ddm_argv). Capture order mirrors
+            # the historical argv construction exactly (settings reads,
+            # login-id draw, region snapshotting) so side effects match.
+            #
+            # DDM fixed concurrency (the Omega builder never sees this
+            # value: Omega prep captures None entirely, by policy above).
+            prepared_max_downloads = None if for_omega else max_downloads
 
             # Only validate existing files when explicitly verifying integrity or requested
-            is_verify = game_data.get("job_type") == "verify" or game_data.get("validate", False)
-            if is_verify:
-                cmd_args.append("-validate")
+            is_verify = bool(
+                game_data.get("job_type") == "verify" or game_data.get("validate", False)
+            )
 
             # Check selected branch (falls back to the installed ACF betakey, then public)
             from core.morrenus_api import get_selected_branch
             target_branch = game_data.get("branch") or get_selected_branch(appid_str)
-            if target_branch and target_branch != "public":
-                cmd_args.extend(["-branch", str(target_branch)])
+            prepared_branch = (
+                str(target_branch) if target_branch and target_branch != "public" else None
+            )
 
             # 1. LanCache support (only if stealth proxy is not active)
-            use_lancache = settings.value("use_lancache", True, type=bool)
-            if use_lancache and not proxy_url:
-                cmd_args.append("-use-lancache")
+            use_lancache = bool(settings.value("use_lancache", True, type=bool)) and not proxy_url
 
-            # 2. Stealth proxy support (-proxy <url>)
-            if proxy_url:
-                cmd_args.extend(["-proxy", str(proxy_url)])
+            # 2. Stealth proxy support is captured on the record below
+            # (in-memory only; rendered as -proxy <url> for DDM only).
 
             # 3. Adaptive CDN latency probe support (only if stealth proxy is not active)
-            if settings.value("probe_cdn", True, type=bool) and not proxy_url:
-                cmd_args.append("-probe-cdn")
+            probe_cdn = bool(settings.value("probe_cdn", True, type=bool)) and not proxy_url
 
             # 4. LoginID session isolation (randomized 32-bit integer)
             login_id = random.randint(1, 2147483647)
-            cmd_args.extend(["-loginid", str(login_id)])
 
             # 4b. Steam download region (cell_id; 0 = auto geolocation).
             # Recorded as THIS request's requested region for speed labels;
@@ -1789,11 +1781,10 @@ class DownloadDepotsTask(QObject):
             from utils.settings import get_download_cell_id
             cell_id = get_download_cell_id(settings)
             self._requested_cell_id = int(cell_id or 0)
-            if cell_id > 0:
-                cmd_args.extend(["-cellid", str(cell_id)])
 
             # 5. Selective files list support (-filelist)
             selected_files = game_data.get("selected_files_list")
+            filelist_path = None
             if selected_files:
                 # Per-attempt exclusive filelist; a write failure is FATAL
                 # for this depot — silently continuing would download the
@@ -1811,7 +1802,7 @@ class DownloadDepotsTask(QObject):
                     if not hasattr(self, "temp_file_lists") or self.temp_file_lists is None:
                         self.temp_file_lists = []
                     self.temp_file_lists.append(fl_path)
-                    cmd_args.extend(["-filelist", fl_path])
+                    filelist_path = fl_path
                     self.progress.emit(f"Using selective filelist: {len(selected_files)} file(s) checked")
                 except OSError as e:
                     if fl_path:
@@ -1824,30 +1815,56 @@ class DownloadDepotsTask(QObject):
                         "refusing to download unfiltered"
                     ) from e
 
-            # Size is resolved here (not earlier) so it stays 1:1 with `commands`:
-            # a depot skipped above must not leave a size behind, or every later
-            # depot would report the wrong size and inflate the job total.
+            # Size is resolved here (not earlier) so it stays 1:1 with the
+            # prepared records: a depot skipped above must not leave a size
+            # behind, or every later depot would report the wrong size and
+            # inflate the job total.
+            depot_size = 0
             try:
                 d_info = (game_data.get("depots") or {}).get(depot_id) or (game_data.get("depots") or {}).get(depot_id_str) or {}
                 size_str = d_info.get("size")
                 if size_str:
-                    depot_sizes.append(int(size_str))
+                    depot_size = int(size_str)
                 else:
-                    depot_sizes.append(0)
                     self.progress.emit(
                         f"Warning: No size data for depot {depot_id}. "
                         "Total progress may be inaccurate."
                     )
             except (ValueError, TypeError):
-                depot_sizes.append(0)
+                depot_size = 0
                 self.progress.emit(
                     f"Warning: Invalid size data for depot {depot_id}. "
                     "Total progress may be inaccurate."
                 )
 
-            commands.append(cmd_args)
+            prepared_depots.append(
+                PreparedDepot(
+                    depot_id=str(depot_id),
+                    manifest_id=str(manifest_id),
+                    manifest_file_path=manifest_file_path,
+                    depot_keys_path=keys_path,
+                    download_dir=download_dir,
+                    size=depot_size,
+                    validate=is_verify,
+                    branch=prepared_branch,
+                    use_lancache=use_lancache,
+                    probe_cdn=probe_cdn,
+                    login_id=login_id,
+                    cell_id=int(cell_id or 0),
+                    filelist_path=filelist_path,
+                    max_downloads=prepared_max_downloads,
+                    proxy_url=str(proxy_url) if proxy_url else None,
+                )
+            )
 
-        return commands, skipped_depots, depot_sizes
+        return PreparedDownload(
+            depots=tuple(prepared_depots),
+            skipped_depots=tuple(skipped_depots),
+            app_id=appid_str,
+            download_dir=download_dir,
+            dotnet_cmd=dotnet_cmd,
+            dll_path=dll_path,
+        )
 
     def _setup_stealth_proxy(
         self, settings, failover_from: Optional[str] = None

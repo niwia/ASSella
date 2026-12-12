@@ -187,17 +187,26 @@ class TestIntentProducerContract(unittest.TestCase):
 
     def test_argv_spellings_match_worker_cli(self):
         from core.tasks.omega_download_task import OmegaDownloadTask
+        from core.tasks.prepared_download import PreparedDepot, PreparedDownload
 
         task = OmegaDownloadTask()
         task.download_dir = str(self.out_dir)
         argv = task._build_argv(
             "/bin/omega",
             {"appid": "480"},
-            [[
-                "dotnet", "-depot", "481", "-manifest", "999",
-                "-manifestfile", "481_999.manifest", "-depotkeys", "k.txt",
-                "-dir", str(self.out_dir),
-            ]],
+            PreparedDownload(
+                depots=(
+                    PreparedDepot(
+                        depot_id="481",
+                        manifest_id="999",
+                        manifest_file_path="481_999.manifest",
+                        depot_keys_path="k.txt",
+                        download_dir=str(self.out_dir),
+                    ),
+                ),
+                app_id="480",
+                download_dir=str(self.out_dir),
+            ),
             None,
             settings=None,
             intent_path="/tmp/staged-intent.json",
@@ -253,16 +262,24 @@ class TestIntentProducerContract(unittest.TestCase):
         manifest_file.write_bytes(b"fake")
 
         def fake_prepare(_self, game_data, selected, dest_path, proxy_url=None, require_dotnet=True, **_kw):
+            from core.tasks.prepared_download import PreparedDepot, PreparedDownload
+
             _self.download_dir = str(self.out_dir)
             _self.temp_file_list = None
             _self.temp_file_lists = []
-            cmd = [
-                "dotnet", "DepotDownloader.dll",
-                "-app", "480", "-depot", "481", "-manifest", "999",
-                "-manifestfile", str(manifest_file),
-                "-dir", str(self.out_dir),
-            ]
-            return [cmd], [], [1000]
+            return PreparedDownload(
+                depots=(
+                    PreparedDepot(
+                        depot_id="481",
+                        manifest_id="999",
+                        manifest_file_path=str(manifest_file),
+                        download_dir=str(self.out_dir),
+                        size=1000,
+                    ),
+                ),
+                app_id="480",
+                download_dir=str(self.out_dir),
+            )
 
         task = OmegaDownloadTask()
         completed = []

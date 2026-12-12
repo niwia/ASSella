@@ -50,6 +50,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from core import download_engine as de  # noqa: E402
 import core.tasks.omega_download_task as omega_mod  # noqa: E402
 from core.tasks.omega_download_task import OmegaDownloadTask  # noqa: E402
+from core.tasks.prepared_download import PreparedDepot, PreparedDownload  # noqa: E402
 
 
 class FakeSettings:
@@ -224,13 +225,26 @@ class TestOmegaBuildersAndLabels(unittest.TestCase):
         os.makedirs(self.out_dir)
 
     def _cmds(self, extra=None):
-        cmd = [
-            "dotnet", "DDM.dll", "-app", "480", "-depot", "481",
-            "-manifest", "999", "-manifestfile", "481_999.manifest",
-            "-depotkeys", "k.txt", "-max-downloads", "13",
-            "-dir", self.out_dir, "-cellid", "141",
-        ]
-        return [cmd + list(extra or [])]
+        # Structured prepared record (was fabricated DDM argv). The
+        # record still carries max_downloads=13 to prove the Omega
+        # builder never forwards it; extra=["-use-lancache"] maps to
+        # the record's effective lancache flag.
+        return PreparedDownload(
+            depots=(
+                PreparedDepot(
+                    depot_id="481",
+                    manifest_id="999",
+                    manifest_file_path="481_999.manifest",
+                    depot_keys_path="k.txt",
+                    download_dir=self.out_dir,
+                    cell_id=141,
+                    max_downloads=13,
+                    use_lancache="-use-lancache" in list(extra or []),
+                ),
+            ),
+            app_id="480",
+            download_dir=self.out_dir,
+        )
 
     def test_fresh_argv_exact_policy_and_no_settings_reads(self):
         task = OmegaDownloadTask()
@@ -486,13 +500,21 @@ class TestOmegaBuildersAndLabels(unittest.TestCase):
         # Plain Directory auto (no -cellid): Auto stays visible.
         task3 = OmegaDownloadTask()
         task3.download_dir = self.out_dir
-        auto_cmd = [
-            "dotnet", "DDM.dll", "-app", "480", "-depot", "481",
-            "-manifest", "999", "-manifestfile", "481_999.manifest",
-            "-depotkeys", "k.txt", "-dir", self.out_dir,
-        ]
+        auto_cmd = PreparedDownload(
+            depots=(
+                PreparedDepot(
+                    depot_id="481",
+                    manifest_id="999",
+                    manifest_file_path="481_999.manifest",
+                    depot_keys_path="k.txt",
+                    download_dir=self.out_dir,
+                ),
+            ),
+            app_id="480",
+            download_dir=self.out_dir,
+        )
         argv3 = task3._build_argv(
-            "/bin/omega", {"appid": "480"}, [auto_cmd], None, None,
+            "/bin/omega", {"appid": "480"}, auto_cmd, None, None,
             speed_limit_bps=0,
         )
         self.assertNotIn("-cellid", argv3)
