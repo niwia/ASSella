@@ -21,6 +21,7 @@ interactive part.
 
 import logging
 import tempfile
+import threading
 
 from pathlib import Path
 from typing import Dict, Tuple
@@ -38,7 +39,9 @@ from ui.dialogs.themed_message_box import ThemedMessageBox
 
 from utils.depot_selection_store import load_depot_selection
 from utils.image_fetcher import ImageFetcher
+from utils.main_thread import post_to_main_thread
 from utils.settings import get_settings
+from utils.task_runner import TaskRunner
 
 from ui.dialogs.depot_selection._mixins import (
     BuildUIMixin,
@@ -54,6 +57,56 @@ from ui.dialogs.depot_selection._mixins import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _generate_recovered_manifests(items, manifest_dirs, cancelled, progress_cb=None, generate_fn=None):
+    """Generate missing recovered-depot manifests. Runs on a worker thread.
+
+    ``items`` is a ``[(depot_id, manifest_id), ...]`` snapshot taken on the
+    GUI thread, ``manifest_dirs`` the two cache directories resolved there,
+    and ``cancelled`` a ``threading.Event`` checked between items (the item
+    in flight always finishes; nothing is force-terminated). Per-item
+    failures are collected, not raised, matching the old GUI loop: a failed
+    generation is logged and the remaining depots are still attempted.
+    """
+    if generate_fn is None:
+        from core import morrenus_api
+
+        generate_fn = morrenus_api.generate_single_manifest
+
+    generated: Dict[str, str] = {}
+    failed = []
+    was_cancelled = False
+    total = len(items)
+    for idx, (r_did, r_mid) in enumerate(items):
+        if cancelled.is_set():
+            was_cancelled = True
+            break
+        if progress_cb is not None:
+            progress_cb(idx, total, str(r_did))
+        try:
+            raw_bytes, g_err = generate_fn(r_did, r_mid)
+        except Exception as e:
+            raw_bytes, g_err = None, str(e)
+        if raw_bytes:
+            try:
+                from utils.manifest_resolver import sanitize_manifest_bytes
+
+                raw_bytes = sanitize_manifest_bytes(raw_bytes)
+            except Exception as e:
+                logger.debug(f"[DepotSelection] Manifest sanitize unavailable for {r_did}_{r_mid}: {e}")
+            for s_dir in manifest_dirs:
+                try:
+                    s_dir.mkdir(parents=True, exist_ok=True)
+                    (s_dir / f"{r_did}_{r_mid}.manifest").write_bytes(raw_bytes)
+                except Exception as e:
+                    logger.debug(f"[DepotSelection] Could not write manifest for {r_did}_{r_mid} to {s_dir}: {e}")
+            generated[str(r_did)] = str(r_mid)
+            logger.info(f"[DepotSelection] Generated manifest for recovered depot {r_did}_{r_mid}")
+        else:
+            failed.append((str(r_did), str(g_err)))
+            logger.warning(f"[DepotSelection] Failed to generate manifest for recovered depot {r_did}: {g_err}")
+    return {"generated": generated, "failed": failed, "cancelled": was_cancelled}
 
 
 class DepotSelectionDialog(
@@ -259,6 +312,12 @@ class DepotSelectionDialog(
             self._try_resolve_historical_buildid_async()
         self._is_build_pinned = bool((self._manifest_targets or {}).get("pinned"))
         self._manifest_overrides: Dict[str, str] = {}
+        # Recovered-manifest generation state: the runner is retained on the
+        # dialog, the cancel event is replaced per run, and _dialog_closed
+        # (set in closeEvent) stops a late completion from accepting.
+        self._manifest_generation_runner = None
+        self._manifest_generation_cancel = None
+        self._dialog_closed = False
         self._recovered_depots_map: Dict[str, str] = {}
         self._is_checking_missing_contents = False
         self._spinner_angle = 0
@@ -451,45 +510,23 @@ class DepotSelectionDialog(
             self._publish_pending_accepted_selection(); super().accept()
             return
 
-        # 0. On-demand manifest generation for any selected recovered depots that lack files on disk
+        # 0. On-demand manifest generation for any selected recovered depots that lack files on disk.
+        # Runs on a retained TaskRunner off the GUI thread (the required-Stealth
+        # refusal above has already happened, so this never runs unrouted);
+        # accept() resumes in _continue_accept() when generation settles.
         if hasattr(self, "_recovered_depots_map") and self._recovered_depots_map:
             needs_gen = [
                 did for did in selected_depots
                 if did in self._recovered_depots_map and not self._is_manifest_on_disk(did, self._recovered_depots_map[did])
             ]
             if needs_gen:
-                from ui.dialogs.themed_progress_dialog import ThemedProgressDialog
-                from pathlib import Path
-                import tempfile
-                from utils.helpers import get_base_path
-                from core import morrenus_api
-                progress = ThemedProgressDialog(f"Generating manifest for {len(needs_gen)} recovered depot(s)...", None, 0, len(needs_gen), self)
-                progress.setWindowModality(Qt.WindowModality.WindowModal)
-                progress.show()
-                for idx, r_did in enumerate(needs_gen):
-                    r_mid = self._recovered_depots_map[r_did]
-                    progress.setValue(idx)
-                    progress.setLabelText(f"Generating manifest for depot {r_did}...")
-                    QApplication.processEvents()
-                    raw_bytes, g_err = morrenus_api.generate_single_manifest(r_did, r_mid)
-                    if raw_bytes:
-                        try:
-                            from utils.manifest_resolver import sanitize_manifest_bytes
-                            raw_bytes = sanitize_manifest_bytes(raw_bytes)
-                        except Exception:
-                            pass
-                        for s_dir in [Path(tempfile.gettempdir()) / "mistwalker_manifests", Path(get_base_path()) / "manifests"]:
-                            try:
-                                s_dir.mkdir(parents=True, exist_ok=True)
-                                (s_dir / f"{r_did}_{r_mid}.manifest").write_bytes(raw_bytes)
-                            except Exception:
-                                pass
-                        self._manifest_overrides[str(r_did)] = str(r_mid)
-                        logger.info(f"[DepotSelection] Generated manifest for recovered depot {r_did}_{r_mid}")
-                    else:
-                        logger.warning(f"[DepotSelection] Failed to generate manifest for recovered depot {r_did}: {g_err}")
-                progress.close()
+                self._start_recovered_manifest_generation(needs_gen, selected_depots)
+                return
 
+        self._continue_accept(selected_depots)
+
+    def _continue_accept(self, selected_depots):
+        """Accept tail after any recovered-manifest generation has settled."""
         if not getattr(self, "_require_proxy", False):  # 1b legacy exe guard position
             if not self._verify_executable_selection(selected_depots):
                 return
@@ -529,8 +566,102 @@ class DepotSelectionDialog(
 
         self._publish_pending_accepted_selection(); super().accept()
 
+    def _start_recovered_manifest_generation(self, needs_gen, selected_depots):
+        """Generate missing recovered manifests off-thread, then resume accept.
+
+        Cancellation is checked between depots and never terminates the
+        worker; the runner is parented to this dialog, so closing the
+        dialog bounds shutdown (TaskRunner stop, no terminate) and the
+        completion handlers drop late results instead of accepting.
+        """
+        runner = getattr(self, "_manifest_generation_runner", None)
+        if runner is not None and runner.is_running():
+            return
+        if runner is None:
+            runner = TaskRunner(self)
+            self._manifest_generation_runner = runner
+
+        from ui.dialogs.themed_progress_dialog import ThemedProgressDialog
+        from utils.helpers import get_base_path
+
+        items = [(str(did), str(self._recovered_depots_map[did])) for did in needs_gen]
+        manifest_dirs = [
+            Path(tempfile.gettempdir()) / "mistwalker_manifests",
+            Path(get_base_path()) / "manifests",
+        ]
+        cancelled = threading.Event()
+        self._manifest_generation_cancel = cancelled
+        self._dialog_closed = False
+
+        progress = ThemedProgressDialog(f"Generating manifest for {len(needs_gen)} recovered depot(s)...", "Cancel", 0, len(needs_gen), self)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        state = {"settled": False}
+        progress.canceled.connect(cancelled.set)
+
+        def _paint(idx, total, did):
+            from PyQt6 import sip
+
+            if state["settled"] or cancelled.is_set():
+                return
+            if sip.isdeleted(self) or sip.isdeleted(progress):
+                return
+            progress.setValue(idx)
+            progress.setLabelText(f"Generating manifest for depot {did}...")
+
+        def _worker():
+            return _generate_recovered_manifests(
+                items,
+                manifest_dirs,
+                cancelled,
+                progress_cb=lambda idx, total, did: post_to_main_thread(_paint, idx, total, did),
+            )
+
+        def _settle():
+            from PyQt6 import sip
+
+            if state["settled"]:
+                return
+            state["settled"] = True
+            if not sip.isdeleted(progress):
+                progress.close()
+
+        def _done(result):
+            from PyQt6 import sip
+
+            _settle()
+            if sip.isdeleted(self) or getattr(self, "_dialog_closed", False):
+                return
+            self._manifest_overrides.update(result.get("generated") or {})
+            if result.get("cancelled") or cancelled.is_set():
+                logger.info("[DepotSelection] Recovered manifest generation cancelled; accept aborted.")
+                return
+            self._continue_accept(selected_depots)
+
+        def _failed(error):
+            from PyQt6 import sip
+
+            _settle()
+            if sip.isdeleted(self) or getattr(self, "_dialog_closed", False):
+                return
+            _exc_type, exc, _tb = error
+            logger.error(f"[DepotSelection] Recovered manifest generation failed: {exc}")
+            ThemedMessageBox.critical(
+                self,
+                "Manifest Generation Failed",
+                f"Could not generate the recovered manifest(s):\n{exc}",
+            )
+
+        progress.show()
+        runner.run(_worker, on_finished=_done, on_error=_failed)
+
     def closeEvent(self, a0):
         """Ensure image fetch and animation timer are cleaned up when dialog closes."""
+        # A late manifest-generation completion must never accept a closed
+        # dialog; the worker itself is bounded by its TaskRunner parent.
+        self._dialog_closed = True
+        _cancel = getattr(self, "_manifest_generation_cancel", None)
+        if _cancel is not None:
+            _cancel.set()
         if hasattr(self, "_spinner_timer") and self._spinner_timer is not None:
             try:
                 self._spinner_timer.stop()

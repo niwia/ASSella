@@ -1649,42 +1649,168 @@ class MainWindow(
             event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent) -> None:
+        # Only the (cheap) URL extraction runs here. Walking dropped
+        # directories and writing the temporary zip run on a TaskRunner
+        # worker (see _start_drop_packaging); the confirmation dialogs and
+        # job submission happen on the GUI thread in _on_drop_packaged.
         urls = event.mimeData().urls()
+        paths = [url.toLocalFile() for url in urls if url.isLocalFile()]
+        if not paths:
+            return
+        self._gui_phase = "drop packaging"
+        self._start_drop_packaging(paths)
 
+    @staticmethod
+    def _unlink_drop_temp(path) -> None:
+        if not path:
+            return
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _package_dropped_files(paths, cancel_event=None):
+        """Worker body for a drag-drop: collect paths, zip loose files.
+
+        Runs on a TaskRunner thread and must not touch Qt widgets. Returns
+        ``{"zips", "temp_path", "packaged", "error", "cancelled"}``. On
+        error or cancellation the temporary zip created here is removed
+        before returning, so the caller owns ``temp_path`` only on success.
+        """
         zips_to_queue = []
         files_to_zip = []
 
-        for url in urls:
-            if not url.isLocalFile():
-                continue
-            path = url.toLocalFile()
+        def _cancelled():
+            return cancel_event is not None and cancel_event.is_set()
+
+        for path in paths:
+            if _cancelled():
+                return {"zips": [], "temp_path": None, "packaged": 0,
+                        "error": None, "cancelled": True}
             if path.lower().endswith(".zip"):
                 zips_to_queue.append(path)
             elif path.lower().endswith(".lua") or path.lower().endswith(".manifest"):
                 files_to_zip.append(path)
             elif os.path.isdir(path):
                 for root, _, files in os.walk(path):
+                    if _cancelled():
+                        return {"zips": [], "temp_path": None, "packaged": 0,
+                                "error": None, "cancelled": True}
                     for file in files:
                         if file.lower().endswith(".lua") or file.lower().endswith(".manifest"):
                             files_to_zip.append(os.path.join(root, file))
 
-        if files_to_zip:
-            try:
-                temp_fd, temp_path = tempfile.mkstemp(suffix=".zip")
-                os.close(temp_fd)
-                with zipfile.ZipFile(temp_path, "w", zipfile.ZIP_DEFLATED) as zip_ref:
-                    added_names = set()
-                    for fpath in files_to_zip:
-                        bname = os.path.basename(fpath)
-                        if bname not in added_names:
-                            zip_ref.write(fpath, arcname=bname)
-                            added_names.add(bname)
-                zips_to_queue.append(temp_path)
-                logger.info(f"Packaged {len(files_to_zip)} loose files into temporary zip: {temp_path}")
-            except Exception as e:
-                logger.error(f"Failed to create temporary zip for dropped files: {e}")
-                ThemedMessageBox.critical(self, "Error", f"Failed to package dropped files: {e}")
+        if not files_to_zip:
+            return {"zips": zips_to_queue, "temp_path": None, "packaged": 0,
+                    "error": None, "cancelled": False}
 
+        temp_path = None
+        try:
+            temp_fd, temp_path = tempfile.mkstemp(suffix=".zip")
+            os.close(temp_fd)
+            cancelled = False
+            with zipfile.ZipFile(temp_path, "w", zipfile.ZIP_DEFLATED) as zip_ref:
+                added_names = set()
+                for fpath in files_to_zip:
+                    if _cancelled():
+                        cancelled = True
+                        break
+                    bname = os.path.basename(fpath)
+                    if bname not in added_names:
+                        zip_ref.write(fpath, arcname=bname)
+                        added_names.add(bname)
+            if cancelled:
+                MainWindow._unlink_drop_temp(temp_path)
+                return {"zips": [], "temp_path": None, "packaged": 0,
+                        "error": None, "cancelled": True}
+        except Exception as e:
+            MainWindow._unlink_drop_temp(temp_path)
+            return {"zips": zips_to_queue, "temp_path": None, "packaged": 0,
+                    "error": str(e), "cancelled": False}
+
+        zips_to_queue.append(temp_path)
+        return {"zips": zips_to_queue, "temp_path": temp_path,
+                "packaged": len(files_to_zip), "error": None, "cancelled": False}
+
+    def _start_drop_packaging(self, paths) -> None:
+        """Start packaging a drop on a worker thread; ignore duplicates."""
+        runner = getattr(self, "_drop_packaging_runner", None)
+        if runner is not None:
+            try:
+                if runner.is_running():
+                    logger.info(
+                        "Drop packaging already in progress; ignoring duplicate drop."
+                    )
+                    return
+            except RuntimeError:
+                pass
+        cancel_event = threading.Event()
+        self._drop_cancel_event = cancel_event
+        runner = TaskRunner(self)
+        self._drop_packaging_runner = runner
+
+        def _work():
+            return self._package_dropped_files(paths, cancel_event)
+
+        try:
+            runner.run(
+                _work,
+                on_finished=self._on_drop_packaged,
+                on_error=self._on_drop_packaging_error,
+            )
+        except Exception as e:
+            logger.error(f"Failed to start drop packaging worker: {e}")
+            self._on_drop_packaging_error((type(e), e, ""))
+
+    def _on_drop_packaging_error(self, error_val) -> None:
+        """GUI-thread error slot for the packaging worker (deleted-owner safe)."""
+        try:
+            from PyQt6 import sip
+
+            if sip.isdeleted(self):
+                return
+        except Exception:
+            pass
+        exc = error_val[1] if isinstance(error_val, tuple) and len(error_val) > 1 else error_val
+        logger.error(f"Failed to create temporary zip for dropped files: {exc}")
+        ThemedMessageBox.critical(
+            self, "Error", f"Failed to package dropped files: {exc}"
+        )
+
+    def _on_drop_packaged(self, result) -> None:
+        """GUI-thread completion: confirm each zip, then queue accepted jobs."""
+        try:
+            from PyQt6 import sip
+
+            if sip.isdeleted(self):
+                return
+        except Exception:
+            pass
+        if not isinstance(result, dict):
+            logger.error(f"Unexpected drop packaging result: {result!r}")
+            return
+        if result.get("cancelled"):
+            logger.info("Drop packaging cancelled (window closing).")
+            return
+        temp_path = result.get("temp_path")
+        if result.get("error"):
+            # The worker already removed its temp zip on error.
+            self._unlink_drop_temp(temp_path)
+            logger.error(
+                f"Failed to create temporary zip for dropped files: {result['error']}"
+            )
+            ThemedMessageBox.critical(
+                self, "Error", f"Failed to package dropped files: {result['error']}"
+            )
+            return
+
+        zips_to_queue = result.get("zips") or []
+        if temp_path:
+            logger.info(
+                f"Packaged {result.get('packaged', 0)} loose files into "
+                f"temporary zip: {temp_path}"
+            )
         if not zips_to_queue:
             return
 
@@ -1692,17 +1818,90 @@ class MainWindow(
 
         logger.info(f"Inspecting {len(zips_to_queue)} file(s) for import via drag-drop.")
         for job_path in zips_to_queue:
-            dlg = ZipImportConfirmationDialog(
-                parent=self,
-                zip_path=job_path,
-                accent_color=self.accent_color,
-            )
-            if dlg.exec() == QDialog.DialogCode.Accepted:
+            try:
+                from PyQt6 import sip
+
+                if sip.isdeleted(self):
+                    if temp_path and temp_path not in getattr(
+                        self, "_drop_temp_zips", set()
+                    ):
+                        self._unlink_drop_temp(temp_path)
+                    return
+            except Exception:
+                pass
+            try:
+                dlg = ZipImportConfirmationDialog(
+                    parent=self,
+                    zip_path=job_path,
+                    accent_color=self.accent_color,
+                )
+                accepted = dlg.exec() == QDialog.DialogCode.Accepted
+            except Exception as e:
+                logger.error(f"Drop import confirmation failed for {job_path}: {e}")
+                if temp_path and temp_path not in getattr(
+                    self, "_drop_temp_zips", set()
+                ):
+                    self._unlink_drop_temp(temp_path)
+                return
+            if accepted:
                 meta = dlg.get_metadata()
                 logger.info(f"User confirmed import for {job_path} with metadata: {meta}")
-                self.job_queue.add_job(job_path, metadata=meta)
+                try:
+                    self.job_queue.add_job(job_path, metadata=meta)
+                except Exception as e:
+                    logger.error(f"Failed to queue dropped import {job_path}: {e}")
+                    if job_path == temp_path:
+                        self._unlink_drop_temp(job_path)
+                else:
+                    if job_path == temp_path:
+                        # The queued job still needs the file; ownership is
+                        # handed to the sweep below, never deleted here.
+                        self._track_drop_temp(job_path)
             else:
                 logger.info(f"User cancelled import for {job_path}")
+                if job_path == temp_path:
+                    self._unlink_drop_temp(job_path)
+
+    def _track_drop_temp(self, path) -> None:
+        """Track an accepted drop's temp zip until its job no longer uses it."""
+        tracked = getattr(self, "_drop_temp_zips", None)
+        if tracked is None:
+            tracked = set()
+            self._drop_temp_zips = tracked
+        tracked.add(path)
+        self._schedule_drop_temp_sweep()
+
+    def _schedule_drop_temp_sweep(self) -> None:
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(1000)
+        timer.timeout.connect(self._sweep_drop_temp_files)
+        self._drop_temp_sweep_timer = timer
+        timer.start()
+
+    def _sweep_drop_temp_files(self) -> None:
+        """Delete tracked temp zips once no queued/running job references them."""
+        tracked = getattr(self, "_drop_temp_zips", None)
+        if not tracked:
+            return
+        queued_paths = set()
+        for job in getattr(getattr(self, "job_queue", None), "job_queue", []) or []:
+            try:
+                queued_paths.add(job.get("path"))
+            except AttributeError:
+                continue
+        processing = bool(
+            getattr(getattr(self, "task_manager", None), "is_processing", False)
+        )
+        remaining = set()
+        for path in tracked:
+            if path in queued_paths or processing:
+                remaining.add(path)
+            else:
+                self._unlink_drop_temp(path)
+        self._drop_temp_zips = remaining
+        if remaining:
+            self._schedule_drop_temp_sweep()
 
     def closeEvent(self, event) -> None:
         """Handle application shutdown."""
@@ -1710,6 +1909,22 @@ class MainWindow(
         if titlebar and titlebar.search_controller:
             titlebar.search_controller.close()
         try:
+            # Cancel any in-flight drop packaging (bounded wait) and remove
+            # tracked temporary zips so none outlive the window. A worker
+            # still running past the wait checks the cancel event between
+            # files and removes its own temp zip before returning.
+            cancel_event = getattr(self, "_drop_cancel_event", None)
+            if cancel_event is not None:
+                cancel_event.set()
+            drop_runner = getattr(self, "_drop_packaging_runner", None)
+            if drop_runner is not None:
+                try:
+                    drop_runner.stop(wait_ms=500, terminate_on_timeout=False)
+                except Exception as e:
+                    logger.debug(f"[MainWindow] Error stopping drop packaging on exit: {e}")
+            for temp_path in list(getattr(self, "_drop_temp_zips", []) or []):
+                self._unlink_drop_temp(temp_path)
+            self._drop_temp_zips = set()
             if hasattr(self, "web_server_manager") and self.web_server_manager:
                 self.web_server_manager.stop()
             try:

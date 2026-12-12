@@ -11,6 +11,7 @@ journal and Epsilon's /status run on a QThread and fill in when they answer.
 from __future__ import annotations
 
 import logging
+import time
 from types import SimpleNamespace
 
 from PyQt6 import sip
@@ -46,12 +47,19 @@ OFF = "rgba(255,255,255,0.45)"
 # ---------------------------------------------------------------- helpers
 
 class _Job(QThread):
-    """Runs one function off the GUI thread and hands back its result."""
+    """Runs one function off the GUI thread and hands back its result.
+
+    Deliberately unparented: a QThread parented to the Settings dialog is
+    destroyed with it, and destroying a running QThread is a fatal Qt
+    abort. Jobs are retained in ``_LIVE_COMPANION_JOBS`` until ``finished``
+    fires, so the dialog may be closed or destroyed underneath a running
+    job (QR render, epsilon actions, ...) without aborting the process.
+    """
 
     done = pyqtSignal(object)
 
-    def __init__(self, fn, parent=None):
-        super().__init__(parent)
+    def __init__(self, fn):
+        super().__init__()
         self._fn = fn
 
     def run(self):
@@ -62,11 +70,135 @@ class _Job(QThread):
             self.done.emit(e)
 
 
+# Live jobs, retained independently of their dialog until the thread has
+# finished (see _Job). Entries are removed by the job's own finished slot.
+_LIVE_COMPANION_JOBS: set = set()
+# Total time _retire_companion_jobs may spend waiting for live jobs to stop
+# when a dialog closes/is destroyed. Past the budget the threads keep
+# running (retained above) and their deliveries are suppressed instead of
+# stalling the close on a long subprocess.
+_RETIRE_WAIT_BUDGET_MS = 300
+
+
+def _companions_generation(dialog) -> int:
+    return getattr(dialog, "_companions_generation", 0)
+
+
+def _delivery_suppressed(dialog, generation: int) -> bool:
+    try:
+        if sip.isdeleted(dialog):
+            return True
+    except (TypeError, RuntimeError) as exc:
+        logger.debug("[companions_tab] sip.isdeleted(dialog) skipped: %s", exc)
+    return generation != _companions_generation(dialog)
+
+
+def _retire_companion_jobs(dialog) -> None:
+    """Suppress late delivery and bound-stop ``dialog``'s live jobs.
+
+    Connected (once per dialog) to ``finished`` (close/accept/reject) and
+    ``destroyed``. Bumping the generation suppresses every not-yet-delivered
+    callback; interruption is requested and waited on only within a small
+    total budget, after which unfinished threads stay retained until they
+    actually finish.
+    """
+    try:
+        dialog._companions_generation = _companions_generation(dialog) + 1
+    except (AttributeError, TypeError, RuntimeError) as exc:
+        logger.debug("[companions_tab] Could not bump generation: %s", exc)
+    jobs = [
+        job
+        for job in list(getattr(dialog, "_companions_jobs", []) or [])
+        if job in _LIVE_COMPANION_JOBS
+    ]
+    deadline = time.monotonic() + _RETIRE_WAIT_BUDGET_MS / 1000.0
+    for job in jobs:
+        try:
+            if sip.isdeleted(job):
+                _LIVE_COMPANION_JOBS.discard(job)
+                continue
+            job.requestInterruption()
+            remaining_ms = int(max(0.0, deadline - time.monotonic()) * 1000)
+            if remaining_ms > 0 and job.isRunning():
+                job.wait(remaining_ms)
+        except RuntimeError as exc:
+            logger.debug("[companions_tab] Job retirement skipped: %s", exc)
+
+
+def _hook_companion_lifecycle(dialog) -> None:
+    """Retire ``dialog``'s jobs on close (``finished``) or destruction."""
+    if getattr(dialog, "_companions_lifecycle_hooked", False):
+        return
+    try:
+        dialog._companions_lifecycle_hooked = True
+    except (AttributeError, TypeError, RuntimeError) as exc:
+        logger.debug("[companions_tab] Could not mark lifecycle hooked: %s", exc)
+        return
+
+    def _retire(*_args):
+        _retire_companion_jobs(dialog)
+
+    for signal_name in ("finished", "destroyed"):
+        signal = getattr(dialog, signal_name, None)
+        if signal is None:
+            continue
+        try:
+            signal.connect(_retire)
+        except (TypeError, RuntimeError) as exc:
+            logger.debug("[companions_tab] Could not connect %s signal: %s", signal_name, exc)
+
+
 def _start(dialog, fn, on_done) -> None:
-    job = _Job(fn, dialog)
-    job.done.connect(on_done)
-    job.finished.connect(job.deleteLater)
-    dialog._companions_jobs = [j for j in getattr(dialog, "_companions_jobs", []) if not sip.isdeleted(j)] + [job]
+    # ``done`` is emitted on the _Job thread, and a plain-function slot would
+    # run there -- touching widgets (or creating QPixmaps) off the GUI
+    # thread. Marshal delivery to the main thread, as AGENTS.md prescribes
+    # for results coming back from a plain Python thread. Delivery is
+    # generation-checked both here and on the GUI thread, so a result that
+    # arrives after the dialog closed or was destroyed is dropped.
+    from utils.main_thread import post_to_main_thread
+
+    _hook_companion_lifecycle(dialog)
+    generation = _companions_generation(dialog)
+
+    def _deliver(result):
+        if _delivery_suppressed(dialog, generation):
+            return
+
+        def _run():
+            if _delivery_suppressed(dialog, generation):
+                return
+            on_done(result)
+
+        post_to_main_thread(_run)
+
+    job = _Job(fn)
+    _LIVE_COMPANION_JOBS.add(job)
+
+    def _on_finished():
+        _LIVE_COMPANION_JOBS.discard(job)
+        try:
+            dialog._companions_jobs = [
+                j for j in (getattr(dialog, "_companions_jobs", []) or []) if j is not job
+            ]
+        except (AttributeError, TypeError, RuntimeError) as exc:
+            logger.debug("[companions_tab] Could not prune finished job: %s", exc)
+        try:
+            job.deleteLater()
+        except RuntimeError as exc:
+            logger.debug("[companions_tab] job.deleteLater skipped: %s", exc)
+
+    job.done.connect(_deliver)
+    job.finished.connect(_on_finished)
+    try:
+        dialog._companions_jobs = [
+            j for j in getattr(dialog, "_companions_jobs", []) if not sip.isdeleted(j)
+        ] + [job]
+    except (AttributeError, TypeError, RuntimeError) as exc:
+        logger.debug("[companions_tab] Could not track job on dialog: %s", exc)
+        try:
+            dialog._companions_jobs = [job]
+        except (AttributeError, TypeError, RuntimeError) as exc2:
+            logger.debug("[companions_tab] Could not initialize _companions_jobs: %s", exc2)
     job.start()
 
 
@@ -187,6 +319,32 @@ def _show_output(dialog, title: str, ok: bool, text: str) -> None:
         ThemedMessageBox.information(dialog, title, text[-1200:] if text else "Done.")
     else:
         ThemedMessageBox.warning(dialog, title, text[-1200:] if text else "It did not finish.")
+
+
+def _qr_png_bytes(url: str):
+    """Worker body: render a QR PNG via qrencode (None when unavailable).
+
+    Runs on a ``_Job`` thread; the subprocess must never run while the
+    Settings page is being built on the GUI thread.
+    """
+    import shutil
+    import subprocess
+
+    qr_bin = shutil.which("qrencode")
+    if not qr_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [qr_bin, "-o", "-", "-t", "PNG", "-s", "5", url],
+            capture_output=True,
+            timeout=3,
+        )
+    except Exception as qr_err:
+        logger.debug("[companions_tab] QR render skipped: %s", qr_err)
+        return None
+    if res.returncode == 0 and res.stdout:
+        return res.stdout
+    return None
 
 
 # ---------------------------------------------------------------- Uran
@@ -441,6 +599,10 @@ def _epsilon_console_card(dialog, page_lay, info, rebuild) -> None:
             ThemedMessageBox.StandardButton.No,
         ) != ThemedMessageBox.StandardButton.Yes:
             return
+        # Synchronous and serialized with revoke (below) on purpose: both
+        # rewrite the shared companion settings file, and concurrent async
+        # read/modify/write cycles can lose updates (and race on the shared
+        # ".assella-tmp" replacement file).
         comp.rotate_console_token()
         rebuild()
 
@@ -517,27 +679,28 @@ def _epsilon_console_card(dialog, page_lay, info, rebuild) -> None:
 
     active_pair_url = getattr(dialog, "_active_pair_url", "")
     if active_pair_url:
-        import shutil
-        import subprocess
-        qr_bin = shutil.which("qrencode")
-        if qr_bin:
-            try:
-                res_qr = subprocess.run(
-                    [qr_bin, "-o", "-", "-t", "PNG", "-s", "5", active_pair_url],
-                    capture_output=True,
-                    timeout=3,
-                )
-                if res_qr.returncode == 0 and res_qr.stdout:
-                    from PyQt6.QtGui import QPixmap
-                    pm = QPixmap()
-                    if pm.loadFromData(res_qr.stdout, "PNG"):
-                        qr_lbl = QLabel()
-                        qr_lbl.setPixmap(pm)
-                        qr_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                        qr_lbl.setStyleSheet("background: transparent; border: none; padding: 4px;")
-                        cl.addWidget(qr_lbl)
-            except Exception as qr_err:
-                logger.debug("[companions_tab] QR render skipped: %s", qr_err)
+        # qrencode runs on a _Job thread; the placeholder label below keeps
+        # the layout stable and is hidden again if rendering fails.
+        qr_lbl = QLabel()
+        qr_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        qr_lbl.setStyleSheet("background: transparent; border: none; padding: 4px;")
+        cl.addWidget(qr_lbl)
+
+        def _qr_done(png):
+            if sip.isdeleted(qr_lbl):
+                return
+            if not png or isinstance(png, Exception):
+                qr_lbl.hide()
+                return
+            from PyQt6.QtGui import QPixmap
+
+            pm = QPixmap()
+            if pm.loadFromData(png, "PNG"):
+                qr_lbl.setPixmap(pm)
+            else:
+                qr_lbl.hide()
+
+        _start(dialog, lambda: _qr_png_bytes(active_pair_url), _qr_done)
         cl.addWidget(_label("Scan this QR on your phone, enter a device name, and tap Proceed (expires in 10m)."))
 
     paired_devices = comp.list_paired_devices()
@@ -564,6 +727,9 @@ def _epsilon_console_card(dialog, page_lay, info, rebuild) -> None:
                     ThemedMessageBox.StandardButton.No,
                 ) != ThemedMessageBox.StandardButton.Yes:
                     return
+                # Synchronous and serialized with rotate (above) on purpose:
+                # revoke is a read/filter/write of the shared settings
+                # file, so concurrent async cycles could lose a revocation.
                 comp.revoke_paired_device(_did)
                 rebuild()
 

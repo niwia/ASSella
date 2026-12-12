@@ -6,7 +6,7 @@ Renders colored tag badges matching lua.tools, safe backups, receipts, and 1-cli
 import logging
 import threading
 from pathlib import Path
-from PyQt6.QtCore import Qt, QObject, pyqtSignal
+from PyQt6.QtCore import QEvent, Qt, QObject, pyqtSignal
 from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -23,9 +23,42 @@ from ui.dialogs.themed_message_box import ThemedMessageBox
 from core.lua_tools_api import LuaToolsAPI
 from managers.fix_manager import FixManager
 from ui.dialogs.game_details.fix_preview_dialog import show_fix_preview_dialog, show_restore_preview_dialog
+from utils.main_thread import post_to_main_thread
 from utils.qt_utils import clear_layout
+from utils.task_runner import TaskRunner
 
 logger = logging.getLogger(__name__)
+
+
+class _FixDownloadCancelled(BaseException):
+    """Abort a fix download between chunks.
+
+    Derived from BaseException so ``download_fix_zip``'s ``except Exception``
+    failure path cannot swallow a user cancellation into an error string;
+    the worker wrapper translates it into a cancelled result instead.
+    """
+
+
+class _OwnerCloseWatcher(QObject):
+    """Set ``closed_attr`` on the owner when it receives a close event.
+
+    ``sip.isdeleted`` alone is timing-dependent (deferred deletion may not
+    have run when a worker completes), so completions check this explicit
+    flag as well and drop late UI for closed owners.
+    """
+
+    def __init__(self, owner, closed_attr):
+        super().__init__(owner)
+        self._watched_owner = owner
+        self._closed_attr = closed_attr
+
+    def eventFilter(self, watched, event):
+        if watched is self._watched_owner and event.type() == QEvent.Type.Close:
+            try:
+                setattr(self._watched_owner, self._closed_attr, True)
+            except Exception as e:
+                logger.debug(f"[LuaFix] Could not flag owner closed: {e}")
+        return False
 
 
 def _hex_to_rgba(hex_code: str, alpha: float = 0.15) -> str:
@@ -337,27 +370,59 @@ def init_luafix_tab(dialog) -> None:
         if confirm != ThemedMessageBox.StandardButton.Yes:
             return
 
+        # Download off the GUI thread on a runner retained by the dialog.
+        # The prompts above and every step after the download (preview,
+        # apply, messages, refresh) stay on the GUI thread; only the
+        # blocking download itself moves, and its progress is painted via
+        # post_to_main_thread instead of a processEvents loop.
+        orig_title = dialog.windowTitle()
+
+        # One download at a time: a second Apply must not start a duplicate
+        # job behind the same progress dialog.
+        runner = getattr(dialog, "_luafix_download_runner", None)
+        if runner is not None and runner.is_running():
+            return
+        if runner is None:
+            runner = TaskRunner(dialog)
+            dialog._luafix_download_runner = runner
+
+        if getattr(dialog, "_luafix_close_watcher", None) is None:
+            watcher = _OwnerCloseWatcher(dialog, "_luafix_closed")
+            dialog._luafix_close_watcher = watcher
+            dialog.installEventFilter(watcher)
+        dialog._luafix_closed = False
+
         # Disable button during download to prevent double-invocations
         if btn is not None:
             btn.setEnabled(False)
 
         # Download the fix with modal progress dialog
-        orig_title = dialog.windowTitle()
         from ui.dialogs.themed_progress_dialog import ThemedProgressDialog
 
         dl_dialog = ThemedProgressDialog(
             labelText=f"Connecting and downloading {fix_title}...",
-            cancelButtonText=None,
+            cancelButtonText="Cancel",
             minimum=0,
             maximum=100,
             parent=dialog,
         )
         dl_dialog.setWindowModality(Qt.WindowModality.WindowModal)
         dl_dialog.setWindowTitle("Downloading Fix")
+        state = {"cancelled": False, "settled": False}
+        dl_dialog.canceled.connect(lambda: state.__setitem__("cancelled", True))
         dl_dialog.show()
-        QApplication.processEvents()
 
-        def dl_progress(downloaded: int, total: int):
+        def _paint_progress(downloaded: int, total: int):
+            # Runs on the GUI thread (posted from the worker); the owner or
+            # the progress dialog may already be gone.
+            from PyQt6 import sip
+
+            if state["settled"] or state["cancelled"]:
+                return
+            if getattr(dialog, "_luafix_closed", False):
+                return
+            if sip.isdeleted(dialog) or sip.isdeleted(dl_dialog):
+                return
             if total > 0:
                 pct = max(0, min(100, int(downloaded * 100 / total)))
                 dl_dialog.setValue(pct)
@@ -367,77 +432,121 @@ def init_luafix_tab(dialog) -> None:
             else:
                 mb_down = downloaded / (1024 * 1024)
                 dl_dialog.setLabelText(f"Downloading {fix_title}...\n{mb_down:.1f} MB")
-            QApplication.processEvents()
 
-        try:
-            zip_path, err = LuaToolsAPI.download_fix_zip(
-                fix_id, dialog.appid, progress_cb=dl_progress
-            )
-        finally:
-            dl_dialog.close()
-            if btn is not None:
+        def _download_worker():
+            def _progress(downloaded: int, total: int):
+                if state["cancelled"] or getattr(dialog, "_luafix_closed", False):
+                    raise _FixDownloadCancelled()
+                post_to_main_thread(_paint_progress, downloaded, total)
+
+            try:
+                zip_path, err = LuaToolsAPI.download_fix_zip(
+                    fix_id, dialog.appid, progress_cb=_progress
+                )
+            except _FixDownloadCancelled:
+                return (None, None, True)
+            if state["cancelled"]:
+                return (None, None, True)
+            return (zip_path, err, False)
+
+        def _settle_download_ui():
+            from PyQt6 import sip
+
+            if state["settled"]:
+                return
+            state["settled"] = True
+            if not sip.isdeleted(dl_dialog):
+                dl_dialog.close()
+            if btn is not None and not sip.isdeleted(btn):
                 btn.setEnabled(True)
 
-        if not zip_path:
-            ThemedMessageBox.critical(dialog, "Download Failed", f"Could not download fix:\n{err}")
-            return
-
-        # Show preview dialog to let user select files
-        game_name = dialog.game_data.get("game_name", "Unknown Game")
-        selected_files = show_fix_preview_dialog(
-            dialog, zip_path, fix_title, game_name, game_path=game_path
-        )
-
-        # User cancelled preview — preserve cached zip archive for instant reuse!
-        if selected_files is None:
-            return
-
-        # If user selected nothing, skip (preserve cached archive)
-        if not selected_files:
-            ThemedMessageBox.information(
-                dialog,
-                "No Files Selected",
-                "You haven't selected any files to apply.\n\n"
-                "No changes will be made to the game."
-            )
-            return
-
-        # Apply the fix with selected files
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            def progress_cb(msg):
-                if hasattr(dialog, 'setStatusMessage'):
-                    dialog.setStatusMessage(msg)
-                else:
-                    dialog.setWindowTitle(f"Applying Fix - {msg}")
-
-            ok, msg = FixManager.apply_fix(
-                game_path=game_path,
-                appid=dialog.appid,
-                fix_id=fix_id,
-                fix_title=fix_title,
-                zip_path=zip_path,
-                selected_files=selected_files,
-                progress_cb=progress_cb,
+        def _preview_and_apply(zip_path):
+            # Show preview dialog to let user select files
+            game_name = dialog.game_data.get("game_name", "Unknown Game")
+            selected_files = show_fix_preview_dialog(
+                dialog, zip_path, fix_title, game_name, game_path=game_path
             )
 
-            # Clean up downloaded zip from cache once applied
+            # User cancelled preview — preserve cached zip archive for instant reuse!
+            if selected_files is None:
+                return
+
+            # If user selected nothing, skip (preserve cached archive)
+            if not selected_files:
+                ThemedMessageBox.information(
+                    dialog,
+                    "No Files Selected",
+                    "You haven't selected any files to apply.\n\n"
+                    "No changes will be made to the game."
+                )
+                return
+
+            # Apply the fix with selected files
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
-                Path(zip_path).unlink(missing_ok=True)
-            except Exception as e:
-                logger.debug(f"[LuaFix] Could not delete temp zip {zip_path}: {e}")
+                def progress_cb(msg):
+                    if hasattr(dialog, 'setStatusMessage'):
+                        dialog.setStatusMessage(msg)
+                    else:
+                        dialog.setWindowTitle(f"Applying Fix - {msg}")
 
-            if ok:
-                ThemedMessageBox.information(dialog, "Success", msg)
-                load_fixes()
-            else:
-                ThemedMessageBox.critical(dialog, "Application Failed", msg)
-        finally:
-            if hasattr(dialog, 'setStatusMessage'):
-                dialog.setStatusMessage("")
-            else:
-                dialog.setWindowTitle(orig_title)
-            QApplication.restoreOverrideCursor()
+                ok, msg = FixManager.apply_fix(
+                    game_path=game_path,
+                    appid=dialog.appid,
+                    fix_id=fix_id,
+                    fix_title=fix_title,
+                    zip_path=zip_path,
+                    selected_files=selected_files,
+                    progress_cb=progress_cb,
+                )
+
+                # Clean up downloaded zip from cache once applied
+                try:
+                    Path(zip_path).unlink(missing_ok=True)
+                except Exception as e:
+                    logger.debug(f"[LuaFix] Could not delete temp zip {zip_path}: {e}")
+
+                if ok:
+                    ThemedMessageBox.information(dialog, "Success", msg)
+                    load_fixes()
+                else:
+                    ThemedMessageBox.critical(dialog, "Application Failed", msg)
+            finally:
+                if hasattr(dialog, 'setStatusMessage'):
+                    dialog.setStatusMessage("")
+                else:
+                    dialog.setWindowTitle(orig_title)
+                QApplication.restoreOverrideCursor()
+
+        def _download_done(result):
+            from PyQt6 import sip
+
+            _settle_download_ui()
+            if sip.isdeleted(dialog) or getattr(dialog, "_luafix_closed", False):
+                return
+            zip_path, err, cancelled = result
+            if cancelled or state["cancelled"]:
+                return
+            if not zip_path:
+                ThemedMessageBox.critical(dialog, "Download Failed", f"Could not download fix:\n{err}")
+                return
+            _preview_and_apply(zip_path)
+
+        def _download_failed(error):
+            from PyQt6 import sip
+
+            _settle_download_ui()
+            if sip.isdeleted(dialog) or getattr(dialog, "_luafix_closed", False) or state["cancelled"]:
+                return
+            _exc_type, exc, _tb = error
+            logger.error(f"[LuaFix] Fix download failed unexpectedly: {exc}", exc_info=False)
+            ThemedMessageBox.critical(dialog, "Download Failed", f"Could not download fix:\n{exc}")
+
+        runner.run(
+            _download_worker,
+            on_finished=_download_done,
+            on_error=_download_failed,
+        )
 
     def on_restore_fix_clicked(game_path, fix_id=None, fix_title="Fix"):
         game_name = dialog.game_data.get("game_name", "Unknown Game")

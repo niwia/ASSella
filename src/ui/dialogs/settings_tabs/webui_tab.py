@@ -235,33 +235,117 @@ def _apply_service_status(dialog, status: str, enabled: bool) -> None:
         dialog.main_window._update_web_ui_status_label()
 
 
-def start_service(dialog) -> None:
+def _run_service_action(action: str) -> tuple[bool, str]:
+    """Worker-thread body: run one systemctl verb, return ``(ok, output)``."""
     try:
-        subprocess.run(["systemctl", "--user", "start", "assella-testing.service"], timeout=5.0)
-        update_service_status(dialog)
+        res = subprocess.run(
+            ["systemctl", "--user", action, "assella-testing.service"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        output = ((res.stdout or "") + (res.stderr or "")).strip()
+        return res.returncode == 0, output
     except Exception as e:
-        ThemedMessageBox.critical(dialog, "Service Error", f"Failed to start service: {e}")
+        return False, str(e)
+
+
+def _service_action_buttons(dialog) -> list:
+    return [
+        btn
+        for btn in (
+            getattr(dialog, "start_service_btn", None),
+            getattr(dialog, "stop_service_btn", None),
+            getattr(dialog, "enable_boot_btn", None),
+            getattr(dialog, "disable_boot_btn", None),
+        )
+        if btn is not None
+    ]
+
+
+def _set_service_buttons_enabled(dialog, enabled: bool) -> None:
+    from PyQt6 import sip
+
+    for btn in _service_action_buttons(dialog):
+        if not sip.isdeleted(btn):
+            btn.setEnabled(enabled)
+
+
+def _start_service_action(dialog, action: str, label: str) -> None:
+    """Run a systemctl button action off the GUI thread via TaskRunner.
+
+    The buttons are disabled while the (up to 5 s) call runs, duplicate
+    starts are dropped, and the result -- including a non-zero exit or an
+    exception -- is reported on the GUI thread only when the dialog still
+    exists. The runner is parented to the dialog, so destroying the dialog
+    stops it through TaskRunner's bounded shutdown path.
+    """
+    from PyQt6 import sip
+
+    if sip.isdeleted(dialog):
+        return
+    from utils.task_runner import TaskRunner
+
+    runner = getattr(dialog, "_webui_service_runner", None)
+    try:
+        runner_gone = runner is None or sip.isdeleted(runner)
+    except Exception:
+        runner_gone = runner is None
+    if runner_gone:
+        runner = TaskRunner(dialog)
+        dialog._webui_service_runner = runner
+    try:
+        if runner.is_running():
+            return
+    except RuntimeError:
+        logger.debug("WebUI service runner unavailable", exc_info=True)
+
+    _set_service_buttons_enabled(dialog, False)
+
+    def _work():
+        return _run_service_action(action)
+
+    def _done(result):
+        if sip.isdeleted(dialog):
+            return
+        _set_service_buttons_enabled(dialog, True)
+        ok, output = (False, str(result)) if isinstance(result, Exception) else result
+        if not ok:
+            ThemedMessageBox.critical(
+                dialog, "Service Error", f"Failed to {label}: {output or 'systemctl failed'}"
+            )
+            return
+        update_service_status(dialog)
+
+    def _error(error_val):
+        if sip.isdeleted(dialog):
+            return
+        _set_service_buttons_enabled(dialog, True)
+        exc = (
+            error_val[1]
+            if isinstance(error_val, tuple) and len(error_val) > 1
+            else error_val
+        )
+        ThemedMessageBox.critical(dialog, "Service Error", f"Failed to {label}: {exc}")
+
+    try:
+        runner.run(_work, on_finished=_done, on_error=_error)
+    except Exception as e:
+        _set_service_buttons_enabled(dialog, True)
+        ThemedMessageBox.critical(dialog, "Service Error", f"Failed to {label}: {e}")
+
+
+def start_service(dialog) -> None:
+    _start_service_action(dialog, "start", "start service")
 
 
 def stop_service(dialog) -> None:
-    try:
-        subprocess.run(["systemctl", "--user", "stop", "assella-testing.service"], timeout=5.0)
-        update_service_status(dialog)
-    except Exception as e:
-        ThemedMessageBox.critical(dialog, "Service Error", f"Failed to stop service: {e}")
+    _start_service_action(dialog, "stop", "stop service")
 
 
 def enable_boot(dialog) -> None:
-    try:
-        subprocess.run(["systemctl", "--user", "enable", "assella-testing.service"], timeout=5.0)
-        update_service_status(dialog)
-    except Exception as e:
-        ThemedMessageBox.critical(dialog, "Service Error", f"Failed to enable service on boot: {e}")
+    _start_service_action(dialog, "enable", "enable service on boot")
 
 
 def disable_boot(dialog) -> None:
-    try:
-        subprocess.run(["systemctl", "--user", "disable", "assella-testing.service"], timeout=5.0)
-        update_service_status(dialog)
-    except Exception as e:
-        ThemedMessageBox.critical(dialog, "Service Error", f"Failed to disable service on boot: {e}")
+    _start_service_action(dialog, "disable", "disable service on boot")

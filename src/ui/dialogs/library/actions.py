@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
-from PyQt6.QtCore import Qt, QTimer, QMetaObject, Q_ARG, pyqtSlot, QPropertyAnimation, QEasingCurve
+from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, QMetaObject, Q_ARG, pyqtSlot, QPropertyAnimation, QEasingCurve
 from PyQt6.QtWidgets import QWidget
 from PyQt6.QtGui import QAction, QIcon
 from utils.depot_selection_store import (
@@ -27,6 +27,8 @@ from PyQt6.QtWidgets import (
 )
 from ui.dialogs.themed_message_box import ThemedMessageBox
 from ui.dialogs.themed_progress_dialog import ThemedProgressDialog
+from utils.main_thread import post_to_main_thread
+from utils.task_runner import TaskRunner
 
 from ui.dialogs.library.widgets import GameItemWidget
 
@@ -233,6 +235,72 @@ class _LibraryVerifyHost:
                     logger.debug(f"[VerifyFlow] Could not cancel after marshal failure: {cancel_err}")
 
         library.executor.submit(_worker)
+
+
+class _OwnerCloseWatcher(QObject):
+    """Set ``closed_attr`` on the owner when it receives a close event.
+
+    ``sip.isdeleted`` alone is timing-dependent (deferred deletion may not
+    have run when a worker completes), so completions check this explicit
+    flag as well and drop late UI for closed owners.
+    """
+
+    def __init__(self, owner, closed_attr, cancel_attr=None):
+        super().__init__(owner)
+        self._watched_owner = owner
+        self._closed_attr = closed_attr
+        self._cancel_attr = cancel_attr
+
+    def eventFilter(self, watched, event):
+        if watched is self._watched_owner and event.type() == QEvent.Type.Close:
+            try:
+                setattr(self._watched_owner, self._closed_attr, True)
+            except Exception as e:
+                logger.debug(f"[Library] Could not flag owner closed: {e}")
+            # Stop between items after close; the item in flight finishes.
+            if self._cancel_attr:
+                cancel = getattr(self._watched_owner, self._cancel_attr, None)
+                if cancel is not None:
+                    cancel.set()
+        return False
+
+
+def _run_batch_uninstall(selected_games, uninstall_game, cancelled, progress_cb=None):
+    """Uninstall games sequentially. Runs on a worker thread.
+
+    ``uninstall_game`` is ``GameManager.uninstall_game`` with the batch
+    call's exact options (compatdata/saves/SLS entries preserved). That
+    method is already invoked off the GUI thread by the single-game path
+    (``_uninstall_game_async``): it works through files, subprocesses and
+    thread-local ``QSettings`` and emits ``library_updated`` from
+    ``remove_game`` rather than touching widgets, so it is worker-safe;
+    its Stealth-proxy DLC cleanup keeps its own gates and stop-in-finally.
+    Cancellation is checked between games only — the game in flight always
+    finishes and nothing is force-terminated. Per-game failures (returned
+    or raised) are collected in the old summary format and never stop the
+    remaining games.
+    """
+    success_count = 0
+    failed_names = []
+    was_cancelled = False
+    total = len(selected_games)
+    for idx, game_data in enumerate(selected_games):
+        if cancelled.is_set():
+            was_cancelled = True
+            break
+        if progress_cb is not None:
+            progress_cb(idx, total, str(game_data.get("game_name", "game")))
+        try:
+            success, err = uninstall_game(
+                game_data, remove_compatdata=False, remove_saves=False, remove_sls=False
+            )
+            if success:
+                success_count += 1
+            else:
+                failed_names.append(f"{game_data.get('game_name')} ({err})")
+        except Exception as e:
+            failed_names.append(f"{game_data.get('game_name')} ({e})")
+    return success_count, failed_names, was_cancelled
 
 
 class LibraryActionsMixin:
@@ -1389,6 +1457,12 @@ class LibraryActionsMixin:
         if not self._selected_appids:
             return
 
+        # One batch at a time: a second invocation while a run is in
+        # flight must not prompt again or start a duplicate job.
+        _runner = getattr(self, "_batch_uninstall_runner", None)
+        if _runner is not None and _runner.is_running():
+            return
+
         # Gather game data for selected appids
         selected_games = []
         for i in range(self.games_list.count()):
@@ -1425,53 +1499,110 @@ class LibraryActionsMixin:
         if reply != ThemedMessageBox.StandardButton.Yes:
             return
 
-        progress = ThemedProgressDialog("Uninstalling games...", None, 0, len(selected_games), self)
+        # Run the sequential uninstall off the GUI thread on a runner
+        # retained by this widget (bounded, terminate-free shutdown via
+        # TaskRunner). Progress, the summary and the refresh stay here.
+        runner = getattr(self, "_batch_uninstall_runner", None)
+        if runner is None:
+            runner = TaskRunner(self)
+            self._batch_uninstall_runner = runner
+
+        if getattr(self, "_batch_uninstall_close_watcher", None) is None:
+            watcher = _OwnerCloseWatcher(
+                self, "_batch_uninstall_closed", cancel_attr="_batch_uninstall_cancel"
+            )
+            self._batch_uninstall_close_watcher = watcher
+            self.installEventFilter(watcher)
+        self._batch_uninstall_closed = False
+
+        # Snapshot plain dicts so the worker never reads list-item data
+        # that a GUI refresh may replace while it runs.
+        games_snapshot = [dict(g) for g in selected_games]
+        uninstall_game = self.game_manager.uninstall_game
+        cancelled = threading.Event()
+        self._batch_uninstall_cancel = cancelled
+
+        progress = ThemedProgressDialog("Uninstalling games...", "Cancel", 0, len(games_snapshot), self)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
-        progress.show()
+        state = {"settled": False}
+        progress.canceled.connect(cancelled.set)
 
-        success_count = 0
-        failed_names = []
+        def _paint(idx, total, name):
+            from PyQt6 import sip
 
-        for idx, game_data in enumerate(selected_games):
-            progress.setLabelText(f"Uninstalling {game_data.get('game_name', 'game')}...")
+            if state["settled"] or cancelled.is_set():
+                return
+            if getattr(self, "_batch_uninstall_closed", False):
+                return
+            if sip.isdeleted(self) or sip.isdeleted(progress):
+                return
+            progress.setLabelText(f"Uninstalling {name}...")
             progress.setValue(idx)
-            QApplication.processEvents()
 
-            try:
-                success, err = self.game_manager.uninstall_game(
-                    game_data, remove_compatdata=False, remove_saves=False, remove_sls=False
+        def _worker():
+            return _run_batch_uninstall(
+                games_snapshot,
+                uninstall_game,
+                cancelled,
+                progress_cb=lambda idx, total, name: post_to_main_thread(_paint, idx, total, name),
+            )
+
+        def _settle():
+            from PyQt6 import sip
+
+            if state["settled"]:
+                return
+            state["settled"] = True
+            if not sip.isdeleted(progress):
+                progress.setValue(len(games_snapshot))
+                progress.close()
+
+        def _done(result):
+            from PyQt6 import sip
+
+            _settle()
+            if sip.isdeleted(self) or getattr(self, "_batch_uninstall_closed", False):
+                return
+            success_count, failed_names, _was_cancelled = result
+
+            # Exit select mode and refresh list
+            self.select_mode_button.setChecked(False)
+            self._toggle_select_mode()
+            self._refresh_game_list()
+
+            if failed_names:
+                failed_str = "\n".join(failed_names[:10])
+                if len(failed_names) > 10:
+                    failed_str += f"\n\u2022 ...and {len(failed_names) - 10} more."
+                ThemedMessageBox.warning(
+                    self,
+                    "Uninstall Summary",
+                    f"Successfully uninstalled {success_count} games.\n\n"
+                    f"Failed to uninstall:\n{failed_str}"
                 )
-                if success:
-                    success_count += 1
-                else:
-                    failed_names.append(f"{game_data.get('game_name')} ({err})")
-            except Exception as e:
-                failed_names.append(f"{game_data.get('game_name')} ({e})")
+            else:
+                ThemedMessageBox.information(
+                    self,
+                    "Uninstall Complete",
+                    f"Successfully uninstalled all {success_count} selected games."
+                )
 
-        progress.setValue(len(selected_games))
-        progress.close()
+        def _failed(error):
+            from PyQt6 import sip
 
-        # Exit select mode and refresh list
-        self.select_mode_button.setChecked(False)
-        self._toggle_select_mode()
-        self._refresh_game_list()
-
-        if failed_names:
-            failed_str = "\n".join(failed_names[:10])
-            if len(failed_names) > 10:
-                failed_str += f"\n\u2022 ...and {len(failed_names) - 10} more."
-            ThemedMessageBox.warning(
+            _settle()
+            if sip.isdeleted(self) or getattr(self, "_batch_uninstall_closed", False):
+                return
+            _exc_type, exc, _tb = error
+            logger.error(f"[Library] Batch uninstall stopped unexpectedly: {exc}")
+            ThemedMessageBox.critical(
                 self,
-                "Uninstall Summary",
-                f"Successfully uninstalled {success_count} games.\n\n"
-                f"Failed to uninstall:\n{failed_str}"
+                "Uninstall Failed",
+                f"The batch uninstall stopped unexpectedly:\n{exc}",
             )
-        else:
-            ThemedMessageBox.information(
-                self,
-                "Uninstall Complete",
-                f"Successfully uninstalled all {success_count} selected games."
-            )
+
+        progress.show()
+        runner.run(_worker, on_finished=_done, on_error=_failed)
 
     def _on_queue_selected(self) -> None:
         """Directly enqueue selected games without any intermediate dialog."""
