@@ -22,11 +22,43 @@ DIALOG_WAIT_SECONDS = 300
 
 
 class MainWindowUpdateAllMixin:
-    """Mixin handling Update All batch flows, AT0-M key syncing, and FAB positioning."""
+    """Mixin handling Update All batch flows, AT0-M key syncing, and legacy FAB positioning."""
 
     def position_update_all_btn(self) -> None:
+        """Legacy floating-button placement, kept for existing callers.
+
+        The Check again / Update all pills now live in the Home pager
+        row (or the Pending updates heading on bare windows), so manual
+        ``move()`` placement must not run for them — Qt layouts own
+        their geometry. This only positions buttons that are in no
+        layout at all (legacy floating mode).
+        """
         if hasattr(self, "simplified_terminal") and self.simplified_terminal:
             term = self.simplified_terminal
+
+            # Headline pager-row pills are layout-managed: never move them.
+            pager_layout = getattr(self, "pager_row_layout", None)
+            if pager_layout is not None:
+                for btn in (
+                    getattr(term, "update_all_btn", None),
+                    getattr(term, "refresh_updates_btn", None),
+                ):
+                    if btn is not None and pager_layout.indexOf(btn) >= 0:
+                        return
+
+            # Inline heading actions are layout-managed: never move them.
+            panel_mid = getattr(term, "panel_mid", None)
+            if panel_mid is not None:
+                panel_layout = panel_mid.layout()
+                if panel_layout is not None:
+                    for btn in (
+                        getattr(term, "update_all_btn", None),
+                        getattr(term, "refresh_updates_btn", None),
+                    ):
+                        if btn is not None and panel_layout.indexOf(btn) >= 0:
+                            return
+            if getattr(term, "_actions_inline", False):
+                return
 
             # Don't reposition FABs when the active-job view is shown —
             # panel_mid has zero/altered geometry then, causing incorrect placement.

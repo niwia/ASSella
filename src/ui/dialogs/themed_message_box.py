@@ -52,7 +52,9 @@ from PyQt6.QtWidgets import (
 )
 
 from ui.dialog_titlebar import DialogTitleBar
-from utils.color_utils import get_best_foreground_color
+from ui.sizes import CONTROL_HEIGHT
+from ui.theme import _mix, _readable_on
+from utils.color_utils import get_best_foreground_color, surface_overlay_rgb
 from utils.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -148,6 +150,17 @@ class ThemedMessageBox(QDialog):
             getattr(parent, "background_color", None)
             or (settings.value("background_color", "#111318") if settings else "#111318")
         )
+        # Balanced tokens derived from the actual background: neutral ink and
+        # an overlay tint in the surface's own polarity, so nothing here is
+        # hard-coded white-on-dark any more.
+        _bg = QColor(self.background_color)
+        self._bg_color = _bg if _bg.isValid() else QColor("#111318")
+        self._ink = QColor(
+            get_best_foreground_color(
+                self._bg_color.name(), dark_color="#171a21", light_color="#f7f8fa"
+            )
+        )
+        self._overlay_rgb = surface_overlay_rgb(self._bg_color.name())
 
         self._build_ui(title, text, buttons, default_button, severity, informative)
 
@@ -175,11 +188,11 @@ class ThemedMessageBox(QDialog):
         self.container.setStyleSheet(f"""
             QFrame#dialogContainer {{
                 background-color: {self.background_color};
-                border: 1px solid rgba(255, 255, 255, 0.12);
-                border-radius: 10px;
+                border: 1px solid rgba({self._overlay_rgb}, 0.14);
+                border-radius: 12px;
             }}
             QLabel {{
-                color: #FFFFFF;
+                color: {self._ink.name()};
                 border: none;
                 background: transparent;
             }}
@@ -187,7 +200,7 @@ class ThemedMessageBox(QDialog):
 
         container_lay = QVBoxLayout(self.container)
         container_lay.setContentsMargins(0, 0, 0, 16)
-        container_lay.setSpacing(14)
+        container_lay.setSpacing(12)
 
         # Custom Themed Title Bar
         self.title_bar = DialogTitleBar(
@@ -201,8 +214,8 @@ class ThemedMessageBox(QDialog):
 
         # Body area
         body_lay = QVBoxLayout()
-        body_lay.setContentsMargins(20, 6, 20, 6)
-        body_lay.setSpacing(14)
+        body_lay.setContentsMargins(16, 6, 16, 6)
+        body_lay.setSpacing(12)
 
         # Message text, prefixed by the severity mark
         msg_lbl = QLabel(text)
@@ -212,8 +225,8 @@ class ThemedMessageBox(QDialog):
             Qt.TextInteractionFlag.TextSelectableByMouse
             | Qt.TextInteractionFlag.TextSelectableByKeyboard
         )
-        msg_lbl.setStyleSheet("""
-            color: rgba(255, 255, 255, 0.90);
+        msg_lbl.setStyleSheet(f"""
+            color: rgba({self._ink.red()}, {self._ink.green()}, {self._ink.blue()}, 0.92);
             font-size: 9.5pt;
             line-height: 1.45;
         """)
@@ -244,8 +257,8 @@ class ThemedMessageBox(QDialog):
                 Qt.TextInteractionFlag.TextSelectableByMouse
                 | Qt.TextInteractionFlag.TextSelectableByKeyboard
             )
-            info_lbl.setStyleSheet("""
-                color: rgba(255, 255, 255, 0.62);
+            info_lbl.setStyleSheet(f"""
+                color: rgba({self._ink.red()}, {self._ink.green()}, {self._ink.blue()}, 0.62);
                 font-size: 8.5pt;
             """)
             info_row = QHBoxLayout()
@@ -255,49 +268,79 @@ class ThemedMessageBox(QDialog):
 
         # Buttons row
         self._button_row = QHBoxLayout()
-        self._button_row.setSpacing(10)
+        self._button_row.setSpacing(8)
         self._button_row.addStretch()
 
-        c = QColor(self.accent_color)
-        fg_color = get_best_foreground_color(self.accent_color)
+        # Primary fill: the accent nudged to a 3:1 fill ratio against the
+        # surface (a pale custom accent on a light surface would otherwise
+        # vanish), with whichever ink reads on the result. A critical box's
+        # primary goes danger-red instead -- same semantics, clearer stakes.
+        accent = QColor(self.accent_color)
+        if severity == "critical":
+            fill = _readable_on(QColor("#c92a2a"), self._bg_color, 3.0)
+            focus_color = _readable_on(QColor("#d92d20"), self._bg_color, 4.5)
+        else:
+            fill = _readable_on(accent, self._bg_color, 3.0)
+            focus_color = _readable_on(accent, self._bg_color, 4.5)
+        fg = QColor(
+            get_best_foreground_color(fill.name(), dark_color="#171a21", light_color="#f7f8fa")
+        )
+        fill_hover = _mix(fill, fg, 0.12)
+        fill_pressed = _mix(fill, fg, 0.22)
 
         primary_style = f"""
             QPushButton {{
-                background-color: {self.accent_color};
-                color: {fg_color};
-                border: none;
-                border-radius: 6px;
+                background-color: {fill.name()};
+                color: {fg.name()};
+                border: 1px solid transparent;
+                border-radius: 8px;
                 font-weight: 600;
                 font-size: 9pt;
                 padding: 6px 18px;
                 min-width: 75px;
             }}
             QPushButton:hover {{
-                background-color: rgba({c.red()}, {c.green()}, {c.blue()}, 0.85);
+                background-color: {fill_hover.name()};
+                color: {fg.name()};
             }}
             QPushButton:pressed {{
-                background-color: rgba({c.red()}, {c.green()}, {c.blue()}, 0.70);
+                background-color: {fill_pressed.name()};
+                color: {fg.name()};
+            }}
+            QPushButton:focus {{
+                border: 1px solid {focus_color.name()};
+            }}
+            QPushButton:disabled {{
+                background-color: rgba({self._overlay_rgb}, 0.06);
+                color: rgba({self._ink.red()}, {self._ink.green()}, {self._ink.blue()}, 0.38);
             }}
         """
 
-        secondary_style = """
-            QPushButton {
-                background-color: rgba(255, 255, 255, 0.08);
-                color: rgba(255, 255, 255, 0.90);
-                border: 1px solid rgba(255, 255, 255, 0.14);
-                border-radius: 6px;
+        secondary_style = f"""
+            QPushButton {{
+                background-color: rgba({self._overlay_rgb}, 0.06);
+                color: {self._ink.name()};
+                border: 1px solid rgba({self._overlay_rgb}, 0.16);
+                border-radius: 8px;
                 font-weight: 500;
                 font-size: 9pt;
                 padding: 6px 18px;
                 min-width: 75px;
-            }
-            QPushButton:hover {
-                background-color: rgba(255, 255, 255, 0.14);
-                border-color: rgba(255, 255, 255, 0.22);
-            }
-            QPushButton:pressed {
-                background-color: rgba(255, 255, 255, 0.05);
-            }
+            }}
+            QPushButton:hover {{
+                background-color: rgba({self._overlay_rgb}, 0.10);
+                border-color: rgba({self._overlay_rgb}, 0.28);
+            }}
+            QPushButton:pressed {{
+                background-color: rgba({self._overlay_rgb}, 0.16);
+            }}
+            QPushButton:focus {{
+                border: 1px solid {focus_color.name()};
+            }}
+            QPushButton:disabled {{
+                background-color: rgba({self._overlay_rgb}, 0.03);
+                color: rgba({self._ink.red()}, {self._ink.green()}, {self._ink.blue()}, 0.38);
+            }}
         """
 
         labels = {
@@ -330,6 +373,7 @@ class ThemedMessageBox(QDialog):
         """One themed button in the row; clicking it closes the dialog with ``value``."""
         btn = QPushButton(label)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedHeight(CONTROL_HEIGHT)
         btn.setStyleSheet(self._primary_style if primary else self._secondary_style)
         btn.setAutoDefault(False)
         btn.clicked.connect(lambda _checked=False, chosen=value: self._finish(chosen))

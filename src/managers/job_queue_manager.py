@@ -421,9 +421,59 @@ class JobQueueManager(QObject):
         )
         self._update_queue_display()
 
+    @staticmethod
+    def _queue_action_label(job):
+        """Truthful right-aligned action word for one waiting job."""
+        if job.get("type") == "workshop":
+            return "Workshop"
+        if job.get("type") == "resume_omega":
+            return "Resume"
+        metadata = job.get("metadata") or {}
+        action_words = {
+            "verify": "Verify",
+            "validating": "Verify",
+            "update": "Update",
+            "install": "Install",
+            "download": "Download",
+        }
+        for key in ("action", "job_type", "type"):
+            word = action_words.get(str(metadata.get(key) or "").strip().lower())
+            if word:
+                return word
+        return "Download"
+
+    @staticmethod
+    def _queue_appid(job):
+        """Numeric game AppID for one waiting job, or ``None``."""
+        from ui.widgets.downloads_surface import numeric_appid
+
+        candidates = []
+        metadata = job.get("metadata") or {}
+        candidates.extend([metadata.get("appid"), metadata.get("app_id")])
+        resume_data = job.get("resume_data") or {}
+        resume_game = resume_data.get("game_data") or {}
+        candidates.extend([resume_game.get("appid"), resume_game.get("app_id")])
+        workshop_data = job.get("workshop_data") or {}
+        candidates.extend(
+            [workshop_data.get("consumer_appid"), workshop_data.get("appid")]
+        )
+        path = job.get("path") or ""
+        filename = os.path.basename(str(path))
+        if filename.startswith("accela_fetch_") and filename.endswith(".zip"):
+            candidates.append(filename[13:-4])
+        for candidate in candidates:
+            appid = numeric_appid(candidate)
+            if appid:
+                return appid
+        return None
+
     def _update_queue_display(self):
-        """Update the queue list widget"""
-        self.main_window.ui_state.queue_list_widget.clear()
+        """Update the queue list widget (and any live Downloads surface)."""
+        queue_list_widget = getattr(
+            getattr(self.main_window, "ui_state", None), "queue_list_widget", None
+        )
+        if queue_list_widget is not None:
+            queue_list_widget.clear()
         display_names = []
         for job in self.job_queue:
             if job.get("type") == "workshop":
@@ -448,7 +498,23 @@ class JobQueueManager(QObject):
                 if not game_name:
                     game_name = os.path.basename(job["path"])
             display_names.append(game_name)
-        self.main_window.ui_state.queue_list_widget.addItems(display_names)
+        if queue_list_widget is not None:
+            queue_list_widget.addItems(display_names)
+
+        # Additive sync for the inline Downloads surface/footer. The
+        # original list above (and its row indices, which reorder/remove
+        # use) is untouched; rows keep waiting-queue order, with the
+        # action word and a numeric AppID (or None) per job.
+        sync_downloads = getattr(self.main_window, "_sync_downloads_queue", None)
+        if callable(sync_downloads):
+            rows = [
+                (str(name), self._queue_action_label(job), self._queue_appid(job))
+                for job, name in zip(self.job_queue, display_names)
+            ]
+            try:
+                sync_downloads(rows)
+            except Exception as e:
+                logger.debug(f"[Downloads] Queue sync skipped: {e}")
 
     def _check_if_safe_to_start_next_job(self):
         """Check if it's safe to start the next job"""

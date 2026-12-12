@@ -42,12 +42,29 @@ def _scrolled(page: QWidget) -> QScrollArea:
     return area
 
 
-def _horizontal_slider_style(color: str) -> str:
+def _dialog_surface(dialog) -> tuple[str, str]:
+    """(overlay rgb, ink) for the settings surface this tab sits on.
+
+    Same polarity helper as the dialog stylesheet: white overlays/ink on
+    dark backgrounds, black on light ones, so tab labels stay readable
+    under every theme instead of assuming a dark window.
+    """
+    from utils.color_utils import get_best_foreground_color, surface_overlay_rgb
+
+    settings = getattr(dialog, "settings", None)
+    bg = str(settings.value("background_color", "#141416")) if settings else "#141416"
+    return (
+        surface_overlay_rgb(bg),
+        get_best_foreground_color(bg, dark_color="#121214", light_color="#FFFFFF"),
+    )
+
+
+def _horizontal_slider_style(color: str, track: str | None = None) -> str:
     return """
         QSlider::groove:horizontal {
             border: none;
             height: 6px;
-            background: rgba(255, 255, 255, 0.1);
+            background: %s;
             border-radius: 3px;
         }
         QSlider::sub-page:horizontal {
@@ -65,7 +82,7 @@ def _horizontal_slider_style(color: str) -> str:
         QSlider::handle:horizontal:hover {
             background: white;
         }
-    """ % (color, color)
+    """ % (track or "rgba(255, 255, 255, 0.1)", color, color)
 
 
 def _alive_widget(dialog, name: str):
@@ -288,18 +305,19 @@ def refresh_download_policy_controls(dialog) -> None:
     is_omega = _selected_is_omega(dialog)
 
     accent = str(getattr(dialog, "accent_color", "") or "#C06C84")
-    grey = "rgba(255, 255, 255, 0.28)"
-    label_on = "color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;"
-    label_off = "color: rgba(255, 255, 255, 0.45); font-size: 9.5pt; font-weight: 500; border: none; background: transparent;"
-    value_on = "color: rgba(255, 255, 255, 0.8); font-size: 9pt; font-weight: bold; border: none; background: transparent;"
-    value_off = "color: rgba(255, 255, 255, 0.4); font-size: 9pt; font-weight: bold; border: none; background: transparent;"
-    hint_style = "color: rgba(255, 255, 255, 0.55); font-size: 8.5pt; border: none; background: transparent;"
+    _ov, _ink = _dialog_surface(dialog)
+    grey = f"rgba({_ov}, 0.28)"
+    label_on = f"color: {_ink}; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;"
+    label_off = f"color: rgba({_ov}, 0.45); font-size: 9.5pt; font-weight: 500; border: none; background: transparent;"
+    value_on = f"color: rgba({_ov}, 0.8); font-size: 9pt; font-weight: bold; border: none; background: transparent;"
+    value_off = f"color: rgba({_ov}, 0.4); font-size: 9pt; font-weight: bold; border: none; background: transparent;"
+    hint_style = f"color: rgba({_ov}, 0.55); font-size: 8.5pt; border: none; background: transparent;"
 
     # Concurrent downloads: DepotDownloaderMod only (exact fixed count).
     max_slider = _alive_widget(dialog, "max_downloads_slider")
     if max_slider is not None:
         max_slider.setEnabled(not is_omega)
-        max_slider.setStyleSheet(_horizontal_slider_style(accent if not is_omega else grey))
+        max_slider.setStyleSheet(_horizontal_slider_style(accent if not is_omega else grey, track=f"rgba({_ov}, 0.14)"))
         max_slider.setToolTip(_MAX_DL_TOOLTIP_OMEGA if is_omega else _MAX_DL_TOOLTIP_DDM)
     max_label = _alive_widget(dialog, "max_downloads_label")
     if max_label is not None:
@@ -321,7 +339,7 @@ def refresh_download_policy_controls(dialog) -> None:
     speed_slider = _alive_widget(dialog, "download_speed_limit_slider")
     if speed_slider is not None:
         speed_slider.setEnabled(is_omega)
-        speed_slider.setStyleSheet(_horizontal_slider_style(accent if is_omega else grey))
+        speed_slider.setStyleSheet(_horizontal_slider_style(accent if is_omega else grey, track=f"rgba({_ov}, 0.14)"))
         speed_slider.setToolTip(_SPEED_TOOLTIP_DDM if not is_omega else _SPEED_TOOLTIP_OMEGA)
         # Keep the accessible description engine-accurate alongside the tooltip.
         speed_slider.setAccessibleDescription(
@@ -394,13 +412,14 @@ def create_downloads_tab(dialog) -> QWidget:
     dl_subtabs = QTabWidget()
     dl_subtabs.setUsesScrollButtons(True)
     bg_color = dialog.settings.value("background_color", "#141416")
+    _ov, _ink = _dialog_surface(dialog)
     dl_subtabs.setStyleSheet(f"""
         QTabWidget::pane {{
             border: none;
         }}
         QTabBar::tab {{
             background: {bg_color};
-            color: rgba(255, 255, 255, 0.6);
+            color: rgba({_ov}, 0.6);
             padding: 6px 14px;
             border: none;
             font-weight: bold;
@@ -411,7 +430,7 @@ def create_downloads_tab(dialog) -> QWidget:
             border-bottom: 2px solid {dialog.accent_color};
         }}
         QTabBar::tab:hover {{
-            color: #FFFFFF;
+            color: {_ink};
         }}
     """)
 
@@ -455,7 +474,7 @@ def create_downloads_tab(dialog) -> QWidget:
     act_row.setContentsMargins(2, 2, 2, 2)
     act_row.setSpacing(10)
     act_title = QLabel("Default Download Behavior:")
-    act_title.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
+    act_title.setStyleSheet(f"color: {_ink}; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
     act_title.setToolTip("What happens when you start a download. Needs AT0-M; without it ASSella downloads the game.")
     act_row.addWidget(act_title, 1)
     combo = ModernComboBox()
@@ -495,7 +514,7 @@ def create_downloads_tab(dialog) -> QWidget:
     loc_row.setSpacing(10)
 
     dl_dir_label = QLabel("Preferred Library:")
-    dl_dir_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
+    dl_dir_label.setStyleSheet(f"color: {_ink}; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
     dl_dir_label.setToolTip("The library every picker starts on. With \"Ask every time\" off, downloads go here without asking.")
     loc_row.addWidget(dl_dir_label, 1)
 
@@ -662,7 +681,7 @@ def create_downloads_tab(dialog) -> QWidget:
     speed_limit_layout.setSpacing(10)
 
     speed_limit_label = QLabel("Download Speed Limit:")
-    speed_limit_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
+    speed_limit_label.setStyleSheet(f"color: {_ink}; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
     speed_limit_label.setToolTip(_SPEED_TOOLTIP_OMEGA)
     speed_limit_layout.addWidget(speed_limit_label)
     dialog.download_speed_limit_label = speed_limit_label
@@ -673,7 +692,7 @@ def create_downloads_tab(dialog) -> QWidget:
     dialog.download_speed_limit_slider.setPageStep(100)
     dialog.download_speed_limit_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
     dialog.download_speed_limit_slider.setTickInterval(100)
-    dialog.download_speed_limit_slider.setStyleSheet(_horizontal_slider_style(dialog.accent_color))
+    dialog.download_speed_limit_slider.setStyleSheet(_horizontal_slider_style(dialog.accent_color, track=f"rgba({_ov}, 0.14)"))
     dialog.download_speed_limit_slider.setToolTip(_SPEED_TOOLTIP_OMEGA)
     # Accessible labelling: the visible label is the slider's buddy, and
     # name/description carry the units, the 0 = Unlimited meaning and the
@@ -703,7 +722,7 @@ def create_downloads_tab(dialog) -> QWidget:
     dialog.download_speed_limit_val_lbl = QLabel(
         format_download_speed_limit_mbps(current_speed_mbps)
     )
-    dialog.download_speed_limit_val_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.8); font-size: 9pt; font-weight: bold; border: none; background: transparent;")
+    dialog.download_speed_limit_val_lbl.setStyleSheet(f"color: rgba({_ov}, 0.8); font-size: 9pt; font-weight: bold; border: none; background: transparent;")
     dialog.download_speed_limit_val_lbl.setFixedWidth(96)
 
     def _live_speed_mbps() -> float:
@@ -760,7 +779,7 @@ def create_downloads_tab(dialog) -> QWidget:
     speed_range_layout.setSpacing(10)
 
     speed_range_label = QLabel("Slider range:")
-    speed_range_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
+    speed_range_label.setStyleSheet(f"color: {_ink}; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
     speed_range_label.setToolTip(_SPEED_RANGE_TOOLTIP_AUTO)
     speed_range_layout.addWidget(speed_range_label)
 
@@ -773,7 +792,7 @@ def create_downloads_tab(dialog) -> QWidget:
     speed_range_layout.addWidget(dialog.download_speed_limit_auto_checkbox)
 
     speed_max_label = QLabel("Manual max:")
-    speed_max_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
+    speed_max_label.setStyleSheet(f"color: {_ink}; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
     speed_max_label.setToolTip(_SPEED_RANGE_TOOLTIP_MANUAL)
     speed_range_layout.addWidget(speed_max_label)
     dialog.download_speed_limit_max_label = speed_max_label
@@ -784,15 +803,18 @@ def create_downloads_tab(dialog) -> QWidget:
     dialog.download_speed_limit_max_spinbox.setSuffix(" MB/s")
     dialog.download_speed_limit_max_spinbox.setValue(get_download_speed_max_mbps(dialog.settings))
     dialog.download_speed_limit_max_spinbox.setFixedWidth(118)
-    dialog.download_speed_limit_max_spinbox.setStyleSheet("""
-        QSpinBox {
-            background-color: rgba(255, 255, 255, 0.05);
-            border: 1px solid rgba(255, 255, 255, 0.2);
-            border-radius: 6px;
+    dialog.download_speed_limit_max_spinbox.setStyleSheet(f"""
+        QSpinBox {{
+            background-color: rgba({_ov}, 0.05);
+            border: 1px solid rgba({_ov}, 0.2);
+            border-radius: 8px;
             padding: 4px 8px;
-            color: #FFFFFF;
+            color: {_ink};
             font-size: 8.5pt;
-        }
+        }}
+        QSpinBox:focus {{
+            border: 2px solid {dialog.accent_color};
+        }}
     """)
     dialog.download_speed_limit_max_spinbox.setToolTip(_SPEED_RANGE_TOOLTIP_MANUAL)
     dialog.download_speed_limit_max_spinbox.setAccessibleName("Manual slider range maximum")
@@ -867,12 +889,12 @@ def create_downloads_tab(dialog) -> QWidget:
 
     dialog.download_speed_limit_hint_lbl = QLabel(_SPEED_HINT_OMEGA)
     dialog.download_speed_limit_hint_lbl.setWordWrap(True)
-    dialog.download_speed_limit_hint_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.55); font-size: 8.5pt; border: none; background: transparent;")
+    dialog.download_speed_limit_hint_lbl.setStyleSheet(f"color: rgba({_ov}, 0.55); font-size: 8.5pt; border: none; background: transparent;")
     dl_layout.addWidget(dialog.download_speed_limit_hint_lbl)
 
     dialog.download_speed_limit_range_hint_lbl = QLabel("")
     dialog.download_speed_limit_range_hint_lbl.setWordWrap(True)
-    dialog.download_speed_limit_range_hint_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.55); font-size: 8.5pt; border: none; background: transparent;")
+    dialog.download_speed_limit_range_hint_lbl.setStyleSheet(f"color: rgba({_ov}, 0.55); font-size: 8.5pt; border: none; background: transparent;")
     dl_layout.addWidget(dialog.download_speed_limit_range_hint_lbl)
     refresh_download_speed_range_hint(dialog)
 
@@ -882,7 +904,7 @@ def create_downloads_tab(dialog) -> QWidget:
     slider_layout.setSpacing(10)
 
     max_dl_label = QLabel("Concurrent Downloads:")
-    max_dl_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
+    max_dl_label.setStyleSheet(f"color: {_ink}; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
     max_dl_label.setToolTip(_MAX_DL_TOOLTIP_DDM)
     slider_layout.addWidget(max_dl_label)
     dialog.max_downloads_label = max_dl_label
@@ -891,7 +913,7 @@ def create_downloads_tab(dialog) -> QWidget:
     dialog.max_downloads_slider.setRange(1, 30)
     dialog.max_downloads_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
     dialog.max_downloads_slider.setTickInterval(1)
-    dialog.max_downloads_slider.setStyleSheet(_horizontal_slider_style(dialog.accent_color))
+    dialog.max_downloads_slider.setStyleSheet(_horizontal_slider_style(dialog.accent_color, track=f"rgba({_ov}, 0.14)"))
     dialog.max_downloads_slider.setToolTip(_MAX_DL_TOOLTIP_DDM)
 
     # Shared finite/bounded normalization: nan/inf/garbage fall back to 8
@@ -900,7 +922,7 @@ def create_downloads_tab(dialog) -> QWidget:
     dialog.max_downloads_slider.setValue(current_max)
 
     dialog.max_downloads_val_lbl = QLabel(str(dialog.max_downloads_slider.value()))
-    dialog.max_downloads_val_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.8); font-size: 9pt; font-weight: bold; border: none; background: transparent;")
+    dialog.max_downloads_val_lbl.setStyleSheet(f"color: rgba({_ov}, 0.8); font-size: 9pt; font-weight: bold; border: none; background: transparent;")
     dialog.max_downloads_val_lbl.setFixedWidth(30)
 
     def _on_max_downloads_changed(val: int) -> None:
@@ -914,7 +936,7 @@ def create_downloads_tab(dialog) -> QWidget:
 
     dialog.max_downloads_hint_lbl = QLabel(_MAX_DL_HINT_DDM)
     dialog.max_downloads_hint_lbl.setWordWrap(True)
-    dialog.max_downloads_hint_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.55); font-size: 8.5pt; border: none; background: transparent;")
+    dialog.max_downloads_hint_lbl.setStyleSheet(f"color: rgba({_ov}, 0.55); font-size: 8.5pt; border: none; background: transparent;")
     dl_layout.addWidget(dialog.max_downloads_hint_lbl)
 
     # Enable/disable both sliders for the currently selected engine. The
@@ -950,7 +972,7 @@ def create_downloads_tab(dialog) -> QWidget:
     region_row.setSpacing(10)
 
     region_label = QLabel("Download Region:")
-    region_label.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
+    region_label.setStyleSheet(f"color: {_ink}; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;")
     region_tooltip = (
         "Steam CDN cell region. Auto (0) picks edges near your IP/proxy geolocation; "
         "override if ISP peering or GeoIP is suboptimal. This is only a routing hint "
@@ -1019,7 +1041,7 @@ def create_downloads_tab(dialog) -> QWidget:
 
     dialog.download_region_hint_lbl = QLabel("")
     dialog.download_region_hint_lbl.setWordWrap(True)
-    dialog.download_region_hint_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.55); font-size: 8.5pt; border: none; background: transparent;")
+    dialog.download_region_hint_lbl.setStyleSheet(f"color: rgba({_ov}, 0.55); font-size: 8.5pt; border: none; background: transparent;")
     dl_layout.addWidget(dialog.download_region_hint_lbl)
     _update_region_hint()
 
@@ -1032,7 +1054,7 @@ def create_downloads_tab(dialog) -> QWidget:
     mrc_desc = QLabel(
         "Select the default way for ASSella to fetch manifests when updating games! (Default: Auto)"
     )
-    mrc_desc.setStyleSheet("color: rgba(255, 255, 255, 0.65); font-size: 8.5pt;")
+    mrc_desc.setStyleSheet(f"color: rgba({_ov}, 0.65); font-size: 8.5pt;")
     mrc_desc.setWordWrap(True)
     mrc_layout.addWidget(mrc_desc)
 
@@ -1071,25 +1093,33 @@ def create_downloads_tab(dialog) -> QWidget:
     mrc_row.addWidget(dialog.manifest_provider_combo)
 
     test_btn = QPushButton("Test Provider")
+    test_btn.setFixedHeight(30)
     test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     test_btn.setStyleSheet(f"""
         QPushButton {{
-            background-color: rgba(255, 255, 255, 0.08);
-            border: 1px solid rgba(255, 255, 255, 0.2);
-            border-radius: 6px;
-            padding: 5px 14px;
-            color: #FFFFFF;
+            background-color: rgba({_ov}, 0.08);
+            border: 1px solid rgba({_ov}, 0.2);
+            border-radius: 8px;
+            padding: 6px 14px;
+            color: {_ink};
             font-size: 8.5pt;
             font-weight: 600;
         }}
         QPushButton:hover {{
-            background-color: rgba(255, 255, 255, 0.16);
+            background-color: rgba({_ov}, 0.16);
             border-color: {dialog.accent_color};
         }}
+        QPushButton:pressed {{
+            background-color: rgba({_ov}, 0.22);
+            border-color: {dialog.accent_color};
+        }}
+        QPushButton:focus {{
+            border: 2px solid {dialog.accent_color};
+        }}
         QPushButton:disabled {{
-            background-color: rgba(255, 255, 255, 0.04);
-            color: rgba(255, 255, 255, 0.4);
-            border-color: rgba(255, 255, 255, 0.08);
+            background-color: rgba({_ov}, 0.04);
+            color: rgba({_ov}, 0.4);
+            border-color: rgba({_ov}, 0.08);
         }}
     """)
     mrc_row.addWidget(test_btn)
@@ -1161,7 +1191,7 @@ def create_downloads_tab(dialog) -> QWidget:
         "Highlighed buttons are Shown while unhighlited ones are hidden."
     )
     desc_lbl.setWordWrap(True)
-    desc_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.7); font-size: 9pt; border: none; background: transparent;")
+    desc_lbl.setStyleSheet(f"color: rgba({_ov}, 0.7); font-size: 9pt; border: none; background: transparent;")
     hide_card_lay.addWidget(desc_lbl)
     hide_card_lay.addSpacing(6)
 
@@ -1185,25 +1215,40 @@ def create_downloads_tab(dialog) -> QWidget:
                     padding: 10px 4px;
                 }}
                 QPushButton:hover {{
-                    border-color: #FFFFFF;
+                    border-color: {_ink};
+                }}
+                QPushButton:focus {{
+                    border: 2px solid {_ink};
                 }}
             """)
         else:
-            btn.setStyleSheet("""
-                QPushButton {
-                    background-color: rgba(255, 255, 255, 0.05);
-                    color: rgba(255, 255, 255, 0.65);
-                    border: 1px solid rgba(255, 255, 255, 0.12);
+            btn.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: rgba({_ov}, 0.05);
+                    color: rgba({_ov}, 0.65);
+                    border: 1px solid rgba({_ov}, 0.12);
                     border-radius: 8px;
                     font-weight: 500;
                     font-size: 9pt;
                     padding: 10px 4px;
-                }
-                QPushButton:hover {
-                    background-color: rgba(255, 255, 255, 0.09);
-                    border-color: rgba(255, 255, 255, 0.22);
-                    color: #FFFFFF;
-                }
+                }}
+                QPushButton:hover {{
+                    background-color: rgba({_ov}, 0.09);
+                    border-color: rgba({_ov}, 0.22);
+                    color: {_ink};
+                }}
+                QPushButton:pressed {{
+                    background-color: rgba({_ov}, 0.14);
+                    color: {_ink};
+                }}
+                QPushButton:focus {{
+                    border: 2px solid {dialog.accent_color};
+                }}
+                QPushButton:disabled {{
+                    background-color: rgba({_ov}, 0.04);
+                    color: rgba({_ov}, 0.4);
+                    border-color: rgba({_ov}, 0.08);
+                }}
             """)
 
     depot_defs = [

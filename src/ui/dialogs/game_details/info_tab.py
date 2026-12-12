@@ -184,6 +184,9 @@ def _append_duplicate_install_banner(dialog, lay) -> None:
         " border: none;"
         " }"
     )
+    from utils.color_utils import surface_overlay_rgb as _ov_rgb
+
+    _ov = _ov_rgb(str(getattr(dialog, "background_color", "#111318")))
     banner_layout = QVBoxLayout(banner)
     banner_layout.setContentsMargins(12, 10, 12, 10)
     banner_layout.setSpacing(4)
@@ -194,27 +197,27 @@ def _append_duplicate_install_banner(dialog, lay) -> None:
 
     body = QLabel(describe_untracked_install(install_path, tracked_installdir))
     body.setWordWrap(True)
-    body.setStyleSheet("color: rgba(255,255,255,0.75); font-size: 9pt;")
+    body.setStyleSheet(f"color: rgba({_ov},0.75); font-size: 9pt;")
     banner_layout.addWidget(body)
 
     if install_path:
         this_path = QLabel(
-            "<span style='color:rgba(255,255,255,0.45)'>This folder:</span> "
+            f"<span style='color:rgba({_ov},0.45)'>This folder:</span> "
             f"{html.escape(install_path)}"
         )
         this_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         this_path.setWordWrap(True)
-        this_path.setStyleSheet("color: rgba(255,255,255,0.85); font-size: 9pt;")
+        this_path.setStyleSheet(f"color: rgba({_ov},0.85); font-size: 9pt;")
         banner_layout.addWidget(this_path)
 
     if tracked_path:
         tracked_lbl = QLabel(
-            "<span style='color:rgba(255,255,255,0.45)'>Steam's folder:</span> "
+            f"<span style='color:rgba({_ov},0.45)'>Steam's folder:</span> "
             f"{html.escape(tracked_path)}"
         )
         tracked_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         tracked_lbl.setWordWrap(True)
-        tracked_lbl.setStyleSheet("color: rgba(255,255,255,0.85); font-size: 9pt;")
+        tracked_lbl.setStyleSheet(f"color: rgba({_ov},0.85); font-size: 9pt;")
         banner_layout.addWidget(tracked_lbl)
 
     lay.addWidget(banner)
@@ -315,7 +318,7 @@ def init_info_tab(dialog) -> None:
     actions_row.addWidget(dialog.branch_combo, 1)  # equal halves with the action button
 
     dialog.validate_btn = ProgressButton("Verify Build" if is_vapor_mode else "Verify Files", dialog)
-    dialog.validate_btn.setFixedHeight(32)
+    dialog.validate_btn.setFixedHeight(30)
     if is_vapor_mode or is_steam_owned:
         dialog.validate_btn.setEnabled(False)
         if tier == TIER_DLC_ONLY:
@@ -330,7 +333,7 @@ def init_info_tab(dialog) -> None:
                 color: rgba(255, 255, 255, 0.3);
                 font-weight: bold;
                 border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 6px;
+                border-radius: 8px;
             }
         """)
     else:
@@ -494,7 +497,7 @@ def init_info_tab(dialog) -> None:
     dialog.sls_input.setFixedSize(64, 24)
     dialog.sls_input.setToolTip("Fake AppID SLSonline uses for this game")
     dialog.sls_input.setStyleSheet(f"""
-        QLineEdit {{ background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.15); border-radius: 5px;
+        QLineEdit {{ background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.15); border-radius: 8px;
             color: #FFFFFF; font-size: 9pt; font-weight: 600; padding: 0 6px; }}
         QLineEdit:focus {{ border-color: {dialog.accent_color}; }}
         QLineEdit:read-only {{ color: rgba(255,255,255,0.55); }}
@@ -546,6 +549,15 @@ def init_info_tab(dialog) -> None:
     dialog.remove_from_vapor_btn.setCursor(Qt.CursorShape.PointingHandCursor if is_vapor_mode else Qt.CursorShape.ArrowCursor)
 
     accent_hex = dialog.accent_color or "#C06C84"
+    # Hover ink readable on the accent tint in either polarity (was white:
+    # invisible on a light surface's pale tint).
+    from utils.color_utils import get_best_foreground_color as _best_fg
+
+    accent_hover_ink = _best_fg(
+        str(getattr(dialog, "background_color", "#111318")),
+        dark_color="#121214",
+        light_color="#FFFFFF",
+    )
     try:
         qc = QColor(accent_hex)
         r, g, b, _ = qc.getRgb()
@@ -565,10 +577,14 @@ def init_info_tab(dialog) -> None:
         QPushButton:hover {{
             background-color: rgba({r}, {g}, {b}, 0.28);
             border-color: {accent_hex};
-            color: #FFFFFF;
+            color: {accent_hover_ink};
         }}
         QPushButton:pressed {{
             background-color: rgba({r}, {g}, {b}, 0.38);
+            color: {accent_hover_ink};
+        }}
+        QPushButton:focus {{
+            border: 2px solid {accent_hex};
         }}
     """
 
@@ -905,7 +921,7 @@ def update_validate_button(dialog) -> None:
                 color: rgba(255, 255, 255, 0.3);
                 font-weight: bold;
                 border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 6px;
+                border-radius: 8px;
             }
         """)
         return
@@ -987,10 +1003,11 @@ def update_validate_button(dialog) -> None:
                 color: {text_hex};
                 font-weight: bold;
                 border: none;
-                border-radius: 6px;
+                border-radius: 8px;
             }}
             QPushButton:hover {{ background-color: {hover_qcolor.name()}; }}
             QPushButton:pressed {{ background-color: {pressed_qcolor.name()}; }}
+            QPushButton:focus {{ border: 2px solid {text_hex}; }}
             QPushButton:disabled {{
                 background-color: {disabled_bg};
                 color: rgba(255, 255, 255, 0.4);

@@ -57,9 +57,9 @@ def main() -> int:
     _quiet_third_party(logging.WARNING)
 
     def shown_text():
-        # set_status() upper-cases for the retro LCD look, so compare
-        # case-insensitively and never assert on exact casing.
-        return pager.label.text().lower()
+        # The headline label elides to its width; full_text always holds
+        # the untruncated message. Compare case-insensitively.
+        return getattr(pager.label, "full_text", pager.label.text()).lower()
 
     def pump():
         """Let queued cross-thread signals (and the broadcast timer) settle."""
@@ -97,11 +97,33 @@ def main() -> int:
     check(shown_text() == before, "DEBUG left the label untouched")
 
     print("\n=== warnings show and are styled as warnings ===")
+    # The exact amber is only expected on a dark canvas (where it already
+    # passes contrast); pin an explicit dark palette for that check, then
+    # verify the light-canvas nudge separately instead of assuming it.
+    from utils.color_utils import get_contrast_ratio
+    from utils.settings import get_settings
+
+    settings = get_settings()
+    prev_bg = settings.value("background_color", "#111318", type=str)
+    settings.setValue("background_color", "#111318")
     logging.getLogger("core.morrenus_api").warning("Could not reach the manifest server")
     pump()
     style = pager.label.styleSheet()
     check("could not reach" in shown_text(), f"warning shown: {shown_text()!r}")
-    check("#FFB84D" in style, "warning uses the amber warning colour")
+    check("#ffb84d" in style.lower(), "warning uses the exact amber on dark")
+
+    settings.setValue("background_color", "#f5f7fa")
+    light_style = pager._warning_label_style()
+    import re as _re
+
+    _m = _re.search(r"#[0-9a-fA-F]{6}", light_style)
+    check(_m is not None, "light-canvas warning style carries a colour")
+    if _m:
+        check(
+            get_contrast_ratio(_m.group(0), "#f5f7fa") >= 4.5,
+            f"warning colour readable on light: {_m.group(0)}",
+        )
+    settings.setValue("background_color", prev_bg or "#111318")
 
     print("\n=== third-party chatter never reaches the strip ===")
     before = shown_text()
@@ -116,12 +138,20 @@ def main() -> int:
           f"strip unchanged by dependencies (still {shown_text()!r})")
     _quiet_third_party(logging.WARNING)
 
-    print("\n=== long messages are truncated to one line ===")
+    print("\n=== long messages elide to one line with the full text in the tooltip ===")
+    pager.resize(200, 40)
+    pager.show()
+    pump()
     logging.getLogger("managers.task_manager").info("Z" * 300)
     pump()
-    t = shown_text()
-    check(len(t) <= 90, f"truncated to {len(t)} chars")
-    check(t.endswith("..."), "truncation is marked")
+    displayed = pager.label.text()
+    check(getattr(pager.label, "full_text", "") == "Z" * 300,
+          "full message retained on the label")
+    check(pager.label.toolTip() == "Z" * 300, "tooltip carries the full message")
+    check(displayed != "Z" * 300 and len(displayed) < 300,
+          f"display elided to {len(displayed)} chars")
+    check(displayed.endswith("…") or displayed.endswith("..."),
+          "elision is marked")
 
     print("\n=== an explicit broadcast still wins ===")
     before = shown_text()
@@ -138,6 +168,46 @@ def main() -> int:
     pump()
     check("should be ignored" not in shown_text(),
           "log stream resumes after the broadcast expires")
+
+    print("\n=== idle headline shows the real actionable count ===")
+    pager.set_update_count(3)
+    pump()
+    check(shown_text() == "3 updates ready", f"plural idle: {shown_text()!r}")
+    # A transient ticker outranks count changes until it reverts to the
+    # latest idle line.
+    pager.set_status("Downloading Elden Ring (depot 3 of 12)")
+    pager.set_update_count(1)
+    pump()
+    check("depot 3" in shown_text(), "ticker keeps priority over count change")
+    pager._revert_to_idle()
+    check(shown_text() == "1 update ready", f"singular idle after revert: {shown_text()!r}")
+    pager.set_update_count(0)
+    check("ready · drag" in shown_text(), f"ready line at zero: {shown_text()!r}")
+
+    print("\n=== calmer type scale and stable height ===")
+    check(pager.minimumHeight() == 36 and pager.maximumHeight() == 36,
+          f"fixed 36px height: min={pager.minimumHeight()} max={pager.maximumHeight()}")
+    pager.set_update_count(3)
+    sheet = pager.styleSheet()
+    check("font-size: 18px" in sheet and "font-weight: 600" in sheet,
+          "idle count is 18px semibold")
+    pager.set_update_count(0)
+    sheet = pager.styleSheet()
+    check("font-size: 13px" in sheet and "font-weight: 500" in sheet,
+          "ready hint is 13px medium")
+    pager.set_status("Downloading Elden Ring (depot 4 of 12)")
+    sheet = pager.styleSheet()
+    check("font-size: 13px" in sheet and "font-weight: 500" in sheet,
+          "transient log is 13px medium")
+    pager.show_warning("Disk almost full", duration=1)
+    pump()
+    style = pager.label.styleSheet()
+    check("font-size: 13px" in style and "font-weight: 500" in style,
+          "warning is 13px medium (amber contrast preserved above)")
+    pager._on_broadcast_expired()
+    pump()
+    check("ready · drag" in shown_text(),
+          f"revert after warning restores the ready line: {shown_text()!r}")
 
     print()
     if _failures:

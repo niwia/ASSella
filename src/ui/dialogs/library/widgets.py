@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ui.dialogs.library.tab_bar import TAB_ACCELA, TAB_ATOM, TAB_STEAM
 from utils.steam_acf import (
     ACF_INSTALL_DIR_KEY,
     TRACKED_INSTALL_KEY,
@@ -21,6 +22,24 @@ from utils.steam_acf import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def game_is_steam_row(game_data, active_tab: str = "") -> bool:
+    """Whether a library row is a Steam-catalogue row.
+
+    An explicit row tag is authoritative: ``_library_source`` first, then
+    the ``is_steam_tab`` flag. The dialog's active tab is only a fallback
+    for legacy untagged rows, so managed ASSella/AT0-M rows in an
+    all-source search that started from the Steam tab stay managed.
+    """
+    if not isinstance(game_data, dict):
+        return False
+    source = game_data.get("_library_source")
+    if source in (TAB_ACCELA, TAB_ATOM, TAB_STEAM):
+        return source == TAB_STEAM
+    if "is_steam_tab" in game_data:
+        return bool(game_data.get("is_steam_tab"))
+    return active_tab == TAB_STEAM
 
 
 def format_game_display_name(
@@ -67,6 +86,30 @@ def _library_check_icon_path(accent_hex: str) -> str:
     fg = get_best_foreground_color(accent_hex)
     is_light = fg.lower() in ("#000000", "#121214", "#1e1e24")
     return str(Paths.icon("check_dark.svg" if is_light else "check_white.svg"))
+
+
+def search_icon_pixmap(color: str, size: int = 16) -> QPixmap:
+    """The shell's magnifier SVG painted in `color` on a transparent square."""
+    from PyQt6.QtSvg import QSvgRenderer
+
+    from ui.assets import SEARCH_SVG
+
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    QSvgRenderer(SEARCH_SVG.encode("utf-8")).render(painter)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.fillRect(pixmap.rect(), QColor(color))
+    painter.end()
+    return pixmap
+
+
+def _surface_ink_tokens(background_color) -> dict:
+    """Raised-surface ink tokens for tile/compact rows (dark-identical)."""
+    from utils.color_utils import get_raised_surface_tokens
+
+    return get_raised_surface_tokens(background_color or "#111318")
 
 
 def split_dlc_mode(display_name: str) -> tuple:
@@ -226,13 +269,13 @@ class GameItemWidget(QWidget):
             color = self.accent_color or "#a1c9fd"
             lbl.setStyleSheet(
                 f"color: {color}; background-color: rgba(255,255,255,0.06); border: 1px solid {color};"
-                " border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: bold;"
+                " border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: bold;"
             )
             lbl.setToolTip("In SLSsteam AdditionalApps; no game files on disk yet.")
         ml = getattr(self, "manifest_label", None)
         if ml is not None:
             ml.setText("Not downloaded yet")
-            ml.setStyleSheet("color: rgba(255, 255, 255, 0.45); font-size: 12px; font-style: italic;")
+            ml.setStyleSheet(f"color: {_surface_ink_tokens(self.background_color)['ink_muted']}; font-size: 12px; font-style: italic;")
         for attr in ("pinned_build_label", "workshop_badge"):
             w = getattr(self, attr, None)
             if w is not None:
@@ -250,14 +293,14 @@ class GameItemWidget(QWidget):
             lbl.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             lbl.setStyleSheet(
                 f"color: {color}; background-color: rgba(255,255,255,0.06); border: 1px solid {color};"
-                " border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: bold;"
+                " border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: bold;"
             )
             issues = self.game_data.get("pending_issues") or []
             lbl.setToolTip("\n".join(issues) if issues else "Registered with SLSsteam; no game files yet.")
         ml = getattr(self, "manifest_label", None)
         if ml is not None:
             ml.setText("Not downloaded yet")
-            ml.setStyleSheet("color: rgba(255, 255, 255, 0.45); font-size: 12px; font-style: italic;")
+            ml.setStyleSheet(f"color: {_surface_ink_tokens(self.background_color)['ink_muted']}; font-size: 12px; font-style: italic;")
         for attr in ("pinned_build_label", "workshop_badge"):
             w = getattr(self, attr, None)
             if w is not None:
@@ -346,9 +389,9 @@ class GameItemWidget(QWidget):
         info_layout.addWidget(size_label)
 
         # Check if this item belongs to the Steam (Beta) tab
-        self._is_steam_tab = (
-            (self.parent_dialog and getattr(self.parent_dialog, "_active_tab", "") == "steam")
-            or self.game_data.get("is_steam_tab", False)
+        self._is_steam_tab = game_is_steam_row(
+            self.game_data,
+            getattr(self.parent_dialog, "_active_tab", "") if self.parent_dialog else "",
         )
         is_steam_tab = self._is_steam_tab
 
@@ -402,7 +445,7 @@ class GameItemWidget(QWidget):
         self.duplicate_badge.setStyleSheet(
             "color: #FFB74D; "
             "background-color: rgba(255, 183, 77, 0.15); "
-            "border-radius: 10px; "
+            "border-radius: 8px; "
             "padding: 3px 10px; "
             "font-size: 11px; "
             "font-weight: bold;"
@@ -456,7 +499,7 @@ class GameItemWidget(QWidget):
             amber_badge_style = (
                 "color: #FFB74D; "
                 "background-color: rgba(255, 183, 77, 0.15); "
-                "border-radius: 10px; "
+                "border-radius: 8px; "
                 "padding: 3px 10px; "
                 "font-size: 11px; "
                 "font-weight: bold;"
@@ -469,7 +512,7 @@ class GameItemWidget(QWidget):
                 self.status_label.setStyleSheet(
                     f"color: {self.accent_color}; "
                     f"background-color: rgba(161, 201, 253, 0.15); "
-                    f"border-radius: 10px; "
+                    f"border-radius: 8px; "
                     f"padding: 3px 10px; "
                     f"font-size: 11px; "
                     f"font-weight: bold;"
@@ -520,7 +563,7 @@ class GameItemWidget(QWidget):
                 self.status_label.setStyleSheet(
                     f"color: {color}; "
                     f"background-color: {bg_color}; "
-                    f"border-radius: 10px; "
+                    f"border-radius: 8px; "
                     f"padding: 3px 10px; "
                     f"font-size: 11px; "
                     f"font-weight: bold;"
@@ -549,7 +592,7 @@ class GameItemWidget(QWidget):
                 self.status_label.setStyleSheet(
                     f"color: {self.accent_color}; "
                     f"background-color: rgba(161, 201, 253, 0.15); "
-                    f"border-radius: 10px; "
+                    f"border-radius: 8px; "
                     f"padding: 3px 10px; "
                     f"font-size: 11px; "
                     f"font-weight: bold;"
@@ -616,7 +659,7 @@ class GameItemWidget(QWidget):
                     age_str = f"{days // 365}y"
 
             self.manifest_label.setText(f"Manifest: Cached ({age_str} ago)")
-            self.manifest_label.setStyleSheet("color: rgba(255, 255, 255, 0.65); font-size: 12px; font-style: italic;")
+            self.manifest_label.setStyleSheet(f"color: {_surface_ink_tokens(self.background_color)['ink_faint']}; font-size: 12px; font-style: italic;")
 
         self.update_pinned_label()
 
@@ -704,7 +747,7 @@ class GameItemWidget(QWidget):
         amber_badge_style = (
             "color: #FFB74D; "
             "background-color: rgba(255, 183, 77, 0.15); "
-            "border-radius: 10px; "
+            "border-radius: 8px; "
             "padding: 3px 10px; "
             "font-size: 11px; "
             "font-weight: bold;"
@@ -719,7 +762,7 @@ class GameItemWidget(QWidget):
                 self.status_label.setStyleSheet(
                     f"color: {self.accent_color}; "
                     f"background-color: rgba(161, 201, 253, 0.15); "
-                    f"border-radius: 10px; "
+                    f"border-radius: 8px; "
                     f"padding: 3px 10px; "
                     f"font-size: 11px; "
                     f"font-weight: bold;"
@@ -781,7 +824,7 @@ class GameItemWidget(QWidget):
                 self.status_label.setStyleSheet(
                     f"color: {color}; "
                     f"background-color: {bg_color}; "
-                    f"border-radius: 10px; "
+                    f"border-radius: 8px; "
                     f"padding: 3px 10px; "
                     f"font-size: 11px; "
                     f"font-weight: bold;"
@@ -1003,7 +1046,7 @@ class GameTileWidget(GameItemWidget):
                 border-top-right-radius: 6px;
                 border-bottom-left-radius: 4px;
                 border-bottom-right-radius: 4px;
-                background-color: rgba(255, 255, 255, 0.03);
+                background-color: {_surface_ink_tokens(self.background_color)['tint']};
                 color: {self.accent_color};
                 font-size: 16px;
                 font-weight: bold;
@@ -1049,7 +1092,8 @@ class GameTileWidget(GameItemWidget):
         elided = fm.elidedText(name_only, Qt.TextElideMode.ElideRight, 206)
         self.name_label.setText(elided)
         self.name_label.setToolTip(name_only)
-        self.name_label.setStyleSheet("color: #FFFFFF; font-size: 10pt; font-weight: bold;")
+        _toks = _surface_ink_tokens(self.background_color)
+        self.name_label.setStyleSheet(f"color: {_toks['ink']}; font-size: 10pt; font-weight: bold;")
         info_layout.addWidget(self.name_label)
 
         # Subtitle (Publisher / Developer if present, or size)
@@ -1060,19 +1104,19 @@ class GameTileWidget(GameItemWidget):
         self.sub_label.setToolTip(str(pub))
         fm_sub = QFontMetrics(self.sub_label.font())
         self.sub_label.setText(fm_sub.elidedText(str(pub), Qt.TextElideMode.ElideRight, 206))
-        self.sub_label.setStyleSheet("color: rgba(255, 255, 255, 0.55); font-size: 8.5pt;")
+        self.sub_label.setStyleSheet(f"color: {_toks['ink_muted']}; font-size: 8.5pt;")
         info_layout.addWidget(self.sub_label)
 
         # App ID
         appid = str(self.game_data.get("appid", ""))
         self.appid_label = QLabel(f"App ID: {appid}" if appid and appid not in ("0", "N/A", "unknown") else "")
-        self.appid_label.setStyleSheet("color: rgba(255, 255, 255, 0.4); font-size: 8.5pt; font-family: monospace;")
+        self.appid_label.setStyleSheet(f"color: {_toks['ink_disabled']}; font-size: 8.5pt; font-family: monospace;")
         info_layout.addWidget(self.appid_label)
 
         # Check if Steam tab
-        self._is_steam_tab = (
-            (self.parent_dialog and getattr(self.parent_dialog, "_active_tab", "") == "steam")
-            or self.game_data.get("is_steam_tab", False)
+        self._is_steam_tab = game_is_steam_row(
+            self.game_data,
+            getattr(self.parent_dialog, "_active_tab", "") if self.parent_dialog else "",
         )
 
         # Badges row
@@ -1233,13 +1277,14 @@ class GameCompactWidget(GameItemWidget):
         name_only, dlc_mode = split_dlc_mode(display_name)
         self.name_label = QLabel(name_only)
         self.name_label.setToolTip(name_only)
-        self.name_label.setStyleSheet("color: #FFFFFF; font-size: 11px; font-weight: bold;")
+        _toks = _surface_ink_tokens(self.background_color)
+        self.name_label.setStyleSheet(f"color: {_toks['ink']}; font-size: 11px; font-weight: bold;")
         layout.addWidget(self.name_label, 1)
 
         # Check if Steam tab
-        self._is_steam_tab = (
-            (self.parent_dialog and getattr(self.parent_dialog, "_active_tab", "") == "steam")
-            or self.game_data.get("is_steam_tab", False)
+        self._is_steam_tab = game_is_steam_row(
+            self.game_data,
+            getattr(self.parent_dialog, "_active_tab", "") if self.parent_dialog else "",
         )
 
         # DLC Badge
@@ -1287,12 +1332,12 @@ class GameCompactWidget(GameItemWidget):
         # App ID
         appid = str(self.game_data.get("appid", ""))
         self.appid_label = QLabel(f"AppID: {appid}" if appid and appid not in ("0", "N/A", "unknown") else "")
-        self.appid_label.setStyleSheet("color: rgba(255, 255, 255, 0.4); font-size: 9px; font-family: monospace;")
+        self.appid_label.setStyleSheet(f"color: {_toks['ink_disabled']}; font-size: 9px; font-family: monospace;")
         layout.addWidget(self.appid_label)
 
         # Size
         self.size_label = QLabel(size_str)
-        self.size_label.setStyleSheet("color: rgba(255, 255, 255, 0.6); font-size: 10px;")
+        self.size_label.setStyleSheet(f"color: {_toks['ink_muted']}; font-size: 10px;")
         layout.addWidget(self.size_label)
 
         self.update_pinned_label()

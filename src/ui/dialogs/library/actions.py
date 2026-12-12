@@ -30,7 +30,7 @@ from ui.dialogs.themed_progress_dialog import ThemedProgressDialog
 from utils.main_thread import post_to_main_thread
 from utils.task_runner import TaskRunner
 
-from ui.dialogs.library.widgets import GameItemWidget
+from ui.dialogs.library.widgets import GameItemWidget, game_is_steam_row
 
 try:
     from core import morrenus_api
@@ -318,24 +318,34 @@ class LibraryActionsMixin:
         return self._details_dialog or self
 
     # ─────────────────────────────────────────────────────────────────────────
-    # 1. Floating Action Button (FAB) & Selection Management
+    # 1. Toolbar menus & Selection Management
     # ─────────────────────────────────────────────────────────────────────────
 
     def _position_selection_fab(self) -> None:
-        if hasattr(self, "selection_fab") and self.selection_fab and self.selection_fab.isVisible():
-            self.selection_fab.adjustSize()
-            x = self.games_list.x() + self.games_list.width() - self.selection_fab.width() - 16
-            y = self.games_list.y() + self.games_list.height() - self.selection_fab.height() - 12
-            self.selection_fab.move(x, y)
-            self.selection_fab.raise_()
+        """No-op: the floating button was replaced by the inline toolbar.
 
-            # Align the animated FAB menu container above the selection FAB
-            if hasattr(self, "fab_menu_container") and self.fab_menu_container:
-                self.fab_menu_container.adjustSize()
-                mx = x + self.selection_fab.width() - self.fab_menu_container.width()
-                my = y - self.fab_menu_container.height() - 10
-                self.fab_menu_container.move(mx, my)
-                self.fab_menu_container.raise_()
+        Kept so any pre-existing caller (resize/show hooks) stays safe.
+        """
+        return
+
+    def _menu_anchor(self):
+        """Widget a toolbar menu drops from (overflow ▸ bulk bar ▸ sort ▸ self)."""
+        for name in ("overflow_button", "options_button", "selection_bar", "sort_button", "selection_fab"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                return widget
+        return self
+
+    def _exec_toolbar_menu(self, menu: QMenu) -> None:
+        """Exec `menu` below its anchor, right-aligned and clamped on-screen."""
+        anchor = self._menu_anchor()
+        if anchor is self:
+            menu.exec()
+            return
+        menu.adjustSize()
+        pos = anchor.mapToGlobal(anchor.rect().bottomLeft())
+        pos.setX(max(10, pos.x() + anchor.width() - menu.sizeHint().width()))
+        menu.exec(pos)
 
     def _show_fab_menu(self) -> None:
         """Show drop-up action menu for multi-selected games."""
@@ -410,14 +420,7 @@ class LibraryActionsMixin:
         act_exit.triggered.connect(lambda: self._toggle_select_mode(False))
         menu.addAction(act_exit)
 
-        if hasattr(self, "selection_fab") and self.selection_fab:
-            menu.adjustSize()
-            pos = self.selection_fab.mapToGlobal(self.selection_fab.rect().topLeft())
-            menu_w = menu.sizeHint().width()
-            menu_h = menu.sizeHint().height()
-            pos.setY(pos.y() - menu_h - 6)
-            pos.setX(max(10, pos.x() + self.selection_fab.width() - menu_w))
-            menu.exec(pos)
+        self._exec_toolbar_menu(menu)
 
     def _close_fab_menu(self) -> None:
         pass
@@ -430,7 +433,7 @@ class LibraryActionsMixin:
             self._show_options_menu()
 
     def _show_options_menu(self) -> None:
-        """Show options popup menu containing Multi-Select, Scan for LUA, and Scan Libraries."""
+        """Show the toolbar overflow menu: Multi-Select, Scan for LUA, Scan Libraries."""
         menu = QMenu(self)
         menu.setStyleSheet(
             f"""
@@ -470,6 +473,12 @@ class LibraryActionsMixin:
             act_select_all.triggered.connect(self._on_select_all_action_clicked)
             menu.addAction(act_select_all)
 
+            act_clear = QAction("Clear Selection", menu)
+            act_clear.setIcon(QIcon(str(Paths.icon("restore.svg"))))
+            act_clear.setEnabled(len(getattr(self, "_selected_appids", ())) > 0)
+            act_clear.triggered.connect(self._on_clear_selection_clicked)
+            menu.addAction(act_clear)
+
         act_lua = QAction("Scan for LUA", menu)
         act_lua.setToolTip("Scan for user-provided .lua files in the cached_luas folder")
         act_lua.triggered.connect(self._on_scan_imports_clicked)
@@ -480,14 +489,7 @@ class LibraryActionsMixin:
         act_scan.triggered.connect(self._scan_for_games)
         menu.addAction(act_scan)
 
-        if hasattr(self, "selection_fab") and self.selection_fab:
-            menu.adjustSize()
-            pos = self.selection_fab.mapToGlobal(self.selection_fab.rect().topLeft())
-            menu_w = menu.sizeHint().width()
-            menu_h = menu.sizeHint().height()
-            pos.setY(pos.y() - menu_h - 6)
-            pos.setX(max(10, pos.x() + self.selection_fab.width() - menu_w))
-            menu.exec(pos)
+        self._exec_toolbar_menu(menu)
 
     def _toggle_select_mode(self, enabled: Optional[bool] = None) -> None:
         """Enable or disable multi-select mode."""
@@ -507,8 +509,21 @@ class LibraryActionsMixin:
         self._refresh_game_list()
 
     def _update_selection_footer(self) -> None:
-        """Update the selection/options FAB state and count."""
-        count = len(self._selected_appids)
+        """Sync the inline toolbar + contextual bulk bar with selection state."""
+        count = len(getattr(self, "_selected_appids", ()))
+
+        if hasattr(self, "select_mode_button") and self.select_mode_button:
+            self.select_mode_button.setChecked(bool(self._select_mode))
+
+        # Bulk actions only on selection: the bar exists in layout flow but
+        # is visible solely while something is selected.
+        selection_bar = getattr(self, "selection_bar", None)
+        if selection_bar is not None:
+            selection_bar.setVisible(self._select_mode and count > 0)
+        if hasattr(self, "selection_count_label") and self.selection_count_label:
+            self.selection_count_label.setText(f"{count} selected")
+
+        # Legacy floating button, if a host still provides one.
         if hasattr(self, "selection_fab") and self.selection_fab:
             if self._select_mode and count > 0:
                 self.selection_fab.setText(f"Actions ({count})  ▲")
@@ -523,6 +538,8 @@ class LibraryActionsMixin:
             self.btn_move_atom.setEnabled(count > 0)
         if hasattr(self, "btn_update") and self.btn_update:
             self.btn_update.setEnabled(count > 0)
+            if count == 0:
+                self.btn_update.setText("Update Selected")
         if hasattr(self, "btn_uninstall") and self.btn_uninstall:
             self.btn_uninstall.setEnabled(count > 0)
         if hasattr(self, "btn_clear") and self.btn_clear:
@@ -566,8 +583,12 @@ class LibraryActionsMixin:
                 self._show_pending_assella_dialog(game_data)
             return
 
-        # In select mode: toggle selection, don't open dialog
+        # In select mode: toggle selection, don't open dialog.
+        # Steam-catalogue rows are not bulk-actionable in any source view
+        # (search included, where _active_tab may not say "steam").
         if self._select_mode:
+            if game_is_steam_row(game_data, getattr(self, "_active_tab", "")):
+                return
             appid = str(game_data.get("appid", "0"))
             if appid in self._selected_appids:
                 self._selected_appids.discard(appid)
@@ -586,7 +607,7 @@ class LibraryActionsMixin:
         # Steam-tab rows are catalogue entries, not ASSella installs. One click
         # opens the same action surface every other tab uses; the details page
         # is a destination inside it, not a hidden double-click side effect.
-        if getattr(self, "_active_tab", "") == "steam" or game_data.get("is_steam_tab"):
+        if game_is_steam_row(game_data, getattr(self, "_active_tab", "")):
             self._show_steam_game_chooser(game_data)
             return
 
@@ -714,7 +735,7 @@ class LibraryActionsMixin:
         if not game_data:
             return
 
-        if getattr(self, "_active_tab", "") == "steam" or game_data.get("is_steam_tab"):
+        if game_is_steam_row(game_data, getattr(self, "_active_tab", "")):
             return
         self._on_item_selected(item)
 
@@ -1236,6 +1257,12 @@ class LibraryActionsMixin:
             game_data = item.data(Qt.ItemDataRole.UserRole)
             if not game_data:
                 continue
+            if (
+                game_is_steam_row(game_data, getattr(self, "_active_tab", ""))
+                or game_data.get("atom_pending")
+                or game_data.get("assella_pending")
+            ):
+                continue
             aid = str(game_data.get("appid", "")).strip()
             if aid and aid not in ("0", "N/A", "unknown"):
                 visible_appids.add(aid)
@@ -1299,6 +1326,13 @@ class LibraryActionsMixin:
                 continue
             game_data = item.data(Qt.ItemDataRole.UserRole)
             if not game_data:
+                continue
+            if (
+                item.isHidden()
+                or game_is_steam_row(game_data, getattr(self, "_active_tab", ""))
+                or game_data.get("atom_pending")
+                or game_data.get("assella_pending")
+            ):
                 continue
             aid = str(game_data.get("appid", "")).strip()
             if aid in self._selected_appids:
@@ -1472,6 +1506,13 @@ class LibraryActionsMixin:
             game_data = item.data(Qt.ItemDataRole.UserRole)
             if not game_data:
                 continue
+            if (
+                item.isHidden()
+                or game_is_steam_row(game_data, getattr(self, "_active_tab", ""))
+                or game_data.get("atom_pending")
+                or game_data.get("assella_pending")
+            ):
+                continue
             appid = str(game_data.get("appid", "0"))
             if appid in self._selected_appids:
                 selected_games.append(game_data)
@@ -1566,8 +1607,7 @@ class LibraryActionsMixin:
             success_count, failed_names, _was_cancelled = result
 
             # Exit select mode and refresh list
-            self.select_mode_button.setChecked(False)
-            self._toggle_select_mode()
+            self._toggle_select_mode(False)
             self._refresh_game_list()
 
             if failed_names:
@@ -1618,6 +1658,13 @@ class LibraryActionsMixin:
             game_data = item.data(Qt.ItemDataRole.UserRole)
             if not game_data:
                 continue
+            if (
+                item.isHidden()
+                or game_is_steam_row(game_data, getattr(self, "_active_tab", ""))
+                or game_data.get("atom_pending")
+                or game_data.get("assella_pending")
+            ):
+                continue
             appid = str(game_data.get("appid", "0"))
             if appid in self._selected_appids:
                 selected_games.append(game_data)
@@ -1625,14 +1672,17 @@ class LibraryActionsMixin:
         if not selected_games:
             return
 
-        # Disable the button so it can't be double-clicked
-        self.selection_fab.setEnabled(False)
-        self.selection_fab.setText("Queueing...")
+        # Disable the action so it can't be double-clicked
+        if getattr(self, "selection_fab", None):
+            self.selection_fab.setEnabled(False)
+            self.selection_fab.setText("Queueing...")
+        if getattr(self, "btn_update", None):
+            self.btn_update.setEnabled(False)
+            self.btn_update.setText("Queueing...")
         self.info_label.setText(f"Queueing {len(selected_games)} game(s)...")
 
         # Exit select mode immediately
-        self.select_mode_button.setChecked(False)
-        self._toggle_select_mode()
+        self._toggle_select_mode(False)
 
         # Run the heavy work (zip parse + depot resolve) off the main thread
         threading.Thread(
@@ -1887,7 +1937,7 @@ class LibraryActionsMixin:
 
         # Steam rows use the same action popup as a single click; right-click no
         # longer grows its own menu with a different (and broken) folder action.
-        if getattr(self, "_active_tab", "") == "steam" or game_data.get("is_steam_tab"):
+        if game_is_steam_row(game_data, getattr(self, "_active_tab", "")):
             self._show_steam_game_chooser(game_data)
             return
 

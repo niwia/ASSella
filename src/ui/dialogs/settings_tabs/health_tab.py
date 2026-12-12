@@ -1,3 +1,4 @@
+import importlib.util
 import logging
 import os
 import sys
@@ -35,6 +36,9 @@ STYLE_FIX_CONFIG_BLINK_A = """
         background-color: #f59e0b;
         border-color: #fbbf24;
     }
+    QPushButton:focus {
+        border: 2px solid #ffffff;
+    }
     QPushButton:disabled {
         background-color: rgba(217, 119, 6, 0.25) !important;
         border: 1px solid rgba(245, 158, 11, 0.4) !important;
@@ -55,6 +59,9 @@ STYLE_FIX_CONFIG_BLINK_B = """
     QPushButton:hover {
         background-color: rgba(217, 119, 6, 0.45);
         border-color: rgba(245, 158, 11, 0.85);
+    }
+    QPushButton:focus {
+        border: 2px solid #fde68a;
     }
     QPushButton:disabled {
         background-color: rgba(217, 119, 6, 0.15) !important;
@@ -108,25 +115,34 @@ class HealthStatusTile(QPushButton):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 6, 8, 6)
-        layout.setSpacing(2)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(4)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.title_lbl = QLabel(title)
         self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title_lbl.setWordWrap(True)
-        self.title_lbl.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: rgba(255, 255, 255, 0.65); border: none; background: transparent;")
+        self.title_lbl.setStyleSheet(f"font-size: 8.5pt; font-weight: 600; color: {self._surface_tokens()['ink_muted']}; border: none; background: transparent;")
         self.title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(self.title_lbl)
 
         self.status_lbl = QLabel("Checking...")
         self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status_lbl.setWordWrap(True)
-        self.status_lbl.setStyleSheet("font-size: 10pt; font-weight: bold; color: #FFFFFF; border: none; background: transparent;")
+        self.status_lbl.setStyleSheet(f"font-size: 10pt; font-weight: bold; color: {self._surface_tokens()['ink']}; border: none; background: transparent;")
         self.status_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(self.status_lbl)
 
         self.set_state("neutral", "Checking...")
+
+    def _surface_tokens(self):
+        """Ink/tint tokens for the surface this tile sits on (settings bg)."""
+        from utils.color_utils import get_raised_surface_tokens
+        from utils.settings import get_settings
+
+        settings = get_settings()
+        surface = settings.value("background_color", "#111318", type=str) if settings else "#111318"
+        return get_raised_surface_tokens(surface)
 
     def set_state(self, state: str, text: str):
         self.status_lbl.setText(text)
@@ -146,10 +162,11 @@ class HealthStatusTile(QPushButton):
             color = "#E57373"
             hover_bg = "rgba(244, 67, 54, 0.22)"
         else:
-            bg = "rgba(255, 255, 255, 0.04)"
-            border = "rgba(255, 255, 255, 0.15)"
-            color = "rgba(255, 255, 255, 0.7)"
-            hover_bg = "rgba(255, 255, 255, 0.08)"
+            _toks = self._surface_tokens()
+            bg = _toks["tint"]
+            border = _toks["border"]
+            color = _toks["ink_faint"]
+            hover_bg = _toks["tint_hover"]
 
         self.status_lbl.setStyleSheet(f"font-size: 10.5pt; font-weight: bold; color: {color}; border: none; background: transparent;")
         self.setStyleSheet(f"""
@@ -161,6 +178,17 @@ class HealthStatusTile(QPushButton):
             QPushButton:hover {{
                 background-color: {hover_bg};
                 border-color: {color};
+            }}
+            QPushButton:pressed {{
+                background-color: {hover_bg};
+                border-color: {border};
+            }}
+            QPushButton:focus {{
+                border: 2px solid {color};
+            }}
+            QPushButton:disabled {{
+                background-color: {bg};
+                border: 1px solid {border};
             }}
         """)
 
@@ -237,6 +265,33 @@ def create_health_tab(dialog) -> QWidget:
     layout.setContentsMargins(12, 10, 12, 10)
     layout.setSpacing(8)
 
+    # Surface polarity for the labels/buttons below (dialog stylesheet
+    # already covers plain buttons; labels need the ink explicitly).
+    from utils.color_utils import get_best_foreground_color, surface_overlay_rgb
+
+    _bg = str(dialog.settings.value("background_color", "#111318"))
+    _ov = surface_overlay_rgb(_bg)
+    _ink = get_best_foreground_color(_bg, dark_color="#121214", light_color="#FFFFFF")
+
+    # PySocks backs Stealth-routed updates; warn up front when the interpreter
+    # running ASSella lacks it (e.g. launched with /usr/bin/python3).
+    if importlib.util.find_spec("socks") is None:
+        pysocks_warning = QLabel(
+            "PySocks missing — Stealth-routed updates will fail. "
+            "Install PySocks in the Python environment running ASSella."
+        )
+        pysocks_warning.setWordWrap(True)
+        pysocks_warning.setAccessibleName("PySocks missing warning")
+        pysocks_warning.setAccessibleDescription(pysocks_warning.text())
+        pysocks_warning.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        pysocks_warning.setStyleSheet(
+            f"color: {_ink}; background-color: rgba({_ov}, 0.08); "
+            f"border: 1px solid rgba({_ov}, 0.35); border-radius: 8px; "
+            "padding: 6px 10px; font-size: 9pt; font-weight: 600;"
+        )
+        dialog.health_pysocks_warning_lbl = pysocks_warning
+        layout.addWidget(pysocks_warning)
+
     # ── 1. SLSsteam Status (3-Button Status Row) ────────────────────────
     sls_card, sls_layout = dialog._create_card_frame("System & SLSsteam Status")
 
@@ -265,27 +320,15 @@ def create_health_tab(dialog) -> QWidget:
 
     dialog.health_sls_path_lbl = QLabel("Checking...")
     dialog.health_sls_path_lbl.setWordWrap(True)
-    dialog.health_sls_path_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.5); font-size: 8.5pt; font-family: monospace; border: none; background: transparent;")
+    dialog.health_sls_path_lbl.setStyleSheet(f"color: rgba({_ov}, 0.5); font-size: 8.5pt; font-family: monospace; border: none; background: transparent;")
     dialog.health_sls_path_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     path_row.addWidget(dialog.health_sls_path_lbl, 1)
 
     dialog.health_refresh_btn = QPushButton("Refresh Status")
     dialog.health_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-    dialog.health_refresh_btn.setStyleSheet(f"""
-        QPushButton {{
-            background-color: rgba(255, 255, 255, 0.08);
-            border: 1px solid rgba(255, 255, 255, 0.18);
-            border-radius: 6px;
-            color: #FFFFFF;
-            padding: 5px 14px;
-            font-size: 8.5pt;
-            font-weight: 500;
-        }}
-        QPushButton:hover {{
-            background-color: rgba(255, 255, 255, 0.16);
-            border-color: {dialog.accent_color};
-        }}
-    """)
+    # No local stylesheet: the Settings dialog's balanced QPushButton rule
+    # (radius, padding, hover/pressed/focus/disabled) already covers it.
+    dialog.health_refresh_btn.setFixedHeight(30)
     dialog.health_refresh_btn.clicked.connect(lambda: refresh_health_tab_status(dialog))
     path_row.addWidget(dialog.health_refresh_btn, 0)
 
@@ -296,47 +339,36 @@ def create_health_tab(dialog) -> QWidget:
     crab_row.setContentsMargins(2, 6, 2, 2)
     crab_row.setSpacing(8)
 
-    crab_btn_style = f"""
+    # Plain crab buttons use the dialog rule; only the danger tint is local.
+    # Disabled crab buttons likewise rely on the dialog :disabled state.
+    crab_danger_btn_style = f"""
         QPushButton {{
-            background-color: rgba(255, 255, 255, 0.08);
-            border: 1px solid rgba(255, 255, 255, 0.18);
-            border-radius: 6px;
-            color: #FFFFFF;
+            background-color: rgba(239, 68, 68, 0.10);
+            border: 1px solid rgba(239, 68, 68, 0.30);
+            border-radius: 8px;
+            color: #fca5a5;
             padding: 6px 14px;
             font-size: 8.5pt;
             font-weight: 500;
         }}
         QPushButton:hover {{
-            background-color: rgba(255, 255, 255, 0.16);
-            border-color: {dialog.accent_color};
-        }}
-    """
-    crab_danger_btn_style = """
-        QPushButton {
-            background-color: rgba(239, 68, 68, 0.10);
-            border: 1px solid rgba(239, 68, 68, 0.30);
-            border-radius: 6px;
-            color: #fca5a5;
-            padding: 6px 14px;
-            font-size: 8.5pt;
-            font-weight: 500;
-        }
-        QPushButton:hover {
             background-color: rgba(239, 68, 68, 0.22);
             border-color: rgba(239, 68, 68, 0.55);
-            color: #FFFFFF;
-        }
-    """
-    disabled_crab_style = """
-        QPushButton {
-            background-color: rgba(255, 255, 255, 0.05);
-            color: rgba(255, 255, 255, 0.35);
-            border: 1px solid rgba(255, 255, 255, 0.1);
-            border-radius: 6px;
-            padding: 6px 12px;
-            font-size: 9pt;
-            font-weight: 500;
-        }
+            color: {_ink};
+        }}
+        QPushButton:pressed {{
+            background-color: rgba(239, 68, 68, 0.28);
+            border-color: rgba(239, 68, 68, 0.55);
+            color: {_ink};
+        }}
+        QPushButton:focus {{
+            border: 2px solid rgba(239, 68, 68, 0.8);
+        }}
+        QPushButton:disabled {{
+            background-color: rgba({_ov}, 0.05);
+            color: rgba({_ov}, 0.35);
+            border: 1px solid rgba({_ov}, 0.1);
+        }}
     """
 
     from utils.helpers import is_arm64, is_nixos
@@ -350,11 +382,9 @@ def create_health_tab(dialog) -> QWidget:
     if _crab_unsupported_reason:
         dialog.health_h3adcrab_btn.setEnabled(False)
         dialog.health_h3adcrab_btn.setCursor(Qt.CursorShape.ForbiddenCursor)
-        dialog.health_h3adcrab_btn.setStyleSheet(disabled_crab_style)
         dialog.health_h3adcrab_btn.setToolTip(_crab_unsupported_reason)
     else:
         dialog.health_h3adcrab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        dialog.health_h3adcrab_btn.setStyleSheet(crab_btn_style)
         dialog.health_h3adcrab_btn.setToolTip("Install or update SLSsteam via Headcrab installer")
         dialog.health_h3adcrab_btn.clicked.connect(lambda: on_h3adcrab_clicked(dialog))
     crab_row.addWidget(dialog.health_h3adcrab_btn, 1)
@@ -363,7 +393,6 @@ def create_health_tab(dialog) -> QWidget:
     if _crab_unsupported_reason:
         dialog.health_r3set_crab_btn.setEnabled(False)
         dialog.health_r3set_crab_btn.setCursor(Qt.CursorShape.ForbiddenCursor)
-        dialog.health_r3set_crab_btn.setStyleSheet(disabled_crab_style)
         dialog.health_r3set_crab_btn.setToolTip(_crab_unsupported_reason)
     else:
         dialog.health_r3set_crab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -375,7 +404,6 @@ def create_health_tab(dialog) -> QWidget:
     dialog.health_smallcrab_btn = QPushButton("smallcrab")
     dialog.health_smallcrab_btn.setEnabled(False)
     dialog.health_smallcrab_btn.setCursor(Qt.CursorShape.ForbiddenCursor)
-    dialog.health_smallcrab_btn.setStyleSheet(disabled_crab_style)
     dialog.health_smallcrab_btn.setToolTip("smallcrab installer is temporarily disabled")
     crab_row.addWidget(dialog.health_smallcrab_btn, 1)
 
@@ -387,14 +415,13 @@ def create_health_tab(dialog) -> QWidget:
     steam_updates_row.setSpacing(8)
 
     dialog.health_steam_updates_lbl = QLabel("")
-    dialog.health_steam_updates_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.6); font-size: 8.5pt; font-weight: 400; border: none; background: transparent;")
+    dialog.health_steam_updates_lbl.setStyleSheet(f"color: rgba({_ov}, 0.6); font-size: 8.5pt; font-weight: 400; border: none; background: transparent;")
     dialog.health_steam_updates_lbl.setWordWrap(True)
     dialog.health_steam_updates_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
     steam_updates_row.addWidget(dialog.health_steam_updates_lbl, 1)
 
     dialog.health_steam_updates_btn = QPushButton("Disable Steam Updates")
     dialog.health_steam_updates_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-    dialog.health_steam_updates_btn.setStyleSheet(crab_btn_style)
     dialog.health_steam_updates_btn.setToolTip("Steam reads steam.cfg when it starts, so this applies on the next Steam start.")
     dialog.health_steam_updates_btn.clicked.connect(lambda: on_steam_updates_clicked(dialog))
     steam_updates_row.addWidget(dialog.health_steam_updates_btn, 0)
@@ -408,7 +435,7 @@ def create_health_tab(dialog) -> QWidget:
         sls_cfg_card, sls_cfg_layout = dialog._create_card_frame("SLS Config")
 
         sls_cfg_desc = QLabel("Validate and synchronize ~/.config/SLSsteam/config.yaml against upstream template.")
-        sls_cfg_desc.setStyleSheet("color: rgba(255, 255, 255, 0.6); font-size: 8.5pt; font-weight: 400; border: none; background: transparent;")
+        sls_cfg_desc.setStyleSheet(f"color: rgba({_ov}, 0.6); font-size: 8.5pt; font-weight: 400; border: none; background: transparent;")
         sls_cfg_desc.setWordWrap(True)
         sls_cfg_layout.addWidget(sls_cfg_desc)
 
@@ -416,30 +443,11 @@ def create_health_tab(dialog) -> QWidget:
         btn_row.setContentsMargins(0, 4, 0, 4)
         btn_row.setSpacing(10)
 
-        btn_style = """
-            QPushButton {
-                background-color: rgba(255, 255, 255, 0.08);
-                border: 1px solid rgba(255, 255, 255, 0.18);
-                border-radius: 8px;
-                color: #FFFFFF;
-                padding: 7px 16px;
-                font-size: 9.5pt;
-                font-weight: 500;
-            }
-            QPushButton:hover {
-                background-color: rgba(255, 255, 255, 0.16);
-                border-color: rgba(255, 255, 255, 0.32);
-            }
-            QPushButton:disabled {
-                background-color: rgba(255, 255, 255, 0.03) !important;
-                border: 1px solid rgba(255, 255, 255, 0.08) !important;
-                color: rgba(255, 255, 255, 0.3) !important;
-            }
-        """
-
+        # Check/Restore use the dialog's balanced QPushButton rule (no local
+        # duplicate); Fix Config keeps its amber blink styles above.
         dialog.assfixer_check_btn = QPushButton("Check")
         dialog.assfixer_check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        dialog.assfixer_check_btn.setStyleSheet(btn_style)
+        dialog.assfixer_check_btn.setFixedHeight(30)
         dialog.assfixer_check_btn.clicked.connect(lambda: run_assfixer_check(dialog))
         btn_row.addWidget(dialog.assfixer_check_btn)
 
@@ -452,7 +460,7 @@ def create_health_tab(dialog) -> QWidget:
 
         dialog.assfixer_restore_btn = QPushButton("Restore Backup")
         dialog.assfixer_restore_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        dialog.assfixer_restore_btn.setStyleSheet(btn_style)
+        dialog.assfixer_restore_btn.setFixedHeight(30)
         try:
             from utils.assfixer import has_config_backup
             dialog.assfixer_restore_btn.setEnabled(has_config_backup())
@@ -465,7 +473,7 @@ def create_health_tab(dialog) -> QWidget:
         sls_cfg_layout.addLayout(btn_row)
 
         dialog.assfixer_status_lbl = QLabel("")
-        dialog.assfixer_status_lbl.setStyleSheet("color: #a9b1d6; font-size: 8.5pt; margin-top: 2px; border: none; background: transparent;")
+        dialog.assfixer_status_lbl.setStyleSheet(f"color: rgba({_ov}, 0.65); font-size: 8.5pt; margin-top: 2px; border: none; background: transparent;")
         dialog.assfixer_status_lbl.setWordWrap(True)
         dialog.assfixer_status_lbl.hide()
         sls_cfg_layout.addWidget(dialog.assfixer_status_lbl)
@@ -502,12 +510,12 @@ def create_health_tab(dialog) -> QWidget:
     rec_header_row.addStretch()
 
     dialog.rec_score_badge = QLabel(f"{status_dot()} Checking...")
-    dialog.rec_score_badge.setStyleSheet("font-size: 8.5pt; font-weight: bold; color: #81C784; background: rgba(76, 175, 80, 0.12); border: 1px solid rgba(76, 175, 80, 0.35); border-radius: 6px; padding: 2px 10px;")
+    dialog.rec_score_badge.setStyleSheet("font-size: 8.5pt; font-weight: bold; color: #81C784; background: rgba(76, 175, 80, 0.12); border: 1px solid rgba(76, 175, 80, 0.35); border-radius: 8px; padding: 2px 10px;")
     rec_header_row.addWidget(dialog.rec_score_badge)
     rec_layout.addLayout(rec_header_row)
 
     rec_desc = QLabel("Essential settings recommended for the optimal ASSella workflow.")
-    rec_desc.setStyleSheet("color: rgba(255, 255, 255, 0.6); font-size: 8.5pt; font-weight: 400; border: none; background: transparent; margin-bottom: 4px;")
+    rec_desc.setStyleSheet(f"color: rgba({_ov}, 0.6); font-size: 8.5pt; font-weight: 400; border: none; background: transparent; margin-bottom: 4px;")
     rec_desc.setWordWrap(True)
     rec_layout.addWidget(rec_desc)
 
@@ -545,24 +553,38 @@ def create_health_tab(dialog) -> QWidget:
     dialog.health_apply_rec_btn = QPushButton("Apply Recommended Settings")
     dialog.health_apply_rec_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     dialog.health_apply_rec_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    _on_accent = get_best_foreground_color(
+        str(dialog.accent_color), dark_color="#121214", light_color="#FFFFFF"
+    )
+    dialog.health_apply_rec_btn.setFixedHeight(30)
     dialog.health_apply_rec_btn.setStyleSheet(f"""
         QPushButton {{
             background-color: {dialog.accent_color};
-            color: #000000;
-            border: none;
+            color: {_on_accent};
+            border: 1px solid {dialog.accent_color};
             border-radius: 8px;
-            padding: 10px 20px;
+            padding: 6px 16px;
             font-size: 9.5pt;
             font-weight: bold;
             margin-top: 6px;
         }}
         QPushButton:hover {{
-            background-color: #FFFFFF;
+            background-color: rgba({_ov}, 0.18);
+            color: {_ink};
+            border-color: {dialog.accent_color};
+        }}
+        QPushButton:pressed {{
+            background-color: rgba({_ov}, 0.24);
+            color: {_ink};
+            border-color: {dialog.accent_color};
+        }}
+        QPushButton:focus {{
+            border: 2px solid {dialog.accent_color};
         }}
         QPushButton:disabled {{
-            background-color: rgba(255, 255, 255, 0.05) !important;
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-            color: rgba(255, 255, 255, 0.28) !important;
+            background-color: rgba({_ov}, 0.05) !important;
+            border: 1px solid rgba({_ov}, 0.1) !important;
+            color: rgba({_ov}, 0.28) !important;
         }}
     """)
     dialog.health_apply_rec_btn.clicked.connect(lambda: apply_health_recommended_settings(dialog))
@@ -732,7 +754,7 @@ def update_rec_score_badge(dialog) -> None:
             "font-size: 8.5pt; font-weight: bold; color: #81C784; "
             "background: rgba(76, 175, 80, 0.12); "
             "border: 1px solid rgba(76, 175, 80, 0.35); "
-            "border-radius: 6px; padding: 2px 10px;"
+            "border-radius: 8px; padding: 2px 10px;"
         )
         if hasattr(dialog, "health_apply_rec_btn") and dialog.health_apply_rec_btn:
             dialog.health_apply_rec_btn.setEnabled(False)
@@ -743,7 +765,7 @@ def update_rec_score_badge(dialog) -> None:
             "font-size: 8.5pt; font-weight: bold; color: #FFB74D; "
             "background: rgba(255, 152, 0, 0.12); "
             "border: 1px solid rgba(255, 152, 0, 0.35); "
-            "border-radius: 6px; padding: 2px 10px;"
+            "border-radius: 8px; padding: 2px 10px;"
         )
         if hasattr(dialog, "health_apply_rec_btn") and dialog.health_apply_rec_btn:
             dialog.health_apply_rec_btn.setEnabled(True)

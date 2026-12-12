@@ -21,7 +21,6 @@ from ui.widgets.active_game_card import ActiveGameCard
 from ui.widgets.recent_activity_item import RecentActivityItemWidget
 from ui.widgets.updates_panel import UpdatesPanel, UpdateItemWidget
 from utils.qt_utils import clear_layout
-from utils.paths import Paths
 
 if TYPE_CHECKING:
     from ui.main_window import MainWindow
@@ -83,16 +82,43 @@ class SimplifiedTerminalWidget(QWidget):
 
     @pyqtSlot()
     def _on_update_check_started(self):
-        if hasattr(self, "refresh_updates_btn") and self.refresh_updates_btn:
-            self.refresh_updates_btn.set_loading(True)
-            self.refresh_updates_btn.setToolTip("Checking for updates...")
+        self._set_refresh_loading(True)
 
     @pyqtSlot()
     def _on_update_check_finished(self):
-        if hasattr(self, "refresh_updates_btn") and self.refresh_updates_btn:
-            self.refresh_updates_btn.set_loading(False)
-            self.refresh_updates_btn.setToolTip("Force re-check updates for all games")
+        self._set_refresh_loading(False)
         self.update_stats(immediate=True)
+
+    def _set_refresh_loading(self, loading: bool) -> None:
+        """Drive the "Check again" pill's spinner/text swap in one place."""
+        btn = getattr(self, "refresh_updates_btn", None)
+        if btn is None:
+            return
+        btn.set_loading(bool(loading))
+        # Spinner-only while checking (centred in the pill); the words
+        # come back untouched when the check finishes.
+        btn.setText("" if loading else "Check again")
+        btn.setToolTip(
+            "Checking for updates..." if loading else "Force re-check updates for all games"
+        )
+
+    def _pager_row_layout(self):
+        """The Home headline row layout, when hosted by a real MainWindow.
+
+        Bare/fake windows (tests) have no pager row; callers fall back to
+        keeping the action pills in the updates heading there.
+        """
+        layout = getattr(self.main_window, "pager_row_layout", None)
+        if layout is None:
+            return None
+        pager = getattr(self.main_window, "status_pager", None)
+        try:
+            if pager is not None and layout.indexOf(pager) >= 0:
+                return layout
+        except RuntimeError:
+            logger.debug("Home pager layout unavailable", exc_info=True)
+            return None
+        return None
 
     def disconnect_signals(self):
         """Disconnect signals from GameManager on widget teardown."""
@@ -119,13 +145,14 @@ class SimplifiedTerminalWidget(QWidget):
         self.idle_widget = QWidget()
         idle_layout = QHBoxLayout(self.idle_widget)
         idle_layout.setContentsMargins(0, 0, 0, 0)
-        idle_layout.setSpacing(8)
+        idle_layout.setSpacing(20)
 
+        # Flat panels on the theme canvas (update_style() re-derives the
+        # divider/title colours for the current background on theme change).
         panel_style = """
             QFrame {
-                background-color: rgba(18, 18, 22, 230);
-                border: 1px solid rgba(255, 255, 255, 12);
-                border-radius: 6px;
+                background: transparent;
+                border: none;
             }
             QLabel {
                 border: none;
@@ -156,13 +183,24 @@ class SimplifiedTerminalWidget(QWidget):
 
         # Column 1: Available Updates (formerly Column 2)
         self.panel_mid = UpdatesPanel(self)
-        self.panel_mid.setFrameShape(QFrame.Shape.StyledPanel)
+        self.panel_mid.setFrameShape(QFrame.Shape.NoFrame)
         self.panel_mid.setStyleSheet(panel_style)
         mid_layout = QVBoxLayout(self.panel_mid)
-        mid_layout.setContentsMargins(8, 6, 8, 6)
-        mid_layout.setSpacing(4)
+        mid_layout.setContentsMargins(2, 4, 2, 4)
+        mid_layout.setSpacing(8)
 
-        self.updates_title = QLabel("PENDING UPDATES")
+        self.updates_title = QLabel("Pending updates")
+        # Same heading row height as the history column so both titles
+        # share a baseline above their lists.
+        self.updates_title.setMinimumHeight(24)
+        self.updates_title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        # Kept alive hidden for older callers; the lists no longer carry
+        # divider chrome under their headings.
+        self.updates_divider = QFrame(self.panel_mid)
+        self.updates_divider.setObjectName("updates_divider")
+        self.updates_divider.setFrameShape(QFrame.Shape.HLine)
+        self.updates_divider.setFixedHeight(1)
+        self.updates_divider.hide()
         self.updates_scroll = QScrollArea()
         self.updates_scroll.setWidgetResizable(True)
         self.updates_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
@@ -172,69 +210,98 @@ class SimplifiedTerminalWidget(QWidget):
         self.updates_scroll_widget = QWidget()
         self.updates_scroll_widget.setStyleSheet("background: transparent;")
         self.updates_scroll_layout = QVBoxLayout(self.updates_scroll_widget)
-        self.updates_scroll_layout.setContentsMargins(0, 0, 0, 0)
-        self.updates_scroll_layout.setSpacing(2)
+        # Inset inside the rounded list container (styled in update_style).
+        self.updates_scroll_layout.setContentsMargins(8, 8, 8, 8)
+        # Same 4px row rhythm as the activity list so both columns scan alike.
+        self.updates_scroll_layout.setSpacing(4)
         self.updates_scroll.setWidget(self.updates_scroll_widget)
 
-        mid_layout.addWidget(self.updates_title)
+        # Heading is title-only now: the actions moved up beside the
+        # Home headline. `_actions_inline` tells position_update_all_btn()
+        # the pills are layout-managed wherever they ended up.
+        self._actions_inline = True
+        updates_heading_layout = QHBoxLayout()
+        updates_heading_layout.setContentsMargins(0, 0, 0, 0)
+        updates_heading_layout.setSpacing(6)
+        updates_heading_layout.addWidget(
+            self.updates_title, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        updates_heading_layout.addStretch(1)
+        self.updates_heading_layout = updates_heading_layout
+        mid_layout.addLayout(updates_heading_layout)
         mid_layout.addWidget(self.updates_scroll, 1)
 
-        # Floating Update All Action Button
-        self.update_all_btn = QPushButton("⟳ Update All (0)", self.panel_mid)
-        self.update_all_btn.setFixedHeight(36)
-        self.update_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.update_all_btn.clicked.connect(self.main_window.run_update_all_flow)
-        self.update_all_btn.hide()
-
-        # Floating Refresh Updates Button (ProgressButton with loading animation)
+        # "Check again" (was the heading refresh icon) and "Update all"
+        # pills: reparented into the pager row on creation when the real
+        # MainWindow hosts one (inserted before "+ Add game"); bare/fake
+        # windows keep them in this heading so the terminal still works.
         from ui.progress_button import ProgressButton
-        from utils.color_utils import get_best_foreground_color, get_dark_container_color, make_svg_icon
-        from PyQt6.QtCore import QSize
 
         accent = getattr(self.main_window, "accent_color", "#C06C84") or "#C06C84"
-        fg = get_best_foreground_color(accent, dark_color="#121214", light_color="#FFFFFF")
-        disabled_bg = get_dark_container_color(accent)
+        _bg = str(getattr(self.main_window, "background_color", None) or "#111318")
 
-        self.refresh_updates_btn = ProgressButton("", self.panel_mid)
-        self.refresh_updates_btn.setFixedSize(36, 36)
+        headline_layout = self._pager_row_layout()
+        pill_parent = (
+            headline_layout.parentWidget() if headline_layout is not None else self.panel_mid
+        )
+
+        self.refresh_updates_btn = ProgressButton("Check again", pill_parent)
+        self.refresh_updates_btn.setObjectName("check_again_button")
+        self.refresh_updates_btn.setFixedHeight(36)
+        self.refresh_updates_btn.setMinimumWidth(104)
+        self.refresh_updates_btn.setAccessibleName("Check again")
+        self.refresh_updates_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.refresh_updates_btn.setAutoDefault(False)
         self.refresh_updates_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.refresh_updates_btn.clicked.connect(self.main_window.force_check_all_updates)
-        icon_ref = make_svg_icon(Paths.icon("ref3.svg"), fg, size=20)
-        self.refresh_updates_btn.setIcon(icon_ref)
-        self.refresh_updates_btn.setIconSize(QSize(20, 20))
         self.refresh_updates_btn.setToolTip("Force re-check updates for all games")
-        self.refresh_updates_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {accent};
-                color: {fg};
-                border: none;
-                border-radius: 18px;
-                padding: 0px;
-            }}
-            QPushButton:hover {{
-                background-color: #FFFFFF;
-                color: #000000;
-            }}
-            QPushButton:pressed {{
-                background-color: {disabled_bg};
-            }}
-            QPushButton:disabled {{
-                background-color: {disabled_bg};
-                opacity: 0.5;
-            }}
-        """)
+        self.refresh_updates_btn.setStyleSheet(self._flat_refresh_style(accent, _bg))
+
+        self.update_all_btn = QPushButton("Update all", pill_parent)
+        self.update_all_btn.setObjectName("update_all_button")
+        self.update_all_btn.setFixedHeight(36)
+        self.update_all_btn.setMinimumWidth(96)
+        self.update_all_btn.setAccessibleName("Update All")
+        self.update_all_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.update_all_btn.setAutoDefault(False)
+        self.update_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_all_btn.clicked.connect(self.main_window.run_update_all_flow)
+        self.update_all_btn.setStyleSheet(self._update_all_pill_style(accent, _bg))
+        self.update_all_btn.hide()
+
+        if headline_layout is not None:
+            add_btn = getattr(self.main_window, "add_game_button", None)
+            insert_at = headline_layout.indexOf(add_btn) if add_btn is not None else -1
+            at = insert_at if insert_at >= 0 else headline_layout.count()
+            headline_layout.insertWidget(at, self.refresh_updates_btn)
+            headline_layout.insertWidget(at + 1, self.update_all_btn)
+        else:
+            updates_heading_layout.addWidget(
+                self.refresh_updates_btn, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            updates_heading_layout.addWidget(
+                self.update_all_btn, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
         self.refresh_updates_btn.show()
-        self.refresh_updates_btn.raise_()
 
         # Column 2: Session Activity Log (formerly Column 3)
         self.panel_right = QFrame()
-        self.panel_right.setFrameShape(QFrame.Shape.StyledPanel)
+        self.panel_right.setFrameShape(QFrame.Shape.NoFrame)
         self.panel_right.setStyleSheet(panel_style)
         right_layout = QVBoxLayout(self.panel_right)
-        right_layout.setContentsMargins(8, 6, 8, 6)
-        right_layout.setSpacing(4)
+        right_layout.setContentsMargins(2, 4, 2, 4)
+        right_layout.setSpacing(8)
 
-        self.history_title = QLabel("RECENT ACTIVITY")
+        self.history_title = QLabel("Recent activity")
+        # Match the updates heading row height/alignment (see above).
+        self.history_title.setMinimumHeight(24)
+        self.history_title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        # Hidden back-compat object (see updates_divider).
+        self.history_divider = QFrame(self.panel_right)
+        self.history_divider.setObjectName("history_divider")
+        self.history_divider.setFrameShape(QFrame.Shape.HLine)
+        self.history_divider.setFixedHeight(1)
+        self.history_divider.hide()
         self.history_scroll = QScrollArea()
         self.history_scroll.setWidgetResizable(True)
         self.history_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
@@ -244,7 +311,7 @@ class SimplifiedTerminalWidget(QWidget):
         self.history_scroll_widget = QWidget()
         self.history_scroll_widget.setStyleSheet("background: transparent;")
         self.history_scroll_layout = QVBoxLayout(self.history_scroll_widget)
-        self.history_scroll_layout.setContentsMargins(0, 0, 0, 0)
+        self.history_scroll_layout.setContentsMargins(8, 8, 8, 8)
         self.history_scroll_layout.setSpacing(4)
         self.history_scroll.setWidget(self.history_scroll_widget)
 
@@ -253,7 +320,13 @@ class SimplifiedTerminalWidget(QWidget):
 
         self.update_history_display()
 
-        # Add panels to idle layout (now 2 columns instead of 3)
+        # Two list columns separated by a plain gap (reference layout);
+        # the divider widget stays alive hidden for older callers.
+        self.columns_divider = QFrame(self.idle_widget)
+        self.columns_divider.setObjectName("columns_divider")
+        self.columns_divider.setFrameShape(QFrame.Shape.VLine)
+        self.columns_divider.setFixedWidth(1)
+        self.columns_divider.hide()
         idle_layout.addWidget(self.panel_mid, 1)
         idle_layout.addWidget(self.panel_right, 1)
 
@@ -350,8 +423,12 @@ class SimplifiedTerminalWidget(QWidget):
         placeholder = getattr(self, "_updates_placeholder", None)
         if not self._live_widget(placeholder):
             placeholder = QLabel(text)
-            placeholder.setStyleSheet("color: #888888; font-style: italic; font-size: 9pt;")
-            placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            _bg, _accent = self._theme_bg_accent()
+            placeholder.setStyleSheet(
+                f"color: {self._canvas_muted_hex(_bg)}; font-style: italic; font-size: 9pt;"
+            )
+            # Left-aligned like the rows it stands in for, not floating centred.
+            placeholder.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             self._updates_placeholder = placeholder
         elif placeholder.text() != text:
             placeholder.setText(text)
@@ -362,8 +439,11 @@ class SimplifiedTerminalWidget(QWidget):
         placeholder = getattr(self, "_history_placeholder", None)
         if not self._live_widget(placeholder):
             placeholder = QLabel("No recent installation activity")
-            placeholder.setStyleSheet("color: #888888; font-style: italic; font-size: 9pt;")
-            placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            _bg, _accent = self._theme_bg_accent()
+            placeholder.setStyleSheet(
+                f"color: {self._canvas_muted_hex(_bg)}; font-style: italic; font-size: 9pt;"
+            )
+            placeholder.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             self._history_placeholder = placeholder
         return placeholder
 
@@ -424,29 +504,24 @@ class SimplifiedTerminalWidget(QWidget):
         total_key_syncs = len(at0m_key_ready)
         total_updates = total_downloads + total_key_syncs
 
-        # Show/Hide/Configure the Floating Update All Action Button
+        # Headline count first: the pager shows it at idle (deferred
+        # behind any transient ticker / warning / broadcast lock).
+        _pager = getattr(self.main_window, "status_pager", None)
+        if _pager is not None and hasattr(_pager, "set_update_count"):
+            _pager.set_update_count(total_updates)
+
+        # Show/Hide/Configure the headline Update all pill. The count
+        # lives in the headline now, so the pill text stays plain and
+        # the games/keys breakdown stays in its tooltip.
         accent = getattr(self.main_window, "accent_color", "#C06C84") or "#C06C84"
         bg = getattr(self.main_window, "background_color", "#000000") or "#000000"
 
-        from utils.color_utils import get_best_foreground_color, get_dark_container_color, make_svg_icon
-        from PyQt6.QtCore import QSize
-
-        fg = get_best_foreground_color(accent, dark_color="#121214", light_color="#FFFFFF")
-        disabled_bg = get_dark_container_color(accent)
+        from utils.color_utils import get_best_foreground_color
 
         if hasattr(self, "update_all_btn") and self.update_all_btn:
             if total_updates > 0:
-                if total_key_syncs and total_downloads:
-                    self.update_all_btn.setText(
-                        f" Update All ({total_downloads} games + {total_key_syncs} keys)"
-                    )
-                elif total_key_syncs:
-                    self.update_all_btn.setText(f" Update All ({total_key_syncs} keys)")
-                else:
-                    self.update_all_btn.setText(f" Update All ({total_downloads})")
-                icon_cloud = make_svg_icon(Paths.icon("dl_cloud.svg"), fg, size=18)
-                self.update_all_btn.setIcon(icon_cloud)
-                self.update_all_btn.setIconSize(QSize(18, 18))
+                if self.update_all_btn.text() != "Update all":
+                    self.update_all_btn.setText("Update all")
 
                 is_all_running = getattr(self.main_window, "_update_all_running", False)
                 self.update_all_btn.setEnabled(not is_all_running)
@@ -465,72 +540,32 @@ class SimplifiedTerminalWidget(QWidget):
                 else:
                     self.update_all_btn.setToolTip("Queue updates for all pending games")
 
-                self.update_all_btn.setStyleSheet(f"""
-                    QPushButton {{
-                        background-color: {accent};
-                        color: {fg};
-                        border: none;
-                        border-radius: 18px;
-                        font-weight: bold;
-                        font-size: 9.5pt;
-                        padding-left: 10px;
-                        padding-right: 14px;
-                    }}
-                    QPushButton:hover {{
-                        background-color: #FFFFFF;
-                        color: #000000;
-                    }}
-                    QPushButton:pressed {{
-                        background-color: {disabled_bg};
-                        color: #FFFFFF;
-                    }}
-                    QPushButton:disabled {{
-                        background-color: {disabled_bg};
-                        color: rgba(255, 255, 255, 0.4);
-                    }}
-                """)
+                _style_key = (accent, bg)
+                if getattr(self, "_update_all_style_key", None) != _style_key:
+                    self._update_all_style_key = _style_key
+                    self.update_all_btn.setStyleSheet(
+                        self._update_all_pill_style(accent, bg)
+                    )
                 self.update_all_btn.show()
             else:
                 self.update_all_btn.hide()
 
-        # Show/Configure the Floating Refresh Updates Button (Always visible)
+        # Show/Configure the headline "Check again" pill (always visible)
         if hasattr(self, "refresh_updates_btn") and self.refresh_updates_btn:
             is_checking = False
             if hasattr(self.main_window, "game_manager") and self.main_window.game_manager:
                 gm = self.main_window.game_manager
                 is_checking = (getattr(gm, "manifest_check_task", None) is not None or getattr(gm, "manifest_check_runner", None) is not None)
 
-            if is_checking:
-                self.refresh_updates_btn.set_loading(True)
-                self.refresh_updates_btn.setToolTip("Checking for updates...")
-            else:
-                self.refresh_updates_btn.set_loading(False)
-                self.refresh_updates_btn.setText("")
-                icon_ref = make_svg_icon(Paths.icon("ref3.svg"), fg, size=20)
-                self.refresh_updates_btn.setIcon(icon_ref)
-                self.refresh_updates_btn.setIconSize(QSize(20, 20))
-                self.refresh_updates_btn.setToolTip("Force re-check updates for all games")
+            # Spinner colour follows the canvas ink while checking.
+            refresh_fg = get_best_foreground_color(bg, dark_color="#121214", light_color="#FFFFFF")
+            self._set_refresh_loading(is_checking)
 
-            self.refresh_updates_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: {accent};
-                    color: {fg};
-                    border: none;
-                    border-radius: 18px;
-                    padding: 0px;
-                }}
-                QPushButton:hover {{
-                    background-color: #FFFFFF;
-                    color: #000000;
-                }}
-                QPushButton:pressed {{
-                    background-color: {disabled_bg};
-                }}
-                QPushButton:disabled {{
-                    background-color: {disabled_bg};
-                    opacity: 0.5;
-                }}
-            """)
+            self.refresh_updates_btn._spinner_color = refresh_fg
+            _refresh_key = (accent, bg)
+            if getattr(self, "_refresh_style_key", None) != _refresh_key:
+                self._refresh_style_key = _refresh_key
+                self.refresh_updates_btn.setStyleSheet(self._flat_refresh_style(accent, bg))
             self.refresh_updates_btn.show()
 
         # Trigger positioning layout check
@@ -550,6 +585,7 @@ class SimplifiedTerminalWidget(QWidget):
             return
 
         accent = getattr(self.main_window, "accent_color", "#C06C84") or "#C06C84"
+        row_bg, _row_accent = self._theme_bg_accent()
         sync_callback = getattr(self.main_window, "sync_at0m_keys", None)
         running_appids = getattr(self.main_window, "_at0m_key_syncs_running", None) or set()
         action_tooltip = (
@@ -578,6 +614,7 @@ class SimplifiedTerminalWidget(QWidget):
                 action_tooltip=(
                     action_tooltip if action_text else ""
                 ),
+                background_color=row_bg,
             )
 
         # Reconcile instead of clear+rebuild: a row is keyed by
@@ -606,9 +643,12 @@ class SimplifiedTerminalWidget(QWidget):
                 row.appid = appid
                 row.name = label
                 row.accent_color = accent
+                if hasattr(row, "apply_theme"):
+                    row.apply_theme(background_color=row_bg, accent_color=accent)
 
             if getattr(row, "lbl", None) is not None and row.lbl.text() != label:
                 row.lbl.setText(label)
+                row.lbl.setToolTip(label)
             badge = getattr(row, "badge", None)
             if badge is not None and badge.text() != badge_text:
                 badge.setText(badge_text)
@@ -679,14 +719,9 @@ class SimplifiedTerminalWidget(QWidget):
             self._reconcile_layout(self.history_scroll_layout, [placeholder])
             return
 
-        # Reuse the separators already in the layout (they are stateless);
-        # extras are dropped by _reconcile_layout with the removed rows.
-        separators = []
-        for index in range(self.history_scroll_layout.count()):
-            item = self.history_scroll_layout.itemAt(index)
-            widget = item.widget() if item is not None else None
-            if widget is not None and getattr(widget, "_history_separator", False):
-                separators.append(widget)
+        # No separator widgets between rows: the layout's 4px spacing (the
+        # same rhythm as the updates list) separates them, so history rows
+        # keep the updates vertical pitch with no extra divider height.
 
         # Reconcile instead of clear+rebuild: entries are keyed by content
         # (+ occurrence index for exact duplicates), so prepending a new
@@ -703,20 +738,20 @@ class SimplifiedTerminalWidget(QWidget):
 
             item_widget = existing_rows.get(key)
             if not self._live_widget(item_widget):
-                item_widget = RecentActivityItemWidget(entry, parent_terminal=self)
+                _hist_bg, _hist_accent = self._theme_bg_accent()
+                item_widget = RecentActivityItemWidget(
+                    entry,
+                    parent_terminal=self,
+                    accent_color=_hist_accent,
+                    background_color=_hist_bg,
+                )
+            elif hasattr(item_widget, "apply_theme"):
+                _hist_bg, _hist_accent = self._theme_bg_accent()
+                item_widget.apply_theme(
+                    background_color=_hist_bg, accent_color=_hist_accent
+                )
             new_rows[key] = item_widget
             desired.append(item_widget)
-
-            if index < len(history) - 1:
-                if separators:
-                    line = separators.pop(0)
-                else:
-                    line = QFrame()
-                    line.setFrameShape(QFrame.Shape.HLine)
-                    line.setFrameShadow(QFrame.Shadow.Sunken)
-                    line.setStyleSheet("background-color: rgba(255, 255, 255, 0.05); border: none; height: 1px;")
-                    line._history_separator = True
-                desired.append(line)
 
         self._history_rows = new_rows
         self._reconcile_layout(self.history_scroll_layout, desired)
@@ -767,22 +802,247 @@ class SimplifiedTerminalWidget(QWidget):
     def set_updates_checking_progress(self, current: int, total: int):
         if hasattr(self, "updates_title") and self.updates_title:
             if current >= 0 and total > 0:
-                self.updates_title.setText(f"PENDING UPDATES (CHECKING {current}/{total})")
+                self.updates_title.setText(f"Pending updates (checking {current}/{total})")
             else:
-                self.updates_title.setText("PENDING UPDATES")
+                self.updates_title.setText("Pending updates")
+
+    def _canvas_muted_hex(self, bg: str) -> str:
+        """Muted ink guaranteed readable on the canvas (for placeholders)."""
+        try:
+            from PyQt6.QtGui import QColor
+
+            from ui.theme import _mix, _readable_on
+            from utils.color_utils import get_best_foreground_color
+
+            bg_color = QColor(str(bg))
+            if not bg_color.isValid():
+                bg_color = QColor("#111318")
+            ink = get_best_foreground_color(
+                bg_color.name(), dark_color="#121214", light_color="#FFFFFF"
+            )
+            return _readable_on(_mix(bg_color, QColor(ink), 0.62), bg_color, 4.5).name()
+        except Exception:
+            return "#888888"
+
+    def _theme_bg_accent(self):
+        """(canvas bg, accent) for the terminal and its rows."""
+        bg = str(
+            getattr(self.main_window, "background_color", None)
+            or (
+                self.main_window.settings.value("background_color", "#111318", type=str)
+                if hasattr(self.main_window, "settings") and self.main_window.settings
+                else "#111318"
+            )
+            or "#111318"
+        )
+        accent = str(
+            getattr(self.main_window, "accent_color", None)
+            or (
+                self.main_window.settings.value("accent_color", "#C06C84", type=str)
+                if hasattr(self.main_window, "settings") and self.main_window.settings
+                else "#C06C84"
+            )
+            or "#C06C84"
+        )
+        return bg, accent
+
+    def _flat_refresh_style(self, accent: str, bg: str) -> str:
+        """Smooth filled pill for the headline "Check again" action.
+
+        Subtle translucent fills step on hover/press; a same-width
+        transparent border everywhere means no rough outline and no
+        geometry shift. Focus fills a step further and gains a
+        same-width readable-accent border (radius-following, with
+        Qt's jagged dotted focus rect switched off).
+        """
+        from PyQt6.QtGui import QColor
+
+        from ui.theme import _readable_on
+        from utils.color_utils import surface_overlay_rgb
+
+        overlay = surface_overlay_rgb(str(bg))
+        focus_ring = _readable_on(QColor(str(accent)), QColor(str(bg)), 4.5).name()
+        return f"""
+            QPushButton {{
+                background-color: rgba({overlay}, 0.05);
+                border: 1px solid transparent;
+                border-radius: 18px;
+                padding: 0px 16px;
+                font-size: 10pt;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: rgba({overlay}, 0.12);
+                border: 1px solid transparent;
+            }}
+            QPushButton:pressed {{
+                background-color: rgba({overlay}, 0.18);
+                border: 1px solid transparent;
+            }}
+            QPushButton:focus {{
+                background-color: rgba({overlay}, 0.12);
+                border: 1px solid {focus_ring};
+                outline: none;
+            }}
+            QPushButton:disabled {{
+                background-color: rgba({overlay}, 0.04);
+                color: rgba({overlay}, 0.45);
+                border: 1px solid transparent;
+            }}
+        """
+
+    def _update_all_pill_style(self, accent: str, bg: str) -> str:
+        """Solid accent pill for the headline "Update all" action.
+
+        Hover/press step the accent fill toward its ink (no harsh
+        contrasting edge); focus keeps a same-width ink border that
+        follows the radius, with Qt's jagged dotted rect off.
+        """
+        from PyQt6.QtGui import QColor
+
+        from ui.theme import _mix
+        from utils.color_utils import get_best_foreground_color, get_dark_container_color
+
+        fg = get_best_foreground_color(accent, dark_color="#121214", light_color="#FFFFFF")
+        disabled_bg = get_dark_container_color(accent)
+        accent_q = QColor(str(accent))
+        fg_q = QColor(fg)
+        hover_bg = _mix(accent_q, fg_q, 0.12).name() if accent_q.isValid() else accent
+        pressed_bg = _mix(accent_q, fg_q, 0.22).name() if accent_q.isValid() else accent
+        return f"""
+            QPushButton {{
+                background-color: {accent};
+                color: {fg};
+                border: 1px solid transparent;
+                border-radius: 18px;
+                padding: 0px 18px;
+                font-weight: 600;
+                font-size: 10pt;
+            }}
+            QPushButton:hover {{
+                background-color: {hover_bg};
+                color: {fg};
+                border: 1px solid transparent;
+            }}
+            QPushButton:pressed {{
+                background-color: {pressed_bg};
+                color: {fg};
+                border: 1px solid transparent;
+            }}
+            QPushButton:focus {{
+                background-color: {hover_bg};
+                color: {fg};
+                border: 1px solid {fg};
+                outline: none;
+            }}
+            QPushButton:disabled {{
+                background-color: {disabled_bg};
+                color: rgba(255, 255, 255, 0.4);
+                border: 1px solid transparent;
+            }}
+        """
 
     def update_style(self):
         accent = self.main_window.accent_color or "#C06C84"
-        accent_style = f"color: {accent};"
+        # Panels are flat on the theme canvas now, so title ink must read on
+        # the canvas background (not on the old always-dark panel).
+        from PyQt6.QtGui import QColor
+
+        from ui.theme import _readable_on
+        from utils.color_utils import surface_overlay_rgb
+
+        bg, accent = self._theme_bg_accent()
+        overlay = surface_overlay_rgb(bg)
+        accent_ink = _readable_on(QColor(str(accent)), QColor(bg), 4.5).name()
+        accent_style = f"color: {accent_ink};"
+
+        panel_style = """
+            QFrame {
+                background: transparent;
+                border: none;
+            }
+            QLabel {
+                border: none;
+                background: transparent;
+            }
+        """
+        for panel_attr in ("panel_mid", "panel_right"):
+            panel = getattr(self, panel_attr, None)
+            if panel is not None:
+                panel.setStyleSheet(panel_style)
+        divider_style = f"background-color: rgba({overlay}, 0.16); border: none;"
+        for divider_attr in ("updates_divider", "history_divider", "columns_divider"):
+            divider = getattr(self, divider_attr, None)
+            if divider is not None:
+                divider.setStyleSheet(divider_style)
+        # Scrollbars follow the canvas polarity too (were hard-coded white).
+        scrollbar_style = f"""
+            QScrollBar:vertical {{
+                border: none; background: rgba({overlay}, 0.04);
+                width: 4px; margin: 0px; border-radius: 2px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: rgba({overlay}, 0.22); min-height: 20px; border-radius: 2px;
+            }}
+            QScrollBar::handle:vertical:hover {{ background: rgba({overlay}, 0.40); }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
+        """
+        for _scroll_attr in ("updates_scroll", "history_scroll"):
+            _scroll = getattr(self, _scroll_attr, None)
+            if _scroll is not None:
+                _scroll.verticalScrollBar().setStyleSheet(scrollbar_style)
+        # Softly rounded list containers (reference dashboard): a faint
+        # raised tint + hairline border on the canvas polarity, with the
+        # rows themselves staying transparent inside.
+        list_style = (
+            f"QScrollArea {{ background-color: rgba({overlay}, 0.045);"
+            f" border: 1px solid rgba({overlay}, 0.14); border-radius: 12px; }}"
+        )
+        for _scroll_attr in ("updates_scroll", "history_scroll"):
+            _scroll = getattr(self, _scroll_attr, None)
+            if _scroll is not None:
+                _scroll.setStyleSheet(list_style)
+        # A theme change invalidates the cached action-button styles.
+        self._refresh_style_key = None
+        self._update_all_style_key = None
+        if hasattr(self, "refresh_updates_btn") and self.refresh_updates_btn:
+            self.refresh_updates_btn.setStyleSheet(self._flat_refresh_style(str(accent), bg))
+        if hasattr(self, "update_all_btn") and self.update_all_btn:
+            self.update_all_btn.setStyleSheet(self._update_all_pill_style(str(accent), bg))
+
+        # Existing rows/placeholders follow the canvas too (cached per row,
+        # so unchanged colours cost nothing).
+        _muted = self._canvas_muted_hex(bg)
+        for _ph in (
+            getattr(self, "_updates_placeholder", None),
+            getattr(self, "_history_placeholder", None),
+        ):
+            if self._live_widget(_ph):
+                _ph.setStyleSheet(
+                    f"color: {_muted}; font-style: italic; font-size: 9pt;"
+                )
+        for _rows in (
+            getattr(self, "_update_rows", None) or {},
+            getattr(self, "_history_rows", None) or {},
+        ):
+            for _row in list(_rows.values()):
+                if self._live_widget(_row) and hasattr(_row, "apply_theme"):
+                    _row.apply_theme(background_color=bg, accent_color=str(accent))
 
         hdr_sz = self.main_window.settings.value("font-size-headers", 11, type=int) if hasattr(self.main_window, "settings") and self.main_window.settings else 11
-        title_style = f"font-weight: bold; font-size: {hdr_sz}pt; {accent_style} border: none; background: transparent;"
+        # List headings are plain canvas ink (reference), not accent.
+        from utils.color_utils import get_best_foreground_color
+
+        _ink = get_best_foreground_color(bg, dark_color="#171a21", light_color="#f1f2f5")
+        title_style = f"font-weight: 600; font-size: {hdr_sz}pt; color: {_ink}; border: none; background: transparent;"
         if hasattr(self, "updates_title") and self.updates_title:
             self.updates_title.setStyleSheet(title_style)
         if hasattr(self, "history_title") and self.history_title:
             self.history_title.setStyleSheet(title_style)
         if hasattr(self, "active_title") and self.active_title:
-            self.active_title.setStyleSheet(title_style)
+            self.active_title.setStyleSheet(
+                f"font-weight: bold; font-size: {hdr_sz}pt; {accent_style} border: none; background: transparent;"
+            )
 
     def set_stage_status(self, stage: str, status: str, count: Optional[int] = None):
         if not hasattr(self, "_stage_statuses"):
@@ -808,12 +1068,23 @@ class SimplifiedTerminalWidget(QWidget):
     def show_idle(self):
         self.layout.setCurrentIndex(0)
         self.update_stats()
-        # Re-position FABs now that idle view geometry is restored
+        # Legacy positioning hook; a no-op now actions are inline in the heading.
         self.main_window.position_update_all_btn()
         if hasattr(self.main_window, "_update_tool_update_visibility"):
             self.main_window._update_tool_update_visibility()
 
     def show_active_job(self, game_name: str = "Installing Game...", appid: str = ""):
+        """Swap the browsing dashboard for the legacy hero card view.
+
+        The unified shell (a real ``downloads_bar`` exists) carries the
+        active job in the flat bottom bar instead, so Home keeps its
+        browsing columns, its heading pills and the stack index, and the
+        legacy hero card is never populated here — no artwork fetch and
+        no build-id disk reads run for a view the user never sees.
+        """
+        if getattr(self.main_window, "downloads_bar", None) is not None:
+            return
+
         if not appid and hasattr(self.main_window, "task_manager") and self.main_window.task_manager:
             gd = getattr(self.main_window.task_manager, "game_data", {}) or {}
             meta = getattr(self.main_window.task_manager, "current_job_metadata", {}) or {}
@@ -890,7 +1161,7 @@ class SimplifiedTerminalWidget(QWidget):
             self.active_game_card.set_version_info(installed_bid, target_bid, appid)
 
         self.layout.setCurrentIndex(1)
-        # Hide FABs while active — they live inside panel_mid (idle-only view)
+        # Hide heading actions while active — they live in the idle view
         if hasattr(self, "update_all_btn") and self.update_all_btn:
             self.update_all_btn.hide()
         if hasattr(self, "refresh_updates_btn") and self.refresh_updates_btn:

@@ -4,7 +4,7 @@ from typing import Optional, Tuple
 logger = logging.getLogger(__name__)
 
 from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, Qt, pyqtProperty, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPalette, QPen
 from PyQt6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -15,6 +15,36 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from ui.theme import _mix, _readable_on
+
+
+def _palette_ink(widget: QWidget):
+    """(window, ink) for ``widget`` from its palette -- no settings reads.
+
+    The palette Text ink wins when it already contrasts with the window
+    (theme.apply_palette guarantees this); otherwise the WCAG-best neutral
+    ink for the window is derived, so un-themed light/dark surfaces both
+    stay legible.
+    """
+    from utils.color_utils import get_best_foreground_color, get_contrast_ratio
+
+    pal = widget.palette()
+    window = pal.color(QPalette.ColorRole.Window)
+    ink = pal.color(QPalette.ColorRole.Text)
+    if not window.isValid() or get_contrast_ratio(ink.name(), window.name()) < 4.5:
+        ink = QColor(
+            get_best_foreground_color(
+                window.name() if window.isValid() else "#111318",
+                dark_color="#171a21",
+                light_color="#f7f8fa",
+            )
+        )
+    return window, ink
+
+
+def _rgba_css(color: QColor, alpha: float) -> str:
+    return f"rgba({color.red()}, {color.green()}, {color.blue()}, {alpha})"
 
 
 class Material3Switch(QWidget):
@@ -32,8 +62,13 @@ class Material3Switch(QWidget):
         super().__init__(parent)
         self.setFixedSize(46, 26)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        # Keyboard-operable: a switch that can only be clicked is unreachable
+        # by Tab; StrongFocus + Space/Enter handling below keeps the existing
+        # toggled/stateChanged semantics identical for mouse and keys.
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._checked = checked
         self._locked = False
+        self._hovered = False
         self.accent_color = QColor(accent_color)
         self._thumb_pos = 1.0 if checked else 0.0
 
@@ -86,6 +121,36 @@ class Material3Switch(QWidget):
             self.setChecked(not self._checked)
         super().mousePressEvent(event)
 
+    def keyPressEvent(self, event):
+        if (
+            not self._locked
+            and self.isEnabled()
+            and event.key()
+            in (Qt.Key.Key_Space, Qt.Key.Key_Enter, Qt.Key.Key_Return, Qt.Key.Key_Select)
+        ):
+            self.setChecked(not self._checked)
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event):
+        self.update()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        self.update()
+        super().focusOutEvent(event)
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -98,26 +163,36 @@ class Material3Switch(QWidget):
 
         t = self._thumb_pos  # 0.0 (off) to 1.0 (on)
 
-        # 1. Base Track & Thumb Colors
-        if t > 0.01:
-            track_bg = QColor(
-                int(0x1E * (1 - t) + self.accent_color.red() * t),
-                int(0x1E * (1 - t) + self.accent_color.green() * t),
-                int(0x1E * (1 - t) + self.accent_color.blue() * t),
-                int(100 * (1 - t) + 255 * t),
-            )
-        else:
-            track_bg = QColor(0x1E, 0x1E, 0x22, 200)
+        # 1. Base Track & Thumb Colors, derived from the actual window surface
+        # (palette only): the off track/thumb step toward the neutral ink, the
+        # on track is the accent nudged to 3:1 against the window so a pale
+        # custom accent still reads as a filled track on a light surface.
+        window, ink = _palette_ink(self)
+        accent_track = _readable_on(self.accent_color, window, 3.0)
+        off_track = _mix(window, ink, 0.16)
+        track_bg = _mix(off_track, accent_track, t)
+        track_bg.setAlpha(int(210 * (1 - t) + 255 * t))
 
         if t > 0.5:
-            from utils.color_utils import get_best_foreground_color
+            # best of near-white / near-black on the (possibly ensured) track
+            from utils.color_utils import get_contrast_ratio
 
-            fg_hex = get_best_foreground_color(self.accent_color.name())
-            thumb_color = QColor(fg_hex)
+            light_c, dark_c = QColor("#f7f8fa"), QColor("#171a21")
+            thumb_color = light_c if get_contrast_ratio(
+                light_c.name(), accent_track.name()
+            ) >= get_contrast_ratio(dark_c.name(), accent_track.name()) else dark_c
         else:
-            thumb_color = QColor(180, 184, 196)
+            thumb_color = _mix(window, ink, 0.55)
 
-        check_icon_color = self.accent_color
+        if self._hovered and not self._locked and self.isEnabled():
+            track_bg = _mix(track_bg, thumb_color if t > 0.5 else ink, 0.10)
+            track_bg.setAlpha(int(210 * (1 - t) + 255 * t))
+
+        if not self.isEnabled():
+            track_bg.setAlpha(110)
+            thumb_color = QColor(thumb_color.red(), thumb_color.green(), thumb_color.blue(), 150)
+
+        check_icon_color = accent_track
 
         # If locked, run track, thumb, and checkmark colors through get_grayscale_color (saturation = 0, full opacity)
         if self._locked:
@@ -132,10 +207,11 @@ class Material3Switch(QWidget):
         # 2. Paint Track
         painter.setBrush(QBrush(track_bg))
         if t > 0.01 and t < 0.99:
-            border_col = QColor(142, 144, 153, int(255 * (1 - t)))
+            border_col = _mix(window, ink, 0.45)
+            border_col.setAlpha(int(255 * (1 - t)))
             painter.setPen(QPen(border_col, 2))
         elif t <= 0.01:
-            painter.setPen(QPen(QColor(142, 144, 153), 2))
+            painter.setPen(QPen(_mix(window, ink, 0.45), 2))
         else:
             painter.setPen(Qt.PenStyle.NoPen)
 
@@ -167,6 +243,15 @@ class Material3Switch(QWidget):
             check_path.lineTo(tc_x - 1, tc_y + 2.5)
             check_path.lineTo(tc_x + 3.5, tc_y - 2.5)
             painter.drawPath(check_path)
+
+        # 5. Keyboard-focus ring around the whole track (same geometry).
+        if self.hasFocus():
+            ring = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+            ring_path = QPainterPath()
+            ring_path.addRoundedRect(ring, 12, 12)
+            painter.setPen(QPen(_readable_on(self.accent_color, window, 4.5), 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(ring_path)
 
 
 class CheckboxSetting(QWidget):
@@ -200,9 +285,7 @@ class CheckboxSetting(QWidget):
         text_box.setSpacing(2)
 
         self.label = QLabel(text)
-        self.label.setStyleSheet(
-            "color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;"
-        )
+        self.label.setStyleSheet(self._label_css())
         self.label.setWordWrap(True)
         text_box.addWidget(self.label)
 
@@ -211,6 +294,9 @@ class CheckboxSetting(QWidget):
             ac = parent_widget.accent_color
 
         self.checkbox = Material3Switch(checked=False, accent_color=ac)
+        self.checkbox.setAccessibleName(text)
+        if tooltip:
+            self.checkbox.setAccessibleDescription(tooltip)
 
         # Initialize checked state from settings when parent_widget provided
         if parent_widget and hasattr(parent_widget, "settings"):
@@ -227,15 +313,31 @@ class CheckboxSetting(QWidget):
         if tooltip:
             if show_description:
                 self.desc_label = QLabel(tooltip)
-                self.desc_label.setStyleSheet(
-                    "color: rgba(255, 255, 255, 0.6); font-size: 8.5pt; font-weight: 400; border: none; background: transparent;"
-                )
+                self.desc_label.setStyleSheet(self._desc_css(0.62))
                 self.desc_label.setWordWrap(True)
                 text_box.addWidget(self.desc_label)
             self.setToolTip(tooltip)
 
         layout.addLayout(text_box, 1)
         layout.addWidget(self.checkbox)
+
+    def _label_css(self, alpha: float = 1.0) -> str:
+        # Ink follows the actual palette surface (near-black on light themes,
+        # near-white on dark) instead of a hard-coded white that vanished on
+        # light backgrounds.
+        _, ink = _palette_ink(self)
+        color = ink.name() if alpha >= 1.0 else _rgba_css(ink, alpha)
+        return (
+            f"color: {color}; font-size: 9.5pt; font-weight: 500; "
+            "border: none; background: transparent;"
+        )
+
+    def _desc_css(self, alpha: float = 0.62) -> str:
+        _, ink = _palette_ink(self)
+        return (
+            f"color: {_rgba_css(ink, alpha)}; font-size: 8.5pt; font-weight: 400; "
+            "border: none; background: transparent;"
+        )
 
     def isChecked(self) -> bool:
         return self.checkbox.isChecked()
@@ -247,27 +349,19 @@ class CheckboxSetting(QWidget):
         self._locked = locked
         self.checkbox.setLocked(locked)
         if locked:
-            self.label.setStyleSheet(
-                "color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;"
-            )
+            self.label.setStyleSheet(self._label_css())
             if lock_reason:
                 self.setToolTip(lock_reason)
                 if self.desc_label:
                     self.desc_label.setText(lock_reason)
-                    self.desc_label.setStyleSheet(
-                        "color: rgba(255, 255, 255, 0.7); font-size: 8.5pt; font-weight: 400; border: none; background: transparent;"
-                    )
+                    self.desc_label.setStyleSheet(self._desc_css(0.72))
         else:
-            self.label.setStyleSheet(
-                "color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;"
-            )
+            self.label.setStyleSheet(self._label_css())
             if hasattr(self, "_original_tooltip") and self._original_tooltip:
                 self.setToolTip(self._original_tooltip)
                 if self.desc_label:
                     self.desc_label.setText(self._original_tooltip)
-                    self.desc_label.setStyleSheet(
-                        "color: rgba(255, 255, 255, 0.6); font-size: 8.5pt; font-weight: 400; border: none; background: transparent;"
-                    )
+                    self.desc_label.setStyleSheet(self._desc_css(0.62))
 
     def isLocked(self) -> bool:
         return getattr(self, "_locked", False)
@@ -276,28 +370,22 @@ class CheckboxSetting(QWidget):
         super().setEnabled(enabled)
         self.checkbox.setEnabled(enabled)
         if enabled:
-            self.label.setStyleSheet(
-                "color: #FFFFFF; font-size: 9.5pt; font-weight: 500; border: none; background: transparent;"
-            )
+            self.label.setStyleSheet(self._label_css())
             if self.desc_label:
-                self.desc_label.setStyleSheet(
-                    "color: rgba(255, 255, 255, 0.6); font-size: 8.5pt; font-weight: 400; border: none; background: transparent;"
-                )
-            self.checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.desc_label.setStyleSheet(self._desc_css(0.62))
+            if not getattr(self, "_locked", False):
+                self.checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
-            self.label.setStyleSheet(
-                "color: rgba(255, 255, 255, 0.38); font-size: 9.5pt; font-weight: 500; border: none; background: transparent;"
-            )
+            self.label.setStyleSheet(self._label_css(0.38))
             if self.desc_label:
-                self.desc_label.setStyleSheet(
-                    "color: rgba(255, 255, 255, 0.25); font-size: 8.5pt; font-weight: 400; border: none; background: transparent;"
-                )
+                self.desc_label.setStyleSheet(self._desc_css(0.25))
             self.checkbox.setCursor(Qt.CursorShape.ForbiddenCursor)
 
     def setToolTip(self, text: Optional[str]):
         super().setToolTip(text or "")
         self.label.setToolTip(text or "")
         self.checkbox.setToolTip(text or "")
+        self.checkbox.setAccessibleDescription(text or "")
         if self.desc_label and text:
             self.desc_label.setText(text)
 
@@ -318,23 +406,31 @@ class FontSelectionDialog(QDialog):
         self.setMinimumWidth(400)
         self.resize(400, 290)
 
-        self.setStyleSheet("""
-            QLabel[form_label="true"] {
-                color: #FFFFFF;
+        _, _ink = _palette_ink(self)
+        self.setStyleSheet(f"""
+            QLabel[form_label="true"] {{
+                color: {_ink.name()};
                 font-size: 9.5pt;
-            }
-            QSpinBox {
-                background-color: rgba(255, 255, 255, 0.08);
-                border: 1px solid rgba(255, 255, 255, 0.2);
-                border-radius: 6px;
-                color: #FFFFFF;
+            }}
+            QSpinBox {{
+                background-color: {_rgba_css(_ink, 0.07)};
+                border: 1px solid {_rgba_css(_ink, 0.22)};
+                border-radius: 8px;
+                color: {_ink.name()};
                 padding: 5px 8px;
                 font-size: 9.5pt;
-            }
+            }}
+            QSpinBox:focus {{
+                border: 1px solid {_ink.name()};
+            }}
+            QSpinBox:disabled {{
+                background-color: {_rgba_css(_ink, 0.03)};
+                color: {_rgba_css(_ink, 0.38)};
+            }}
         """)
 
         layout = install_themed_frame(
-            self, margins=(16, 16, 16, 16), spacing=14
+            self, margins=(16, 16, 16, 16), spacing=12
         )
 
         form_layout = QFormLayout()
@@ -387,8 +483,9 @@ class FontSelectionDialog(QDialog):
 
         preview_group = QVBoxLayout()
         preview_title = QLabel("Preview:", self)
+        _, _preview_ink = _palette_ink(self)
         preview_title.setStyleSheet(
-            "color: rgba(255, 255, 255, 0.5); font-size: 8.5pt;"
+            f"color: {_rgba_css(_preview_ink, 0.55)}; font-size: 8.5pt;"
         )
         self.preview_label = QLabel(
             "Pack my box with five dozen liquor jugs. 1234567890", self
@@ -405,18 +502,29 @@ class FontSelectionDialog(QDialog):
             | QDialogButtonBox.StandardButton.Cancel,
             self,
         )
-        self.button_box.setStyleSheet("""
-            QPushButton {
-                background-color: rgba(255, 255, 255, 0.09);
-                border: 1px solid rgba(255, 255, 255, 0.2);
-                border-radius: 6px;
-                color: #FFFFFF;
+        _, _btn_ink = _palette_ink(self)
+        self.button_box.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {_rgba_css(_btn_ink, 0.07)};
+                border: 1px solid {_rgba_css(_btn_ink, 0.22)};
+                border-radius: 8px;
+                color: {_btn_ink.name()};
                 padding: 6px 16px;
                 font-weight: 500;
-            }
-            QPushButton:hover {
-                background-color: rgba(255, 255, 255, 0.18);
-            }
+            }}
+            QPushButton:hover {{
+                background-color: {_rgba_css(_btn_ink, 0.13)};
+            }}
+            QPushButton:pressed {{
+                background-color: {_rgba_css(_btn_ink, 0.18)};
+            }}
+            QPushButton:focus {{
+                border: 1px solid {_btn_ink.name()};
+            }}
+            QPushButton:disabled {{
+                background-color: {_rgba_css(_btn_ink, 0.03)};
+                color: {_rgba_css(_btn_ink, 0.38)};
+            }}
         """)
         self.button_box.accepted.connect(self.accept)
         self.button_box.rejected.connect(self.reject)
@@ -433,10 +541,11 @@ class FontSelectionDialog(QDialog):
         self.preview_label.setFont(font)
         weight = "bold" if font.bold() else "normal"
         style = "italic" if font.italic() else "normal"
+        _, _ink = _palette_ink(self)
         self.preview_label.setStyleSheet(
-            f"background-color: rgba(255, 255, 255, 0.04); "
-            f"border: 1px dashed rgba(255, 255, 255, 0.15); "
-            f"border-radius: 6px; padding: 12px; min-height: 48px; color: #FFFFFF; "
+            f"background-color: {_rgba_css(_ink, 0.04)}; "
+            f"border: 1px dashed {_rgba_css(_ink, 0.18)}; "
+            f"border-radius: 8px; padding: 12px; min-height: 48px; color: {_ink.name()}; "
             f"font-family: '{font.family()}'; font-size: {font.pointSize()}pt; "
             f"font-weight: {weight}; font-style: {style};"
         )

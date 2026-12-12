@@ -35,6 +35,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ui.theme import _readable_on
+
 logger = logging.getLogger(__name__)
 
 ROLE_PAYLOAD = Qt.ItemDataRole.UserRole + 101
@@ -663,27 +665,48 @@ class ModernComboBox(QComboBox):
 
         hovered = enabled and self.underMouse()
         is_open = self._popup is not None
-        accent = self.accent()
+
+        # Follow the application palette (set by theme.apply_palette), never
+        # a per-paint settings read and never self.palette(): Settings panes
+        # pin a local palette/stylesheet that can still say "dark" while the
+        # pane itself paints light grey, which rendered this combo white-on-
+        # light. The app palette is the true background here. Its Text ink
+        # wins when it already contrasts with the window; otherwise the
+        # WCAG-best ink is derived.
+        from utils.color_utils import get_best_foreground_color, get_contrast_ratio
+
+        pal = QApplication.palette()
+        window = pal.color(QPalette.ColorRole.Window)
+        ink = pal.color(QPalette.ColorRole.Text)
+        if not window.isValid() or get_contrast_ratio(ink.name(), window.name()) < 4.5:
+            ink = QColor(
+                get_best_foreground_color(
+                    window.name() if window.isValid() else "#111318",
+                    dark_color="#171a21",
+                    light_color="#f7f8fa",
+                )
+            )
+        accent = _readable_on(self.accent(), window, 3.0)
+
+        def ink_alpha(alpha: int) -> QColor:
+            return QColor(ink.red(), ink.green(), ink.blue(), alpha)
 
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = QPainterPath()
-        path.addRoundedRect(r, 6, 6)
+        path.addRoundedRect(r, 8, 8)
 
         if is_open:
-            bg = QColor(255, 255, 255, 51)  # 0.20, matches :pressed
+            bg = ink_alpha(51)  # 0.20, matches :pressed
         elif hovered:
-            bg = QColor(255, 255, 255, 36)  # 0.14
+            bg = ink_alpha(36)  # 0.14
         else:
-            bg = QColor(255, 255, 255, 18)  # 0.07
+            bg = ink_alpha(18)  # 0.07
         p.fillPath(path, bg)
 
-        if is_open or hovered:
+        if is_open or hovered or self.hasFocus():
             border = QColor(accent)
-        elif self.hasFocus():
-            border = QColor(accent)
-            border.setAlpha(150)
         else:
-            border = QColor(255, 255, 255, 46)  # 0.18
+            border = ink_alpha(64)  # 0.25
         p.setPen(QPen(border, 1))
         p.drawPath(path)
 
@@ -699,12 +722,12 @@ class ModernComboBox(QComboBox):
         text = self.currentText()
         item_color = self.itemData(self.currentIndex(), Qt.ItemDataRole.ForegroundRole)
         if not text and self.placeholderText():
-            p.setPen(QColor(255, 255, 255, 120))
+            p.setPen(ink_alpha(120))
             text = self.placeholderText()
         elif isinstance(item_color, QColor):
             p.setPen(item_color)
         else:
-            p.setPen(QColor("#FFFFFF"))
+            p.setPen(ink)
         p.drawText(text_rect, align, p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, text_rect.width()))
 
         # Small filled arrow (▾), flipped while open
@@ -715,7 +738,7 @@ class ModernComboBox(QComboBox):
         else:
             tri = QPolygonF([QPointF(cx - 4, cy - 2), QPointF(cx + 4, cy - 2), QPointF(cx, cy + 2.5)])
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(accent if (is_open or hovered) else QColor(255, 255, 255, 215))
+        p.setBrush(accent if (is_open or hovered or self.hasFocus()) else ink_alpha(215))
         p.drawPolygon(tri)
         p.end()
 

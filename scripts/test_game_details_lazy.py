@@ -17,7 +17,12 @@ pattern of ``scripts/benchmark_ui_responsiveness.py``:
 Asserts: no hidden-tab builder/cache/solver/fetch work at open, stable
 stacked indices, each page builds exactly once on first selection (and a
 failed build retries cleanly), late callbacks are guarded, theme updates
-reach unbuilt pages without building them, and close builds nothing.
+reach unbuilt pages without building them, close builds nothing, and the
+relocated Tools/Builds pages (and their contents) are actually visible
+with real geometry on selection/re-selection and hidden on Info.
+
+Set DETAILS_SCREEN_DIR to also save screenshots of the visible Tools and
+Builds tabs there.
 
     PYTHONPATH=src QT_QPA_PLATFORM=offscreen python3 scripts/test_game_details_lazy.py
 """
@@ -312,6 +317,40 @@ def holder_child(dlg, idx):
     return item.widget() if item is not None else None
 
 
+def widget_visibly_sized(widget):
+    """Actually visible (not just existing) with a non-empty rendered size."""
+    return (
+        widget is not None
+        and widget.isVisible()
+        and widget.width() > 0
+        and widget.height() > 0
+        and not widget.rect().isEmpty()
+    )
+
+
+def capture_details_screenshot(dlg, name):
+    """Save a dialog screenshot iff DETAILS_SCREEN_DIR is set (opt-in)."""
+    shot_dir = os.environ.get("DETAILS_SCREEN_DIR", "").strip()
+    if not shot_dir:
+        return
+    label = f"DETAILS_SCREEN_DIR screenshot saved for {name}"
+    try:
+        out_dir = Path(shot_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"game_details_{name}.png"
+        pixmap = dlg.grab()
+        check(
+            not pixmap.isNull()
+            and pixmap.save(str(path))
+            and path.is_file()
+            and path.stat().st_size > 0,
+            label,
+        )
+    except Exception:
+        traceback.print_exc()
+        check(False, label)
+
+
 def main():
     try:
         sys.stdout.reconfigure(line_buffering=True)
@@ -412,16 +451,30 @@ def main():
           "Tools page relocated into its holder, count stable")
     check(hasattr(dlg, "choose_depots_btn"), "Tools widgets exist after build")
     tools_child = holder_child(dlg, tools_idx)
+    check(widget_visibly_sized(tools_child)
+          and widget_visibly_sized(dlg.choose_depots_btn),
+          "Tools holder child and contents actually visible with geometry after selection pump")
+    capture_details_screenshot(dlg, "tools")
     check(counters["build_builds"] == 0 and counters["build_tickets"] == 0
           and counters["luafix_fetch"] == 0,
           "unvisited tabs still untouched after Tools build")
     dlg._switch_tab(0)
+    pump_for(app, 0.1)
+    check(tools_child is not None and not tools_child.isVisible()
+          and not dlg.choose_depots_btn.isVisible(),
+          "Tools holder child and contents hidden while Info is selected")
     dlg._switch_tab(tools_idx)
+    pump_for(app, 0.1)
     check(counters["build_tools"] == 1 and holder_child(dlg, tools_idx) is tools_child,
           "Tools not rebuilt on re-selection (same widget)")
+    check(widget_visibly_sized(tools_child)
+          and widget_visibly_sized(dlg.choose_depots_btn),
+          "Tools holder child and contents actually visible again on re-selection after Info")
+    capture_details_screenshot(dlg, "tools_reselect")
 
     builds_idx = label_idx["Builds"]
     dlg._switch_tab(builds_idx)
+    pump_for(app, 0.3)
     check(counters["build_builds"] == 1, "Builds built once on first selection")
     check(counters["builds_cache_read"] == 1, "builds cache read exactly once, at first Builds visit")
     check(counters["solver_find_dir"] >= 1, "solver probed at first Builds visit, not at open")
@@ -429,10 +482,29 @@ def main():
     check(len(getattr(dlg, "_build_cards", [])) == 1
           and dlg.builds_center_stack.currentIndex() == 1,
           "cached build card populated and shown")
+    builds_child = holder_child(dlg, builds_idx)
+    build_card = dlg._build_cards[0][0] if getattr(dlg, "_build_cards", None) else None
+    check(widget_visibly_sized(builds_child)
+          and widget_visibly_sized(dlg.builds_center_stack)
+          and widget_visibly_sized(build_card),
+          "Builds holder child and contents actually visible with geometry after selection pump")
+    capture_details_screenshot(dlg, "builds")
     dlg._switch_tab(0)
+    pump_for(app, 0.1)
+    check(builds_child is not None and build_card is not None
+          and not builds_child.isVisible()
+          and not dlg.builds_center_stack.isVisible()
+          and not build_card.isVisible(),
+          "Builds holder child and contents hidden while Info is selected")
     dlg._switch_tab(builds_idx)
+    pump_for(app, 0.3)
     check(counters["build_builds"] == 1 and counters["builds_cache_read"] == 1,
           "Builds not rebuilt/re-read on re-selection")
+    check(widget_visibly_sized(builds_child)
+          and widget_visibly_sized(dlg.builds_center_stack)
+          and widget_visibly_sized(build_card),
+          "Builds holder child and contents actually visible again on re-selection after Info")
+    capture_details_screenshot(dlg, "builds_reselect")
 
     before = snapshot()
     dlg._apply_dynamic_accent(QColor("#00ff00"))

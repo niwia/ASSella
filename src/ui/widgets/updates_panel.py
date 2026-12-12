@@ -3,9 +3,101 @@ import os
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout
 
 logger = logging.getLogger(__name__)
+
+# Shared height with RecentActivityItemWidget so both dashboard columns
+# scan as one aligned list rhythm (tile + name + muted secondary line).
+ROW_HEIGHT = 52
+
+# Leading artwork tile (reference rows): a rounded square at the row's
+# left, showing cached header artwork when available and an accent-pastel
+# initial tile otherwise. Content always reserves the tile slot.
+TILE_SIZE = 38
+TILE_INSET = 6
+TILE_GAP = 10
+TILE_RESERVE = TILE_INSET + TILE_SIZE + TILE_GAP
+# Back-compat names for older imports/tests.
+THUMB_HEIGHT = TILE_SIZE
+THUMB_INSET = TILE_INSET
+THUMB_GAP = TILE_GAP
+
+
+def _thumbnail_width(pixmap) -> int:
+    """Tile slot is square now; kept for older callers."""
+    if pixmap is None or pixmap.isNull() or pixmap.height() <= 0:
+        return 0
+    return TILE_SIZE
+
+
+def _cover_tile(pixmap):
+    """Centre-crop `pixmap` to the square tile (cover), or None."""
+    if pixmap is None or pixmap.isNull():
+        return None
+    scaled = pixmap.scaled(
+        TILE_SIZE,
+        TILE_SIZE,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    sx = max(0, (scaled.width() - TILE_SIZE) // 2)
+    sy = max(0, (scaled.height() - TILE_SIZE) // 2)
+    return scaled.copy(sx, sy, TILE_SIZE, TILE_SIZE)
+
+
+def _valid_qcolor(value) -> QColor:
+    color = QColor(str(value)) if value else QColor("#111318")
+    return color if color.isValid() else QColor("#111318")
+
+
+def _resolve_background(parent_widget, explicit=None) -> str:
+    """Canvas colour for a row: explicit > ancestor window > settings > dark."""
+    if explicit:
+        return str(explicit)
+    seen = set()
+    widget = parent_widget
+    while widget is not None and id(widget) not in seen:
+        seen.add(id(widget))
+        bg = getattr(widget, "background_color", None)
+        if isinstance(bg, str) and bg:
+            return bg
+        main_window = getattr(widget, "main_window", None)
+        if main_window is not None and main_window is not widget and id(main_window) not in seen:
+            bg = getattr(main_window, "background_color", None)
+            if isinstance(bg, str) and bg:
+                return bg
+            seen.add(id(main_window))
+            widget = main_window
+            continue
+        parent_fn = getattr(widget, "parent", None)
+        widget = parent_fn() if callable(parent_fn) else None
+    try:
+        from utils.settings import get_settings
+
+        return str(get_settings().value("background_color", "#111318", type=str) or "#111318")
+    except Exception:
+        return "#111318"
+
+
+def _resolve_accent(parent_widget, explicit=None) -> str:
+    if explicit:
+        return str(explicit)
+    seen = set()
+    widget = parent_widget
+    while widget is not None and id(widget) not in seen:
+        seen.add(id(widget))
+        value = getattr(widget, "accent_color", None)
+        if isinstance(value, str) and value:
+            return value
+        main_window = getattr(widget, "main_window", None)
+        if main_window is not None and main_window is not widget and id(main_window) not in seen:
+            seen.add(id(main_window))
+            widget = main_window
+            continue
+        parent_fn = getattr(widget, "parent", None)
+        widget = parent_fn() if callable(parent_fn) else None
+    return ""
 
 
 
@@ -78,9 +170,14 @@ class UpdatesPanel(QFrame):
                     painter.setOpacity(0.20)
                     painter.drawPixmap(x, y, scaled_pixmap)
 
-                    # Soft horizontal edge vignette for smooth card blending
+                    # Soft horizontal edge vignette blending into the canvas
+                    # (theme-aware: near-black edges vanish on light themes).
                     vignette = QLinearGradient(0, 0, self.width(), 0)
-                    bg_col = QColor(30, 30, 30)
+                    _mw = getattr(self.terminal_widget, "main_window", None)
+                    bg_col = _valid_qcolor(
+                        getattr(_mw, "background_color", None)
+                        or _resolve_background(self.terminal_widget)
+                    )
                     vignette.setColorAt(0.0, QColor(bg_col.red(), bg_col.green(), bg_col.blue(), 90))
                     vignette.setColorAt(0.12, QColor(bg_col.red(), bg_col.green(), bg_col.blue(), 0))
                     vignette.setColorAt(0.88, QColor(bg_col.red(), bg_col.green(), bg_col.blue(), 0))
@@ -134,17 +231,29 @@ class UpdateItemWidget(QFrame):
         action_text: str = "",
         action_callback=None,
         action_tooltip: str = "",
+        background_color=None,
+        background=None,
     ):
         super().__init__(parent)
         self.appid = appid
         self.name = name
         self.accent_color = accent_color
+        self.badge_color = badge_color
         self.pixmap = None
         self._scaled_pixmap = None
         self.badge = None
         self.action_btn = None
+        self._theme_key = None
+        self._row_bg = _valid_qcolor(
+            _resolve_background(parent, background_color or background)
+        )
+        self._row_hover_bg = QColor(self._row_bg)
+        self._row_separator = QColor(255, 255, 255, 22)
+        self._tile_bg = QColor("#CE93D8")
+        self._tile_ink = QColor("#171a21")
 
-        self.setFixedHeight(38)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFixedHeight(ROW_HEIGHT)
 
         from utils.image_fetcher import ImageFetcher
         cache_path = ImageFetcher.get_cache_path(appid)
@@ -162,6 +271,10 @@ class UpdateItemWidget(QFrame):
                     if pm.loadFromData(data) and not pm.isNull():
                         self.pixmap = pm
                         self._scaled_pixmap = None
+                        # Reserve the thumbnail slot for late-arriving
+                        # artwork (no-op until _row_layout exists; the
+                        # post-layout reservation below covers that case).
+                        self._apply_thumbnail_reservation()
                         self.update()
             url = ImageFetcher.get_header_image_url(appid)
             self._img_fetcher = ImageFetcher(url, parent=self)
@@ -169,21 +282,30 @@ class UpdateItemWidget(QFrame):
             self._img_fetcher.start()
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 2, 12, 2)
+        self._row_layout = lay
+        # Left margin reserves the painted tile slot (its artwork/initial
+        # is drawn in paintEvent); text starts clear of it in every state.
+        lay.setContentsMargins(TILE_RESERVE, 4, 10, 4)
         lay.setSpacing(8)
 
-        self.lbl = QLabel(name)
-        self.lbl.setStyleSheet("color: #FFFFFF; font-size: 9.5pt; font-weight: 500; background: transparent; border: none;")
-        self.lbl.setWordWrap(True)
-        lay.addWidget(self.lbl, 1)
+        from ui.widgets.elided_label import ElidedLabel
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(1)
+
+        self.lbl = ElidedLabel(str(name))
+        self.lbl.setStyleSheet("font-size: 9.5pt; font-weight: 600; background: transparent; border: none;")
+        text_col.addWidget(self.lbl)
+
+        self.sub_lbl = QLabel("Update available")
+        self.sub_lbl.setStyleSheet("font-size: 8.5pt; background: transparent; border: none;")
+        text_col.addWidget(self.sub_lbl)
+        lay.addLayout(text_col, 1)
 
         if badge_text:
             self.badge = QLabel(badge_text)
-            self.badge.setStyleSheet(
-                f"color: {badge_color}; font-size: 8pt; font-weight: bold;"
-                f"background: rgba(18, 18, 22, 195); border: 1px solid {badge_color};"
-                f"border-radius: 7px; padding: 1px 6px;"
-            )
+            self.badge.setStyleSheet("font-size: 8pt; font-weight: bold; border-radius: 7px; padding: 1px 6px;")
             self.badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lay.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -191,30 +313,115 @@ class UpdateItemWidget(QFrame):
             from PyQt6.QtWidgets import QPushButton
             self.action_btn = QPushButton(action_text, self)
             self.action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.action_btn.setFixedHeight(24)
+            self.action_btn.setFixedHeight(26)
             self.action_btn.setToolTip(action_tooltip or action_text)
-            self.action_btn.setStyleSheet(
-                f"QPushButton {{ background-color: {accent_color}; color: #121214;"
-                f" border: none; border-radius: 12px; font-weight: bold; font-size: 8.5pt;"
-                f" padding-left: 10px; padding-right: 10px; }}"
-                f"QPushButton:hover {{ background-color: #FFFFFF; color: #000000; }}"
-                f"QPushButton:pressed {{ background-color: {accent_color}; }}"
-                f"QPushButton:disabled {{ color: rgba(255,255,255,0.4); background-color: {accent_color}; }}"
-            )
+            self.action_btn.setStyleSheet("font-weight: 600; font-size: 8.5pt;")
             if action_callback is not None:
                 self.action_btn.clicked.connect(
                     lambda _checked=False, cb=action_callback: cb(self.appid)
                 )
             lay.addWidget(self.action_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        # The header image is painted on the right edge of the row, so the
-        # layout has to leave room for it - otherwise the badge or the button
-        # would end up underneath the artwork.
-        if (badge_text or action_text) and self.pixmap and not self.pixmap.isNull():
-            img_w = int(self.height() * (self.pixmap.width() / max(1, self.pixmap.height())))
-            lay.setContentsMargins(12, 2, 12 + img_w, 2)
-
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.apply_theme(
+            _resolve_background(parent, background_color or background), accent_color
+        )
+
+    def _apply_thumbnail_reservation(self) -> None:
+        """Back-compat no-op: the tile slot is always reserved now (the
+        pastel initial shows until artwork arrives), so late artwork
+        never shifts the row content. Kept for the async fetch callback.
+        """
+        return
+
+    def apply_theme(self, background_color=None, accent_color=None) -> None:
+        """Restyle this row for the canvas/accent (cached; cheap to re-call)."""
+        bg = _valid_qcolor(
+            background_color
+            or _resolve_background(self.parent(), None)
+            or self._row_bg.name()
+        )
+        accent = str(accent_color or self.accent_color or "#C06C84")
+        key = (bg.name(), accent, str(getattr(self, "badge_color", "")))
+        if getattr(self, "_theme_key", None) == key:
+            return
+        self._theme_key = key
+        self.accent_color = accent
+
+        from ui.theme import _mix, _readable_on
+        from utils.color_utils import (
+            get_best_foreground_color,
+            get_raised_surface_tokens,
+            surface_overlay_rgb,
+        )
+
+        toks = get_raised_surface_tokens(bg.name())
+        ink = toks["ink"]
+        overlay = surface_overlay_rgb(bg.name())
+        muted_hex = _readable_on(_mix(bg, QColor(ink), 0.62), bg, 4.5).name()
+        self._row_bg = QColor(bg)
+        self._row_hover_bg = _mix(bg, QColor(ink), 0.06)
+        self._row_hover_bg.setAlpha(110)
+        _ov_r, _ov_g, _ov_b = (int(part) for part in overlay.split(","))
+        self._row_separator = QColor(_ov_r, _ov_g, _ov_b, 36)
+        self._row_separator_hover = QColor(_ov_r, _ov_g, _ov_b, 70)
+
+        self.setStyleSheet(
+            "UpdateItemWidget { background: transparent; border: none; }"
+        )
+        # Accent pastel for the no-artwork tile: the accent lightened
+        # toward white, with the best-contrast ink on top of it.
+
+        self._tile_bg = _mix(_valid_qcolor(accent), QColor("#FFFFFF"), 0.62)
+        self._tile_ink = QColor(
+            get_best_foreground_color(
+                self._tile_bg.name(), dark_color="#171a21", light_color="#f7f8fa"
+            )
+        )
+        if getattr(self, "lbl", None) is not None:
+            self.lbl.setStyleSheet(
+                f"color: {ink}; font-size: 9.5pt; font-weight: 600;"
+                " background: transparent; border: none;"
+            )
+        if getattr(self, "sub_lbl", None) is not None:
+            self.sub_lbl.setStyleSheet(
+                f"color: {muted_hex}; font-size: 8.5pt;"
+                " background: transparent; border: none;"
+            )
+        if getattr(self, "badge", None) is not None:
+            badge_color = str(getattr(self, "badge_color", "#CE93D8") or "#CE93D8")
+            badge_ink = _readable_on(_valid_qcolor(badge_color), bg, 4.5).name()
+            self.badge.setStyleSheet(
+                f"color: {badge_ink}; font-size: 8pt; font-weight: bold;"
+                f"background: rgba({overlay}, 0.08); border: 1px solid {badge_color};"
+                "border-radius: 7px; padding: 1px 6px;"
+            )
+        if getattr(self, "action_btn", None) is not None:
+            # Smooth filled pill (reference row actions): translucent
+            # fills step on hover/press behind a same-width transparent
+            # border; focus fills a step and gains a same-width readable
+            # accent border (radius-following, no jagged dotted rect).
+            accent_ink = _readable_on(_valid_qcolor(accent), bg, 4.5).name()
+            self.action_btn.setStyleSheet(
+                f"QPushButton {{ background-color: rgba({overlay}, 0.05); color: {accent_ink};"
+                " border: 1px solid transparent; border-radius: 13px;"
+                " font-weight: 600; font-size: 8.5pt; padding-left: 12px; padding-right: 12px; }"
+                f"QPushButton:hover {{ background-color: rgba({overlay}, 0.12); border: 1px solid transparent; }}"
+                f"QPushButton:pressed {{ background-color: rgba({overlay}, 0.18); border: 1px solid transparent; }}"
+                f"QPushButton:focus {{ background-color: rgba({overlay}, 0.12); border: 1px solid {accent_ink}; outline: none; }}"
+                f"QPushButton:disabled {{ color: {muted_hex}; background-color: rgba({overlay}, 0.04); border: 1px solid transparent; }}"
+            )
+        self.update()
+
+    def update_style(self) -> None:
+        """Qt theme-refresh hook: re-resolve the canvas/accent and restyle."""
+        # Bypass the cache key on the row itself: resolve fresh from the
+        # window chain (falling back to the construction accent).
+        self._theme_key = None
+        self.apply_theme(
+            _resolve_background(self.parent(), None),
+            _resolve_accent(self.parent(), None) or getattr(self, "accent_color", None),
+        )
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -264,43 +471,64 @@ class UpdateItemWidget(QFrame):
             self.update()
 
     def paintEvent(self, event):
-        from PyQt6.QtGui import QPainter, QPainterPath, QPen
-        from PyQt6.QtCore import QRect
+        from PyQt6.QtGui import QFont, QPainter, QPainterPath
+        from PyQt6.QtCore import QRect, QRectF
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         rect = self.rect()
         hovered = self.underMouse()
-        bg_color = QColor(34, 34, 38) if hovered else QColor(24, 24, 27)
+        # No opaque row rectangle: the rounded list container behind the
+        # rows owns the fill; a row only tints itself (rounded) on hover.
+        if hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(getattr(self, "_row_hover_bg", QColor(self._row_bg)))
+            painter.drawRoundedRect(
+                QRectF(rect).adjusted(2, 2, -2, -2), 10.0, 10.0
+            )
 
-        path = QPainterPath()
-        path.addRoundedRect(float(rect.x()), float(rect.y()), float(rect.width()), float(rect.height()), 6.0, 6.0)
-        painter.setClipPath(path)
-
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(bg_color)
-        painter.drawRect(rect)
-
+        # Leading tile: cached artwork (cover-cropped) or the accent
+        # pastel initial fallback.
+        tile = QRect(
+            TILE_INSET,
+            max(0, (rect.height() - TILE_SIZE) // 2),
+            TILE_SIZE,
+            TILE_SIZE,
+        )
         if self.pixmap and not self.pixmap.isNull():
-            natural_w = int(rect.height() * (self.pixmap.width() / max(self.pixmap.height(), 1)))
-            target_w = min(rect.width(), max(natural_w, int(rect.width() * 0.65)))
-            target_rect = QRect(rect.width() - target_w, 0, target_w, rect.height())
-
-            if self._scaled_pixmap is None or self._scaled_pixmap.size() != target_rect.size():
-                self._scaled_pixmap = _build_faded_artwork(self.pixmap, target_rect.size())
-
-            if not self._scaled_pixmap.isNull():
-                painter.setOpacity(0.92 if hovered else 0.78)
-                painter.drawPixmap(target_rect, self._scaled_pixmap)
-                painter.setOpacity(1.0)
+            if self._scaled_pixmap is None or self._scaled_pixmap.size() != tile.size():
+                self._scaled_pixmap = _cover_tile(self.pixmap)
+            if self._scaled_pixmap is not None and not self._scaled_pixmap.isNull():
+                painter.save()
+                clip = QPainterPath()
+                clip.addRoundedRect(QRectF(tile), 10.0, 10.0)
+                painter.setClipPath(clip)
+                painter.drawPixmap(tile, self._scaled_pixmap)
+                painter.restore()
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(getattr(self, "_tile_bg", QColor("#CE93D8")))
+            painter.drawRoundedRect(QRectF(tile), 10.0, 10.0)
+            initial = "?"
+            for ch in str(getattr(self, "name", "") or ""):
+                if ch.isalpha():
+                    initial = ch.upper()
+                    break
+            font = QFont(painter.font())
+            font.setBold(True)
+            font.setPixelSize(17)
+            painter.setFont(font)
+            painter.setPen(getattr(self, "_tile_ink", QColor("#171a21")))
+            painter.drawText(tile, Qt.AlignmentFlag.AlignCenter, initial)
 
         painter.setClipping(False)
-        if hovered:
-            pen_color = QColor(self.accent_color)
-            pen_color.setAlpha(200)
-        else:
-            pen_color = QColor(255, 255, 255, 16)
-        painter.setPen(QPen(pen_color, 1))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(rect.adjusted(0, 0, -1, -1), 6, 6)
+        # Hairline separator under the row, inside the list container.
+        sep_color = (
+            getattr(self, "_row_separator_hover", QColor(255, 255, 255, 70))
+            if hovered
+            else getattr(self, "_row_separator", QColor(255, 255, 255, 22))
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(sep_color)
+        painter.drawRect(rect.x() + 12, rect.bottom(), max(0, rect.width() - 24), 1)

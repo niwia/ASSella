@@ -21,6 +21,56 @@ from utils.paths import Paths, get_jumpscare_gif
 logger = logging.getLogger(__name__)
 
 
+def build_media_icon(kind: str, color: str = "#FFFFFF"):
+    """Draw a flat media icon (``pause`` / ``play`` / ``stop``) as a QIcon.
+
+    Procedural so the icon exists under every platform style/icon theme
+    (standard pixmaps can come back empty offscreen). Cached by
+    (kind, colour) so a state refresh never redraws an unchanged icon.
+    """
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap, QPolygon
+
+    cache = getattr(build_media_icon, "_cache", None)
+    if cache is None:
+        cache = build_media_icon._cache = {}
+    key = (str(kind).lower(), str(color))
+    if key in cache:
+        return cache[key]
+    pixmap = QPixmap(16, 16)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(str(color)))
+    kind = str(kind).lower()
+    if kind == "pause":
+        painter.drawRect(3, 3, 3, 10)
+        painter.drawRect(10, 3, 3, 10)
+    elif kind == "play":
+        painter.drawPolygon(QPolygon([QPoint(4, 3), QPoint(4, 13), QPoint(13, 8)]))
+    else:  # stop
+        painter.drawRect(4, 4, 8, 8)
+    painter.end()
+    icon = QIcon(pixmap)
+    cache[key] = icon
+    return icon
+
+
+def _media_ink(main_window) -> str:
+    """Icon ink that stays readable on the window surface (light/dark)."""
+    try:
+        from utils.color_utils import get_best_foreground_color
+
+        bg = str(getattr(main_window, "background_color", None) or "#111318")
+        return get_best_foreground_color(bg, dark_color="#121214", light_color="#FFFFFF")
+    except Exception:
+        return "#FFFFFF"
+
+
+media_ink_color = _media_ink
+
+
 class QueueListWidget(QListWidget):
     """QListWidget for the download queue with optional animated Wired background."""
 
@@ -177,27 +227,53 @@ class UIStateManager:
         parent_layout.addLayout(queue_button_layout)
 
     def set_download_controls_visible(self, visible: bool) -> None:
-        """Show or hide pause/cancel buttons based on current settings."""
+        """Show or hide the icon-only pause/stop controls in the bottom bar."""
         # Hide the traditional queue buttons
         if self.pause_button:
             self.pause_button.setVisible(False)
         if self.cancel_button:
             self.cancel_button.setVisible(False)
-        # Show/hide inline text controls on main window
+        # Show/hide inline icon controls on main window
         mw = self.main_window
         if hasattr(mw, "media_pause_button") and mw.media_pause_button:
             mw.media_pause_button.setVisible(visible)
         if hasattr(mw, "media_cancel_button") and mw.media_cancel_button:
             mw.media_cancel_button.setVisible(visible)
+        # The old "·" text separator is gone from the minimal bar and must
+        # never be resurrected by a controls refresh.
         if hasattr(mw, "_sep_label") and mw._sep_label:
-            mw._sep_label.setVisible(visible)
+            mw._sep_label.setVisible(False)
 
     def set_pause_button_text(self, text: str) -> None:
-        """Set text for pause button based on state."""
-        # Use plain text (Pause / Resume) — no emoji
-        if hasattr(self.main_window, "media_pause_button") and self.main_window.media_pause_button:
-            self.main_window.media_pause_button.setText(text)
-            self.main_window.media_pause_button.setToolTip("")
+        """Point the icon-only pause control at Pause or Resume.
+
+        The visible glyph is the icon (pause bars / play triangle); the
+        word lives in the tooltip + accessible name. An unchanged state
+        is left completely alone so a refresh never overwrites the icon,
+        tooltip or focus with identical values. Test doubles without
+        ``setIcon`` keep the legacy text behaviour.
+        """
+        btn = getattr(self.main_window, "media_pause_button", None)
+        if not btn:
+            return
+        label = "Resume" if str(text or "").strip().lower().startswith("resume") else "Pause"
+        state = label.lower()
+        if getattr(btn, "_media_state", None) == state and getattr(btn, "toolTip", lambda: "")() == label:
+            return
+        if hasattr(btn, "setIcon"):
+            kind = "play" if state == "resume" else "pause"
+            btn.setIcon(build_media_icon(kind, _media_ink(self.main_window)))
+            if hasattr(btn, "setText"):
+                btn.setText("")
+            btn.setToolTip(label)
+            if hasattr(btn, "setAccessibleName"):
+                btn.setAccessibleName(label)
+            try:
+                btn._media_state = state
+            except Exception:
+                logger.debug("Could not remember media button state", exc_info=True)
+        elif hasattr(btn, "setText"):
+            btn.setText(label)
 
     # -- DownloadStatusHost (Qt adapter for core.download_status) ----------
 
@@ -211,7 +287,9 @@ class UIStateManager:
         mw = self.main_window
         if mw is None:
             return
-        if state.status_text:
+        # With the compact bottom bar present it (plus the Home progress
+        # section) carries the status line; don't duplicate it in the pager.
+        if state.status_text and getattr(mw, "downloads_bar", None) is None:
             drop = getattr(mw, "drop_text_label", None)
             if drop is not None:
                 drop.setText(state.status_text)
@@ -226,6 +304,15 @@ class UIStateManager:
             speed.setText(state.speed_text)
         self.set_download_controls_visible(state.controls_visible)
         self.set_pause_button_text(state.pause_label)
+        # Additive: keep the footer's compact status (and any already-open
+        # inline Downloads surface) in step with the same snapshot. The
+        # surface is built lazily by the main window, never here.
+        sync_downloads = getattr(mw, "_sync_downloads_from_status", None)
+        if callable(sync_downloads):
+            try:
+                sync_downloads(state)
+            except Exception as e:
+                logger.debug(f"[Downloads] Footer/surface sync skipped: {e}")
 
     def ask_download_prompt(self, prompt) -> str:
         """Answer a ``DownloadPrompt`` with its winning choice value."""
@@ -505,6 +592,16 @@ class UIStateManager:
             self.main_window.sls_status_value.setStyleSheet(
                 f"color: {self.main_window.accent_color}; font-size: 11px; font-weight: bold; border: none; background: transparent;"
             )
+        # Downloads footer entry/status and any live surface follow the theme.
+        apply_downloads_theme = getattr(
+            self.main_window, "_apply_downloads_theme", None
+        )
+        if callable(apply_downloads_theme):
+            try:
+                apply_downloads_theme()
+            except Exception as e:
+                logger.debug(f"[Downloads] Theme apply skipped: {e}")
+
         if hasattr(self.main_window, "update_all_btn") and self.main_window.update_all_btn:
             self.main_window.update_all_btn.setStyleSheet(f"""
                 QPushButton {{
@@ -527,10 +624,17 @@ class UIStateManager:
 
     def update_queue_visibility(self, is_processing, has_jobs):
         """Update queue visibility based on current state"""
-        if not is_processing and not has_jobs:
+        # In the unified shell the compact downloads bar carries the live
+        # job, so the legacy "Download Queue" panel only appears when jobs
+        # actually wait in it (its Move Up/Down/Remove controls stay the
+        # way queue management reaches them) — never as an empty list
+        # beside the browsing dashboard at job start.
+        unified = getattr(self.main_window, "downloads_bar", None) is not None
+        if not (is_processing or has_jobs) or (unified and not has_jobs):
             if self.queue_widget:
                 self.queue_widget.setVisible(False)
-            self.main_window.drop_text_label.setText("Drag and Drop Zip here")
+            if not is_processing:
+                self.main_window.drop_text_label.setText("Drag and Drop Zip here")
         else:
             if self.queue_widget:
                 self.queue_widget.setVisible(True)
@@ -539,9 +643,14 @@ class UIStateManager:
                     "Queue idle. Ready for next job."
                 )
 
-        # Toggle dashboard and active hubcap label based on processing state
+        # The browsing dashboard stays accessible during a normal download
+        # (the inline Downloads surface hides the whole main container
+        # while it is open instead, and restores this state verbatim).
+        # The slim Visor summary itself is Home-only chrome.
         if hasattr(self.main_window, "dashboard_widget") and self.main_window.dashboard_widget:
-            self.main_window.dashboard_widget.setVisible(not is_processing)
+            self.main_window.dashboard_widget.setVisible(
+                getattr(self.main_window, "_shell_page", "home") == "home"
+            )
         if hasattr(self.main_window, "active_hubcap_label") and self.main_window.active_hubcap_label:
             self.main_window.active_hubcap_label.setVisible(is_processing)
 

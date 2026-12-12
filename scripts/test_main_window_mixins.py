@@ -45,7 +45,7 @@ class TestMainWindowMixins(unittest.TestCase):
         self.assertTrue(hasattr(MainWindow, "refresh_system_status"))
         self.assertTrue(hasattr(MainWindow, "refresh_system_status_now"))
         self.assertTrue(hasattr(MainWindow, "_collect_system_status"))
-        self.assertTrue(hasattr(MainWindow, "rotate_quote"))
+        self.assertFalse(hasattr(MainWindow, "rotate_quote"))  # quotes removed
         self.assertTrue(hasattr(MainWindow, "check_steamdb_status"))
         self.assertTrue(hasattr(MainWindow, "refresh_hubcap_stats"))
 

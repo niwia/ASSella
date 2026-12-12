@@ -41,12 +41,14 @@ from utils.settings import get_settings
 logger = logging.getLogger(__name__)
 
 # The frame is the one piece of a dialog that has to be transparent for the
-# rounded corners to show; Qt needs it set before the first paint.
+# rounded corners to show; Qt needs it set before the first paint. The border
+# overlay follows the background's polarity (black-tinted on light surfaces,
+# white-tinted on dark) via {overlay_rgb}, filled in at install time.
 _CONTAINER_STYLE = """
     QFrame#themedDialogFrame {{
         background-color: {background};
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 10px;
+        border: 1px solid rgba({overlay_rgb}, 0.14);
+        border-radius: 12px;
     }}
 """
 
@@ -59,7 +61,7 @@ def install_themed_frame(
     can_maximize: bool = False,
     use_power_close: bool = True,
     margins: tuple = (16, 12, 16, 16),
-    spacing: int = 10,
+    spacing: int = 12,
 ) -> QVBoxLayout:
     """Put ASSella's frame and title bar around a dialog; return its body layout.
 
@@ -86,13 +88,19 @@ def install_themed_frame(
 
     background = get_settings().value("background_color", "#111318")
 
+    from utils.color_utils import surface_overlay_rgb
+
     root = QVBoxLayout(dialog)
     root.setContentsMargins(10, 10, 10, 10)
     root.setSpacing(0)
 
     container = QFrame(dialog)
     container.setObjectName("themedDialogFrame")
-    container.setStyleSheet(_CONTAINER_STYLE.format(background=background))
+    container.setStyleSheet(
+        _CONTAINER_STYLE.format(
+            background=background, overlay_rgb=surface_overlay_rgb(background)
+        )
+    )
 
     container_layout = QVBoxLayout(container)
     container_layout.setContentsMargins(0, 0, 0, 0)
@@ -142,7 +150,7 @@ class ThemedDialog(QDialog):
         can_maximize: bool = False,
         use_power_close: bool = True,
         margins: tuple = (16, 12, 16, 16),
-        spacing: int = 10,
+        spacing: int = 12,
     ):
         super().__init__(parent)
         self.body = install_themed_frame(

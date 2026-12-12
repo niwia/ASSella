@@ -34,20 +34,48 @@ _WHITE_RGBA = re.compile(
 _WHITE_INK = re.compile(r"#(?:FFFFFF|E0E0E0|DDDDDD)\b", re.IGNORECASE)
 
 
-def adapt_stylesheet_for_surface(stylesheet: str, background: str) -> str:
+def adapt_stylesheet_for_surface(
+    stylesheet: str, background: str, ink_override: str | None = None
+) -> str:
     """Flip hard-coded light ink and overlays when a child sits on a light surface.
 
     The Game Details tabs have accumulated local stylesheets over time.  Their
     dark-theme literals are intentional and remain byte-identical there; on a
     light/custom background this translates white text to readable dark ink and
     white translucent overlays to their black equivalents without changing alpha.
+
+    ``ink_override`` is the ink that actually sits under this widget's text
+    when that is not the window surface -- e.g. white label text on a checked
+    (accent-filled) MaterialTile, where the readable ink is whichever of
+    black/white contrasts with the accent fill, not with the light window.
     """
     if not is_light_color(background) or not stylesheet:
         return stylesheet
 
-    ink = get_best_foreground_color(background)
+    ink = ink_override or get_best_foreground_color(background)
     adapted = _WHITE_RGBA.sub(lambda match: f"rgba(0, 0, 0, {match.group(1)})", stylesheet)
     return _WHITE_INK.sub(ink, adapted)
+
+
+_FILLED_BG = re.compile(
+    r"background(?:-color)?\s*:\s*(#[0-9a-fA-F]{3,8})\b", re.IGNORECASE
+)
+
+
+def _filled_background(widget, root) -> str | None:
+    """First solid hex fill on ``widget`` or its ancestors (below ``root``).
+
+    A checked MaterialTile paints its labels on the accent fill; inactive
+    tiles use translucent tints (rgba), which deliberately do not match --
+    their text really does sit on the window surface and must flip.
+    """
+    current = widget
+    while current is not None and current is not root:
+        match = _FILLED_BG.search(current.styleSheet() or "")
+        if match:
+            return match.group(1)
+        current = current.parentWidget()
+    return None
 
 
 def adapt_child_stylesheets(root) -> None:
@@ -55,10 +83,13 @@ def adapt_child_stylesheets(root) -> None:
     background = getattr(root, "background_color", "#111318")
     for widget in root.findChildren(QWidget):
         stylesheet = widget.styleSheet()
-        if stylesheet:
-            adapted = adapt_stylesheet_for_surface(stylesheet, background)
-            if adapted != stylesheet:
-                widget.setStyleSheet(adapted)
+        if not stylesheet:
+            continue
+        filled = _filled_background(widget, root)
+        ink_override = get_best_foreground_color(filled) if filled else None
+        adapted = adapt_stylesheet_for_surface(stylesheet, background, ink_override)
+        if adapted != stylesheet:
+            widget.setStyleSheet(adapted)
 
 
 def ink_on(background: str, alpha: float) -> str:
@@ -98,24 +129,33 @@ def build_stylesheet(background: str, accent: str) -> str:
         QPushButton {{
             background-color: rgba({overlay}, 0.08);
             color: {ink};
-            border: none;
-            border-radius: 4px;
-            padding: 5px 14px;
+            border: 1px solid rgba({overlay}, 0.12);
+            border-radius: 8px;
+            padding: 6px 12px;
             font-size: 9.5pt;
         }}
         QPushButton:hover {{
             background-color: rgba({overlay}, 0.16);
             color: {accent};
+            border-color: rgba({overlay}, 0.22);
+        }}
+        QPushButton:pressed {{
+            background-color: rgba({overlay}, 0.22);
+            color: {accent};
+        }}
+        QPushButton:focus {{
+            border: 1px solid {accent};
         }}
         QPushButton:disabled {{
             background-color: rgba({overlay}, 0.02);
             color: rgba({overlay}, 0.098);
+            border: 1px solid rgba({overlay}, 0.06);
         }}
         QLineEdit {{
             background-color: rgba(0, 0, 0, 0.196);
             color: {ink};
             border: 1px solid rgba({overlay}, 0.059);
-            border-radius: 4px;
+            border-radius: 8px;
             padding: 4px 8px;
             font-size: 9.5pt;
         }}

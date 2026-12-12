@@ -96,7 +96,7 @@ def _pics(extra_depots=None):
 def _run_case(enabled=True, *, resolve_result=None, resolve_exc=None,
               pics_result=None, pics_exc=None, gen_result=(b"manifest", None),
               depot_keys=None, saved_ids=None, check_result=None,
-              ctor_require=None):
+              ctor_require=None, socks_missing=None):
     import core.tasks.smart_update_task as smart_mod
     from core.tasks.smart_update_task import SmartUpdateTask
 
@@ -148,6 +148,18 @@ def _run_case(enabled=True, *, resolve_result=None, resolve_exc=None,
                 "utils.depot_utils.check_hubcap_vs_steam_depots",
                 lambda *a, **kw: check_result,
             ))
+        if socks_missing is not None:
+            import importlib.util as _importlib_util
+
+            _real_find_spec = _importlib_util.find_spec
+
+            def _fake_find_spec(name, *args, **kwargs):
+                if name == "socks":
+                    return None if socks_missing else object()
+                return _real_find_spec(name, *args, **kwargs)
+
+            stack.enter_context(patch.object(
+                _importlib_util, "find_spec", _fake_find_spec))
         task.run()
     return {"signals": signals, "pics": pics, "gen": gen, "mgr": mgr,
             "resolve_calls": resolve_calls, "settings": settings}
@@ -274,6 +286,38 @@ def main() -> int:
     check(SECRET not in str(case["signals"]["pics_error"]),
           "PICS error message redacts the proxy secret")
     check(case["mgr"].stop_calls == 1, "owned proxy manager stopped exactly once (PICS failure)")
+
+    print("=== empty PICS + SOCKS route + missing PySocks: actionable pics_error ===")
+    secret_mgr = FakeManager()
+    case = _run_case(enabled=True, pics_result={}, socks_missing=True,
+                     resolve_result=(SECRET_URL, secret_mgr))
+    check(len(case["signals"]["pics_error"]) == 1 and _terminal_count(case["signals"]) == 1,
+          "missing PySocks ends in exactly one pics_error")
+    _msg = case["signals"]["pics_error"][0] if case["signals"]["pics_error"] else ""
+    check("PySocks" in _msg and "ASSella's Python environment" in _msg
+          and "restart" in _msg.lower(),
+          "missing-PySocks message names PySocks, ASSella's environment, and restart")
+    check("Steam PICS returned no data" not in _msg,
+          "missing-PySocks message replaces the generic no-data diagnostic")
+    check(SECRET not in _msg and "proxyuser" not in _msg and "127.0.0.1" not in _msg,
+          "missing-PySocks message carries no credential or proxy info")
+    check(case["gen"].calls == [], "no generation attempted on empty PICS (missing PySocks)")
+    check(secret_mgr.stop_calls == 1, "owned proxy manager stopped exactly once (missing PySocks)")
+
+    print("=== empty PICS + SOCKS route + PySocks present: generic diagnostic preserved ===")
+    case = _run_case(enabled=True, pics_result={}, socks_missing=False)
+    check(case["signals"]["pics_error"] == ["Steam PICS returned no data for AppID 42"]
+          and _terminal_count(case["signals"]) == 1,
+          "PySocks present keeps the generic no-data pics_error")
+    check(case["mgr"].stop_calls == 1, "owned proxy manager stopped exactly once (PySocks present)")
+
+    print("=== empty PICS + direct + missing PySocks: generic diagnostic preserved ===")
+    case = _run_case(enabled=False, pics_result={}, socks_missing=True)
+    check(case["signals"]["pics_error"] == ["Steam PICS returned no data for AppID 42"]
+          and _terminal_count(case["signals"]) == 1,
+          "direct route keeps the generic no-data pics_error")
+    check(case["pics"].calls and case["pics"].calls[0][1].get("proxy_url") is None,
+          "direct case really ran with no proxy URL")
 
     print("=== provider failure: provider_error once, redacted, released ===")
     case = _run_case(enabled=True, gen_result=(None, f"CDN dead via {SECRET_URL}"))

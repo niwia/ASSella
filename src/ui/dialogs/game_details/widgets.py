@@ -127,8 +127,8 @@ class MaterialTile(QPushButton):
         self._surface_source = parent
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 4, 8, 4)
-        layout.setSpacing(4)
+        layout.setContentsMargins(12, 4, 12, 4)
+        layout.setSpacing(8)
 
         # Optional leading icon
         if icon_char:
@@ -145,12 +145,13 @@ class MaterialTile(QPushButton):
         self.title_lbl = QLabel(title)
         self.title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.title_lbl.setStyleSheet("font-weight: bold; font-size: 8.5pt; color: #FFFFFF; background: transparent;")
+        _init_tokens = self._surface_tokens()
+        self.title_lbl.setStyleSheet(f"font-weight: bold; font-size: 8.5pt; color: {_init_tokens['ink']}; background: transparent;")
 
         self.sub_lbl = QLabel(subtext)
         self.sub_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sub_lbl.setStyleSheet("font-size: 7.5pt; font-style: italic; color: rgba(255, 255, 255, 0.6); background: transparent;")
+        self.sub_lbl.setStyleSheet(f"font-size: 7.5pt; font-style: italic; color: {_init_tokens['ink_muted']}; background: transparent;")
 
         text_layout.addWidget(self.title_lbl)
         text_layout.addWidget(self.sub_lbl)
@@ -197,6 +198,9 @@ class MaterialTile(QPushButton):
                     background-color: {tokens['tint_disabled']};
                     border: 1px solid {tokens['border_disabled']};
                 }}
+                QPushButton:focus {{
+                    border: 1px solid {text_color};
+                }}
             """)
             self.title_lbl.setStyleSheet(f"font-weight: bold; font-size: 8.5pt; color: {text_color}; background: transparent;")
             self.sub_lbl.setStyleSheet(f"font-size: 7.5pt; font-style: italic; color: {text_color}; opacity: 0.85; background: transparent;")
@@ -214,6 +218,13 @@ class MaterialTile(QPushButton):
                 QPushButton:hover {{
                     background-color: {tokens['tint_hover']};
                     border-color: {tokens['border_hover']};
+                }}
+                QPushButton:pressed {{
+                    background-color: {tokens['tint_hover']};
+                    border-color: {tokens['border']};
+                }}
+                QPushButton:focus {{
+                    border: 1px solid {tokens['border_hover']};
                 }}
                 QPushButton:disabled {{
                     background-color: {tokens['tint_disabled']};
@@ -303,6 +314,8 @@ class SwitchTile(MaterialTile):
         self.setStyleSheet(f"""
             QPushButton {{ background-color: {tokens['tint']}; border: 1px solid {tokens['border']}; border-radius: 8px; }}
             QPushButton:hover {{ background-color: {tokens['tint_hover']}; border-color: {tokens['border_hover']}; }}
+            QPushButton:pressed {{ background-color: {tokens['tint_hover']}; border-color: {tokens['border']}; }}
+            QPushButton:focus {{ border: 1px solid {tokens['border_hover']}; }}
             QPushButton:disabled {{ background-color: {tokens['tint_disabled']}; border: 1px solid {tokens['border_disabled']}; }}
         """)
         self.title_lbl.setStyleSheet(f"font-weight: 600; font-size: 8.5pt; color: {tokens['ink']}; background: transparent;")

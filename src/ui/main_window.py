@@ -1,13 +1,14 @@
 import atexit
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
 import time
 import traceback
 import zipfile
-from collections import deque
+from collections import OrderedDict, deque
 from queue import Queue
 from typing import Dict, Optional
 
@@ -29,6 +30,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -107,119 +109,38 @@ class MainWindow(
         self.titlebar_position = None
         self.bottom_titlebar = None
 
-        self.quotes = [
-            ('FINISH HIM!', 'Mortal Kombat'),
-            ("It's dangerous to go alone, take this!", 'The Legend of Zelda'),
-            ('Thank you, Mario! But our Princess is in another castle!', 'Super Mario'),
-            ('Do a barrel roll!', 'Star Fox 64'),
-            ('Hey! Look! Listen!', 'The Legend of Zelda: Ocarina of Time'),
-            ('I used to be an adventurer like you until I took an arrow to the knee.', 'The Elder Scrolls V: Skyrim'),
-            ('You Have Died', 'Dark Souls'),
-            ('Waka Waka Waka', 'Pacman'),
-            ('Stay awhile and listen!', 'Diablo 2'),
-            ('The cake is a lie', 'Portal'),
-            ('You require more vespene gas.', 'StarCraft'),
-            ('Snake? Snake? SNAKE!', 'Metal Gear Solid'),
-            ('Praise the sun!', 'Dark Souls'),
-            ("It's a-me, Mario!", "Assassin's Creed II"),
-            ('Get over here!', 'Mortal Kombat'),
-            ('No Russian.', 'Call of Duty: Modern Warfare 2'),
-            ('War...war never changes', 'Fallout'),
-            ('A man chooses; a slave obeys.', 'Bioshock'),
-            ('Would you kindly...', 'Bioshock'),
-            ('The right man in the wrong place can make all the difference in the world.', 'Half-Life 2'),
-            ("You've met with a terrible fate, haven't you?", "The Legend of Zelda: Majora's Mask"),
-            ("It's time to kick ass and chew bubble gum...and I'm all outta gum.", 'Duke Nukem'),
-            ('All your base are belong to us.', 'Zero Wing'),
-            ('Stop right there, criminal scum!', 'The Elder Scrolls IV: Oblivion'),
-            ('Endure and survive.', 'The Last of Us'),
-            ('Hope is what makes us strong. It is why we are here. It is what we fight with when all else is lost.', 'God of War 3'),
-            ('A hero need not speak. When he is gone, the world will speak for him', 'Halo'),
-            ('Good! Now we can fight as warriors. Hand-to-hand, it is the basis of all combat. Only a fool trusts his life to a weapon.', 'Metal Gear Solid'),
-            ('The world fears the inevitable plummet into the abyss. Watch for that moment and when it comes, do not hesitate to leap. It is only when you fall that you learn whether you can fly.', 'Dragon Age: Origins'),
-            ('What is bravery, without a dash of recklessness?', 'Dark Souls'),
-            ("I don't need a weapon; my friends are my power!", 'Kingdom Hearts'),
-            ('Kept you waiting, huh?', 'Metal Gear Solid 5: Ground Zeroes'),
-            ("Don't make a girl a promise if you know you can't keep it.", 'Halo 3'),
-            ('Now is the time to choose! Die and be free of pain, or live and fight your sorrow. Now is the time to shape your stories! Your fate is in your hands.', 'Final Fantasy X'),
-            ("The thing about happiness is that you only know you had it when it's gone...", 'Fallout 4'),
-            ("Life isn't just about passing on your genes... Building the future and keeping the past alive are one and the same thing.", 'Metal Gear Solid 2: Sons of Liberty'),
-            ('Men are but flesh and blood. They know their doom, but not the hour.', 'The Elder Scrolls: Oblivion'),
-            ("Dreams have a nasty habit of going bad when you're not looking.", 'Max Payne'),
-            ("Right and wrong are not what separate us and our enemies... There's no good or bad side. Just two sides holding different views.", 'Final Fantasy VIII'),
-            ('At the end of the day, as long as there are two people left on the planet, someone is gonna want someone dead.', 'Team Fortress 2'),
-            ("My past is not a memory. It's a force at my back... What's past is prologue.", 'Metroid: The Other M'),
-            ('Our world... has trained us to be miserly with forgiveness...', 'Braid'),
-            ("Some trees flourish, others die... Ain't nothing fair.", 'Red Dead Redemption'),
-            ("You can't break a man the way you break a dog or a horse... The harder you beat a man, the taller he stands.", 'Far Cry 2'),
-            ('War is where the young and stupid are tricked by the old and bitter into killing each other.', 'Grand Theft Auto IV'),
-            ('Why walk when you can ride?', 'The Elder Scrolls III: Morrowind'),
-            ("You mustn't allow yourself to be chained to fate... Human beings can choose the kind of life that they want to live.", 'Metal Gear Solid'),
-            ('All men dream – but not equally...', 'Uncharted 3'),
-            ('There are two ways of arguing with a woman, and neither one works.', 'Red Dead Redemption'),
-            ('Nothing is true, everything is permitted.', "Assassin's Creed franchise"),
-            ('What is a man but the sum of his memories? We are the stories we live, the tales we tell ourselves.', "Assassin's Creed: Revelations"),
-            ('Only a mind free of impediments is capable of grasping the chaotic beauty of the world.', "Assassin's Creed"),
-            ('You gave them the one thing that was stolen from them... a family.', 'Bioshock'),
-            ('Grass grows, birds fly, the sun shines, and brother, I hurt people.', 'Team Fortress 2'),
-            ("The healthy human mind doesn't wake up in the morning thinking this is its last day on Earth... To know you're close to the end is a kind of freedom.", 'Call of Duty: Modern Warfare'),
-            ('What is a drop of rain, compared to the storm? What is a thought, compared to the mind?', 'System Shock 2'),
-            ("So, I guess I'd become what they wanted me to be, a killer... I wouldn't know right from wrong if one of them was helping the poor and the other was banging my sister...", 'Max Payne 3'),
-            ("I am Andrew Ryan, and I'm here to ask you a question... I chose the impossible. I chose... Rapture.", 'Bioshock'),
-            ('They were all dead... The final gunshot... And then it was over.', 'Max Payne'),
-            ("I've struggled a long time with survivin', but no matter what you have to find something to fight for.", 'The Last of Us'),
-            ("I raised you, and loved you... All that's left for you to take is my life.", 'Metal Gear Solid 3: Snake Eater'),
-            ("Boss... you were right... It's about doing our best to leave the world... the way it is.", 'Metal Gear Solid IV'),
-            ('Stand in the ashes of a trillion dead souls and ask the ghosts if honor matters. Their silence is your answer.', 'Mass Effect 3'),
-            ("The truth, Walker, is that you're here because you wanted to feel like something you're not: A hero.", 'Spec Ops: The Line'),
-            ('Did I ever tell you the definition of insanity?', 'Far Cry 3'),
-            ('Force answers force, war breeds war, and death only brings death...', 'Metro 2033'),
-            ("You want to know something funny? Even after everything you've done, I would have saved you.", 'Batman: Arkham City'),
-            ("We're not tools of the government or anyone else... I always fought for what I believed in.", 'Metal Gear Solid'),
-            ('Most test subjects do experience some cognitive deterioration... try to hold onto that feeling...', 'Portal 2'),
-            ('It is a good life we lead, brother... And may it never change us.', "Assassin's Creed II"),
-            ('Do you like hurting other people?', 'Hotline Miami'),
-            ('Tell me Bats... Me, in a thong?', 'Batman: Arkham Asylum'),
-            ('The sun went down with practiced bravado... Front row center.', 'Max Payne'),
-            ('A famous explorer once said that the extraordinary is in what we do, not who we are.', 'Tomb Raider'),
-            ("I'm Commander Shepard, and this is my favorite store on the Citadel!", 'Mass Effect 2'),
-            ('What is a man? A Miserable little pile of secrets!', 'Castlevania: Symphony of the Night'),
-            ('The right man in the wrong place...', 'Half-Life 2'),
-            ("Good men mean well. We just don't always end up doing well.", 'Dead Space 3'),
-            ('Why walk when you can ride?', 'The Elder Scrolls III: Morrowind'),
-            ('You have died of dysentery.', 'Oregon Trail'),
-            ('Men are but flesh and blood...', 'Oblivion'),
-            ('Time passes, people move...', 'Ocarina of Time'),
-            ('At the end of the day, as long as there are two people left...', 'Team Fortress 2'),
-            ('The only thing that can defeat power, is more power.', 'Resident Evil: Umbrella Chronicles'),
-            ("Someday you're bound to lose everything. Everybody around you will be gone.", 'Final Fantasy VIII'),
-            ('Are you a bad enough dude to rescue the president?', 'Bad Dudes'),
-            ('Shadow and light are two sides of the same coin. One cannot exist without the other.', 'Twilight Princess'),
-            ('DEATH IS A PREFERABLE ALTERNATIVE TO COMMUNISM', 'Fallout 3'),
-            ('...it is merely an observation on the nature of reality... nothing is true... everything is permitted.', 'AC: Revelations'),
-            ("It ain't no secret I didn't get these scars falling over in church.", 'Red Dead Redemption'),
-            ('What is better – to be born good, or to overcome your evil nature through great effort?', 'Skyrim'),
-            ('I am Andrew Ryan... I chose the impossible. I chose... Rapture.', 'Bioshock'),
-            ('Love is just a chemical. We give it meaning by choice.', 'Bioshock 2'),
-            ('War has changed', 'Metal Gear Solid IV'),
-            ('If our lives are already written, it would take a courageous man to change the script.', 'Alan Wake'),
-            ('Had to be me... Someone else might have got it wrong.', 'Mass Effect 3'),
-            ('[silence]', 'The Legend of Zelda'),
-            ('NOTHING IS MORE BADASS THAN TREATING A WOMAN WITH RESPECT!', 'Borderlands 2'),
-            ('Frostmourne hungers', 'WarCraft III'),
-            ('Kept you waiting, huh?', 'Metal Gear Solid 5: Ground Zeroes'),
-        ]
-        self.quote_timer = None
-        self.quote_label = None
-        self.quote_source_label = None
-        self.footer_widget = None
+        self.downloads_bar = None
+        self.downloads_bar_wrapper = None
+        self.downloads_bar_name = None
+        self.downloads_bar_detail = None
+        self.downloads_bar_percent = None
+        self.downloads_bar_progress = None
+        self.downloads_bar_icon = None
+        self.downloads_surface = None
+        self._downloads_open = False
+        self._downloads_saved_visibility = None
+        self._downloads_last_state = None
+        self._downloads_active_info = ("", "", "", None)
+        self._downloads_queue_rows = []
+        self._downloads_queue_count = 0
+        self._downloads_escape_shortcut = None
+        # Inline shell navigation: one page at a time in this window.
+        self._shell_page = "home"
+        self._shell_previous_page = "home"
+        self._settings_dialog = None
+        self._library_dialog = None
+        self._shell_transitioning = False
+        self._shell_shutting_down = False
         self.main_container = None
         self.main_layout = None
         self.drop_zone_container = None
         self.drop_zone_layout = None
         self.status_pager = None
+        self.pager_row = None
+        self.pager_row_layout = None
         self.drop_text_label = None
         self.active_hubcap_label = None
+        self.add_game_button = None
         self.dashboard_widget = None
         self.usage_value = None
         self.expiry_value = None
@@ -556,12 +477,12 @@ class MainWindow(
         if screen:
             avail = screen.availableGeometry()
             w = min(800, avail.width())
-            h = min(350, avail.height())
+            h = min(410, avail.height())
             x = max(avail.x(), min(100, avail.x() + (avail.width() - w) // 2))
             y = max(avail.y(), min(100, avail.y() + (avail.height() - h) // 2))
             self.setGeometry(x, y, w, h)
         else:
-            self.setGeometry(100, 100, 800, 350)
+            self.setGeometry(100, 100, 800, 410)
 
         from utils.color_utils import load_assella_app_icon
         app_icon = load_assella_app_icon()
@@ -587,6 +508,18 @@ class MainWindow(
 
     def keyPressEvent(self, event) -> None:
         """Override keyPressEvent to detect key sequences."""
+        if event.key() == Qt.Key.Key_Escape and getattr(
+            self, "_downloads_open", False
+        ):
+            self.close_downloads_surface()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Escape and getattr(
+            self, "_shell_page", "home"
+        ) in ("settings", "library", "health"):
+            self.show_home()
+            event.accept()
+            return
         key_text = event.text().lower()
 
         if key_text:
@@ -1117,6 +1050,26 @@ class MainWindow(
 
     def _setup_ui(self) -> None:
         """Setup the main UI components."""
+        # Shell state must exist before _install_shell_chrome() (end of this
+        # method) reads it; bare test windows bypass __init__.
+        if getattr(self, "_shell_page", None) not in (
+            "home",
+            "library",
+            "settings",
+            "health",
+            "downloads",
+        ):
+            self._shell_page = "home"
+        if not hasattr(self, "_shell_previous_page"):
+            self._shell_previous_page = "home"
+        if not hasattr(self, "_settings_dialog"):
+            self._settings_dialog = None
+        if not hasattr(self, "_library_dialog"):
+            self._library_dialog = None
+        if not hasattr(self, "_shell_transitioning"):
+            self._shell_transitioning = False
+        if not hasattr(self, "_shell_shutting_down"):
+            self._shell_shutting_down = False
         self.central_widget = QWidget()
         self.central_widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.central_widget.setStyleSheet("background: transparent;")
@@ -1125,9 +1078,13 @@ class MainWindow(
         self.layout.setContentsMargins(0, 0, 0, 0)
         self.layout.setSpacing(0)
 
-        self.titlebar_position = self.settings.value(
-            "titlebar_position", "bottom", type=str
-        )
+        # The single titlebar (with its nav tabs) sits on top by default;
+        # an explicit "bottom" preference moves the same bar down.
+        self.titlebar_position = str(
+            self.settings.value("titlebar_position", "top", type=str) or "top"
+        ).strip().lower()
+        if self.titlebar_position not in ("top", "bottom"):
+            self.titlebar_position = "top"
 
         if self.titlebar_position == "top":
             self.bottom_titlebar = BottomTitleBar(self)
@@ -1135,48 +1092,16 @@ class MainWindow(
 
         self._create_main_content()
         self._create_bottom_section()
-
-        # Create Footer for game quotes
-        self.footer_widget = QWidget()
-        self.footer_widget.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
-        self.footer_widget.setFixedHeight(28)
-        self.footer_widget.setStyleSheet("background: transparent; border: none;")
-
-        footer_layout = QHBoxLayout(self.footer_widget)
-        footer_layout.setContentsMargins(15, 0, 15, 0)
-        footer_layout.setSpacing(8)
-
-        self._quote_text, self._quote_source = self.quotes[0]
-
-        self.quote_label = QLabel()
-        self.quote_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.quote_label.setStyleSheet(
-            "font-size: 11.5px; color: rgba(255, 255, 255, 0.92); background: transparent; border: none;"
-        )
-        self.quote_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
-        )
-        self.quote_label.setMinimumWidth(0)
-
-        self.quote_source_label = None
-
-        footer_layout.addWidget(self.quote_label, 1)
-
-        self.layout.addWidget(self.footer_widget)
-        self._refresh_quote_display()
-
-        # Start quote rotation timer
-        self.quote_timer = QTimer(self)
-        self.quote_timer.timeout.connect(self.rotate_quote)
-        self.quote_timer.start(10000)
+        self._create_downloads_bar()
 
         if self.titlebar_position != "top":
             self.bottom_titlebar = BottomTitleBar(self)
             self.layout.addWidget(self.bottom_titlebar)
 
         self.setAcceptDrops(True)
+        # Top header / dashboard redistribution / footer styling (system
+        # status mixin). Runs last: every widget it touches now exists.
+        self._install_shell_chrome()
 
     def _setup_resize_handles(self) -> None:
         """Setup invisible resize handles for all edges and corners."""
@@ -1242,18 +1167,24 @@ class MainWindow(
         super().resizeEvent(event)
         self._update_resize_handles_geometry()
         self.position_update_all_btn()
-        self._refresh_quote_display()
         titlebar = getattr(self, "bottom_titlebar", None)
         if titlebar and titlebar.search_controller:
             titlebar.search_controller.reposition()
+            # Re-clamp after the controller's own width reset so the field
+            # can never grow over the centred tabs / window controls.
+            clamp = getattr(titlebar, "_clamp_search_width", None)
+            if callable(clamp):
+                clamp()
 
     def _create_main_content(self) -> None:
         """Create the main content area with drop zone."""
         self.main_container = QWidget()
+        # Content-height only (search row): the lists below take the rest
+        # of the window, so there is no idle gap under the search field.
         self.main_container.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
-        self.layout.addWidget(self.main_container, 1)
+        self.layout.addWidget(self.main_container, 0)
 
         self.main_layout = QVBoxLayout(self.main_container)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
@@ -1266,7 +1197,7 @@ class MainWindow(
         """Create the drag and drop area and stats dashboard."""
         self.drop_zone_container = QWidget()
         self.drop_zone_container.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
         self.drop_zone_layout = QVBoxLayout(self.drop_zone_container)
         self.drop_zone_layout.setContentsMargins(0, 0, 0, 0)
@@ -1314,7 +1245,7 @@ class MainWindow(
         dash_main_layout.setContentsMargins(15, 6, 15, 6)
         dash_main_layout.setSpacing(4)
 
-        row_item_style = "color: rgba(255, 255, 255, 0.90); font-size: 11px; font-weight: bold; background: transparent; border: none;"
+        row_item_style = "color: rgba(255, 255, 255, 0.90); font-size: 11px; font-weight: 600; background: transparent; border: none;"
 
         # --- ROW 1 ---
         row1_layout = QHBoxLayout()
@@ -1368,7 +1299,11 @@ class MainWindow(
         self.health_status_value.setStyleSheet(self._get_status_style("neutral"))
         self.health_status_value.setCursor(Qt.CursorShape.PointingHandCursor)
         self.health_status_value.setToolTip("System & SLSsteam Health Status. Click to open Health settings.")
-        self.health_status_value.mousePressEvent = lambda e: self.open_settings(initial_tab="Health")
+
+        def _open_health_settings(_event):
+            self.open_settings(initial_tab="Health")
+
+        self.health_status_value.mousePressEvent = _open_health_settings
         health_item = QHBoxLayout()
         health_item.setSpacing(4)
         health_item.addWidget(health_lbl)
@@ -1427,12 +1362,16 @@ class MainWindow(
         stealth_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.70); font-size: 11px; background: transparent; border: none;")
         stealth_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
         stealth_lbl.setToolTip("Click to open Stealth settings")
-        stealth_lbl.mousePressEvent = lambda e: self.open_settings(initial_tab="stealth")
+
+        def _open_stealth_settings(_event):
+            self.open_settings(initial_tab="stealth")
+
+        stealth_lbl.mousePressEvent = _open_stealth_settings
         self.stealth_status_value = QLabel("Checking...")
         self.stealth_status_value.setStyleSheet(self._get_status_style("neutral"))
         self.stealth_status_value.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stealth_status_value.setToolTip("Click to open Stealth settings")
-        self.stealth_status_value.mousePressEvent = lambda e: self.open_settings(initial_tab="stealth")
+        self.stealth_status_value.mousePressEvent = _open_stealth_settings
         stealth_item = QHBoxLayout()
         stealth_item.setSpacing(4)
         stealth_item.addWidget(stealth_lbl)
@@ -1464,9 +1403,48 @@ class MainWindow(
         row2_layout.addStretch()
         dash_main_layout.addLayout(row2_layout)
 
-        self.drop_zone_layout.addWidget(self.status_pager)
-        self.drop_zone_layout.addWidget(self.dashboard_widget, 2)
-        self.main_layout.addWidget(self.drop_zone_container, 1)
+        # Unboxed Home headline row: the pager (count / ready line, or a
+        # transient live ticker) owns the remaining width, and the pill
+        # actions pin to its right edge — "Check again" / "Update all"
+        # are inserted by the terminal before "+ Add game" on creation.
+        # Click, or Space/Return/Enter while focused, opens the fetch
+        # dialog exactly once with an empty query (the checked bool from
+        # `clicked` must never leak in as the query, hence the lambda).
+        pager_row = QWidget()
+        pager_row.setObjectName("home_pager_row")
+        pager_row.setStyleSheet("background: transparent; border: none;")
+        self.pager_row = pager_row
+        pager_row_layout = QHBoxLayout(pager_row)
+        pager_row_layout.setContentsMargins(22, 12, 22, 12)
+        pager_row_layout.setSpacing(10)
+        self.pager_row_layout = pager_row_layout
+        pager_row_layout.addWidget(self.status_pager, 1)
+
+        self.add_game_button = QPushButton("+ Add game")
+        self.add_game_button.setObjectName("add_game_button")
+        self.add_game_button.setAccessibleName("Add game")
+        self.add_game_button.setToolTip("Search games by name or App ID")
+        self.add_game_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_game_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.add_game_button.setAutoDefault(False)
+        self.add_game_button.setFixedHeight(36)
+        self.add_game_button.clicked.connect(
+            lambda _checked=False: self.open_fetch_dialog("")
+        )
+        # A focused QPushButton honours Space natively, but Return/Enter
+        # only activate a dialog's default button — a QMainWindow has
+        # none. Widget-scoped shortcuts fire only while this button holds
+        # focus, so they never steal Enter from other widgets.
+        for _seq in ("Return", "Enter"):
+            _shortcut = QShortcut(QKeySequence(_seq), self.add_game_button)
+            _shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+            _shortcut.activated.connect(self.add_game_button.click)
+        self._update_add_game_style()
+        pager_row_layout.addWidget(self.add_game_button)
+
+        self.drop_zone_layout.addWidget(pager_row)
+        self.drop_zone_layout.addWidget(self.dashboard_widget, 0)
+        self.main_layout.addWidget(self.drop_zone_container, 0)
 
     def _create_progress_section(self) -> None:
         """Create the progress bar, controls and speed label."""
@@ -1512,8 +1490,27 @@ class MainWindow(
         self._sep_label = QLabel("·")
         self._sep_label.setVisible(False)
 
-        self.media_pause_button = QPushButton("Pause")
-        self.media_cancel_button = QPushButton("Stop")
+        # Icon-only controls (pause/play glyph + stop square); the words
+        # live in tooltip/accessible name. ui_state_manager swaps the
+        # pause glyph for Pause <-> Resume without touching these actions.
+        from managers.ui_state_manager import build_media_icon, media_ink_color
+
+        _ink = "#FFFFFF"
+        try:
+            _ink = media_ink_color(self)
+        except Exception:
+            logger.debug("Could not resolve media icon ink", exc_info=True)
+        self.media_pause_button = QPushButton("")
+        self.media_pause_button.setIcon(build_media_icon("pause", _ink))
+        self.media_pause_button.setToolTip("Pause")
+        self.media_pause_button.setAccessibleName("Pause")
+        self.media_pause_button.setFixedSize(28, 24)
+        self.media_pause_button._media_state = "pause"
+        self.media_cancel_button = QPushButton("")
+        self.media_cancel_button.setIcon(build_media_icon("stop", _ink))
+        self.media_cancel_button.setToolTip("Stop")
+        self.media_cancel_button.setAccessibleName("Stop")
+        self.media_cancel_button.setFixedSize(28, 24)
 
         self.media_pause_button.clicked.connect(self.task_manager.toggle_pause)
         self.media_cancel_button.clicked.connect(self.task_manager.cancel_current_job)
@@ -1526,7 +1523,12 @@ class MainWindow(
         self.progress_controls_layout.addWidget(self.media_cancel_button)
 
         self.progress_layout.addWidget(self.progress_controls_widget)
-        self.main_layout.addWidget(self.progress_container, 1)
+        # Not placed in the visible layout: the flat bottom download bar
+        # carries progress/speed/Pause/Stop now. These legacy widgets stay
+        # alive (hidden, outside the layout) because status rendering and
+        # other callers still update them by attribute.
+        self.progress_container.setParent(self.main_container)
+        self.progress_container.setVisible(False)
 
     def _create_bottom_section(self) -> None:
         """Create the bottom section with queue and logs."""
@@ -1540,8 +1542,1145 @@ class MainWindow(
         self.simplified_terminal = SimplifiedTerminalWidget(self)
         self.bottom_layout.addWidget(self.simplified_terminal, 1)
 
-        self.layout.addWidget(self.bottom_widget, 3)
+        self.layout.addWidget(self.bottom_widget, 1)
         self.ui_state.queue_widget.setVisible(False)
+
+    def _create_downloads_bar(self) -> None:
+        """Compact raised bottom footer, visible only while work is active.
+
+        A floating tinted card (20px side / 12px bottom breathing room in
+        its wrapper): small cached game thumbnail + elided name on the
+        left, a window-centred ~300px progress track with the percentage
+        immediately right and one centred eliding detail line below it,
+        and the icon-only Pause/Resume + Stop controls inset on the
+        right.  Phase words, the raw speed line and the queued count
+        live in the tooltip/accessible description, not on screen.
+        Only layouts (no intermediate widgets) sit inside the button and
+        every child carries a transparent background, so nothing covers
+        the footer's tint when the central widget's cascading QSS paints
+        its opaque background.  Children are mouse-transparent so the
+        whole bar is the click target on every page.  Hidden at idle
+        (no idle noise); the titlebar Downloads tab remains the
+        always-available entry.
+        """
+        # Bounded cache-only footer artwork state (single init site:
+        # every real/bare window builds the bar through _setup_ui).
+        self._downloads_artwork_cache = OrderedDict()
+        self._downloads_artwork_misses = OrderedDict()
+        self._downloads_artwork_inflight = {}
+        self._downloads_artwork_jobs = {}
+        self._downloads_artwork_job_seq = 0
+        self._downloads_artwork_current = None
+        self._downloads_artwork_shown = None
+        self._downloads_artwork_pool = None
+        bar = QPushButton(self.central_widget)
+        bar.setObjectName("downloadsBar")
+        bar.setAccessibleName("Downloads")
+        bar.setToolTip("Show downloads")
+        bar.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        bar.setCursor(Qt.CursorShape.PointingHandCursor)
+        bar.setAutoDefault(False)
+        bar.setCheckable(True)
+        bar.setFixedHeight(56)
+        bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        bar.clicked.connect(self.toggle_downloads_surface)
+
+        layout = QVBoxLayout(bar)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(0)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+
+        # Left: cached-artwork thumbnail (tray-icon fallback) + elided name.
+        left = QHBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(8)
+
+        icon = QLabel(bar)
+        icon.setObjectName("downloadsBarIcon")
+        icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        icon.setFixedSize(36, 36)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setStyleSheet("background: transparent; border: none;")
+        left.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        name = ElidedLabel("", bar)
+        name.setObjectName("downloadsBarName")
+        name.setAccessibleName("Active download")
+        name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        name.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        left.addWidget(name, 1)
+        row.addLayout(left, 1)
+
+        # Centre: constrained 300px track centred on the window itself,
+        # % immediately right of it (outside the centred span), one
+        # centred eliding detail line below.  Equal left/right stretches
+        # centre the fixed-width unit; a spacer on the track's left
+        # matching the % slot right of it (percent width + layout gap =
+        # 44px effective on both sides) puts the track's own centre
+        # exactly on the window centre.
+        track_width = 300
+        percent_width = 38
+        gap = 6
+        spacer_width = percent_width
+        center = QVBoxLayout()
+        center.setContentsMargins(0, 0, 0, 0)
+        center.setSpacing(3)
+
+        track_row = QHBoxLayout()
+        track_row.setContentsMargins(0, 0, 0, 0)
+        track_row.setSpacing(gap)
+
+        track_spacer = QLabel("", bar)
+        track_spacer.setObjectName("downloadsBarTrackSpacer")
+        track_spacer.setFixedSize(spacer_width, 6)
+        track_spacer.setStyleSheet("background: transparent; border: none;")
+        track_spacer.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        track_row.addWidget(track_spacer)
+
+        progress = QProgressBar(bar)
+        progress.setObjectName("downloadsBarProgress")
+        progress.setRange(0, 100)
+        progress.setValue(0)
+        progress.setTextVisible(False)
+        progress.setFixedSize(track_width, 6)
+        progress.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        track_row.addWidget(progress)
+
+        percent = QLabel("", bar)
+        percent.setObjectName("downloadsBarPercent")
+        percent.setAccessibleName("Download percent complete")
+        percent.setFixedWidth(percent_width)
+        percent.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        percent.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        track_row.addWidget(percent)
+        center.addLayout(track_row)
+
+        # Mouse-transparent and tooltip-less by design: ElidedLabel
+        # clears its own tooltip on resize, so the full line lives on
+        # the bar's tooltip + this label's accessible description.
+        detail = ElidedLabel("", bar, enable_tooltip=False)
+        detail.setObjectName("downloadsBarDetail")
+        detail.setAccessibleName("Download progress")
+        detail.setFixedWidth(spacer_width + gap + track_width + gap + percent_width)
+        detail.setAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
+        detail.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        center.addWidget(detail)
+        row.addLayout(center)
+        row.setAlignment(center, Qt.AlignmentFlag.AlignVCenter)
+
+        # Right (inset): the working icon-only Pause/Stop controls
+        # (replacing the old duplicate progress section under the pager).
+        # They are real child buttons with >=24px hit targets: clicking
+        # one fires its action and does not toggle the bar; clicking
+        # anywhere else on the bar opens Downloads. The legacy "·"
+        # separator stays out of the bar entirely.
+        right = QHBoxLayout()
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(6)
+        right.addStretch(1)
+        sep = getattr(self, "_sep_label", None)
+        if sep is not None:
+            old_layout = getattr(self, "progress_controls_layout", None)
+            if old_layout is not None:
+                old_layout.removeWidget(sep)
+            sep.setVisible(False)
+        for control in (
+            getattr(self, "media_pause_button", None),
+            getattr(self, "_sep_label", None),
+            getattr(self, "media_cancel_button", None),
+        ):
+            if control is None or control is sep:
+                continue
+            old_layout = getattr(self, "progress_controls_layout", None)
+            if old_layout is not None:
+                old_layout.removeWidget(control)
+            if isinstance(control, QPushButton):
+                control.setAutoDefault(False)
+                control.setFixedSize(28, 24)
+                control.setCursor(Qt.CursorShape.PointingHandCursor)
+                control.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            right.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addLayout(right, 1)
+
+        layout.addLayout(row, 1)
+
+        # Breathing room around the raised card: the wrapper (not the
+        # button) owns the window-edge margins, and it shows/hides with
+        # the bar so idle collapses the whole footer footprint.
+        wrapper = QWidget(self.central_widget)
+        wrapper.setObjectName("downloadsBarWrapper")
+        wrapper.setAutoFillBackground(False)
+        wrapper.setStyleSheet("background: transparent; border: none;")
+        wrapper.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        wrapper_layout = QVBoxLayout(wrapper)
+        wrapper_layout.setContentsMargins(20, 8, 20, 12)
+        wrapper_layout.setSpacing(0)
+        wrapper_layout.addWidget(bar)
+
+        self.downloads_bar = bar
+        self.downloads_bar_wrapper = wrapper
+        self.downloads_bar_name = name
+        self.downloads_bar_detail = detail
+        self.downloads_bar_percent = percent
+        self.downloads_bar_progress = progress
+        self.downloads_bar_icon = icon
+        bar.setVisible(False)
+        wrapper.setVisible(False)
+        self._update_downloads_footer_style()
+        self.layout.addWidget(wrapper)
+
+    # -- Inline Downloads surface (lazy, no modal, no second job session) ----
+
+    @property
+    def downloads_preview(self):
+        """The hosted ``DownloadsPreview``, or ``None`` until first opened."""
+        surface = getattr(self, "downloads_surface", None)
+        return surface.preview if surface is not None else None
+
+    def _update_add_game_style(self) -> None:
+        """Style the "+ Add game" tile from the window background/accent.
+
+        Smooth filled pill beside the headline actions: canvas ink on
+        a faint surface fill that steps on hover/press, with a
+        same-width transparent border in every state (no rough outline,
+        no geometry shift). Ink and overlays follow the surface
+        polarity (readable on light themes, where hard-coded white
+        vanished); focus fills a step and gains a same-width
+        readable-accent border following the radius, with Qt's
+        jagged dotted focus rect switched off.
+        """
+        button = getattr(self, "add_game_button", None)
+        if button is None:
+            return
+        accent = getattr(self, "accent_color", None) or "#C06C84"
+        from ui.theme import _readable_on
+        from utils.color_utils import get_best_foreground_color, surface_overlay_rgb
+
+        _bg = str(getattr(self, "background_color", "#111318") or "#111318")
+        _ov = surface_overlay_rgb(_bg)
+        _ink = get_best_foreground_color(_bg, dark_color="#121214", light_color="#FFFFFF")
+        _focus = _readable_on(QColor(str(accent)), QColor(_bg), 4.5).name()
+        button.setStyleSheet(f"""
+            QPushButton {{
+                background-color: rgba({_ov}, 0.05);
+                border: 1px solid transparent;
+                border-radius: 18px;
+                color: {_ink};
+                font-size: 11px;
+                font-weight: 600;
+                text-align: center;
+                padding: 0px 16px;
+                margin: 0px;
+            }}
+            QPushButton:hover {{
+                background-color: rgba({_ov}, 0.12);
+                border: 1px solid transparent;
+                color: {_ink};
+            }}
+            QPushButton:pressed {{
+                background-color: rgba({_ov}, 0.18);
+                border: 1px solid transparent;
+                color: {_ink};
+            }}
+            QPushButton:focus {{
+                background-color: rgba({_ov}, 0.12);
+                border: 1px solid {_focus};
+                outline: none;
+                color: {_ink};
+            }}
+            QPushButton:disabled {{
+                color: rgba({_ov}, 0.38);
+                border: 1px solid transparent;
+            }}
+        """)
+
+    @staticmethod
+    def _download_tray_pixmap(accent: str, size: int = 16) -> QPixmap:
+        """Small accent download-to-tray glyph for the bottom footer."""
+        from PyQt6.QtGui import QPen
+
+        color = QColor(str(accent or "#a1c9fd"))
+        if not color.isValid():
+            color = QColor("#a1c9fd")
+        size = max(8, int(size))
+        scale = size / 16.0
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(color, max(1.2, 1.6 * scale))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        def line(x1, y1, x2, y2):
+            painter.drawLine(
+                int(round(x1 * scale)), int(round(y1 * scale)),
+                int(round(x2 * scale)), int(round(y2 * scale)),
+            )
+
+        line(8, 2, 8, 9)
+        line(4, 6, 8, 10)
+        line(12, 6, 8, 10)
+        line(3, 11, 3, 13)
+        line(3, 13, 13, 13)
+        line(13, 13, 13, 11)
+        painter.end()
+        return pixmap
+
+    # -- footer artwork (bounded, cache-only, decoded off the GUI thread) --
+    #
+    # Reuses downloads_preview's private worker/pool/source helpers: RAM
+    # session cache first, then the permanent-cache path; the decode runs
+    # on the shared pool and only a QPixmap is made here.  No network, no
+    # GUI-thread disk I/O, and a completion is applied only while its
+    # AppID is still the footer's current one -- never stale art.
+
+    def _downloads_artwork_pixmap(self, image) -> QPixmap:
+        """Centre-crop ``image`` to the square thumbnail slot (GUI thread)."""
+        icon = getattr(self, "downloads_bar_icon", None)
+        logical = icon.width() if icon is not None and icon.width() > 0 else 36
+        dpr = float(icon.devicePixelRatioF()) if icon is not None else 1.0
+        if not (dpr > 0):
+            dpr = 1.0
+        target = max(1, int(round(logical * dpr)))
+        side = min(image.width(), image.height())
+        if side <= 0:
+            return QPixmap()
+        x = (image.width() - side) // 2
+        y = (image.height() - side) // 2
+        cropped = image.copy(x, y, side, side)
+        scaled = cropped.scaled(
+            target, target,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        pixmap = QPixmap.fromImage(scaled)
+        if not pixmap.isNull():
+            pixmap.setDevicePixelRatio(dpr)
+        return pixmap
+
+    def _refresh_downloads_bar_icon(self) -> None:
+        """Show the current game's cached art, else the tray glyph."""
+        icon = getattr(self, "downloads_bar_icon", None)
+        if icon is None:
+            return
+        current = self._downloads_artwork_current
+        image = self._downloads_artwork_cache.get(current) if current else None
+        if image is not None:
+            pixmap = self._downloads_artwork_pixmap(image)
+            if not pixmap.isNull():
+                icon.setPixmap(pixmap)
+                icon.setAccessibleName("Download artwork")
+                self._downloads_artwork_shown = current
+                return
+        accent = getattr(self, "accent_color", None) or "#a1c9fd"
+        icon.setPixmap(self._download_tray_pixmap(str(accent), size=24))
+        icon.setAccessibleName("Download")
+        self._downloads_artwork_shown = None
+
+    def _sync_downloads_bar_artwork(self, appid_value) -> None:
+        """Point the footer thumbnail at ``appid_value`` (resetting first).
+
+        A change clears the previous game's art immediately (tray glyph
+        until the new decode lands); repeating the same AppID per tick
+        performs no lookup or I/O beyond adopting a now-cached image.
+        """
+        try:
+            from ui.widgets import downloads_preview as preview_module
+
+            requested = preview_module._canonical_appid(appid_value)
+        except Exception:
+            requested = None
+        if requested == self._downloads_artwork_current:
+            if requested is not None and self._downloads_artwork_shown != requested:
+                self._refresh_downloads_bar_icon()
+            return
+        self._downloads_artwork_current = requested
+        self._downloads_artwork_shown = None
+        self._refresh_downloads_bar_icon()
+        if requested is None:
+            return
+        if requested in self._downloads_artwork_cache:
+            self._refresh_downloads_bar_icon()
+            return
+        self._request_downloads_bar_artwork(requested)
+
+    def _request_downloads_bar_artwork(self, appid: str) -> None:
+        """Start at most one bounded cache-only decode per AppID."""
+        if (
+            appid in self._downloads_artwork_cache
+            or appid in self._downloads_artwork_misses
+            or appid in self._downloads_artwork_inflight
+        ):
+            return
+        try:
+            from ui.widgets import downloads_preview as preview_module
+
+            source = preview_module._cached_artwork_source(appid)
+        except Exception:
+            source = None
+        if source is None:
+            self._remember_downloads_artwork_miss(appid)
+            return
+        pool = getattr(self, "_downloads_artwork_pool", None)
+        if pool is None:
+            pool = preview_module._shared_artwork_pool()
+            self._downloads_artwork_pool = pool
+        self._downloads_artwork_job_seq += 1
+        job_id = self._downloads_artwork_job_seq
+        signals = preview_module._ArtworkSignals()
+        signals.ready.connect(self._on_downloads_artwork_decoded)
+        runnable = preview_module._ArtworkDecodeRunnable(
+            job_id, appid, source[0], source[1], signals
+        )
+        self._downloads_artwork_jobs[job_id] = signals
+        self._downloads_artwork_inflight[appid] = job_id
+        try:
+            pool.start(runnable)
+        except Exception:
+            logger.debug("Footer artwork decode could not start", exc_info=True)
+            self._downloads_artwork_jobs.pop(job_id, None)
+            self._downloads_artwork_inflight.pop(appid, None)
+            self._remember_downloads_artwork_miss(appid)
+
+    def _remember_downloads_artwork_miss(self, appid: str) -> None:
+        try:
+            from ui.widgets.downloads_preview import _ARTWORK_MISS_LIMIT
+
+            limit = _ARTWORK_MISS_LIMIT
+        except Exception:
+            limit = 256
+        self._downloads_artwork_misses[appid] = True
+        self._downloads_artwork_misses.move_to_end(appid)
+        while len(self._downloads_artwork_misses) > limit:
+            self._downloads_artwork_misses.popitem(last=False)
+
+    def _on_downloads_artwork_decoded(self, appid: str, job_id: int) -> None:
+        """GUI-thread completion: cache bounded, apply only if current."""
+        signals = self._downloads_artwork_jobs.pop(int(job_id), None)
+        if signals is None:
+            return
+        if self._downloads_artwork_inflight.get(appid) == job_id:
+            del self._downloads_artwork_inflight[appid]
+        image = getattr(signals, "_image", None)
+        if image is None or image.isNull():
+            self._remember_downloads_artwork_miss(appid)
+            return
+        try:
+            from ui.widgets.downloads_preview import _ARTWORK_CACHE_LIMIT
+
+            limit = _ARTWORK_CACHE_LIMIT
+        except Exception:
+            limit = 64
+        self._downloads_artwork_cache[appid] = image
+        self._downloads_artwork_cache.move_to_end(appid)
+        while len(self._downloads_artwork_cache) > limit:
+            self._downloads_artwork_cache.popitem(last=False)
+        if self._downloads_artwork_current == appid:
+            self._refresh_downloads_bar_icon()
+
+    def _set_downloads_bar_visible(self, visible: bool) -> None:
+        """Show/hide bar + wrapper together (bare windows may lack one)."""
+        bar = getattr(self, "downloads_bar", None)
+        if bar is not None:
+            bar.setVisible(bool(visible))
+        wrapper = getattr(self, "downloads_bar_wrapper", None)
+        if wrapper is not None:
+            wrapper.setVisible(bool(visible))
+
+    def _update_downloads_footer_style(self) -> None:
+        """Style the raised bottom footer from surface/accent tokens.
+
+        The card fill blends the window background toward the accent so
+        it stays visually distinct on dark and light themes alike.  The
+        wrapper and every child re-assert transparent backgrounds here:
+        the central widget's cascading QSS (re-applied on every theme
+        change) would otherwise paint its opaque background over the
+        tint through any unstyled intermediate widget.
+        """
+        accent = getattr(self, "accent_color", None) or "#a1c9fd"
+        # Ink follows the window background (readable on light themes,
+        # where old hard-coded white hover/status text vanished).
+        from utils.color_utils import get_best_foreground_color, surface_overlay_rgb
+
+        _bg = str(getattr(self, "background_color", "#111318") or "#111318")
+        _ov = surface_overlay_rgb(_bg)
+        _ink = get_best_foreground_color(_bg, dark_color="#121214", light_color="#FFFFFF")
+        _accent = QColor(str(accent))
+        if not _accent.isValid():
+            _accent = QColor("#a1c9fd")
+        _bg_color = QColor(_bg)
+        if not _bg_color.isValid():
+            _bg_color = QColor("#111318")
+
+        def _tint(amount: float) -> str:
+            return QColor(
+                round(_bg_color.red() + (_accent.red() - _bg_color.red()) * amount),
+                round(_bg_color.green() + (_accent.green() - _bg_color.green()) * amount),
+                round(_bg_color.blue() + (_accent.blue() - _bg_color.blue()) * amount),
+            ).name()
+
+        wrapper = getattr(self, "downloads_bar_wrapper", None)
+        if wrapper is not None:
+            wrapper.setStyleSheet("background: transparent; border: none;")
+        bar = getattr(self, "downloads_bar", None)
+        if bar is not None:
+            bar.setStyleSheet(
+                "QPushButton#downloadsBar {"
+                f" background-color: {_tint(0.16)};"
+                f" border: 1px solid rgba({_ov}, 0.24);"
+                " border-radius: 10px;"
+                " padding: 0px; }"
+                f"QPushButton#downloadsBar:hover {{ background-color: {_tint(0.22)}; }}"
+                f"QPushButton#downloadsBar:pressed {{ background-color: {_tint(0.30)}; }}"
+                f"QPushButton#downloadsBar:checked {{ background-color: {_tint(0.22)}; }}"
+                f"QPushButton#downloadsBar:focus {{ border: 1px solid {_accent.name()}; }}"
+            )
+        icon = getattr(self, "downloads_bar_icon", None)
+        if icon is not None:
+            icon.setStyleSheet("background: transparent; border: none;")
+            # Cached artwork survives a theme change; otherwise the tray.
+            self._refresh_downloads_bar_icon()
+        name = getattr(self, "downloads_bar_name", None)
+        if name is not None:
+            name.setStyleSheet(
+                f"font-size: 12px; font-weight: 600; color: {_ink};"
+                " background: transparent; border: none;"
+            )
+        percent = getattr(self, "downloads_bar_percent", None)
+        if percent is not None:
+            percent.setStyleSheet(
+                f"font-size: 12px; font-weight: 600; color: {_ink};"
+                " background: transparent; border: none;"
+            )
+        detail = getattr(self, "downloads_bar_detail", None)
+        if detail is not None:
+            detail.setStyleSheet(
+                f"font-size: 11px; font-weight: 500; color: rgba({_ov}, 0.70);"
+                " background: transparent; border: none;"
+            )
+        progress = getattr(self, "downloads_bar_progress", None)
+        if progress is not None:
+            progress.setStyleSheet(
+                "QProgressBar {"
+                f" background-color: rgba({_ov}, 0.16); border: none; border-radius: 3px;"
+                " }"
+                f"QProgressBar::chunk {{ background-color: {_accent.name()}; border-radius: 3px; }}"
+            )
+
+    def _update_downloads_button_text(self) -> None:
+        """Refresh the bottom bar (and Downloads tab tooltip) from the
+        last rendered state plus the queue count. Kept under its legacy
+        name: queue/status sync paths call it after every change."""
+        tab = getattr(self, "shell_downloads_button", None)
+        count = int(getattr(self, "_downloads_queue_count", 0) or 0)
+        if tab is not None and not getattr(self, "_downloads_open", False):
+            tab.setToolTip(
+                f"Show downloads ({count} queued)" if count > 0 else "Show downloads"
+            )
+        state = getattr(self, "_downloads_last_state", None)
+        active_name = getattr(self, "_downloads_active_info", ("",))[0]
+        if state is not None:
+            self._update_downloads_footer(state, active_name)
+            return
+        # No render yet: queue-only visibility.
+        bar = getattr(self, "downloads_bar", None)
+        if bar is None:
+            return
+        rows = getattr(self, "_downloads_queue_rows", []) or []
+        if count > 0:
+            first = rows[0][0] if rows else ""
+            first_appid = rows[0][2] if rows and len(rows[0]) > 2 else None
+            self._sync_downloads_bar_artwork(first_appid)
+            self._set_downloads_bar(
+                first or "Downloads", "", None, full_detail=f"{count} queued"
+            )
+        else:
+            self._sync_downloads_bar_artwork(None)
+            self._set_downloads_bar_visible(False)
+
+    def _ensure_downloads_escape_shortcut(self):
+        shortcut = getattr(self, "_downloads_escape_shortcut", None)
+        if shortcut is None:
+            shortcut = QShortcut(QKeySequence("Escape"), self)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            shortcut.setEnabled(False)
+            shortcut.activated.connect(self._handle_shell_escape)
+            self._downloads_escape_shortcut = shortcut
+        return shortcut
+
+    def _handle_shell_escape(self) -> None:
+        """Escape: Downloads goes back to the previous page, else Home."""
+        if getattr(self, "_downloads_open", False):
+            self.close_downloads_surface()
+        elif getattr(self, "_shell_page", "home") in ("settings", "library", "health"):
+            self.show_home()
+
+    def _update_shell_escape_shortcut(self) -> None:
+        if getattr(self, "_shell_page", "home") == "home" and not getattr(
+            self, "_downloads_open", False
+        ):
+            shortcut = getattr(self, "_downloads_escape_shortcut", None)
+            if shortcut is not None:
+                shortcut.setEnabled(False)
+            return
+        self._ensure_downloads_escape_shortcut().setEnabled(True)
+
+    # -- Inline shell pages (Home / Settings / Library / Downloads) ---------
+
+    def _shell_current_page(self) -> str:
+        page = getattr(self, "_shell_page", "home") or "home"
+        return page if page in ("home", "library", "settings", "health", "downloads") else "home"
+
+    def _insert_shell_page_widget(self, widget) -> None:
+        """Insert an embedded page inline, before the home main container."""
+        if widget is None or getattr(self, "layout", None) is None:
+            return
+        if self.layout.indexOf(widget) >= 0:
+            return
+        main_container = getattr(self, "main_container", None)
+        index = self.layout.indexOf(main_container) if main_container is not None else -1
+        if index >= 0:
+            self.layout.insertWidget(index, widget, 1)
+        else:
+            self.layout.addWidget(widget, 1)
+
+    def _pause_embedded_settings(self, *, refresh: bool = True) -> None:
+        """Save/stop the embedded Settings page and hide it (widget retained)."""
+        dialog = getattr(self, "_settings_dialog", None)
+        if dialog is None:
+            return
+        try:
+            dialog._pause_for_embedded_hide()
+        except Exception:
+            logger.warning("[Shell] Saving embedded Settings failed", exc_info=True)
+        try:
+            dialog.hide()
+        except RuntimeError:
+            logger.debug("[Shell] Embedded Settings already deleted on hide")
+        if refresh and not getattr(self, "_shell_shutting_down", False):
+            for name in ("_check_network_connections_async", "refresh_hubcap_stats"):
+                fn = getattr(self, name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        logger.warning(f"[Shell] Post-Settings refresh {name} failed", exc_info=True)
+
+    def _pause_embedded_library(self) -> None:
+        """Stop the embedded Library page's workers and hide it (retained)."""
+        dialog = getattr(self, "_library_dialog", None)
+        if dialog is None:
+            return
+        try:
+            dialog._pause_for_embedded_hide()
+        except Exception:
+            logger.warning("[Shell] Pausing embedded Library failed", exc_info=True)
+        try:
+            dialog.hide()
+        except RuntimeError:
+            logger.debug("[Shell] Embedded Library already deleted on hide")
+
+    def _resume_embedded_settings(self) -> None:
+        dialog = getattr(self, "_settings_dialog", None)
+        if dialog is not None:
+            try:
+                dialog._resume_embedded()
+            except Exception:
+                logger.warning("[Shell] Resuming embedded Settings failed", exc_info=True)
+
+    def _resume_embedded_library(self) -> None:
+        dialog = getattr(self, "_library_dialog", None)
+        if dialog is not None:
+            try:
+                dialog._resume_embedded()
+            except Exception:
+                logger.warning("[Shell] Resuming embedded Library failed", exc_info=True)
+
+    def _hide_downloads_for_navigation(self) -> None:
+        """Hide the Downloads surface without restoring any previous page."""
+        if not getattr(self, "_downloads_open", False):
+            return
+        self._downloads_open = False
+        shortcut = getattr(self, "_downloads_escape_shortcut", None)
+        if shortcut is not None:
+            shortcut.setEnabled(False)
+        surface = getattr(self, "downloads_surface", None)
+        if surface is not None:
+            surface.hide()
+        self._downloads_saved_visibility = None
+        self._update_downloads_button_text()
+
+    def _finish_shell_navigation(self, page: str) -> None:
+        """Publish the new page to chrome/Escape handling after a switch."""
+        self._shell_page = page
+        self._sync_shell_chrome()
+        # "+ Add game" is a Home headline action only (its row already
+        # hides with the Home sections; this keeps the button itself
+        # out of non-Home focus/tab order too).
+        add_game = getattr(self, "add_game_button", None)
+        if add_game is not None:
+            add_game.setVisible(str(page).strip().lower() == "home")
+        self._update_shell_escape_shortcut()
+
+    def _ensure_downloads_surface(self):
+        """Build the Downloads surface on first use and insert it inline."""
+        surface = getattr(self, "downloads_surface", None)
+        if surface is not None:
+            return surface
+        from ui.widgets.downloads_surface import DownloadsSurface
+
+        background = getattr(self, "background_color", None) or "#111318"
+        accent = getattr(self, "accent_color", None) or "#a1c9fd"
+        surface = DownloadsSurface(self, background=background, accent=accent)
+        surface.pause_requested.connect(self._on_downloads_pause_requested)
+        surface.cancel_requested.connect(self._on_downloads_cancel_requested)
+        surface.back_requested.connect(self.close_downloads_surface)
+        surface.settings_requested.connect(
+            lambda: self.open_settings(initial_tab="Downloads")
+        )
+        main_container = getattr(self, "main_container", None)
+        if self.layout is not None and main_container is not None:
+            index = self.layout.indexOf(main_container)
+            if index >= 0:
+                self.layout.insertWidget(index, surface, 1)
+            else:
+                self.layout.addWidget(surface, 1)
+        surface.hide()
+        self.downloads_surface = surface
+        self._ensure_downloads_escape_shortcut()
+        # Replay the current plain-Python snapshot into the fresh preview.
+        last_state = getattr(self, "_downloads_last_state", None)
+        if last_state is not None:
+            surface.render(last_state)
+        name, subtitle, detail, appid = getattr(
+            self, "_downloads_active_info", ("", "", "", None)
+        )
+        if name:
+            surface.set_active(name, subtitle, detail, appid=appid)
+        surface.set_queue(list(getattr(self, "_downloads_queue_rows", []) or []))
+        return surface
+
+    def _on_downloads_pause_requested(self) -> None:
+        task_manager = getattr(self, "task_manager", None)
+        if task_manager is not None:
+            task_manager.toggle_pause()
+
+    def _on_downloads_cancel_requested(self) -> None:
+        task_manager = getattr(self, "task_manager", None)
+        if task_manager is not None:
+            task_manager.cancel_current_job()
+
+    def open_downloads_surface(self):
+        """Show the Downloads surface, hiding (not destroying) main content."""
+        if getattr(self, "_downloads_open", False):
+            return getattr(self, "downloads_surface", None)
+        previous_page = self._shell_current_page()
+        if previous_page in ("settings", "health"):
+            self._pause_embedded_settings()
+        elif previous_page == "library":
+            self._pause_embedded_library()
+        surface = self._ensure_downloads_surface()
+        main_container = getattr(self, "main_container", None)
+        bottom_widget = getattr(self, "bottom_widget", None)
+        saved = []
+        for widget in (main_container, bottom_widget):
+            if widget is not None:
+                # isHidden() is the widget's own flag (unlike isVisible(),
+                # which ancestors also affect), so each section comes back
+                # exactly as it was before the surface opened.
+                saved.append((widget, not widget.isHidden()))
+                widget.hide()
+        self._downloads_saved_visibility = saved
+        surface.show()
+        self._downloads_open = True
+        # Reopen on the current state, never a stale snapshot.
+        last_state = getattr(self, "_downloads_last_state", None)
+        if last_state is not None:
+            surface.render(last_state)
+        name, subtitle, detail, appid = getattr(
+            self, "_downloads_active_info", ("", "", "", None)
+        )
+        if name:
+            surface.set_active(name, subtitle, detail, appid=appid)
+        surface.set_queue(list(getattr(self, "_downloads_queue_rows", []) or []))
+        shortcut = self._ensure_downloads_escape_shortcut()
+        shortcut.setEnabled(True)
+        tab = getattr(self, "shell_downloads_button", None)
+        if tab is not None:
+            tab.setToolTip("Back to main view (Esc)")
+        self._update_downloads_button_text()
+        surface.setFocus()
+        self._shell_previous_page = previous_page
+        self._shell_page = "downloads"
+        self._sync_shell_chrome()
+        self._update_shell_escape_shortcut()
+        return surface
+
+    def close_downloads_surface(self) -> None:
+        """Back from Downloads: restore the page it was opened from."""
+        if not getattr(self, "_downloads_open", False):
+            return
+        previous = getattr(self, "_shell_previous_page", "home")
+        target = "home"
+        if previous in ("settings", "health") and getattr(self, "_settings_dialog", None) is not None:
+            target = previous
+        elif previous == "library" and getattr(self, "_library_dialog", None) is not None:
+            target = "library"
+        self._close_downloads_surface_to(target)
+
+    def _close_downloads_surface_to(self, target: str) -> None:
+        """Hide Downloads and land on ``target`` (home sections restored as saved)."""
+        if not getattr(self, "_downloads_open", False):
+            return
+        self._downloads_open = False
+        shortcut = getattr(self, "_downloads_escape_shortcut", None)
+        if shortcut is not None:
+            shortcut.setEnabled(False)
+        surface = getattr(self, "downloads_surface", None)
+        if surface is not None:
+            surface.hide()
+        for widget, was_visible in (
+            getattr(self, "_downloads_saved_visibility", None) or []
+        ):
+            widget.setVisible(was_visible)
+        self._downloads_saved_visibility = None
+        self._update_downloads_button_text()
+        self._shell_previous_page = "downloads"
+        if target == "health" and getattr(self, "_settings_dialog", None) is not None:
+            self._resume_embedded_settings()
+            self._settings_dialog.show_health_page()
+            self._settings_dialog.show()
+            self._shell_page = "health"
+        elif target == "settings" and getattr(self, "_settings_dialog", None) is not None:
+            self._resume_embedded_settings()
+            self._settings_dialog.show()
+            self._shell_page = "settings"
+        elif target == "library" and getattr(self, "_library_dialog", None) is not None:
+            self._resume_embedded_library()
+            self._library_dialog.show()
+            self._shell_page = "library"
+        else:
+            self._shell_page = "home"
+            for widget in (
+                getattr(self, "main_container", None),
+                getattr(self, "bottom_widget", None),
+            ):
+                if widget is not None:
+                    widget.setVisible(True)
+            self._focus_downloads_entry()
+        self._sync_shell_chrome()
+        self._update_shell_escape_shortcut()
+
+    def _focus_downloads_entry(self) -> None:
+        """Return focus to the visible Downloads entry (bar if shown, else tab)."""
+        bar = getattr(self, "downloads_bar", None)
+        if bar is not None and bar.isVisible():
+            bar.setFocus()
+            return
+        tab = getattr(self, "shell_downloads_button", None)
+        if tab is not None and tab.isVisible():
+            tab.setFocus()
+
+    def toggle_downloads_surface(self, _checked: bool = False) -> None:
+        if getattr(self, "_downloads_open", False):
+            self.close_downloads_surface()
+        else:
+            self.open_downloads_surface()
+
+    def _apply_downloads_theme(self) -> None:
+        self._update_downloads_footer_style()
+        self._update_add_game_style()
+        surface = getattr(self, "downloads_surface", None)
+        if surface is not None:
+            surface.apply_theme(
+                getattr(self, "background_color", None) or "#111318",
+                getattr(self, "accent_color", None) or "#a1c9fd",
+            )
+
+    @staticmethod
+    def _downloads_numeric_appid(value):
+        from ui.widgets.downloads_surface import numeric_appid
+
+        return numeric_appid(value)
+
+    def _describe_active_download(self, state):
+        """Truthful ``(name, subtitle, detail, appid)`` for one render.
+
+        The name comes from the session status line, falling back to the
+        task manager's own game metadata.  No ETA, byte counts or other
+        invented detail is produced: the subtitle is only a known
+        action/job-type word from metadata, and the detail stays empty.
+        """
+        status_text = str(getattr(state, "status_text", "") or "").strip()
+        name = ""
+        if status_text:
+            if ":" in status_text:
+                prefix, rest = status_text.split(":", 1)
+                name = rest.strip() if rest.strip() else prefix.strip()
+            else:
+                name = status_text
+        task_manager = getattr(self, "task_manager", None)
+        carriers = []
+        for attr in ("game_data", "current_job_metadata"):
+            carrier = getattr(task_manager, attr, None)
+            if isinstance(carrier, dict):
+                carriers.append(carrier)
+        if not name:
+            for carrier in carriers:
+                candidate = carrier.get("game_name") or carrier.get("name")
+                if candidate:
+                    name = str(candidate).strip()
+                    break
+        if not name and task_manager is not None:
+            current_job = getattr(task_manager, "current_job", None)
+            if current_job:
+                candidate = os.path.basename(str(current_job)).strip()
+                if candidate and not candidate.startswith(
+                    ("steam_handoff_", "accela_fetch_")
+                ):
+                    name = candidate
+        appid = None
+        for carrier in carriers:
+            appid = self._downloads_numeric_appid(
+                carrier.get("appid") or carrier.get("app_id")
+            )
+            if appid:
+                break
+        action_words = {
+            "verify": "Verify",
+            "validating": "Verify",
+            "update": "Update",
+            "install": "Install",
+            "download": "Download",
+            "workshop": "Workshop",
+            "resume_omega": "Resume",
+        }
+        subtitle = ""
+        for carrier in carriers:
+            for key in ("action", "job_type", "type"):
+                word = action_words.get(str(carrier.get(key) or "").strip().lower())
+                if word:
+                    subtitle = word
+                    break
+            if subtitle:
+                break
+        return name, subtitle, "", appid
+
+    def _set_downloads_bar(
+        self, name: str, detail: str, progress_value, full_detail: str = ""
+    ) -> None:
+        """Paint the footer: name, centred track, %, and detail below.
+
+        The percentage is derived from ``progress_value`` and painted in
+        its own label immediately right of the track (empty when the
+        value is indeterminate/failed/queue-only, which also clears any
+        stale bar value).  ``detail`` is the centred line below the
+        track; ``full_detail`` carries the phase word, the raw speed
+        line and the queued count into the tooltip/accessible
+        description so nothing is lost by compacting the strip.
+        """
+        bar = getattr(self, "downloads_bar", None)
+        if bar is None:
+            return
+        name_label = getattr(self, "downloads_bar_name", None)
+        if name_label is not None and name_label.text() != name:
+            name_label.setText(name)
+        if name_label is not None:
+            name_label.setToolTip(name)
+        detail_label = getattr(self, "downloads_bar_detail", None)
+        full = str(full_detail or detail or "").strip()
+        if detail_label is not None:
+            if detail_label.text() != detail:
+                detail_label.setText(detail)
+            # No setToolTip here: ElidedLabel clears it on resize and the
+            # label is mouse-transparent; the bar tooltip (below) and
+            # this accessible description carry the full line.
+            detail_label.setAccessibleDescription(full or detail)
+        # None (failed / queue-only) must clear any stale bar value.
+        value = None
+        if progress_value is not None:
+            try:
+                value = max(0, min(100, int(progress_value)))
+            except (TypeError, ValueError):
+                value = None
+        bar_progress = getattr(self, "downloads_bar_progress", None)
+        if bar_progress is not None:
+            if bar_progress.value() != (value or 0):
+                bar_progress.setValue(value or 0)
+        percent_label = getattr(self, "downloads_bar_percent", None)
+        if percent_label is not None:
+            percent_text = f"{value}%" if value is not None else ""
+            if percent_label.text() != percent_text:
+                percent_label.setText(percent_text)
+            percent_label.setAccessibleDescription(
+                f"{value}% complete" if value is not None else ""
+            )
+        bar.setChecked(bool(getattr(self, "_downloads_open", False)))
+        hint = (
+            "Back to main view (Esc)"
+            if getattr(self, "_downloads_open", False)
+            else "Show downloads"
+        )
+        description = " · ".join(p for p in (name, full) if p)
+        bar.setToolTip(f"{description} — {hint}" if description else hint)
+        bar.setAccessibleDescription(
+            f"{description}. {hint}" if description else hint
+        )
+        self._set_downloads_bar_visible(True)
+
+    @staticmethod
+    def _compact_downloads_speed_text(speed_text) -> str:
+        """Compact the shared speed label for the footer's detail line.
+
+        ``"Speed: 10.6 MB/s | ETA: 15s remaining | Auto"`` becomes
+        ``"10.6 MB/s · 15s remaining"``: the ``Speed:``/``ETA:`` prefixes
+        and any ``(cap: …)`` segment are dropped, as is the trailing
+        region tag (``Auto``/``maa2``/``cell 77``/``N/A``) — the full
+        raw line still reaches the tooltip/accessible description.
+        Plain text (``"3.5 MB/s"``) passes through unchanged in shape.
+        """
+        raw = str(speed_text or "").strip()
+        while raw and raw[0] in "↓⬇▼⭣":
+            raw = raw[1:].lstrip()
+        segments = [part.strip() for part in raw.split("|")]
+        out = []
+        for index, segment in enumerate(segments):
+            if not segment:
+                continue
+            lowered = segment.lower()
+            if lowered.startswith("speed:"):
+                segment = segment[len("speed:"):].strip()
+                segment = re.sub(r"\(cap:\s*[^)]*\)", "", segment).strip()
+            elif lowered.startswith("eta:"):
+                segment = segment[len("eta:"):].strip()
+            elif index == len(segments) - 1 and ElidedLabel._REGION_TAG_RE.match(segment):
+                continue
+            if segment:
+                out.append(segment)
+        return " · ".join(out)
+
+    def _update_downloads_footer(self, state, name: str) -> None:
+        """Paint one status snapshot onto the bottom download footer."""
+        phase = str(getattr(state, "phase", "idle") or "idle")
+        active = phase in ("running", "paused", "cancelling", "completed", "failed")
+        count = int(getattr(self, "_downloads_queue_count", 0) or 0)
+        if not active and count <= 0:
+            # Idle: hide the whole footer and drop any game's artwork so
+            # nothing stale can reappear on the next job.
+            self._sync_downloads_bar_artwork(None)
+            self._set_downloads_bar_visible(False)
+            return
+        if not active:
+            # Queue-only: no live job, but work is waiting. The count is
+            # tooltip/accessible-only; the strip shows just the name
+            # (and that queued game's cached thumbnail, if any).
+            rows = getattr(self, "_downloads_queue_rows", []) or []
+            first = rows[0][0] if rows else ""
+            first_appid = rows[0][2] if rows and len(rows[0]) > 2 else None
+            self._sync_downloads_bar_artwork(first_appid)
+            self._set_downloads_bar(
+                first or name or "Downloads",
+                "",
+                None,
+                full_detail=f"{count} queued" if count > 0 else "",
+            )
+            return
+        info = getattr(self, "_downloads_active_info", ("", "", "", None))
+        active_appid = info[3] if info and len(info) > 3 else None
+        self._sync_downloads_bar_artwork(active_appid)
+        # On-screen: the percentage lives right of the track (painted by
+        # _set_downloads_bar from progress_value); the centred detail
+        # below carries only the compact speed while running.  The phase
+        # word, raw speed line and queued count go to the tooltip.
+        progress = getattr(state, "progress", None)
+        progress_value = None
+        if progress is not None and phase != "failed":
+            try:
+                progress_value = max(0, min(100, int(progress)))
+            except (TypeError, ValueError):
+                pass
+        speed_text = str(getattr(state, "speed_text", "") or "").strip()
+        visible = []
+        if speed_text and phase == "running":
+            compact = self._compact_downloads_speed_text(speed_text)
+            if compact:
+                visible.append(compact)
+        full = []
+        phase_words = {
+            "paused": "Paused",
+            "cancelling": "Cancelling",
+            "completed": "Completed",
+            "failed": "Failed",
+        }
+        if phase in phase_words:
+            full.append(phase_words[phase])
+        if progress_value is not None:
+            full.append(f"{progress_value}%")
+        if speed_text and phase == "running":
+            full.append(speed_text)
+        if count > 0:
+            full.append(f"{count} queued")
+        self._set_downloads_bar(
+            name or "Downloads",
+            " · ".join(visible),
+            progress_value,
+            full_detail=" · ".join(full),
+        )
+
+    def _sync_downloads_from_status(self, state) -> None:
+        """Footer + (already-created) surface update for one status render."""
+        self._downloads_last_state = state
+        name, subtitle, detail, appid = self._describe_active_download(state)
+        if str(getattr(state, "phase", "idle") or "idle") == "idle":
+            # An idle reset must not resurrect the previous game from the
+            # metadata fallback, in the footer or in the preview card.
+            name, subtitle, detail, appid = "", "", "", None
+        if name:
+            self._downloads_active_info = (name, subtitle, detail, appid)
+        elif str(getattr(state, "phase", "idle") or "idle") == "idle":
+            self._downloads_active_info = ("", "", "", None)
+        self._update_downloads_footer(state, name)
+        surface = getattr(self, "downloads_surface", None)
+        if surface is not None:
+            surface.render(state)
+            if name:
+                surface.set_active(name, subtitle, detail, appid=appid)
+
+    def _sync_downloads_queue(self, rows) -> None:
+        """Store queue rows for footer/reopen and push them to a live surface."""
+        cleaned = []
+        for row in rows or []:
+            try:
+                name = row[0]
+                action = row[1] if len(row) > 1 else ""
+                appid = row[2] if len(row) > 2 else None
+            except (TypeError, IndexError, KeyError):
+                continue
+            cleaned.append(
+                (
+                    str(name or ""),
+                    str(action or ""),
+                    self._downloads_numeric_appid(appid),
+                )
+            )
+        self._downloads_queue_rows = cleaned
+        self._downloads_queue_count = len(cleaned)
+        surface = getattr(self, "downloads_surface", None)
+        if surface is not None:
+            surface.set_queue(list(cleaned))
+        self._update_downloads_button_text()
+        last_state = getattr(self, "_downloads_last_state", None)
+        if last_state is not None and str(
+            getattr(last_state, "phase", "idle") or "idle"
+        ) in ("running", "paused", "cancelling", "completed", "failed"):
+            active_name = getattr(self, "_downloads_active_info", ("",))[0]
+            self._update_downloads_footer(last_state, active_name)
 
     def update_nerd_mode(self, nerd: Optional[bool] = None) -> None:
         """Nerd mode has been permanently deprecated."""
@@ -1553,29 +2692,66 @@ class MainWindow(
 
     def update_media_buttons_style(self) -> None:
         accent = self.accent_color or "#C06C84"
-        # Flat text style — matches the tool's link/label aesthetic
+        # Icon-only flat tiles. Ink follows the window background so
+        # hover/pressed stay readable on light themes (previously
+        # hard-coded white); accent marks keyboard focus. Re-tinting the
+        # glyphs here must preserve the current Pause/Resume state read
+        # from the button itself, never reset it to Pause.
+        from utils.color_utils import get_best_foreground_color, surface_overlay_rgb
+
+        _bg = str(getattr(self, "background_color", "#111318") or "#111318")
+        _ov = surface_overlay_rgb(_bg)
+        _ink = get_best_foreground_color(_bg, dark_color="#121214", light_color="#FFFFFF")
         btn_style = f"""
             QPushButton {{
                 background-color: transparent;
-                border: none;
+                border: 1px solid transparent;
+                border-radius: 4px;
                 color: {accent};
-                font-size: 9pt;
-                padding: 0 2px;
-                text-decoration: none;
+                padding: 0px;
             }}
             QPushButton:hover {{
-                color: #FFFFFF;
-                text-decoration: underline;
+                color: {_ink};
+                background-color: rgba({_ov}, 0.08);
             }}
             QPushButton:pressed {{
-                color: rgba(255, 255, 255, 160);
+                color: {_ink};
+                background-color: rgba({_ov}, 0.14);
+            }}
+            QPushButton:focus {{
+                color: {_ink};
+                border: 1px solid {accent};
+            }}
+            QPushButton:disabled {{
+                color: rgba({_ov}, 0.38);
+                background-color: transparent;
+                border: 1px solid transparent;
             }}
         """
-        sep_style = "color: rgba(255,255,255,60); font-size: 9pt; padding: 0;"
+        sep_style = f"color: rgba({_ov},0.35); font-size: 9pt; padding: 0;"
         if self.media_pause_button:
             self.media_pause_button.setStyleSheet(btn_style)
+            try:
+                from managers.ui_state_manager import build_media_icon
+
+                _state = getattr(self.media_pause_button, "_media_state", None) or (
+                    "resume"
+                    if self.media_pause_button.toolTip().strip().lower().startswith("resume")
+                    else "pause"
+                )
+                self.media_pause_button.setIcon(
+                    build_media_icon("play" if _state == "resume" else "pause", _ink)
+                )
+            except Exception:
+                logger.debug("Could not re-tint pause icon", exc_info=True)
         if self.media_cancel_button:
             self.media_cancel_button.setStyleSheet(btn_style)
+            try:
+                from managers.ui_state_manager import build_media_icon
+
+                self.media_cancel_button.setIcon(build_media_icon("stop", _ink))
+            except Exception:
+                logger.debug("Could not re-tint stop icon", exc_info=True)
         if hasattr(self, "_sep_label") and self._sep_label:
             self._sep_label.setStyleSheet(sep_style)
 
@@ -1585,15 +2761,183 @@ class MainWindow(
             self.progress_bar.setStyleSheet("background: transparent; border: none;")
             self.progress_bar.update()
 
-    def open_settings(self, initial_tab: Optional[str] = None) -> None:
+    def show_home(self) -> None:
+        """Navigate back to the Home page (saving/pausing the current page)."""
+        if getattr(self, "_shell_transitioning", False):
+            return
+        current = self._shell_current_page()
+        was_downloads = getattr(self, "_downloads_open", False)
+        self._shell_transitioning = True
+        try:
+            if was_downloads:
+                self._hide_downloads_for_navigation()
+            elif current in ("settings", "health"):
+                self._pause_embedded_settings()
+            elif current == "library":
+                self._pause_embedded_library()
+            for dialog in (
+                getattr(self, "_settings_dialog", None),
+                getattr(self, "_library_dialog", None),
+            ):
+                if dialog is not None:
+                    try:
+                        dialog.hide()
+                    except RuntimeError:
+                        logger.debug("[Shell] Embedded page already deleted on hide")
+            for widget in (
+                getattr(self, "main_container", None),
+                getattr(self, "bottom_widget", None),
+            ):
+                if widget is not None:
+                    widget.setVisible(True)
+            self._shell_previous_page = current
+        finally:
+            self._shell_transitioning = False
+        self._finish_shell_navigation("home")
+        if was_downloads:
+            self._focus_downloads_entry()
+
+    def open_settings(self, initial_tab: Optional[str] = None):
+        """Navigate inline to the (lazily built, reused) Settings page."""
+        # Health is its own top-level shell page (same embedded dialog,
+        # sidebar hidden) — deep links to it land there, never in Settings.
+        if initial_tab is not None and str(initial_tab).strip().lower() == "health":
+            return self.open_health()
         from ui.dialogs.settings import SettingsDialog
         from utils.font_safety import wait_for_probe
 
         wait_for_probe()  # normally long finished; see utils/font_safety.py
-        dialog = SettingsDialog(self, initial_tab=initial_tab)
-        dialog.exec()
-        self._check_network_connections_async()
-        self.refresh_hubcap_stats()
+        # Modal callers (Game Details LuaTools/info, DownloadBackend) run
+        # code synchronously on return (auth/plugin rechecks), so an inline
+        # page behind their modal would be blocked and return stale state.
+        # Those keep the old standalone exec + post-close hooks; only a
+        # non-main-window active modal takes this branch.
+        active_modal = QApplication.activeModalWidget()
+        if active_modal is not None and active_modal is not self:
+            dialog = SettingsDialog(self, initial_tab=initial_tab)
+            dialog.exec()
+            self._check_network_connections_async()
+            self.refresh_hubcap_stats()
+            return dialog
+        current = self._shell_current_page()
+        dialog = getattr(self, "_settings_dialog", None)
+        if dialog is not None and current == "settings":
+            dialog.select_tab(initial_tab)
+            dialog.show()
+            self._sync_shell_chrome()
+            self._update_shell_escape_shortcut()
+            dialog.setFocus()
+            return dialog
+        if dialog is not None and current == "health":
+            # Same live dialog, internal switch back: no pause/save or
+            # worker restart — just restore the previous Settings page.
+            self._shell_transitioning = True
+            try:
+                dialog.show_settings_page(initial_tab)
+                dialog.show()
+                self._shell_previous_page = current
+            finally:
+                self._shell_transitioning = False
+            self._finish_shell_navigation("settings")
+            dialog.setFocus()
+            return dialog
+        self._shell_transitioning = True
+        try:
+            if current == "library":
+                self._pause_embedded_library()
+            elif current == "downloads":
+                self._hide_downloads_for_navigation()
+            if dialog is None:
+                dialog = SettingsDialog(
+                    self, initial_tab=initial_tab, embedded=True
+                )
+                self._settings_dialog = dialog
+                self._insert_shell_page_widget(dialog)
+            else:
+                self._resume_embedded_settings()
+                self._insert_shell_page_widget(dialog)
+                dialog.show_settings_page(initial_tab)
+            for widget in (
+                getattr(self, "main_container", None),
+                getattr(self, "bottom_widget", None),
+            ):
+                if widget is not None:
+                    widget.hide()
+            dialog.show()
+            self._shell_previous_page = current
+        finally:
+            self._shell_transitioning = False
+        self._finish_shell_navigation("settings")
+        dialog.setFocus()
+        return dialog
+
+    def open_health(self):
+        """Navigate inline to Health: the embedded Settings dialog's Health
+        page shown full-width with its sidebar hidden (no second dialog,
+        no duplicate Health workers — the page is built once, lazily)."""
+        from ui.dialogs.settings import SettingsDialog
+        from utils.font_safety import wait_for_probe
+
+        wait_for_probe()  # normally long finished; see utils/font_safety.py
+        # Modal callers keep the standalone pattern (see open_settings).
+        active_modal = QApplication.activeModalWidget()
+        if active_modal is not None and active_modal is not self:
+            dialog = SettingsDialog(self, initial_tab="Health")
+            dialog.exec()
+            self._check_network_connections_async()
+            self.refresh_hubcap_stats()
+            return dialog
+        current = self._shell_current_page()
+        dialog = getattr(self, "_settings_dialog", None)
+        if dialog is not None and current == "health":
+            dialog.show_health_page()
+            dialog.show()
+            self._sync_shell_chrome()
+            self._update_shell_escape_shortcut()
+            dialog.setFocus()
+            return dialog
+        if dialog is not None and current == "settings":
+            # Same live dialog, internal switch: no pause/save here; the
+            # dialog remembers the Settings page being left.
+            self._shell_transitioning = True
+            try:
+                dialog.show_health_page()
+                dialog.show()
+                self._shell_previous_page = current
+            finally:
+                self._shell_transitioning = False
+            self._finish_shell_navigation("health")
+            dialog.setFocus()
+            return dialog
+        self._shell_transitioning = True
+        try:
+            if current == "library":
+                self._pause_embedded_library()
+            elif current == "downloads":
+                self._hide_downloads_for_navigation()
+            if dialog is None:
+                dialog = SettingsDialog(
+                    self, initial_tab="Health", embedded=True
+                )
+                self._settings_dialog = dialog
+                self._insert_shell_page_widget(dialog)
+            else:
+                self._resume_embedded_settings()
+                self._insert_shell_page_widget(dialog)
+            dialog.show_health_page()
+            for widget in (
+                getattr(self, "main_container", None),
+                getattr(self, "bottom_widget", None),
+            ):
+                if widget is not None:
+                    widget.hide()
+            dialog.show()
+            self._shell_previous_page = current
+        finally:
+            self._shell_transitioning = False
+        self._finish_shell_navigation("health")
+        dialog.setFocus()
+        return dialog
 
     def open_fetch_dialog(self, initial_query: str = "") -> None:
         from ui.dialogs.fetchmanifest import FetchManifestDialog
@@ -1602,11 +2946,57 @@ class MainWindow(
         self.ui_state.fetch_dialog.exec()
         self.ui_state.fetch_dialog = None
 
-    def open_game_library(self, show_details_for_appid: Optional[str] = None) -> None:
+    def open_game_library(self, show_details_for_appid: Optional[str] = None):
+        """Navigate inline to the (lazily built, reused) Game Library page."""
         from ui.dialogs.gamelibrary import GameLibraryDialog
 
-        dialog = GameLibraryDialog(self, show_details_for_appid=show_details_for_appid)
-        dialog.exec()
+        current = self._shell_current_page()
+        dialog = getattr(self, "_library_dialog", None)
+        if dialog is not None and current == "library":
+            dialog.show()
+            self._sync_shell_chrome()
+            self._update_shell_escape_shortcut()
+            if show_details_for_appid:
+                dialog._show_details_for_appid(str(show_details_for_appid))
+            return dialog
+        pending_appid = None
+        self._shell_transitioning = True
+        try:
+            if current in ("settings", "health"):
+                self._pause_embedded_settings()
+            elif current == "downloads":
+                self._hide_downloads_for_navigation()
+            if dialog is None:
+                # The constructor schedules the deep-linked details dialog.
+                dialog = GameLibraryDialog(
+                    self,
+                    show_details_for_appid=show_details_for_appid,
+                    embedded=True,
+                )
+                self._library_dialog = dialog
+                self._insert_shell_page_widget(dialog)
+            else:
+                # Fresh opening (Home/Settings/Downloads header): default
+                # to ASSella. Downloads Back resumes without this reset.
+                dialog._reset_to_default_tab()
+                self._resume_embedded_library()
+                self._insert_shell_page_widget(dialog)
+                pending_appid = show_details_for_appid
+            for widget in (
+                getattr(self, "main_container", None),
+                getattr(self, "bottom_widget", None),
+            ):
+                if widget is not None:
+                    widget.hide()
+            dialog.show()
+            self._shell_previous_page = current
+        finally:
+            self._shell_transitioning = False
+        self._finish_shell_navigation("library")
+        dialog.setFocus()
+        if pending_appid:
+            dialog._show_details_for_appid(str(pending_appid))
+        return dialog
 
     def open_status_dialog(self) -> None:
         from ui.dialogs.status import StatusDialog
@@ -1908,6 +3298,16 @@ class MainWindow(
         titlebar = getattr(self, "bottom_titlebar", None)
         if titlebar and titlebar.search_controller:
             titlebar.search_controller.close()
+        # Embedded pages first: Settings saves (no network refresh while
+        # shutting down) and Library stops its workers before teardown.
+        self._shell_shutting_down = True
+        self._shell_transitioning = True
+        try:
+            self._pause_embedded_settings(refresh=False)
+            self._pause_embedded_library()
+            self._hide_downloads_for_navigation()
+        finally:
+            self._shell_transitioning = False
         try:
             # Cancel any in-flight drop packaging (bounded wait) and remove
             # tracked temporary zips so none outlive the window. A worker

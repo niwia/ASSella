@@ -59,7 +59,7 @@ def main():
     window.fetch_requests = []
     window.open_fetch_dialog = lambda initial_query="": window.fetch_requests.append(initial_query)
     titlebar = BottomTitleBar(window)
-    titlebar.setGeometry(0, 0, 900, 32)
+    titlebar.setGeometry(0, 0, 900, 42)
     search = titlebar.search_controller
 
     print("=== search field and dropdown belong to the main window ===")
@@ -70,7 +70,7 @@ def main():
     check(search.panel.width() == search.input.width(), "results panel width strictly matches the search bar width")
 
     print("=== results panel stays inside a bottom-docked title bar ===")
-    titlebar.setGeometry(0, window.height() - 32, window.width(), 32)
+    titlebar.setGeometry(0, window.height() - 42, window.width(), 42)
     app.processEvents()
     field_top = search.input.mapTo(window, search.input.rect().topLeft()).y()
     search._position_panel()
@@ -82,7 +82,7 @@ def main():
         search.panel.y() + search.panel.height() <= field_top,
         "results panel opens upwards above the field when there is no room below",
     )
-    titlebar.setGeometry(0, 0, 900, 32)
+    titlebar.setGeometry(0, 0, 900, 42)
     app.processEvents()
 
     print("=== API and local library entries share the existing ranking policy ===")

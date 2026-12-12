@@ -607,6 +607,7 @@ class GameDetailsDialogV2(QDialog):
                 layout = holder.layout()
                 if layout is not None:
                     layout.addWidget(page)
+                    page.show()  # QStackedWidget removal hid it; undo that
                 else:
                     page.deleteLater()
             else:

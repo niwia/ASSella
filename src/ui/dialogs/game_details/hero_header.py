@@ -72,7 +72,7 @@ def _svg_icon(path: str, size: QSize, widget=None) -> QIcon:
 
 
 _PROTONDB_BADGE_QSS = (
-    "QPushButton { border: 1px solid #ECEFF1; border-radius: 4px; padding: 2px 8px;"
+    "QPushButton { border: 1px solid #ECEFF1; border-radius: 8px; padding: 2px 8px;"
     " font-size: 8.5pt; font-weight: bold; letter-spacing: 0.5px; }"
 )
 _badge_size_cache = None
@@ -167,7 +167,7 @@ def get_installed_date(dialog) -> str:
 
 
 SNIPPET_BASE = (
-    "QPushButton {{ background: rgba(0,0,0,0.35); border: 1px solid {border}; border-radius: 5px;"
+    "QPushButton {{ background: rgba(0,0,0,0.35); border: 1px solid {border}; border-radius: 8px;"
     " color: {color}; font-size: 8.5pt; font-weight: 600; padding: 2px 8px; text-align: left; }}"
     # Information only: no hover change, so nothing looks clickable ({hover} unused).
 )
@@ -527,7 +527,7 @@ def init_hero_v2(dialog, root) -> None:
         QPushButton {
             background-color: #16191f;
             border: 1px solid rgba(255, 255, 255, 0.22);
-            border-radius: 4px;
+            border-radius: 8px;
             padding: 2px 8px;
             color: #FFFFFF;
             font-size: 8.5pt;
@@ -539,6 +539,9 @@ def init_hero_v2(dialog, root) -> None:
         }
         QPushButton:pressed {
             background-color: #0f1115;
+        }
+        QPushButton:focus {
+            border: 1px solid rgba(255, 255, 255, 0.65);
         }
     """)
     dialog._steamdb_btn.clicked.connect(
@@ -657,7 +660,7 @@ def update_title(dialog) -> None:
             dialog._denuvo_badge_lbl.setToolTip(d_tip)
             dialog._denuvo_badge_lbl.setStyleSheet(
                 f"color: {d_color}; background: rgba(0,0,0,0.35); border: 1px solid {d_color};"
-                " border-radius: 5px; padding: 2px 8px; font-size: 8.5pt; font-weight: 600;"
+                " border-radius: 8px; padding: 2px 8px; font-size: 8.5pt; font-weight: 600;"
             )
             dialog._denuvo_badge_lbl.show()
         else:
@@ -683,7 +686,7 @@ def update_title(dialog) -> None:
                     color: {p_color};
                     background-color: {p_bg};
                     border: 1px solid {p_border};
-                    border-radius: 4px;
+                    border-radius: 8px;
                     padding: 2px 8px;
                     font-size: 8.5pt;
                     font-weight: bold;
@@ -706,7 +709,7 @@ def update_title(dialog) -> None:
                     color: #D1D5DB;
                     background-color: #374151;
                     border: 1px solid #4B5563;
-                    border-radius: 4px;
+                    border-radius: 8px;
                     padding: 2px 8px;
                     font-size: 8.5pt;
                     font-weight: bold;
@@ -747,7 +750,7 @@ def section_title(dialog_or_text, text_or_color=None) -> QLabel:
 
 def card_btn(text: str, tooltip: str = None) -> QPushButton:
     b = QPushButton(text)
-    b.setFixedHeight(25)
+    b.setFixedHeight(30)
     if tooltip:
         b.setToolTip(tooltip)
     return b

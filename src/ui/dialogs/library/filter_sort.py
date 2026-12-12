@@ -11,6 +11,7 @@ from ui.dialogs.library.widgets import (
     GameTileWidget,
     GameCompactWidget,
     format_size,
+    game_is_steam_row,
 )
 from ui.dialogs.library.tab_bar import TAB_ACCELA, TAB_ATOM, TAB_STEAM
 
@@ -120,11 +121,185 @@ class LibraryFilterSortMixin:
 
     def _on_sort_changed(self) -> None:
         if hasattr(self, "sort_button") and hasattr(self, "sort_combo"):
-            self.sort_button.setText(f"Sort by: {self.sort_combo.currentText()} ▾")
+            self.sort_button.setText(f"{self.sort_combo.currentText()} ▾")
+            self.sort_button.setToolTip(f"Sort by: {self.sort_combo.currentText()}")
         if self.settings:
             sort_option = self.sort_combo.currentData()
             self.settings.setValue("library_sort_option", sort_option)
         self._refresh_game_list()
+
+    # -- search lifecycle -----------------------------------------------------
+    # Idle: the list holds exactly the normal tab source. The first
+    # non-empty query switches the dataset to every source (built once in
+    # _refresh_game_list, tagged per game); further keystrokes and source
+    # filter toggles only re-filter in place. Clearing the query rebuilds
+    # the normal source the search started from.
+
+    def _current_search_query(self) -> str:
+        if hasattr(self, "search_input"):
+            return self.search_input.text().strip().lower()
+        return str(getattr(self, "_search_query", "") or "").strip().lower()
+
+    @staticmethod
+    def _library_source_for(game: dict) -> str:
+        """Source tag for a game record (falls back to its classification)."""
+        src = game.get("_library_source")
+        if src in (TAB_ACCELA, TAB_ATOM, TAB_STEAM):
+            return src
+        if game.get("is_steam_tab"):
+            return TAB_STEAM
+        if (
+            game.get("atom_pending")
+            or game.get("is_atom")
+            or game.get("is_vapor")
+            or game.get("is_plugin_game")
+        ):
+            return TAB_ATOM
+        return TAB_ACCELA
+
+    def _game_matches_search(self, game: dict, query: str, searching: bool) -> bool:
+        if not isinstance(game, dict):
+            return False
+        if query:
+            name = str(game.get("game_name", "")).lower()
+            appid = str(game.get("appid", "")).lower()
+            if query not in name and query not in appid:
+                return False
+        if searching:
+            source_filter = getattr(self, "_search_source_filter", None)
+            if source_filter and self._library_source_for(game) != source_filter:
+                return False
+        return True
+
+    def _search_tab_label(self, searching: bool) -> str:
+        if searching:
+            source_filter = getattr(self, "_search_source_filter", None)
+            if source_filter == TAB_STEAM:
+                return "Steam (Beta)"
+            if source_filter == TAB_ATOM:
+                return "AT0-M"
+            if source_filter == TAB_ACCELA:
+                return "ASSella"
+            return "all sources"
+        active_tab = getattr(self, "_active_tab", "")
+        if active_tab == TAB_STEAM:
+            return "Steam (Beta)"
+        if active_tab == TAB_ATOM:
+            return "AT0-M"
+        return "ASSella"
+
+    def _maybe_trigger_steam_scan_for_search(self) -> None:
+        """Kick the lazy Steam scan at most once per search session.
+
+        Cached Steam games are searched as-is; the ACF scan runs only when
+        nothing is cached and it has not run this session, and never again
+        for later keystrokes in the same search (the request flag is reset
+        when the query is cleared). The scan itself stays on the executor.
+        """
+        if (
+            getattr(self, "_closing", False)
+            or getattr(self, "_steam_scan_in_progress", False)
+            or getattr(self, "_steam_scanned_this_session", False)
+            or getattr(self, "_search_steam_scan_requested", False)
+            or getattr(self, "_steam_tab_games", [])
+        ):
+            return
+        trigger = getattr(self, "_trigger_steam_scan", None)
+        if trigger is None:
+            return
+        self._search_steam_scan_requested = True
+        trigger()
+
+    def _on_search_source_filter_changed(self, source) -> None:
+        """Narrow/unfilter the live search to one source (or all sources)."""
+        if not getattr(self, "_is_searching", False) and not self._current_search_query():
+            return
+        self._search_source_filter = source if source in (TAB_ACCELA, TAB_ATOM, TAB_STEAM) else None
+        tab_bar = getattr(self, "tab_bar", None)
+        if tab_bar is not None:
+            tab_bar.set_source_filter(self._search_source_filter)
+        self._apply_search_filter()
+
+    def _prune_selection_to_visible(self) -> None:
+        """Drop selected appids that are hidden, Steam-catalogue or pending.
+
+        Bulk actions must never reach a row the current search/filter made
+        invisible, so selection is intersected with the actionable visible
+        rows whenever the search filter re-applies.
+        """
+        selected = getattr(self, "_selected_appids", None)
+        games_list = getattr(self, "games_list", None)
+        if not selected or games_list is None:
+            return
+        visible = set()
+        for i in range(games_list.count()):
+            item = games_list.item(i)
+            if not item or item.isHidden():
+                continue
+            data = item.data(Qt.ItemDataRole.UserRole)
+            if not isinstance(data, dict):
+                continue
+            if (
+                game_is_steam_row(data, getattr(self, "_active_tab", ""))
+                or data.get("atom_pending")
+                or data.get("assella_pending")
+            ):
+                continue
+            aid = str(data.get("appid", "")).strip()
+            if aid and aid not in ("0", "N/A", "unknown"):
+                visible.add(aid)
+        keep = selected & visible
+        if keep == selected:
+            return
+        selected.intersection_update(keep)
+        for i in range(games_list.count()):
+            item = games_list.item(i)
+            if not item:
+                continue
+            widget = games_list.itemWidget(item)
+            if isinstance(widget, GameItemWidget):
+                appid = str((getattr(widget, "game_data", None) or {}).get("appid", "")).strip()
+                widget.set_selected(appid in selected)
+        footer = getattr(self, "_update_selection_footer", None)
+        if callable(footer):
+            footer()
+
+    def _build_all_sources_dataset(self, manager_games: list, steam_unmanaged: list) -> list:
+        """Union of every source for search, deduped by AppID.
+
+        Copies are tagged with ``_library_source`` (and ``is_steam_tab`` for
+        Steam rows) so filtering and source-safe actions work in search
+        mode, where ``_active_tab`` still names the pre-search source.
+        Managed classification wins over the Steam catalogue for the same
+        AppID; ASSella DLC-only games reach the Steam side through
+        ``steam_unmanaged`` exactly as on the Steam tab.
+        """
+        out: list = []
+        seen: set = set()
+
+        def _add(raw: dict, source: str, is_steam: bool = False) -> None:
+            game = dict(raw)
+            aid = str(game.get("appid", "")).strip()
+            if aid and aid not in ("0", "N/A", "unknown"):
+                if aid in seen:
+                    return
+                seen.add(aid)
+            game["_library_source"] = source
+            game["is_steam_tab"] = bool(is_steam)
+            out.append(game)
+
+        for g in manager_games:
+            if g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game"):
+                _add(g, TAB_ATOM)
+            elif (
+                g.get("is_accela_install")
+                and not game_is_dlc_only(g)
+                and not (g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game"))
+            ):
+                _add(g, TAB_ACCELA)
+        for g in steam_unmanaged:
+            _add(g, TAB_STEAM, is_steam=True)
+        return out
 
     def _on_search_changed(self) -> None:
         query = self.search_input.text().strip().lower()
@@ -135,11 +310,46 @@ class LibraryFilterSortMixin:
                 s.setValue("konami_settings_unlocked", True)
                 s.sync()
                 logger.info("[GameLibrary] Keyboard cheat code unlocked Settings tab.")
+        self._search_query = query
+        was_searching = bool(getattr(self, "_is_searching", False))
+        if query and not was_searching:
+            # First non-empty query: remember the normal source, search all.
+            self._pre_search_tab = getattr(self, "_active_tab", TAB_ACCELA)
+            self._is_searching = True
+            self._search_source_filter = None
+            tab_bar = getattr(self, "tab_bar", None)
+            if tab_bar is not None:
+                tab_bar.set_search_mode(True)
+                tab_bar.set_source_filter(None)
+        elif not query and was_searching:
+            # Cleared: restore the prior normal source, drop any narrowing.
+            self._is_searching = False
+            self._search_source_filter = None
+            self._search_steam_scan_requested = False
+            restored = getattr(self, "_pre_search_tab", TAB_ACCELA)
+            self._active_tab = restored
+            tab_bar = getattr(self, "tab_bar", None)
+            if tab_bar is not None:
+                if tab_bar.current_tab() != restored:
+                    tab_bar.set_current_tab(restored)
+                tab_bar.set_search_mode(False)
         self.search_timer.start(50)
 
     def _apply_search_filter(self) -> None:
-        """Fast in-place item filtering by toggling visibility without rebuilding widgets."""
+        """Fast in-place item filtering by toggling visibility without rebuilding widgets.
+
+        Entering or leaving search changes the dataset shape, so that one
+        transition rebuilds via _refresh_game_list; every keystroke and
+        source-filter toggle within a shape is handled in place here.
+        """
         if self._closing or not hasattr(self, "games_list"):
+            return
+
+        query = self._current_search_query()
+        searching = bool(query)
+        if searching != bool(getattr(self, "_applied_search_active", False)):
+            if not getattr(self, "_refreshing", False):
+                self._refresh_game_list()
             return
 
         # If list is not populated yet or currently refreshing, run full refresh instead
@@ -148,25 +358,31 @@ class LibraryFilterSortMixin:
                 self._refresh_game_list()
             return
 
-        active_tab = getattr(self, "_active_tab", "")
-        if active_tab == TAB_STEAM:
-            tab_label = "Steam (Beta)"
-        elif active_tab == TAB_ATOM:
-            tab_label = "AT0-M"
-        else:
-            tab_label = "ASSella"
+        tab_label = self._search_tab_label(searching)
 
         loaded_count = self.games_list.count()
         total_count = getattr(self, "_tab_total_games_count", loaded_count)
         if total_count == 0:
             if hasattr(self, "info_label") and self.info_label:
-                if active_tab == TAB_STEAM and getattr(self, "_steam_scan_in_progress", False):
+                if (
+                    (getattr(self, "_active_tab", "") == TAB_STEAM and not searching)
+                    or (searching and getattr(self, "_steam_scan_in_progress", False))
+                ) and getattr(self, "_steam_scan_in_progress", False):
                     self.info_label.setText("Scanning Steam libraries for installed games... Please wait.")
+                elif searching:
+                    self.info_label.setText(f"Found 0 matching game(s) in {tab_label} - Total Size: 0 B")
                 else:
                     self.info_label.setText(f"Found 0 {tab_label} game(s) - Total Size: 0 B")
             return
 
-        query = self.search_input.text().strip().lower() if hasattr(self, "search_input") else ""
+        filtered_total = total_count
+        if searching and getattr(self, "_search_source_filter", None):
+            dataset = getattr(self, "_sorted_dataset", None) or []
+            if dataset:
+                filtered_total = sum(
+                    1 for g in dataset
+                    if self._library_source_for(g) == self._search_source_filter
+                )
 
         self.games_list.setUpdatesEnabled(False)
         visible_count = 0
@@ -180,25 +396,21 @@ class LibraryFilterSortMixin:
                 if not isinstance(data, dict):
                     continue
 
-                if not query:
-                    item.setHidden(False)
+                matches = self._game_matches_search(data, query, searching)
+                item.setHidden(not matches)
+                if matches:
                     visible_count += 1
                     visible_size += int(data.get("size_on_disk") or 0)
-                else:
-                    name = str(data.get("game_name", "")).lower()
-                    appid = str(data.get("appid", "")).lower()
-                    matches = (query in name) or (query in appid)
-                    item.setHidden(not matches)
-                    if matches:
-                        visible_count += 1
-                        visible_size += int(data.get("size_on_disk") or 0)
         finally:
             self.games_list.setUpdatesEnabled(True)
+
+        if searching:
+            self._prune_selection_to_visible()
 
         if hasattr(self, "info_label") and self.info_label:
             if query:
                 self.info_label.setText(
-                    f"Showing {visible_count} of {total_count} {tab_label} game(s) - "
+                    f"Showing {visible_count} of {filtered_total} {tab_label} game(s) - "
                     f"Total Size: {format_size(visible_size)}"
                 )
             else:
@@ -271,6 +483,9 @@ class LibraryFilterSortMixin:
             logger.debug(f"Failed to locate hubcap_manifests: {e}")
 
         active_tab = getattr(self, "_active_tab", TAB_ACCELA)
+        _searching = bool(self._current_search_query())
+        if _searching:
+            self._maybe_trigger_steam_scan_for_search()
         all_manager_games = self.game_manager.get_all_games() if self.game_manager else []
         steam_games = getattr(self, "_steam_tab_games", [])
         mgr_by_appid = {
@@ -279,115 +494,133 @@ class LibraryFilterSortMixin:
             if g.get("appid") not in (None, "", "0", "N/A", "unknown")
         }
 
-        additional_apps = set()
+        # Steam source loads only on an explicit Steam-tab switch or an
+        # all-source search: owned appids, AdditionalApps and the
+        # managed/DLC classification below are not read on a normal
+        # ASSella (or AT0-M) open. cfg_path and
+        # plugin_lib are still snapshotted for the deferred pending scan
+        # of the active source (plain file reads, no Steam library scan).
         cfg_path = None
         try:
             from utils.yaml_config_manager import get_user_config_path
-            from utils.yaml.apps import get_additional_apps
 
             cfg_path = get_user_config_path()
-            if cfg_path and cfg_path.exists():
-                additional_apps = {
-                    str(a).strip() for a in (get_additional_apps(cfg_path) or []) if str(a).strip()
-                }
         except Exception as _silent_err:
-            logger.debug("[Library] Could not read AdditionalApps in filter_sort: %s", _silent_err)
+            logger.debug("[Library] Could not locate SLSsteam config in filter_sort: %s", _silent_err)
 
-        owned_appids = set()
-        try:
-            from core.steam_helpers import get_owned_steam_appids
-
-            owned_appids = {str(a).strip() for a in (get_owned_steam_appids() or ()) if str(a).strip()}
-        except Exception as _silent_err:
-            logger.debug("[Library] Could not read owned Steam appids in filter_sort: %s", _silent_err)
-
-        ignore_demos = False
-        try:
-            from utils.settings import get_settings
-
-            ignore_demos = bool(get_settings().value("ignore_steam_demos", False, type=bool))
-        except Exception as _silent_err:
-            logger.debug("[Library] Could not read ignore_steam_demos setting: %s", _silent_err)
-
-        from utils.library_rules import (
-            is_demo_game_name,
-            is_placeholder_game_name,
-            resolve_best_game_name,
-        )
-
-        # Collect all AppIDs managed exclusively by ACCELA or AT0-M so they don't appear in Steam tab
-        managed_appids = set()
-        for g in all_manager_games:
-            aid = str(g.get("appid", "")).strip()
-            if aid and aid not in ("0", "N/A", "unknown"):
-                if game_is_dlc_only(g):
-                    # Only ASSella DLC-only games bypass managed_appids to appear on the Steam tab.
-                    # AT0-M DLC-only games remain managed and stay on the AT0-M tab.
-                    if not (g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game")):
-                        continue
-                if g.get("is_accela_install") or g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game"):
-                    managed_appids.add(aid)
-        managed_appids.update(additional_apps)
         plugin_lib = {}
         try:
             from utils.plugin_games import get_all_plugin_games
+
             plugin_lib = get_all_plugin_games(active_only=True) or {}
-            for p_aid in plugin_lib.keys():
-                managed_appids.add(str(p_aid).strip())
         except Exception as _silent_err:
             logger.debug("[Library] Could not read plugin_library in filter_sort: %s", _silent_err)
 
-        # Steam tab games: owned Steam games not in AdditionalApps, plus owned ASSella DLC-only games
-        seen_steam_aids = set()
         steam_unmanaged = []
+        if active_tab == TAB_STEAM or _searching:
+            additional_apps = set()
+            cfg_path = None
+            try:
+                from utils.yaml_config_manager import get_user_config_path
+                from utils.yaml.apps import get_additional_apps
 
-        def _prepare_steam_entry(raw_g: Dict[str, Any], aid: str) -> Optional[Dict[str, Any]]:
-            if not aid or aid in seen_steam_aids:
-                return None
-            if aid in additional_apps or aid not in owned_appids:
-                return None
-            entry = dict(raw_g)
-            mgr = mgr_by_appid.get(aid)
-            if int(entry.get("size_on_disk") or 0) <= 0 and mgr and int(mgr.get("size_on_disk") or 0) > 0:
-                entry["size_on_disk"] = mgr["size_on_disk"]
-            if is_placeholder_game_name(entry.get("game_name"), aid):
-                entry["game_name"] = resolve_best_game_name(
-                    aid,
-                    (mgr.get("game_name") if mgr else None, entry.get("game_name")),
-                    fallback_installdir=str(entry.get("install_dir") or ""),
-                )
-            if ignore_demos and is_demo_game_name(entry.get("game_name")):
-                return None
-            return entry
+                cfg_path = get_user_config_path()
+                if cfg_path and cfg_path.exists():
+                    additional_apps = {
+                        str(a).strip() for a in (get_additional_apps(cfg_path) or []) if str(a).strip()
+                    }
+            except Exception as _silent_err:
+                logger.debug("[Library] Could not read AdditionalApps in filter_sort: %s", _silent_err)
 
-        for g in steam_games:
-            aid = str(g.get("appid", "")).strip()
-            is_atom_game = bool(g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game") or aid in managed_appids)
-            is_assella_dlc_only = game_is_dlc_only(g) and not is_atom_game
-            if is_assella_dlc_only:
-                prepared = _prepare_steam_entry(g, aid)
-                if prepared is not None:
-                    steam_unmanaged.append(prepared)
-                    seen_steam_aids.add(aid)
-            elif (
-                aid not in managed_appids
-                and not g.get("is_accela_install")
-                and not g.get("is_atom")
-            ):
-                prepared = _prepare_steam_entry(g, aid)
-                if prepared is not None:
-                    steam_unmanaged.append(prepared)
-                    seen_steam_aids.add(aid)
+            owned_appids = set()
+            try:
+                from core.steam_helpers import get_owned_steam_appids
 
-        # Include any owned ASSella DLC-only games from manager that might not have been in steam_games
-        for g in all_manager_games:
-            aid = str(g.get("appid", "")).strip()
-            is_atom_game = bool(g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game") or aid in managed_appids)
-            if aid and game_is_dlc_only(g) and not is_atom_game and aid not in seen_steam_aids:
-                prepared = _prepare_steam_entry(g, aid)
-                if prepared is not None:
-                    steam_unmanaged.append(prepared)
-                    seen_steam_aids.add(aid)
+                owned_appids = {str(a).strip() for a in (get_owned_steam_appids() or ()) if str(a).strip()}
+            except Exception as _silent_err:
+                logger.debug("[Library] Could not read owned Steam appids in filter_sort: %s", _silent_err)
+
+            ignore_demos = False
+            try:
+                from utils.settings import get_settings
+
+                ignore_demos = bool(get_settings().value("ignore_steam_demos", False, type=bool))
+            except Exception as _silent_err:
+                logger.debug("[Library] Could not read ignore_steam_demos setting: %s", _silent_err)
+
+            from utils.library_rules import (
+                is_demo_game_name,
+                is_placeholder_game_name,
+                resolve_best_game_name,
+            )
+
+            # Collect all AppIDs managed exclusively by ACCELA or AT0-M so they don't appear in Steam tab
+            managed_appids = set()
+            for g in all_manager_games:
+                aid = str(g.get("appid", "")).strip()
+                if aid and aid not in ("0", "N/A", "unknown"):
+                    if game_is_dlc_only(g):
+                        # Only ASSella DLC-only games bypass managed_appids to appear on the Steam tab.
+                        # AT0-M DLC-only games remain managed and stay on the AT0-M tab.
+                        if not (g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game")):
+                            continue
+                    if g.get("is_accela_install") or g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game"):
+                        managed_appids.add(aid)
+            managed_appids.update(additional_apps)
+            for p_aid in plugin_lib.keys():
+                managed_appids.add(str(p_aid).strip())
+
+            # Steam tab games: owned Steam games not in AdditionalApps, plus owned ASSella DLC-only games
+            seen_steam_aids = set()
+            steam_unmanaged = []
+
+            def _prepare_steam_entry(raw_g: Dict[str, Any], aid: str) -> Optional[Dict[str, Any]]:
+                if not aid or aid in seen_steam_aids:
+                    return None
+                if aid in additional_apps or aid not in owned_appids:
+                    return None
+                entry = dict(raw_g)
+                mgr = mgr_by_appid.get(aid)
+                if int(entry.get("size_on_disk") or 0) <= 0 and mgr and int(mgr.get("size_on_disk") or 0) > 0:
+                    entry["size_on_disk"] = mgr["size_on_disk"]
+                if is_placeholder_game_name(entry.get("game_name"), aid):
+                    entry["game_name"] = resolve_best_game_name(
+                        aid,
+                        (mgr.get("game_name") if mgr else None, entry.get("game_name")),
+                        fallback_installdir=str(entry.get("install_dir") or ""),
+                    )
+                if ignore_demos and is_demo_game_name(entry.get("game_name")):
+                    return None
+                return entry
+
+            for g in steam_games:
+                aid = str(g.get("appid", "")).strip()
+                is_atom_game = bool(g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game") or aid in managed_appids)
+                is_assella_dlc_only = game_is_dlc_only(g) and not is_atom_game
+                if is_assella_dlc_only:
+                    prepared = _prepare_steam_entry(g, aid)
+                    if prepared is not None:
+                        steam_unmanaged.append(prepared)
+                        seen_steam_aids.add(aid)
+                elif (
+                    aid not in managed_appids
+                    and not g.get("is_accela_install")
+                    and not g.get("is_atom")
+                ):
+                    prepared = _prepare_steam_entry(g, aid)
+                    if prepared is not None:
+                        steam_unmanaged.append(prepared)
+                        seen_steam_aids.add(aid)
+
+            # Include any owned ASSella DLC-only games from manager that might not have been in steam_games
+            for g in all_manager_games:
+                aid = str(g.get("appid", "")).strip()
+                is_atom_game = bool(g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game") or aid in managed_appids)
+                if aid and game_is_dlc_only(g) and not is_atom_game and aid not in seen_steam_aids:
+                    prepared = _prepare_steam_entry(g, aid)
+                    if prepared is not None:
+                        steam_unmanaged.append(prepared)
+                        seen_steam_aids.add(aid)
 
         # Pending (registered-but-not-downloaded) games are computed with the
         # deferred enrichment below: their scans (Steam libraries, appmanifest
@@ -409,7 +642,13 @@ class LibraryFilterSortMixin:
             for g in all_manager_games
             if g.get("is_atom") or g.get("is_vapor") or g.get("is_plugin_game")
         )
-        steam_total = len(steam_unmanaged)
+        if active_tab == TAB_STEAM or _searching:
+            steam_total = len(steam_unmanaged)
+            self._steam_tab_count = steam_total
+        else:
+            # Steam source not loaded on this open: keep the last known
+            # Steam count (raw cache size until the tab is first visited).
+            steam_total = getattr(self, "_steam_tab_count", len(steam_games))
         self._base_tab_counts = {
             "accela": accela_total,
             "atom": atom_total,
@@ -419,8 +658,10 @@ class LibraryFilterSortMixin:
         if hasattr(self, "tab_bar"):
             self.tab_bar.update_counts(accela=accela_total, atom=atom_total, steam=steam_total)
 
-        # Select game dataset based on active tab
-        if active_tab == TAB_STEAM:
+        # Select game dataset based on active tab (or every source when searching)
+        if _searching:
+            games = self._build_all_sources_dataset(all_manager_games, steam_unmanaged)
+        elif active_tab == TAB_STEAM:
             for g in steam_unmanaged:
                 g["is_steam_tab"] = True
             games = list(steam_unmanaged)
@@ -446,6 +687,12 @@ class LibraryFilterSortMixin:
         # Store tab totals for instantaneous info_label display
         self._tab_total_games_count = len(games)
         self._tab_total_games_size = sum(int(g.get("size_on_disk") or 0) for g in games)
+        # The list now holds this dataset shape; _apply_search_filter uses
+        # these flags to keep later keystrokes in-place instead of rebuilding.
+        self._applied_search_active = _searching
+        self._applied_source_filter = (
+            getattr(self, "_search_source_filter", None) if _searching else None
+        )
 
         # Increment generation counter to discard obsolete chunking timers from earlier refreshes
         self._load_generation = getattr(self, "_load_generation", 0) + 1
@@ -498,6 +745,8 @@ class LibraryFilterSortMixin:
         self._submit_deferred_enrichment(
             current_gen,
             {
+                "active_tab": active_tab,
+                "search_all": _searching,
                 "installed_aids": [
                     str(g.get("appid", "")).strip() for g in all_manager_games
                 ],
@@ -523,53 +772,66 @@ class LibraryFilterSortMixin:
         config.yaml work only — no Qt widgets, no QSettings object (every
         input the scans need was copied into the snapshot on the GUI
         thread), so there is nothing thread-unsafe to touch.
+
+        Only the active source's work runs: ASSella opens compute the
+        ASSella pending scan, AT0-M opens the AT0-M pending scan, and the
+        Steam tab (which shows neither pending list nor badges) computes
+        none of it. A search snapshot ("search_all") computes both pending
+        scans because its dataset spans every source. Snapshots without
+        "active_tab" keep the legacy compute-everything behaviour.
         """
+        active_tab = snapshot.get("active_tab")
+        search_all = bool(snapshot.get("search_all"))
         ws_keys = None
-        try:
-            from utils.workshop_helpers import build_prewarmed_workshop_keys
-            ws_keys = build_prewarmed_workshop_keys()
-        except Exception as e:
-            logger.debug(f"Failed to prewarm workshop keys: {e}")
+        if active_tab != TAB_STEAM or search_all:
+            try:
+                from utils.workshop_helpers import build_prewarmed_workshop_keys
+                ws_keys = build_prewarmed_workshop_keys()
+            except Exception as e:
+                logger.debug(f"Failed to prewarm workshop keys: {e}")
 
         manifest_mtimes: dict = {}
-        try:
-            manifests_dir = snapshot.get("manifests_dir")
-            if manifests_dir and Path(manifests_dir).exists():
-                with os.scandir(manifests_dir) as entries:
-                    for entry in entries:
-                        if entry.is_file() and entry.name.startswith("accela_fetch_") and entry.name.endswith(".zip"):
-                            parts = entry.name.split("_")
-                            if len(parts) >= 3:
-                                appid_part = parts[2].split(".")[0]
-                                try:
-                                    manifest_mtimes[appid_part] = entry.stat().st_mtime
-                                except Exception:
-                                    pass
-        except Exception as e:
-            logger.warning(f"Failed to pre-scan hubcap_manifests: {e}")
+        if active_tab != TAB_STEAM or search_all:
+            try:
+                manifests_dir = snapshot.get("manifests_dir")
+                if manifests_dir and Path(manifests_dir).exists():
+                    with os.scandir(manifests_dir) as entries:
+                        for entry in entries:
+                            if entry.is_file() and entry.name.startswith("accela_fetch_") and entry.name.endswith(".zip"):
+                                parts = entry.name.split("_")
+                                if len(parts) >= 3:
+                                    appid_part = parts[2].split(".")[0]
+                                    try:
+                                        manifest_mtimes[appid_part] = entry.stat().st_mtime
+                                    except Exception:
+                                        pass
+            except Exception as e:
+                logger.warning(f"Failed to pre-scan hubcap_manifests: {e}")
 
         installed_aids = snapshot.get("installed_aids") or []
 
         pending_atom: list = []
-        try:
-            from utils.atom_pending import get_pending_atom_games
-            pending_atom = get_pending_atom_games(
-                installed_aids, plugin_lib=snapshot.get("plugin_lib")
-            ) or []
-        except Exception as e:
-            logger.debug(f"[Library] Pending AT0-M games unavailable: {e}")
+        if search_all or active_tab in (None, TAB_ATOM):
+            try:
+                from utils.atom_pending import get_pending_atom_games
+                pending_atom = get_pending_atom_games(
+                    installed_aids, plugin_lib=snapshot.get("plugin_lib")
+                ) or []
+            except Exception as e:
+                logger.debug(f"[Library] Pending AT0-M games unavailable: {e}")
 
         pending_assella: list = []
-        try:
-            from utils.assella_pending import get_pending_assella_games
-            pending_assella = get_pending_assella_games(
-                installed_aids,
-                cfg_path=snapshot.get("cfg_path"),
-                plugin_lib=snapshot.get("plugin_lib"),
-                dlc_only_cache=snapshot.get("dlc_only_cache"),
-            ) or []
-        except Exception as e:
-            logger.debug(f"[Library] Pending ASSella games unavailable: {e}")
+        if search_all or active_tab in (None, TAB_ACCELA):
+            try:
+                from utils.assella_pending import get_pending_assella_games
+                pending_assella = get_pending_assella_games(
+                    installed_aids,
+                    cfg_path=snapshot.get("cfg_path"),
+                    plugin_lib=snapshot.get("plugin_lib"),
+                    dlc_only_cache=snapshot.get("dlc_only_cache"),
+                ) or []
+            except Exception as e:
+                logger.debug(f"[Library] Pending ASSella games unavailable: {e}")
 
         return {
             "ws_keys": ws_keys,
@@ -641,13 +903,19 @@ class LibraryFilterSortMixin:
         # before the caches landed. Widget identity (and therefore image,
         # selection and scroll state) is preserved; the Steam tab shows
         # neither, mirroring _populate_ratings_badges.
-        if games_list is not None and active_tab != TAB_STEAM:
+        if games_list is not None and (
+            active_tab != TAB_STEAM or getattr(self, "_applied_search_active", False)
+        ):
             for i in range(games_list.count()):
                 item = games_list.item(i)
                 if not item:
                     continue
                 widget = games_list.itemWidget(item)
                 if not isinstance(widget, GameItemWidget):
+                    continue
+                if game_is_steam_row(
+                    getattr(widget, "game_data", None), getattr(self, "_active_tab", "")
+                ):
                     continue
                 try:
                     widget.update_status(
@@ -669,7 +937,20 @@ class LibraryFilterSortMixin:
             except Exception as e:
                 logger.debug(f"[Library] Deferred count update failed: {e}")
 
-        if active_tab == TAB_ATOM:
+        if getattr(self, "_applied_search_active", False):
+            # Search dataset spans every source: merge both pending lists,
+            # tagged so source filtering and selection pruning see them.
+            pending_for_tab = []
+            for _pending, _source in (
+                (pending_assella, TAB_ACCELA),
+                (pending_atom, TAB_ATOM),
+            ):
+                for _game in _pending:
+                    _tagged = dict(_game)
+                    _tagged["_library_source"] = _source
+                    _tagged["is_steam_tab"] = False
+                    pending_for_tab.append(_tagged)
+        elif active_tab == TAB_ATOM:
             pending_for_tab = pending_atom
         elif active_tab == TAB_STEAM:
             pending_for_tab = []
@@ -792,15 +1073,14 @@ class LibraryFilterSortMixin:
         self._chunk_remaining = rest
 
         query = self.search_input.text().strip().lower() if hasattr(self, "search_input") else ""
+        searching = bool(query)
 
         self.games_list.setUpdatesEnabled(False)
         try:
             for game in chunk:
                 self._add_game_to_list(game)
                 if query:
-                    name = str(game.get("game_name", "")).lower()
-                    aid = str(game.get("appid", "")).lower()
-                    matches = (query in name) or (query in aid)
+                    matches = self._game_matches_search(game, query, searching)
                     appid = str(game.get("appid", "0"))
                     item = self._items_by_appid.get(appid)
                     if item:
@@ -879,7 +1159,11 @@ class LibraryFilterSortMixin:
             )
 
     def _populate_ratings_badges(self) -> None:
-        if self._closing or getattr(self, "_active_tab", "") == "steam":
+        if self._closing:
+            return
+        if getattr(self, "_active_tab", "") == "steam" and not getattr(
+            self, "_applied_search_active", False
+        ):
             return
 
         from core.ratings import prefetch_protondb_for_appids
@@ -892,6 +1176,10 @@ class LibraryFilterSortMixin:
                 continue
             widget = self.games_list.itemWidget(item)
             if not isinstance(widget, GameItemWidget):
+                continue
+            if game_is_steam_row(
+                getattr(widget, "game_data", None), getattr(self, "_active_tab", "")
+            ):
                 continue
             # Paint Denuvo badge immediately (in-memory, instant)
             widget.update_denuvo_badge()

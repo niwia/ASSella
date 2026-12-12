@@ -1,0 +1,1095 @@
+#!/usr/bin/env python3
+"""Offline tests for the inline Downloads surface in ``MainWindow``.
+
+A bare ``MainWindow.__new__`` shell is given a fake task manager / game
+manager / settings, then the real ``_setup_ui`` layout and the real
+production methods (``UIStateManager.render_download_status``,
+``JobQueueManager._update_queue_display`` / move / remove, and the main
+window's own toggle/open/close/bar sync) are driven offscreen with
+fake tasks and queue rows.  No network, no downloads, no modal dialogs.
+
+Run it like any other script:
+
+    QT_QPA_PLATFORM=offscreen python3 scripts/test_downloads_surface.py
+
+Set ``DOWNLOADS_SURFACE_SCREENSHOT=/path.png`` to also capture a
+representative screenshot of the open surface (opt-in only).  Set
+``IDLE_SCREEN_DIR=/path/to/dir`` to capture the 800x410 idle surface in
+dark and light themes plus the active footer (opt-in only).
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+from collections import deque
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Isolate QSettings (read by a few real widgets built by _setup_ui).
+os.environ.setdefault(
+    "XDG_CONFIG_HOME", tempfile.mkdtemp(prefix="downloads-surface-config-")
+)
+os.environ.setdefault("XDG_RUNTIME_DIR", "/tmp")
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from core.download_status import (  # noqa: E402
+    COMPLETED,
+    IDLE,
+    PAUSED,
+    RUNNING,
+    DownloadStatusState,
+)
+from ui.widgets.downloads_surface import DownloadsSurface, numeric_appid  # noqa: E402
+
+
+class FakeSettings:
+    def __init__(self, values=None):
+        self._v = dict(values or {})
+
+    def value(self, key, default=None, type=None):  # noqa: A002 - Qt signature
+        result = self._v.get(key, default)
+        if type is bool:
+            return bool(result)
+        return result
+
+    def contains(self, key):
+        return key in self._v
+
+    def setValue(self, key, value):  # noqa: N802 - Qt signature
+        self._v[key] = value
+
+
+def _app():
+    from PyQt6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
+
+
+def running_state(**overrides):
+    values = dict(
+        phase=RUNNING,
+        progress=42,
+        speed_text="3.5 MB/s",
+        status_text="Downloading: Game Alpha",
+        controls_visible=True,
+        progress_visible=True,
+        speed_visible=True,
+        pause_label="Pause",
+    )
+    values.update(overrides)
+    return DownloadStatusState(**values)
+
+
+class DownloadsSurfaceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _app()
+
+    def setUp(self):
+        self._windows = []
+        self.tmp = tempfile.mkdtemp(prefix="downloads-surface-")
+        self.window = self.make_window()
+
+    def tearDown(self):
+        for window in self._windows:
+            window.close()
+            window.deleteLater()
+        self._windows = []
+        self.app.processEvents()
+
+    # -- bare real-layout window with fakes --------------------------------
+
+    def make_window(self):
+        from PyQt6.QtCore import QObject, QTimer, Qt
+        from PyQt6.QtWidgets import QMainWindow
+
+        from managers.job_queue_manager import JobQueueManager
+        from managers.ui_state_manager import UIStateManager
+        from ui.main_window import MainWindow
+
+        outer = self
+
+        class FakeTaskManager(QObject):
+            def __init__(self, parent):
+                super().__init__(parent)
+                self.is_processing = False
+                self.toggle_calls = 0
+                self.cancel_calls = 0
+                self.paused = False
+                # Obscure numeric AppIDs: no cached artwork exists for them,
+                # so the preview stays on its gradient fallback offline.
+                self.game_data = {
+                    "appid": "987654321",
+                    "game_name": "Game Alpha",
+                    "job_type": "download",
+                }
+                self.current_job_metadata = {
+                    "appid": "987654321",
+                    "game_name": "Game Alpha",
+                }
+                self.current_job = "Game Alpha.zip"
+
+            def toggle_pause(self):
+                self.toggle_calls += 1
+                self.paused = not self.paused
+                outer.window.ui_state.render_download_status(
+                    outer._paused_state() if self.paused else running_state()
+                )
+
+            def cancel_current_job(self):
+                self.cancel_calls += 1
+
+            def cleanup(self):
+                pass
+
+        class FakeGameManager:
+            def cleanup(self):
+                pass
+
+            def get_game(self, appid):
+                return {"game_name": f"Game {appid}"} if str(appid) == "999" else None
+
+        mw = MainWindow.__new__(MainWindow)
+        QMainWindow.__init__(mw)
+        mw.settings = FakeSettings({"titlebar_position": "top"})
+        mw.accent_color = "#a1c9fd"
+        mw.background_color = "#111318"
+        mw.task_manager = FakeTaskManager(mw)
+        mw.ui_state = UIStateManager(mw)
+        mw.job_queue = JobQueueManager(mw)
+        mw.game_manager = None
+        mw.downloads_bar = None
+        mw.downloads_bar_wrapper = None
+        mw.downloads_bar_name = None
+        mw.downloads_bar_detail = None
+        mw.downloads_bar_percent = None
+        mw.downloads_bar_progress = None
+        mw.downloads_bar_icon = None
+        mw.downloads_surface = None
+        mw._downloads_open = False
+        mw._downloads_saved_visibility = None
+        mw._downloads_last_state = None
+        mw._downloads_active_info = ("", "", "", None)
+        mw._downloads_queue_rows = []
+        mw._downloads_queue_count = 0
+        mw._downloads_escape_shortcut = None
+        mw.main_container = None
+        mw.main_layout = None
+        mw.drop_zone_container = None
+        mw.drop_zone_layout = None
+        mw.status_pager = None
+        mw.drop_text_label = None
+        mw.active_hubcap_label = None
+        mw.dashboard_widget = None
+        mw.progress_container = None
+        mw.progress_layout = None
+        mw.progress_bar = None
+        mw.speed_label = None
+        mw.media_pause_button = None
+        mw.media_cancel_button = None
+        mw._sep_label = None
+        mw.bottom_widget = None
+        mw.bottom_layout = None
+        mw.log_output = None
+        mw.simplified_terminal = None
+        mw.stacked_terminal_widget = None
+        mw.resize_handles = {}
+        mw.key_sequence = deque(maxlen=4)
+        mw.sequence_timeout = QTimer(mw)
+        mw.sequence_timeout.setSingleShot(True)
+        mw.sequence_timeout.timeout.connect(mw.key_sequence.clear)
+
+        mw._setup_ui()
+        mw.game_manager = FakeGameManager()
+        mw.resize(800, 520)
+        mw.show()
+        self.app.processEvents()
+        self._windows.append(mw)
+        return mw
+
+    def _paused_state(self):
+        return running_state(
+            phase=PAUSED,
+            speed_text="",
+            speed_visible=False,
+            status_text="Paused: Game Alpha",
+            pause_label="Resume",
+        )
+
+    def _queue_jobs(self, *specs):
+        """Install waiting jobs: (name, appid) pairs -> real queue display."""
+        jobs = []
+        for index, (name, appid) in enumerate(specs):
+            jobs.append(
+                {
+                    "path": os.path.join(self.tmp, f"job{index}.zip"),
+                    "metadata": {"game_name": name, "appid": appid},
+                }
+            )
+        self.window.job_queue.job_queue = jobs
+        self.window.job_queue._update_queue_display()
+        self.app.processEvents()
+        return jobs
+
+    def _render_running(self):
+        self.window.task_manager.is_processing = True
+        state = running_state()
+        self.window.ui_state.render_download_status(state)
+        self.app.processEvents()
+        return state
+
+    def _bar_text(self):
+        mw = self.window
+        return (
+            f"{mw.downloads_bar_name.text()} {mw.downloads_bar_percent.text()} "
+            f"{mw.downloads_bar_detail.text()}"
+        )
+
+    # -- bottom bar idle / lazy ---------------------------------------------------
+
+    def test_idle_bar_hidden_downloads_tab_entry_no_surface(self):
+        mw = self.window
+        self.assertIsNone(mw.downloads_surface)
+        self.assertIsNone(mw.downloads_preview)
+        # No idle noise: the bottom bar is hidden until work is active.
+        self.assertFalse(mw.downloads_bar.isVisible())
+        self.assertTrue(mw.downloads_bar.isHidden())
+        # The always-available entry is the titlebar Downloads tab.
+        self.assertEqual(mw.shell_downloads_button.text(), "Downloads")
+        self.assertTrue(mw.shell_downloads_button.isVisible())
+        self.assertTrue(mw.bottom_titlebar.isVisible())
+        # Quotes/footer are gone entirely.
+        self.assertIsNone(getattr(mw, "quote_label", None))
+        self.assertIsNone(getattr(mw, "footer_widget", None))
+        self.assertIsNone(getattr(mw, "downloads_button", None))
+
+        mw.shell_downloads_button.setFocus()
+        self.app.processEvents()
+        self.assertTrue(mw.shell_downloads_button.hasFocus(), "Downloads tab is keyboard-focusable")
+
+    def test_open_before_any_render_shows_idle_surface(self):
+        from PyQt6.QtCore import Qt
+
+        mw = self.window
+        mw.open_downloads_surface()
+        self.app.processEvents()
+        surface = mw.downloads_surface
+        self.assertIsNotNone(surface)
+        self.assertTrue(surface.isVisible())
+        self.assertFalse(surface.is_window() if hasattr(surface, "is_window") else surface.isWindow())
+        self.assertFalse(mw.main_container.isVisible())
+        self.assertFalse(mw.bottom_widget.isVisible())
+        self.assertFalse(mw.downloads_bar.isVisible())  # idle: no bar noise
+        self.assertTrue(mw.bottom_titlebar.isVisible())
+        # No header/Back button; the surface itself is focusable for Escape.
+        self.assertFalse(hasattr(surface, "back_button"))
+        self.assertNotEqual(surface.focusPolicy(), Qt.FocusPolicy.NoFocus)
+        self.assertTrue(surface.preview.empty_label.isVisible())
+        self.assertTrue(surface.preview.settings_button.isVisible())
+        mw.close_downloads_surface()
+        self.app.processEvents()
+        self.assertTrue(mw.main_container.isVisible())
+        self.assertTrue(mw.bottom_widget.isVisible())
+
+    def test_idle_sky_drift_lifecycle_on_surface(self):
+        mw = self.window
+        mw.open_downloads_surface()
+        self.app.processEvents()
+        banner = mw.downloads_surface.preview.idle_banner
+        self.assertTrue(banner._star_timer.isActive())
+        self.assertEqual(banner._star_timer.interval(), 60)
+        before = banner._star_elapsed
+        banner._tick_stars()
+        self.assertGreater(banner._star_elapsed, before)
+        # A tick stays inside the star sky, never a full banner repaint.
+        region = banner._star_region()
+        self.assertLess(
+            region.width() * region.height(), banner.width() * banner.height()
+        )
+        mw.close_downloads_surface()
+        self.app.processEvents()
+        self.assertFalse(banner._star_timer.isActive())
+
+    # -- active bottom bar + existing widgets -------------------------------------
+
+    def test_running_render_updates_progress_controls_and_bar(self):
+        mw = self.window
+        self._queue_jobs(("Next One", "987654322"), ("Next Two", "987654323"))
+        # Queue-only: the bar appears showing just the name; the queued
+        # count lives in the tooltip/accessible description, tab plain.
+        self.assertTrue(mw.downloads_bar.isVisible())
+        self.assertEqual(mw.downloads_bar_detail.text(), "")
+        self.assertEqual(mw.downloads_bar_percent.text(), "")
+        self.assertIn("2 queued", mw.downloads_bar.toolTip())
+        self.assertIn("2 queued", mw.downloads_bar.accessibleDescription())
+        self.assertIn("Next One", mw.downloads_bar_name.text())
+        self.assertEqual(mw.shell_downloads_button.text(), "Downloads")
+
+        self._render_running()
+
+        # Original widgets keep their behaviour, but the duplicate
+        # progress section under Search is gone: its value still tracks,
+        # it just is never shown.
+        self.assertEqual(mw.progress_bar.value(), 42)
+        self.assertFalse(mw.progress_bar.isVisible())
+        self.assertEqual(mw.speed_label.full_text, "3.5 MB/s")
+        # Icon-only Pause/Stop live inline in the bottom strip: no visible
+        # text, glyph icon + word in tooltip/accessible name, real hit size.
+        self.assertTrue(mw.downloads_bar.isAncestorOf(mw.media_pause_button))
+        self.assertTrue(mw.downloads_bar.isAncestorOf(mw.media_cancel_button))
+        for control, word in (
+            (mw.media_pause_button, "Pause"),
+            (mw.media_cancel_button, "Stop"),
+        ):
+            self.assertTrue(control.isVisible(), word)
+            self.assertEqual(control.text(), "", f"{word} is icon-only")
+            self.assertFalse(control.icon().isNull(), f"{word} has a glyph")
+            self.assertEqual(control.toolTip(), word)
+            self.assertEqual(control.accessibleName(), word)
+            self.assertGreaterEqual(control.width(), 24, word)
+            self.assertGreaterEqual(control.height(), 24, word)
+
+        # Raised footer: name left, percentage right of the centred
+        # track, compact speed centred below it. Phase/queue tooltip-only.
+        self.assertEqual(mw.downloads_bar_name.text(), "Game Alpha")
+        self.assertEqual(mw.downloads_bar_percent.text(), "42%")
+        self.assertEqual(mw.downloads_bar_detail.text(), "3.5 MB/s")
+        self.assertIn("2 queued", mw.downloads_bar.toolTip())
+        self.assertIn("2 queued", mw.downloads_bar.accessibleDescription())
+        self.assertTrue(mw.downloads_bar.isVisible())
+        self.assertEqual(mw.downloads_bar_progress.value(), 42)
+        # Rendering alone must not build the lazy surface.
+        self.assertIsNone(mw.downloads_surface)
+        # Inline controls are the hit target at their centres and act
+        # without opening the surface.
+        for control in (mw.media_pause_button, mw.media_cancel_button):
+            self.assertIs(mw.childAt(control.mapTo(mw, control.rect().center())), control)
+        mw.media_pause_button.click()
+        self.app.processEvents()
+        self.assertEqual(mw.task_manager.toggle_calls, 1)
+        self.assertFalse(mw._downloads_open)
+        # Paused: detail drops the speed; word/tooltip carry the state and
+        # the pause glyph becomes the Resume (play) affordance.
+        self.assertEqual(mw.downloads_bar_percent.text(), "42%")
+        self.assertEqual(mw.downloads_bar_detail.text(), "")
+        self.assertIn("Paused", mw.downloads_bar.toolTip())
+        self.assertEqual(mw.media_pause_button.toolTip(), "Resume")
+        self.assertEqual(mw.media_pause_button.accessibleName(), "Resume")
+        self.assertEqual(mw.media_pause_button.text(), "")
+        mw.media_cancel_button.click()
+        self.app.processEvents()
+        self.assertEqual(mw.task_manager.cancel_calls, 1)
+        self.assertFalse(mw._downloads_open)
+
+    def test_dashboard_stays_visible_during_download(self):
+        mw = self.window
+        self._render_running()
+        mw.ui_state.update_queue_visibility(True, True)
+        self.app.processEvents()
+        self.assertTrue(mw.dashboard_widget.isVisible())
+        self.assertTrue(mw.ui_state.queue_widget.isVisible())
+        # Legacy hubcap label lives in the removed duplicate section.
+        self.assertFalse(mw.active_hubcap_label.isVisible())
+        self.assertTrue(mw.downloads_bar.isVisible())
+
+    # -- open / Escape / reopen with the preview ------------------------------
+
+    def test_open_shows_live_preview_and_escape_restores(self):
+        from PyQt6.QtWidgets import QScrollArea
+
+        mw = self.window
+        self._queue_jobs(("Next One", "987654322"), ("Next Two", "987654323"))
+        self._render_running()
+
+        mw.downloads_bar.click()
+        self.app.processEvents()
+
+        surface = mw.downloads_surface
+        self.assertIsInstance(surface, DownloadsSurface)
+        self.assertIsInstance(surface.scroll_area, QScrollArea)
+        self.assertIs(mw.downloads_preview, surface.preview)
+        self.assertTrue(surface.isVisible())
+        self.assertFalse(mw.main_container.isVisible())
+        self.assertFalse(mw.bottom_widget.isVisible())
+        # Active bar + titlebar stay reachable on the Downloads page.
+        self.assertTrue(mw.downloads_bar.isVisible())
+        self.assertTrue(mw.bottom_titlebar.isVisible())
+        from PyQt6.QtCore import Qt
+
+        self.assertNotEqual(surface.focusPolicy(), Qt.FocusPolicy.NoFocus)
+
+        preview = surface.preview
+        self.assertEqual(preview.title_label.text(), "Game Alpha")
+        self.assertEqual(preview.percent_label.text(), "42%")
+        self.assertEqual(preview.phase_label.text(), "Downloading")
+        self.assertTrue(preview.pause_button.isVisible())
+        self.assertTrue(preview.pause_button.isEnabled())
+        self.assertTrue(preview.cancel_button.isEnabled())
+        self.assertEqual(len(preview.queue_row_widgets), 2)
+        self.assertEqual(
+            surface._queue_rows,
+            [("Next One", "Download", "987654322"), ("Next Two", "Download", "987654323")],
+        )
+
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+
+        surface.setFocus()
+        QTest.keyClick(surface, Qt.Key.Key_Escape)
+        self.app.processEvents()
+        self.assertFalse(surface.isVisible())
+        self.assertTrue(mw.main_container.isVisible())
+        self.assertTrue(mw.bottom_widget.isVisible())
+        self.assertTrue(mw.downloads_bar.hasFocus())
+        self.assertEqual(mw._downloads_open, False)
+
+    def test_pause_cancel_call_task_manager_once_per_click_after_reopen(self):
+        mw = self.window
+        self._queue_jobs(("Next One", "987654322"))
+        self._render_running()
+
+        for _round in range(3):
+            if _round:
+                mw.open_downloads_surface()
+            else:
+                mw.shell_downloads_button.click()
+            self.app.processEvents()
+            preview = mw.downloads_preview
+            self.assertTrue(preview.pause_button.isEnabled())
+            before = mw.task_manager.toggle_calls
+            preview.pause_button.click()
+            self.app.processEvents()
+            self.assertEqual(mw.task_manager.toggle_calls, before + 1)
+            # Fake toggle flips the session state; preview follows.
+            self.assertEqual(preview.pause_button.text(), "Resume")
+            self.assertIn("Paused", mw.downloads_bar.toolTip())
+            self.assertNotIn("MB/s", mw.downloads_bar_detail.text())
+            before_cancel = mw.task_manager.cancel_calls
+            preview.cancel_button.click()
+            self.app.processEvents()
+            self.assertEqual(mw.task_manager.cancel_calls, before_cancel + 1)
+            mw.close_downloads_surface()
+            self.app.processEvents()
+            # Reset the fake's paused flag for the next round.
+            mw.task_manager.paused = False
+            mw.ui_state.render_download_status(running_state())
+            self.app.processEvents()
+
+    def test_escape_closes_surface_and_restores(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+
+        mw = self.window
+        self._render_running()
+        mw.open_downloads_surface()
+        self.app.processEvents()
+        self.assertTrue(mw._downloads_open)
+
+        # Focus sits on the preview's Pause button; Escape must still
+        # close via the window shortcut (not be swallowed by the button).
+        mw.downloads_preview.pause_button.setFocus()
+        self.app.processEvents()
+        QTest.keyClick(mw.downloads_preview.pause_button, Qt.Key.Key_Escape)
+        self.app.processEvents()
+        self.assertFalse(mw._downloads_open)
+        self.assertFalse(mw.downloads_surface.isVisible())
+        self.assertTrue(mw.main_container.isVisible())
+
+    def test_reopen_after_render_while_closed_shows_current_state(self):
+        mw = self.window
+        self._render_running()
+        mw.open_downloads_surface()
+        mw.close_downloads_surface()
+        # A later render arrives while the surface is closed.
+        mw.ui_state.render_download_status(running_state(progress=77))
+        self.app.processEvents()
+        mw.open_downloads_surface()
+        self.app.processEvents()
+        self.assertEqual(mw.downloads_preview.percent_label.text(), "77%")
+        self.assertTrue(mw.main_container.isHidden())
+
+    # -- completion / idle ------------------------------------------------------
+
+    def test_completion_then_idle_hides_bar(self):
+        mw = self.window
+        self._queue_jobs(("Next One", "987654322"))
+        self._render_running()
+        mw.open_downloads_surface()
+        self.app.processEvents()
+
+        mw.ui_state.render_download_status(
+            running_state(
+                phase=COMPLETED,
+                progress=100,
+                speed_text="",
+                speed_visible=False,
+                controls_visible=False,
+                pause_label="Pause",
+            )
+        )
+        self.app.processEvents()
+        preview = mw.downloads_preview
+        self.assertEqual(preview.percent_label.text(), "100%")
+        self.assertEqual(preview.phase_label.text(), "Completed")
+        self.assertFalse(preview.pause_button.isVisible())
+        # Bar detail stays minimal (just the percentage, right of the
+        # track); the phase word is tooltip/accessible-only.
+        self.assertEqual(mw.downloads_bar_percent.text(), "100%")
+        self.assertEqual(mw.downloads_bar_detail.text(), "")
+        self.assertIn("Completed", mw.downloads_bar.toolTip())
+
+        mw.ui_state.render_download_status(DownloadStatusState())
+        self.app.processEvents()
+        # Idle with a queued job left: queue-only bar, no live status,
+        # and the stale 100% progress line is cleared.
+        self.assertTrue(mw.downloads_bar.isVisible())
+        self.assertEqual(mw.downloads_bar_detail.text(), "")
+        self.assertEqual(mw.downloads_bar_percent.text(), "")
+        self.assertNotIn("Completed", mw.downloads_bar.toolTip())
+        self.assertIn("1 queued", mw.downloads_bar.toolTip())
+        self.assertEqual(mw.downloads_bar_progress.value(), 0)
+        self.assertTrue(preview.empty_label.isVisible())
+
+        mw.close_downloads_surface()
+        mw.job_queue.job_queue = []
+        mw.job_queue._update_queue_display()
+        self.app.processEvents()
+        self.assertFalse(mw.downloads_bar.isVisible())
+        self.assertEqual(mw.shell_downloads_button.text(), "Downloads")
+
+    def test_paused_bar_omits_speed_and_shows_paused(self):
+        mw = self.window
+        mw.ui_state.render_download_status(self._paused_state())
+        self.app.processEvents()
+        # Minimal detail: frozen percentage only (right of the track),
+        # no speed below; "Paused" and the Resume affordance live in
+        # tooltip/accessible + play glyph.
+        self.assertEqual(mw.downloads_bar_percent.text(), "42%")
+        self.assertEqual(mw.downloads_bar_detail.text(), "")
+        self.assertIn("Paused", mw.downloads_bar.toolTip())
+        self.assertIn("Game Alpha", mw.downloads_bar_name.text())
+        self.assertNotIn("MB/s", mw.downloads_bar_detail.text())
+        self.assertNotIn("MB/s", mw.downloads_bar.toolTip())
+        self.assertEqual(mw.media_pause_button.text(), "")
+        self.assertEqual(mw.media_pause_button.toolTip(), "Resume")
+        self.assertEqual(mw.media_pause_button.accessibleName(), "Resume")
+        self.assertFalse(mw.media_pause_button.icon().isNull())
+
+    # -- queue reorder/remove preserved ----------------------------------------
+
+    def test_queue_reorder_remove_syncs_preview_and_original_list(self):
+        mw = self.window
+        self._queue_jobs(
+            ("Alpha", "987654331"), ("Bravo", "987654332"), ("Charlie", "987654333")
+        )
+        self._render_running()
+        mw.open_downloads_surface()
+        self.app.processEvents()
+
+        queue_list = mw.ui_state.queue_list_widget
+        self.assertEqual(
+            [queue_list.item(i).text() for i in range(queue_list.count())],
+            ["Alpha", "Bravo", "Charlie"],
+        )
+
+        queue_list.setCurrentRow(1)
+        mw.job_queue.move_item_up()
+        self.app.processEvents()
+        self.assertEqual(
+            [queue_list.item(i).text() for i in range(queue_list.count())],
+            ["Bravo", "Alpha", "Charlie"],
+        )
+        self.assertEqual(
+            [name for name, _action, _appid in mw.downloads_surface._queue_rows],
+            ["Bravo", "Alpha", "Charlie"],
+        )
+        self.assertEqual(len(mw.downloads_preview.queue_row_widgets), 3)
+
+        mw.job_queue.move_item_down()
+        self.app.processEvents()
+        self.assertEqual(
+            [name for name, _a, _i in mw.downloads_surface._queue_rows],
+            ["Alpha", "Bravo", "Charlie"],
+        )
+
+        queue_list.setCurrentRow(0)
+        mw.job_queue.remove_item()
+        self.app.processEvents()
+        self.assertEqual(
+            [queue_list.item(i).text() for i in range(queue_list.count())],
+            ["Bravo", "Charlie"],
+        )
+        self.assertEqual(
+            [name for name, _a, _i in mw.downloads_surface._queue_rows],
+            ["Bravo", "Charlie"],
+        )
+        # Queued count is off-screen detail now (tooltip + tab tooltip),
+        # while the running percentage/speed stay visible.
+        self.assertEqual(mw.downloads_bar_percent.text(), "42%")
+        self.assertEqual(mw.downloads_bar_detail.text(), "3.5 MB/s")
+        self.assertIn("2 queued", mw.downloads_bar.toolTip())
+        self.assertEqual(mw.shell_downloads_button.text(), "Downloads")
+
+    def test_workshop_and_resume_queue_rows(self):
+        mw = self.window
+        mw.job_queue.job_queue = [
+            {
+                "id": "w1",
+                "type": "workshop",
+                "metadata": {"game_name": "Workshop: Mod"},
+                "workshop_data": {
+                    "display_name": "Workshop: Mod",
+                    "wids": ["123"],
+                },
+            },
+            {
+                "id": "r1",
+                "type": "resume_omega",
+                "metadata": {"game_name": "Resumed Game (Resume)"},
+                "resume_data": {
+                    "game_data": {"appid": "987654777", "game_name": "Resumed Game"},
+                    "selected_depots": [],
+                    "dest_path": self.tmp,
+                },
+            },
+        ]
+        mw.job_queue._update_queue_display()
+        self.app.processEvents()
+        mw.open_downloads_surface()
+        self.app.processEvents()
+        self.assertEqual(
+            mw.downloads_surface._queue_rows,
+            [
+                ("Workshop: Mod", "Workshop", None),
+                ("Resumed Game (Resume)", "Resume", "987654777"),
+            ],
+        )
+
+    # -- AppID hygiene ------------------------------------------------------------
+
+    def test_numeric_appid_only(self):
+        self.assertEqual(numeric_appid("480"), "480")
+        self.assertEqual(numeric_appid(480), "480")
+        self.assertEqual(numeric_appid(" 480 "), "480")
+        for bad in ("0", 0, "Workshop", "N/A", "", None, True, 4.8, "48a"):
+            self.assertIsNone(numeric_appid(bad), repr(bad))
+
+        mw = self.window
+        self._queue_jobs(("Real", "987654321"), ("Placeholder", "0"), ("Odd", "Workshop"))
+        self.assertEqual(
+            [row[2] for row in mw._downloads_queue_rows],
+            ["987654321", None, None],
+        )
+        self._render_running()
+        mw.open_downloads_surface()
+        self.assertEqual(mw.downloads_surface._active[3], "987654321")
+        self.assertIn("Game Alpha", mw.downloads_preview.title_label.text())
+
+    # -- idle actions / footer styling ------------------------------------------------
+
+    def test_idle_settings_forwarded_after_theme_rebuild(self):
+        from unittest.mock import patch
+
+        from PyQt6.QtCore import pyqtSignal
+        from PyQt6.QtWidgets import QWidget
+
+        class FakePreview(QWidget):
+            pause_requested = pyqtSignal()
+            cancel_requested = pyqtSignal()
+            settings_requested = pyqtSignal()
+
+            def __init__(self, parent=None, *, background="#111318", accent="#a1c9fd"):
+                super().__init__(parent)
+                self.idle_calls = []
+
+            def set_idle_actions_enabled(self, enabled):
+                self.idle_calls.append(bool(enabled))
+
+            def render(self, state):
+                pass
+
+            def set_active(self, name, subtitle="", detail="", *, appid=None):
+                pass
+
+            def set_queue(self, rows):
+                pass
+
+        with patch("ui.widgets.downloads_preview.DownloadsPreview", FakePreview):
+            surface = DownloadsSurface(background="#111318", accent="#a1c9fd")
+            self._windows.append(surface)
+            self.assertEqual(surface.preview.idle_calls, [True])
+
+            forwarded = []
+            surface.settings_requested.connect(lambda: forwarded.append("settings"))
+            surface.preview.settings_requested.emit()
+            self.assertEqual(forwarded, ["settings"])
+
+            old_preview = surface.preview
+            self.assertTrue(surface.apply_theme("#201510", "#ff8800"))
+            self.assertIsNot(surface.preview, old_preview)
+            self.assertEqual(surface.preview.idle_calls, [True])
+            surface.preview.settings_requested.emit()
+            self.assertEqual(forwarded, ["settings", "settings"])
+
+    def test_idle_settings_action_opens_settings_exactly_once(self):
+        from unittest.mock import Mock
+
+        mw = self.window
+        surface = mw._ensure_downloads_surface()
+        mw.open_settings = Mock()
+
+        self.assertFalse(hasattr(surface, "add_game_requested"))
+        surface.settings_requested.emit()
+        mw.open_settings.assert_called_once_with(initial_tab="Downloads")
+
+        # Re-ensuring the same surface must not duplicate the connections.
+        self.assertIs(mw._ensure_downloads_surface(), surface)
+        surface.settings_requested.emit()
+        self.assertEqual(mw.open_settings.call_count, 2)
+
+    def test_active_footer_is_tinted_with_accent_tray_icon(self):
+        from PyQt6.QtCore import Qt
+
+        mw = self.window
+        self._render_running()
+        icon = mw.downloads_bar_icon
+        self.assertIsNotNone(icon)
+        self.assertFalse(icon.pixmap().isNull())
+        self.assertTrue(icon.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        # No cached artwork for the fake AppID: the tray glyph is the
+        # fallback, and the wrapper stays transparent so the central
+        # widget's cascading QSS cannot cover the footer tint.
+        self.assertEqual(mw._downloads_artwork_shown, None)
+        self.assertEqual(icon.accessibleName(), "Download")
+        self.assertIn("transparent", mw.downloads_bar_wrapper.styleSheet().lower())
+        self.assertIn("border-radius: 10px", mw.downloads_bar.styleSheet().lower())
+        self.assertIn("rgba(", mw.downloads_bar.styleSheet().lower())
+        self.assertIn("#a1c9fd", mw.downloads_bar_progress.styleSheet().lower())
+        self.assertIn("transparent", mw.downloads_bar_icon.styleSheet().lower())
+        self.assertIn("transparent", mw.downloads_bar_percent.styleSheet().lower())
+
+    def test_footer_geometry_at_800x410(self):
+        mw = self.window
+        mw.resize(800, 410)
+        self._render_running()
+        self.app.processEvents()
+        bar = mw.downloads_bar
+        self.assertTrue(bar.isVisible())
+        # Raised card: ~54-60px tall with breathing room on every side
+        # the spec calls out (sides >=20px, bottom >=10px).
+        self.assertGreaterEqual(bar.height(), 54)
+        self.assertLessEqual(bar.height(), 60)
+        self.assertGreaterEqual(bar.x(), 20)
+        self.assertGreaterEqual(mw.width() - (bar.x() + bar.width()), 20)
+        self.assertGreaterEqual(mw.height() - (bar.y() + bar.height()), 10)
+        # Centred ~300px track with % immediately right, detail below.
+        progress = mw.downloads_bar_progress
+        percent = mw.downloads_bar_percent
+        detail = mw.downloads_bar_detail
+        self.assertGreaterEqual(progress.width(), 290)
+        self.assertLessEqual(progress.width(), 310)
+        self.assertGreaterEqual(percent.x(), progress.x() + progress.width())
+        self.assertLessEqual(
+            percent.x() - (progress.x() + progress.width()), 10
+        )
+        self.assertGreater(detail.y(), progress.y() + progress.height())
+        # The track itself (not track+%) is centred on the window at
+        # x=400: the 44px spacer left of it mirrors the % slot right of
+        # it.  Detail stays centred on the window too.
+        from PyQt6.QtCore import QPoint
+
+        window_center = mw.width() / 2
+        track_center = (
+            progress.mapTo(mw, QPoint(0, 0)).x() + progress.width() / 2
+        )
+        self.assertLessEqual(abs(track_center - window_center), 3)
+        detail_center = detail.mapTo(mw, QPoint(0, 0)).x() + detail.width() / 2
+        self.assertLessEqual(abs(detail_center - window_center), 3)
+        # Thumbnail + name on the left, controls inset on the right.
+        self.assertLess(mw.downloads_bar_icon.x(), progress.x())
+        self.assertLess(mw.downloads_bar_name.x(), progress.x())
+        self.assertGreater(mw.media_pause_button.x(), percent.x())
+        self.assertLess(mw.media_pause_button.x(), bar.x() + bar.width())
+        self.assertGreaterEqual(
+            bar.x() + bar.width() - (mw.media_cancel_button.x() + mw.media_cancel_button.width()),
+            8,
+        )
+
+    def test_realistic_speed_compacts_detail_keeps_full_tooltip(self):
+        mw = self.window
+        mw.task_manager.is_processing = True
+        mw.ui_state.render_download_status(
+            running_state(
+                speed_text="Speed: 10.6 MB/s | ETA: 15s remaining | Auto"
+            )
+        )
+        self.app.processEvents()
+        self.assertEqual(mw.downloads_bar_percent.text(), "42%")
+        self.assertEqual(
+            mw.downloads_bar_detail.text(), "10.6 MB/s · 15s remaining"
+        )
+        # The full raw line (prefixes, region) survives in tooltips.
+        self.assertIn(
+            "Speed: 10.6 MB/s | ETA: 15s remaining | Auto",
+            mw.downloads_bar.toolTip(),
+        )
+        self.assertIn(
+            "Speed: 10.6 MB/s | ETA: 15s remaining | Auto",
+            mw.downloads_bar.accessibleDescription(),
+        )
+        # Detail is mouse-transparent and ElidedLabel clears its own
+        # tooltip on resize, so the full line lives on the bar tooltip
+        # (above) and this accessible description — not its toolTip().
+        self.assertIn(
+            "Speed: 10.6 MB/s | ETA: 15s remaining | Auto",
+            mw.downloads_bar_detail.accessibleDescription(),
+        )
+        # Cap segment: dropped from the compact line, kept in full.
+        mw.ui_state.render_download_status(
+            running_state(
+                speed_text=(
+                    "Speed: 10.6 MB/s (cap: 5.00 MB/s) | "
+                    "ETA: 1m 30s remaining | maa2"
+                )
+            )
+        )
+        self.app.processEvents()
+        self.assertEqual(
+            mw.downloads_bar_detail.text(), "10.6 MB/s · 1m 30s remaining"
+        )
+        self.assertIn("(cap: 5.00 MB/s)", mw.downloads_bar.toolTip())
+        self.assertIn("maa2", mw.downloads_bar.toolTip())
+        self.assertNotIn("cap:", mw.downloads_bar_detail.text())
+        self.assertNotIn("maa2", mw.downloads_bar_detail.text())
+
+    def test_cached_thumbnail_no_stale_artwork_and_idle_reset(self):
+        from pathlib import Path as _Path
+
+        from PyQt6.QtGui import QColor, QImage
+
+        import ui.widgets.downloads_preview as preview_module
+
+        cache_dir = _Path(self.tmp)
+
+        class FakeFetcher:
+            # Cache-only stand-in: any instantiation/URL/write is a bug.
+            @classmethod
+            def get_from_session_cache(cls, appid):
+                return None
+
+            @classmethod
+            def get_cache_path(cls, appid):
+                return cache_dir / f"{appid}.jpg"
+
+            def __init__(self, *args, **kwargs):
+                raise AssertionError("footer artwork must never instantiate ImageFetcher")
+
+            @classmethod
+            def get_header_image_url(cls, appid):
+                raise AssertionError("footer artwork must never build a URL")
+
+            @classmethod
+            def save_to_cache(cls, appid, data):
+                raise AssertionError("footer artwork must never write the cache")
+
+        class CapturedPool:
+            def __init__(self):
+                self.jobs = []
+
+            def start(self, runnable):
+                self.jobs.append(runnable)
+
+        def write_image(appid, color):
+            image = QImage(48, 24, QImage.Format.Format_RGB32)
+            image.fill(QColor(color))
+            path = cache_dir / f"{appid}.jpg"
+            self.assertTrue(image.save(str(path), "JPEG"))
+            return path
+
+        def set_appid(appid):
+            mw.task_manager.game_data["appid"] = appid
+            mw.task_manager.current_job_metadata["appid"] = appid
+
+        def run_jobs_for(appid):
+            for job in list(pool.jobs):
+                if job._appid == str(appid):
+                    job.run()
+            self.app.processEvents()
+
+        def center_pixel():
+            pixmap = mw.downloads_bar_icon.pixmap()
+            image = pixmap.toImage()
+            return image.pixelColor(image.width() // 2, image.height() // 2)
+
+        mw = self.window
+        pool = CapturedPool()
+        mw._downloads_artwork_pool = pool
+        saved_fetcher = preview_module.ImageFetcher
+        preview_module.ImageFetcher = FakeFetcher
+        self.addCleanup(setattr, preview_module, "ImageFetcher", saved_fetcher)
+
+        write_image("987654701", "#c02828")
+        write_image("987654702", "#2848c0")
+        write_image("987654703", "#28a028")
+
+        set_appid("987654701")
+        self._render_running()
+        # Rendering alone builds no lazy surface and starts one decode;
+        # until it lands the tray glyph shows (never another game's art).
+        self.assertIsNone(mw.downloads_surface)
+        self.assertEqual(mw._downloads_artwork_current, "987654701")
+        self.assertIsNone(mw._downloads_artwork_shown)
+        self.assertEqual([j._appid for j in pool.jobs], ["987654701"])
+
+        run_jobs_for("987654701")
+        self.assertEqual(mw._downloads_artwork_shown, "987654701")
+        pixel = center_pixel()
+        self.assertGreater(pixel.red(), 150)
+        self.assertLess(pixel.green(), 100)
+        self.assertLess(pixel.blue(), 100)
+
+        # Switch games mid-flight: B must never paint over C, and C's
+        # thumbnail only appears once C's own decode lands.
+        set_appid("987654702")
+        self._render_running()
+        self.assertIsNone(mw._downloads_artwork_shown)
+        set_appid("987654703")
+        self._render_running()
+        run_jobs_for("987654702")  # stale completion: cached, not shown
+        self.assertIsNone(mw._downloads_artwork_shown)
+        self.assertEqual(mw.downloads_bar_icon.accessibleName(), "Download")
+        run_jobs_for("987654703")
+        self.assertEqual(mw._downloads_artwork_shown, "987654703")
+        pixel = center_pixel()
+        self.assertGreater(pixel.green(), 130)
+        self.assertLess(pixel.red(), 120)
+
+        # Idle reset clears the thumbnail and hides the footer.
+        mw.ui_state.render_download_status(DownloadStatusState())
+        self.app.processEvents()
+        self.assertFalse(mw.downloads_bar.isVisible())
+        self.assertIsNone(mw._downloads_artwork_current)
+        self.assertIsNone(mw._downloads_artwork_shown)
+        self.assertEqual(mw.downloads_bar_icon.accessibleName(), "Download")
+
+    # -- theme ----------------------------------------------------------------------
+
+    def test_theme_change_rebuilds_preview_preserving_state(self):
+        mw = self.window
+        self._queue_jobs(("Next One", "987654322"))
+        self._render_running()
+        mw.open_downloads_surface()
+        self.app.processEvents()
+        old_preview = mw.downloads_preview
+
+        mw.accent_color = "#ff8800"
+        mw.background_color = "#201510"
+        mw.ui_state._apply_accent_color()
+        self.app.processEvents()
+
+        new_preview = mw.downloads_preview
+        self.assertIsNot(new_preview, old_preview)
+        self.assertIn("#201510", new_preview.styleSheet().lower())
+        self.assertEqual(new_preview.percent_label.text(), "42%")
+        self.assertEqual(new_preview.title_label.text(), "Game Alpha")
+        self.assertEqual(len(new_preview.queue_row_widgets), 1)
+        self.assertIn("#ff8800", mw.downloads_bar_progress.styleSheet().lower())
+
+        before = mw.task_manager.toggle_calls
+        new_preview.pause_button.click()
+        self.app.processEvents()
+        self.assertEqual(mw.task_manager.toggle_calls, before + 1)
+
+    # -- idle screens (opt-in) -------------------------------------------------------
+
+    def test_idle_screens_opt_in(self):
+        target = os.environ.get("IDLE_SCREEN_DIR")
+        if not target:
+            self.skipTest("IDLE_SCREEN_DIR not set")
+        out = Path(target).expanduser()
+        out.mkdir(parents=True, exist_ok=True)
+        mw = self.window
+        mw.resize(800, 410)
+        self.app.processEvents()
+
+        def apply_theme(background, accent):
+            mw.background_color = background
+            mw.accent_color = accent
+            # The real style calls behind a shell theme change, before any
+            # page is opened: the central-widget background cascades, then
+            # the title bar and Downloads surface re-derive from it.
+            mw.ui_state._apply_background_color()
+            mw.bottom_titlebar.update_style()
+            mw._apply_downloads_theme()
+            self.app.processEvents()
+
+        for name, background, accent in (
+            ("idle-dark", "#111318", "#a1c9fd"),
+            ("idle-light", "#f3f5f9", "#2f6fb3"),
+        ):
+            apply_theme(background, accent)
+            mw.open_downloads_surface()
+            self.app.processEvents()
+            self.assertTrue(mw.downloads_surface.isVisible())
+            self.assertTrue(mw.downloads_surface.preview.empty_label.isVisible())
+            # Idle: Download settings is the sole CTA (no Add game).
+            self.assertTrue(mw.downloads_surface.preview.settings_button.isVisible())
+            self.assertFalse(hasattr(mw.downloads_surface.preview, "add_game_button"))
+            pixmap = mw.grab()
+            self.assertFalse(pixmap.isNull())
+            path = out / f"{name}-800x410.png"
+            self.assertTrue(pixmap.save(str(path), "PNG"))
+            self.assertGreater(path.stat().st_size, 0)
+            mw.close_downloads_surface()
+            self.app.processEvents()
+
+        apply_theme("#111318", "#a1c9fd")
+        self._queue_jobs(("Next One", "987654322"))
+        mw.task_manager.is_processing = True
+        mw.ui_state.render_download_status(
+            running_state(
+                speed_text="Speed: 10.6 MB/s | ETA: 15s remaining | Auto"
+            )
+        )
+        self.app.processEvents()
+        self.assertTrue(mw.downloads_bar.isVisible())
+        bar = mw.downloads_bar
+        self.assertGreaterEqual(bar.height(), 54)
+        self.assertLessEqual(bar.height(), 60)
+        self.assertGreaterEqual(bar.x(), 20)
+        self.assertGreaterEqual(mw.width() - (bar.x() + bar.width()), 20)
+        self.assertGreaterEqual(mw.height() - (bar.y() + bar.height()), 10)
+        self.assertEqual(mw.downloads_bar_percent.text(), "42%")
+        self.assertEqual(
+            mw.downloads_bar_detail.text(), "10.6 MB/s · 15s remaining"
+        )
+        pixmap = mw.grab()
+        self.assertFalse(pixmap.isNull())
+        path = out / "active-footer-800x410.png"
+        self.assertTrue(pixmap.save(str(path), "PNG"))
+        self.assertGreater(path.stat().st_size, 0)
+
+    # -- screenshot (opt-in) ---------------------------------------------------------
+
+    def test_screenshot_opt_in(self):
+        target = os.environ.get("DOWNLOADS_SURFACE_SCREENSHOT")
+        if not target:
+            self.skipTest("DOWNLOADS_SURFACE_SCREENSHOT not set")
+        mw = self.window
+        self._queue_jobs(("Next One", "987654322"), ("Next Two", "987654323"))
+        self._render_running()
+        mw.open_downloads_surface()
+        self.app.processEvents()
+        path = Path(target).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pixmap = mw.grab()
+        self.assertFalse(pixmap.isNull())
+        self.assertTrue(pixmap.save(str(path), "PNG"))
+        self.assertGreater(path.stat().st_size, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

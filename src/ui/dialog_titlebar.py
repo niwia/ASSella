@@ -12,8 +12,10 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from utils.settings import get_settings
 from ui.assets import MINIMIZE, MAXIMIZE, POWER_SVG
+from ui.theme import _mix, _readable_on
+from utils.color_utils import get_best_foreground_color
+from utils.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +42,11 @@ class DialogTitleBar(QFrame):
         self.minimize_btn: Optional[QPushButton] = None
         self.maximize_btn: Optional[QPushButton] = None
         self.close_btn: Optional[QPushButton] = None
+        # Cached by update_style() so paintEvent never reads settings.
+        self._is_christmas = False
+        self._titlebar_bg = QColor("#111318")
+        self._ink = QColor("#f7f8fa")
+        self._focus_color = QColor("#a1c9fd")
 
         self._setup_ui()
         self.update_style()
@@ -88,16 +95,44 @@ class DialogTitleBar(QFrame):
         btn.setToolTip(tooltip)
         btn.setFixedSize(22, 22)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setStyleSheet("background-color: transparent; border: none; padding: 2px; margin: 0px;")
+        btn.setStyleSheet("background-color: transparent; border: 1px solid transparent; border-radius: 6px; padding: 2px; margin: 0px;")
         if on_click:
             btn.clicked.connect(on_click)
         return btn
 
+    def _apply_button_style(self, btn: QPushButton) -> None:
+        ink, focus = self._ink, self._focus_color
+        btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: transparent;
+                border: 1px solid transparent;
+                border-radius: 6px;
+                padding: 2px;
+                margin: 0px;
+            }}
+            QPushButton:hover {{
+                background-color: rgba({ink.red()}, {ink.green()}, {ink.blue()}, 0.10);
+            }}
+            QPushButton:pressed {{
+                background-color: rgba({ink.red()}, {ink.green()}, {ink.blue()}, 0.16);
+            }}
+            QPushButton:focus {{
+                border: 1px solid {focus.name()};
+            }}
+            QPushButton:disabled {{
+                background-color: transparent;
+                border: 1px solid transparent;
+            }}
+            """
+        )
+
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
         try:
-            settings = get_settings()
-            if settings.value("material_preset", "ocean", type=str) == "christmas":
+            # Cached by update_style() (theme changes call it); no settings
+            # reads on the paint path.
+            if self._is_christmas:
                 painter = QPainter(self)
                 from ui.theme import draw_christmas_titlebar
                 occupied = []
@@ -115,47 +150,78 @@ class DialogTitleBar(QFrame):
             logger.debug(f"Dialog titlebar holiday snow overlay skipped: {e}")
 
     def update_style(self) -> None:
-        """Update colors and icons to match active theme settings."""
+        """Update colors and icons to match active theme settings.
+
+        Balanced treatment: the bar sits one raised step above the window
+        background, the title keeps the accent (contrast-adjusted against
+        that raised surface, so a hostile custom accent is darkened/lightened
+        rather than used raw), and the window-control icons go neutral ink --
+        the accent is reserved for hover/focus affordances.
+        """
         settings = get_settings()
-        accent = settings.value("accent_color", "#C06C84")
-        bg = settings.value("background_color", "#000000")
+        accent = settings.value("accent_color", "#a1c9fd")
+        bg = settings.value("background_color", "#111318")
         accent_color = QColor(accent)
         bg_color = QColor(bg)
+        if not bg_color.isValid():
+            bg_color = QColor("#111318")
 
-        # Subtle elevated background for the titlebar
-        titlebar_bg = bg_color.lighter(108).name()
+        from ui.theme import is_christmas_theme
+
+        self._is_christmas = is_christmas_theme(settings, accent_color)
+
+        ink = QColor(
+            get_best_foreground_color(
+                bg_color.name(), dark_color="#171a21", light_color="#f7f8fa"
+            )
+        )
+        self._ink = ink
+        # Subtle elevated background for the titlebar (raised toward the ink).
+        titlebar_bg_color = _mix(bg_color, ink, 0.06)
+        self._titlebar_bg = titlebar_bg_color
+        readable_accent = _readable_on(accent_color, titlebar_bg_color, 4.5)
+        self._focus_color = readable_accent
 
         self.setStyleSheet(
             f"""
             DialogTitleBar {{
-                background-color: {titlebar_bg};
-                border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+                background-color: {titlebar_bg_color.name()};
+                border-bottom: 1px solid rgba({ink.red()}, {ink.green()}, {ink.blue()}, 0.14);
+                border-top-left-radius: 12px;
+                border-top-right-radius: 12px;
             }}
             """
         )
-        self.title_label.setStyleSheet(f"color: {accent}; font-weight: bold; font-size: 9.5pt; border: none; background: transparent;")
+        self.title_label.setStyleSheet(f"color: {readable_accent.name()}; font-weight: bold; font-size: 9.5pt; border: none; background: transparent;")
 
-        # Update button icons
+        # Update button icons in neutral ink, with hover/focus affordances.
         for btn, svg in [
             (self.minimize_btn, MINIMIZE),
             (self.maximize_btn, MAXIMIZE),
             (self.close_btn, POWER_SVG),
         ]:
             if btn:
-                pixmap = self._build_svg_pixmap(svg, accent_color)
+                pixmap = self._build_svg_pixmap(svg, ink)
                 btn.setIcon(QIcon(pixmap))
                 btn.setIconSize(pixmap.size())
+                self._apply_button_style(btn)
 
     def update_accent_color(self, color: Union[QColor, str]) -> None:
-        """Update title text color and control icons to the given color."""
+        """Update title text color to the given color (contrast-adjusted).
+
+        The title keeps the caller's colour whenever it already reads at
+        4.5:1 against the bar; otherwise the nearest readable shade is used.
+        Control icons stay neutral ink and the colour drives focus borders.
+        """
         if not color:
             return
         accent_color = QColor(color) if isinstance(color, str) else color
         if not accent_color.isValid():
             return
-        accent_hex = accent_color.name()
+        readable = _readable_on(accent_color, self._titlebar_bg, 4.5)
+        self._focus_color = readable
         self.title_label.setStyleSheet(
-            f"color: {accent_hex}; font-weight: bold; font-size: 9.5pt; border: none; background: transparent;"
+            f"color: {readable.name()}; font-weight: bold; font-size: 9.5pt; border: none; background: transparent;"
         )
         for btn, svg in [
             (self.minimize_btn, MINIMIZE),
@@ -163,9 +229,10 @@ class DialogTitleBar(QFrame):
             (self.close_btn, POWER_SVG),
         ]:
             if btn:
-                pixmap = self._build_svg_pixmap(svg, accent_color)
+                pixmap = self._build_svg_pixmap(svg, self._ink)
                 btn.setIcon(QIcon(pixmap))
                 btn.setIconSize(pixmap.size())
+                self._apply_button_style(btn)
 
     def _on_minimize(self) -> None:
         self.parent_dialog.showMinimized()

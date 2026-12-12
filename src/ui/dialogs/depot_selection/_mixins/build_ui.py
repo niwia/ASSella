@@ -108,7 +108,7 @@ class BuildUIMixin:
                 selection-color: #FFFFFF;
             }}
             QTableWidget::item {{
-                padding: 6px 10px;
+                padding: 7px 10px;
                 border-bottom: 1px solid rgba(255, 255, 255, 0.03);
             }}
             QTableWidget::item:disabled {{
@@ -132,7 +132,7 @@ class BuildUIMixin:
             QHeaderView::section {{
                 background-color: #1b1e26;
                 color: rgba(255, 255, 255, 0.78);
-                padding: 6px 10px;
+                padding: 7px 10px;
                 border: none;
                 font-size: 8.5pt;
                 font-weight: bold;
@@ -142,8 +142,8 @@ class BuildUIMixin:
                 padding-left: 34px;
             }}
             QTableWidget::indicator {{
-                width: 14px;
-                height: 14px;
+                width: 16px;
+                height: 16px;
                 background: transparent;
                 border: 1px solid rgba(255, 255, 255, 0.35);
                 border-radius: 3px;
@@ -166,8 +166,8 @@ class BuildUIMixin:
         """Build the thumbnail banner, game title, branch/build badges, install path, and filter pills bar."""
         # Top Header Banner
         header_layout = QHBoxLayout()
-        header_layout.setContentsMargins(14, 10, 14, 4)
-        header_layout.setSpacing(14)
+        header_layout.setContentsMargins(16, 12, 16, 8)
+        header_layout.setSpacing(16)
 
         # 1. Thumbnail / Capsule Image (184x86 in DLC mode, classic 120x56 otherwise)
         dlc_mode = bool(getattr(self, "_dlc_only_mode", False))
@@ -190,7 +190,7 @@ class BuildUIMixin:
 
         # 2. Metadata Info Layout
         title_layout = QVBoxLayout()
-        title_layout.setSpacing(4)
+        title_layout.setSpacing(6)
         title_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         title_hlayout = QHBoxLayout()
@@ -273,7 +273,7 @@ class BuildUIMixin:
             badges_row.addWidget(branch_lbl)
 
             self.branch_combo = ModernComboBox()
-            self.branch_combo.setFixedHeight(24)
+            self.branch_combo.setFixedHeight(28)
             self.branch_combo.setMinimumWidth(110)
             self.branch_combo.addItems(branch_list)
             self.branch_combo.currentTextChanged.connect(self._on_branch_changed)
@@ -283,7 +283,7 @@ class BuildUIMixin:
         else:
             self.branch_combo = None
             self.branch_btn = QPushButton(f"Branch: {self.branch or 'public'}")
-            self.branch_btn.setFixedHeight(24)
+            self.branch_btn.setFixedHeight(28)
             self.branch_btn.setMinimumWidth(100)
             self.branch_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
             self.branch_btn.setEnabled(False)
@@ -317,7 +317,7 @@ class BuildUIMixin:
 
         self.builds_btn = QPushButton(btn_text)
         self.builds_btn.setToolTip(tip)
-        self.builds_btn.setFixedHeight(24)
+        self.builds_btn.setFixedHeight(28)
         self.builds_btn.setMinimumWidth(100)
         self.builds_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.builds_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -380,8 +380,8 @@ class BuildUIMixin:
 
     def _build_filter_chips_bar(self) -> QHBoxLayout:
         bar = QHBoxLayout()
-        bar.setContentsMargins(14, 2, 14, 6)
-        bar.setSpacing(6)
+        bar.setContentsMargins(16, 4, 16, 8)
+        bar.setSpacing(8)
 
         self.filter_chips = {}
         # In DLC mode the owned rows cannot be picked, so open on what is missing.
@@ -400,7 +400,7 @@ class BuildUIMixin:
             self._chip_colors[key] = (fg_hex, bg_hex, border_hex)
             btn = QPushButton(self)
             btn.setCheckable(True)
-            btn.setFixedHeight(26)
+            btn.setFixedHeight(28)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setProperty("filter_key", key)
             btn.clicked.connect(lambda checked, k=key: self._on_filter_chip_clicked(k))
@@ -473,7 +473,7 @@ class BuildUIMixin:
                 QPushButton {{
                     background-color: rgba(255, 255, 255, 0.07);
                     border: 1px solid rgba(255, 255, 255, 0.18);
-                    border-radius: 6px;
+                    border-radius: 8px;
                     color: #FFFFFF;
                     font-size: 8.5pt;
                     font-weight: 600;
@@ -487,10 +487,18 @@ class BuildUIMixin:
                 QPushButton:pressed {{
                     background-color: rgba(255, 255, 255, 0.20);
                 }}
+                QPushButton:focus {{
+                    border: 2px solid {self.accent_color};
+                }}
+                QPushButton:disabled {{
+                    background-color: rgba(255, 255, 255, 0.04);
+                    border: 1px solid rgba(255, 255, 255, 0.08);
+                    color: rgba(255, 255, 255, 0.35);
+                }}
             """
 
             self.edition_button = QPushButton("Edition ▾")
-            self.edition_button.setFixedHeight(28)
+            self.edition_button.setFixedHeight(30)
             self.edition_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             self.edition_button.setCursor(Qt.CursorShape.PointingHandCursor)
             self.edition_button.setStyleSheet(btn_style)
@@ -501,7 +509,7 @@ class BuildUIMixin:
             self._dlc_only_btn = None
 
             browse_files_button = QPushButton("Browse Files...")
-            browse_files_button.setFixedHeight(28)
+            browse_files_button.setFixedHeight(30)
             browse_files_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             browse_files_button.setCursor(Qt.CursorShape.PointingHandCursor)
             browse_files_button.setStyleSheet(btn_style)
@@ -538,8 +546,8 @@ class BuildUIMixin:
             content_widget.addLayout(classic_storage_row)
 
         bottom_bar = QHBoxLayout()
-        bottom_bar.setContentsMargins(0, 6, 0, 0)
-        bottom_bar.setSpacing(8)
+        bottom_bar.setContentsMargins(0, 10, 0, 0)
+        bottom_bar.setSpacing(10)
 
         # Selection summary is not shown in bottom left (status cleaned up)
         self.status_summary_label = None
@@ -547,7 +555,7 @@ class BuildUIMixin:
         bottom_bar.addStretch(1)
 
         # [ Inject DLC Data Only ]  [ Move to AT0-M ]  [ Download ]
-        btn_h = 32
+        btn_h = 30
         btn_min_w = 110
 
         self.inject_btn = QPushButton("Inject DLC Data Only")
@@ -558,7 +566,7 @@ class BuildUIMixin:
             QPushButton {
                 background-color: rgba(22, 166, 199, 0.16);
                 border: 1px solid #16a6c7;
-                border-radius: 5px;
+                border-radius: 8px;
                 color: #ffffff;
                 font-size: 8.5pt;
                 font-weight: 600;
@@ -586,7 +594,7 @@ class BuildUIMixin:
             QPushButton {
                 background-color: rgba(206, 147, 216, 0.16);
                 border: 1px solid #CE93D8;
-                border-radius: 5px;
+                border-radius: 8px;
                 color: #CE93D8;
                 font-size: 8.5pt;
                 font-weight: 600;
@@ -625,14 +633,23 @@ class BuildUIMixin:
                 background-color: {self.accent_color};
                 color: {text_hex};
                 border: none;
-                border-radius: 5px;
+                border-radius: 8px;
                 font-weight: bold;
                 font-size: 8.5pt;
                 padding: 0 14px;
             }}
             QPushButton:hover {{
-                background-color: #FFFFFF;
-                color: #111318;
+                background-color: {self.accent_color};
+                color: {text_hex};
+                border: 1px solid {text_hex};
+            }}
+            QPushButton:pressed {{
+                background-color: {self.accent_color};
+                color: {text_hex};
+                border: 1px solid {text_hex};
+            }}
+            QPushButton:focus {{
+                border: 2px solid {text_hex};
             }}
             QPushButton:disabled {{
                 background-color: rgba(255, 255, 255, 0.04) !important;
@@ -711,14 +728,18 @@ class BuildUIMixin:
                     background-color: {self.accent_color};
                     color: {text_hex};
                     border: none;
-                    border-radius: 5px;
+                    border-radius: 8px;
                     font-weight: bold;
                     font-size: 8.5pt;
                     padding: 0 14px;
                 }}
                 QPushButton:hover {{
-                    background-color: #FFFFFF;
-                    color: #111318;
+                    background-color: {self.accent_color};
+                    color: {text_hex};
+                    border: 1px solid {text_hex};
+                }}
+                QPushButton:focus {{
+                    border: 2px solid {text_hex};
                 }}
                 QPushButton:disabled {{
                     background-color: rgba(255, 255, 255, 0.04) !important;

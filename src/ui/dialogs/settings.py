@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QWidget,
     QPushButton,
     QGraphicsDropShadowEffect,
+    QScrollArea,
 )
 from ui.dialogs.themed_message_box import ThemedMessageBox
 
@@ -28,6 +29,26 @@ from utils.settings import get_settings
 logger = logging.getLogger(__name__)
 
 
+class _EmbeddedPageStack(QStackedWidget):
+    """Page stack that cannot force the hosting shell open when embedded.
+
+    A plain QStackedWidget reports the largest minimum size of *all* its
+    pages (hidden ones included), so one oversized lazy page used to grow
+    the 800x410 main window and keep it grown after navigating Home.
+    Embedded stacks report no minimum of their own; each page lives in the
+    space the shell actually grants, behind its own scroll area.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._ignore_page_minimum = False
+
+    def minimumSizeHint(self):  # noqa: N802 - Qt naming
+        if self._ignore_page_minimum:
+            return QSize(0, 0)
+        return super().minimumSizeHint()
+
+
 class SettingsDialog(QDialog):
     """Dialog for configuring application settings."""
 
@@ -35,13 +56,26 @@ class SettingsDialog(QDialog):
     assfixer_repair_done_signal = pyqtSignal(tuple)
     sls_version_check_signal = pyqtSignal(dict)
 
-    def __init__(self, parent: Optional[QWidget] = None, initial_tab: Optional[str] = None):
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        initial_tab: Optional[str] = None,
+        embedded: bool = False,
+    ):
         super().__init__(parent)
+        # Embedded pages live inside the main window (Qt.Widget, no window
+        # chrome / sizing / raiser); standalone dialogs are unchanged.
+        self._embedded = bool(embedded)
+        self._embedded_paused = False
         self.assfixer_done_signal.connect(self._handle_assfixer_check_done)
         self.assfixer_repair_done_signal.connect(self._handle_assfixer_repair_done)
         self.sls_version_check_signal.connect(self._handle_sls_version_check_done)
         self._initial_tab = initial_tab
         self._initial_subtab = ""
+        # Last non-Health page shown (embedded Health is a top-level shell
+        # page; returning to Settings lands back here).
+        self._last_non_health_tab = None
+        self._health_tab_index = None
         if str(self._initial_tab or "").lower() in ("stealth", "downloads:stealth"):
             self._initial_tab = "downloads"
             self._initial_subtab = "stealth"
@@ -49,10 +83,16 @@ class SettingsDialog(QDialog):
         if str(self._initial_tab or "").lower() in ("integrations", "morrenus"):
             self._initial_tab = "providers"
         self.setWindowTitle("Settings")
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
-        self.setMinimumWidth(660)
-        self.setMinimumHeight(505)
-        self.resize(672, 525)
+        if self._embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self.setMinimumWidth(0)
+            self.setMinimumHeight(0)
+        else:
+            self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
+            self.setMinimumWidth(660)
+            self.setMinimumHeight(505)
+            self.resize(672, 525)
         self.settings = get_settings()
         self.main_window = parent
         self.accent_color = self.settings.value("accent_color", "#C06C84")
@@ -159,8 +199,7 @@ class SettingsDialog(QDialog):
         self._origins_movie = None
         self._fade_timer = None
         self._flash_opacity = 0.18
-        self._original_remember_origins = self.settings.value("remember_origins", False, type=bool)
-        self._original_simplify_denuvo_status = self.settings.value("simplify_denuvo_status", False, type=bool)
+        self._capture_original_settings()
         if self._original_remember_origins:
             gif_path = os.path.expanduser("~/.local/share/ACCELA/jumpscare/lain.gif")
             if os.path.exists(gif_path):
@@ -168,6 +207,33 @@ class SettingsDialog(QDialog):
                 self._origins_movie.frameChanged.connect(self.update)
                 self._origins_movie.start()
 
+        logger.debug("Opening SettingsDialog.")
+        self._setup_ui()
+
+        if self.parent() and not self._embedded:
+            from ui.dialogs.dialog_raiser import DialogRaiser
+            DialogRaiser(self.parent(), self)
+
+        # Select first tab by default, or the requested initial tab
+        if self.tab_widget and self.tab_widget.count() > 0:
+            start_idx = 0
+            if self._initial_tab:
+                for i in range(self.tab_widget.count()):
+                    if self.tab_widget.tabText(i).lower() == self._initial_tab.lower():
+                        start_idx = i
+                        break
+            if (
+                self._embedded
+                and self.tab_widget.tabText(start_idx).lower() == "health"
+            ):
+                self.show_health_page()
+            else:
+                self.tab_widget.setCurrentIndex(start_idx)
+
+    def _capture_original_settings(self) -> None:
+        """Snapshot stored settings (restore-on-cancel / change detection)."""
+        self._original_remember_origins = self.settings.value("remember_origins", False, type=bool)
+        self._original_simplify_denuvo_status = self.settings.value("simplify_denuvo_status", False, type=bool)
         # Save original API keys for restore on cancel
         self._original_morrenus_key = self.settings.value("morrenus_api_key", "", type=str)
         self._original_title_bar_search = self.settings.value("title_bar_search_enabled", False, type=bool)
@@ -192,7 +258,7 @@ class SettingsDialog(QDialog):
             self.settings.value("background_color", "#000000"),
             type=str,
         )
-        self._original_titlebar_position = self.settings.value("titlebar_position", "bottom", type=str)
+        self._original_titlebar_position = self.settings.value("titlebar_position", "top", type=str)
         self._original_accent_color = self.settings.value("accent_color", "#C06C84", type=str)
         self._original_background_color = self.settings.value("background_color", "#000000", type=str)
         orig_f = self.settings.value("font", "Open Sans", type=str)
@@ -214,37 +280,101 @@ class SettingsDialog(QDialog):
         self._original_all_games_online = self.settings.value("all_games_online", None)
         self._original_all_games_online_beta = self.settings.value("all_games_online_beta", None)
 
-        logger.debug("Opening SettingsDialog.")
-        self._setup_ui()
+    def _select_tab_label(self, label) -> bool:
+        """Select a page by label without any Health/sidebar mode switch."""
+        if self.tab_widget is None:
+            return False
+        for i in range(self.tab_widget.count()):
+            if self.tab_widget.tabText(i).lower() == str(label).lower():
+                self.tab_widget.setCurrentIndex(i)
+                return True
+        return False
 
-        if self.parent():
-            from ui.dialogs.dialog_raiser import DialogRaiser
-            DialogRaiser(self.parent(), self)
+    def show_health_page(self) -> None:
+        """Show Health full-width (embedded: sidebar hidden, same dialog)."""
+        if self.tab_widget is None:
+            return
+        current_idx = self.tab_widget.currentIndex()
+        current = self.tab_widget.tabText(current_idx) if current_idx >= 0 else ""
+        if current and current.lower() != "health":
+            self._last_non_health_tab = current
+        if self._embedded:
+            self._nav_list.hide()
+        idx = self._health_tab_index
+        if idx is None or idx < 0 or idx >= self.tab_widget.count():
+            if not self._select_tab_label("Health"):
+                return
+        else:
+            self.tab_widget.setCurrentIndex(idx)
 
-        # Select first tab by default, or the requested initial tab
-        if self.tab_widget and self.tab_widget.count() > 0:
-            start_idx = 0
-            if self._initial_tab:
-                for i in range(self.tab_widget.count()):
-                    if self.tab_widget.tabText(i).lower() == self._initial_tab.lower():
-                        start_idx = i
-                        break
-            self.tab_widget.setCurrentIndex(start_idx)
+    def show_settings_page(self, initial_tab: Optional[str] = None) -> None:
+        """Return from Health to the previous (or requested) Settings page."""
+        if self.tab_widget is None:
+            return
+        if self._embedded:
+            self._nav_list.show()
+            if initial_tab:
+                self.select_tab(initial_tab)
+                return
+            current_idx = self.tab_widget.currentIndex()
+            current = self.tab_widget.tabText(current_idx) if current_idx >= 0 else ""
+            if current.lower() == "health":
+                target = self._last_non_health_tab or "ASSella"
+                if not self._select_tab_label(target):
+                    self._select_tab_label("ASSella")
+        elif initial_tab:
+            self.select_tab(initial_tab)
+
+    def select_tab(self, initial_tab: Optional[str] = None) -> None:
+        """Switch to a named page (deep link), reusing the startup aliases."""
+        if initial_tab is None or self.tab_widget is None:
+            return
+        tab = str(initial_tab)
+        subtab = ""
+        if tab.lower() in ("stealth", "downloads:stealth"):
+            tab, subtab = "downloads", "stealth"
+        elif tab.lower() in ("integrations", "morrenus"):
+            tab = "providers"
+        self._initial_tab = tab
+        self._initial_subtab = subtab
+        if tab.lower() == "health":
+            self.show_health_page()
+            return
+        if self._embedded:
+            self._nav_list.show()
+        self._select_tab_label(tab)
+        # Already-built Downloads page: honour the stealth subtab now
+        # (the build-time check only runs when the page is first built).
+        if subtab == "stealth":
+            dl_subtabs = getattr(self, "dl_subtabs", None)
+            stealth_idx = getattr(self, "stealth_subtab_index", None)
+            if dl_subtabs is not None and stealth_idx is not None:
+                dl_subtabs.setCurrentIndex(stealth_idx)
 
     def _setup_ui(self) -> None:
         """Initialize the UI layout."""
         bg_col = self.settings.value("background_color", "#141416")
+        # Balanced surfaces: ink/overlay polarity follows the background, so
+        # the alphas below render byte-identically on dark themes and flip to
+        # dark ink/tints on light ones instead of hard-coded white.
+        from utils.color_utils import get_best_foreground_color, surface_overlay_rgb
+
+        _ov = surface_overlay_rgb(str(bg_col))
+        _ink = get_best_foreground_color(str(bg_col), dark_color="#121214", light_color="#FFFFFF")
         self.setStyleSheet(f"""
             QDialog {{
                 background-color: {bg_col};
-                color: #FFFFFF;
-                border: 1px solid rgba(255, 255, 255, 0.15);
+                color: {_ink};
+                border: 1px solid rgba({_ov}, 0.15);
+            }}
+            QLabel {{
+                color: {_ink};
             }}
             QLineEdit {{
-                background-color: rgba(255, 255, 255, 0.07) !important;
-                border: 1px solid rgba(255, 255, 255, 0.2) !important;
-                border-radius: 7px !important;
-                color: #FFFFFF !important;
+                background-color: rgba({_ov}, 0.07) !important;
+                border: 1px solid rgba({_ov}, 0.2) !important;
+                border-radius: 8px !important;
+                color: {_ink} !important;
                 padding: 4px 10px !important;
                 font-size: 9pt !important;
             }}
@@ -252,10 +382,10 @@ class SettingsDialog(QDialog):
                 border: 2px solid {self.accent_color} !important;
             }}
             QTextEdit {{
-                background-color: rgba(255, 255, 255, 0.07) !important;
-                border: 1px solid rgba(255, 255, 255, 0.2) !important;
-                border-radius: 7px !important;
-                color: #FFFFFF !important;
+                background-color: rgba({_ov}, 0.07) !important;
+                border: 1px solid rgba({_ov}, 0.2) !important;
+                border-radius: 8px !important;
+                color: {_ink} !important;
                 padding: 6px !important;
                 font-size: 9pt !important;
             }}
@@ -263,22 +393,29 @@ class SettingsDialog(QDialog):
                 border: 2px solid {self.accent_color} !important;
             }}
             QPushButton {{
-                background-color: rgba(255, 255, 255, 0.09) !important;
-                border: 1px solid rgba(255, 255, 255, 0.2) !important;
-                border-radius: 7px !important;
-                color: #FFFFFF !important;
-                padding: 5px 14px !important;
+                background-color: rgba({_ov}, 0.09) !important;
+                border: 1px solid rgba({_ov}, 0.2) !important;
+                border-radius: 8px !important;
+                color: {_ink} !important;
+                padding: 6px 14px !important;
                 font-size: 9pt !important;
                 font-weight: 500 !important;
             }}
             QPushButton:hover {{
-                background-color: rgba(255, 255, 255, 0.18) !important;
+                background-color: rgba({_ov}, 0.18) !important;
                 border-color: {self.accent_color} !important;
             }}
+            QPushButton:pressed {{
+                background-color: rgba({_ov}, 0.24) !important;
+                border-color: {self.accent_color} !important;
+            }}
+            QPushButton:focus {{
+                border: 2px solid {self.accent_color} !important;
+            }}
             QPushButton:disabled {{
-                background-color: rgba(255, 255, 255, 0.08) !important;
-                border: 1px solid rgba(255, 255, 255, 0.12) !important;
-                color: rgba(255, 255, 255, 0.38) !important;
+                background-color: rgba({_ov}, 0.08) !important;
+                border: 1px solid rgba({_ov}, 0.12) !important;
+                color: rgba({_ov}, 0.38) !important;
             }}
             QScrollBar:vertical {{
                 background: transparent;
@@ -286,12 +423,12 @@ class SettingsDialog(QDialog):
                 margin: 0px;
             }}
             QScrollBar::handle:vertical {{
-                background: rgba(255, 255, 255, 0.15);
+                background: rgba({_ov}, 0.15);
                 border-radius: 4px;
                 min-height: 28px;
             }}
             QScrollBar::handle:vertical:hover {{
-                background: rgba(255, 255, 255, 0.30);
+                background: rgba({_ov}, 0.30);
             }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
                 height: 0px;
@@ -308,7 +445,11 @@ class SettingsDialog(QDialog):
 
         from ui.dialog_titlebar import DialogTitleBar
         self.title_bar = DialogTitleBar(self, title="Settings", can_minimize=False, can_maximize=False, use_power_close=True)
-        self.main_layout.addWidget(self.title_bar)
+        if self._embedded:
+            # The main window shell owns the chrome when embedded.
+            self.title_bar.hide()
+        else:
+            self.main_layout.addWidget(self.title_bar)
 
         self._create_nav_layout()
         self._setup_tabs()
@@ -325,52 +466,68 @@ class SettingsDialog(QDialog):
         # Left nav sidebar
         self._nav_list = QListWidget()
         self._nav_list.setFixedWidth(130)
-        self._nav_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Keyboard accessible and scrollable: at compact heights some
+        # rows sit below the fold and must be reachable by arrows/scroll.
+        self._nav_list.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._nav_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
         self._nav_font = QFont()
         self._nav_font.setPointSize(12)
         self._nav_font.setWeight(QFont.Weight.DemiBold)
         self._nav_list.setFont(self._nav_font)
 
+        # Sidebar ink follows the dialog surface (same polarity helper as
+        # _setup_ui); the selected row keeps the accent fill with whichever
+        # ink reads on it, so light accents keep dark text as before.
+        from utils.color_utils import get_best_foreground_color, surface_overlay_rgb
+
+        _nav_bg = str(self.settings.value("background_color", "#141416"))
+        _ov = surface_overlay_rgb(_nav_bg)
+        _ink = get_best_foreground_color(_nav_bg, dark_color="#121214", light_color="#FFFFFF")
+        _on_accent = get_best_foreground_color(str(ac), dark_color="#121214", light_color="#FFFFFF")
         self._nav_list.setStyleSheet(f"""
             QListWidget {{
-                background-color: rgba(0, 0, 0, 0.28);
+                background-color: rgba({_ov}, 0.05);
                 border: none;
-                border-right: 1px solid rgba(255, 255, 255, 0.08);
+                border-right: 1px solid rgba({_ov}, 0.08);
                 padding: 4px 0px;
                 outline: none;
             }}
             QListWidget::item {{
-                color: #EDEDED;
-                padding-left: 10px;
+                color: {_ink};
+                padding-left: 12px;
                 padding-right: 8px;
                 border: none;
                 font-size: 12pt;
                 font-weight: 600;
                 letter-spacing: 0.2px;
-                border-radius: 6px;
+                border-radius: 8px;
                 margin: 2px 6px;
             }}
             QListWidget::item:hover {{
-                background-color: rgba(255, 255, 255, 0.08);
-                color: #FFFFFF;
+                background-color: rgba({_ov}, 0.08);
+                color: {_ink};
             }}
             QListWidget::item:selected {{
                 background-color: {ac};
-                color: #121212;
+                color: {_on_accent};
                 border: none;
                 font-weight: 700;
             }}
             QListWidget::item:selected:hover {{
                 background-color: {ac};
-                color: #121212;
+                color: {_on_accent};
             }}
         """)
 
-        # Right stacked widget
-        self._page_stack = QStackedWidget()
+        # Right stacked widget. Embedded, hidden pages must never dictate
+        # the shell's size (see _EmbeddedPageStack), so the stack reports
+        # no minimum of its own and pages scroll inside the granted space.
+        self._page_stack = _EmbeddedPageStack()
+        if self._embedded:
+            self._page_stack._ignore_page_minimum = True
+            self._page_stack.setMinimumSize(0, 0)
         self._page_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._page_stack.setStyleSheet("background: transparent;")
 
@@ -389,6 +546,13 @@ class SettingsDialog(QDialog):
                 """Register a page that is built the first time it is shown."""
                 holder = QWidget()
                 holder.setStyleSheet("background: transparent;")
+                holder.setMinimumSize(0, 0)
+                if self._dialog._embedded:
+                    # The holder must not lend its page's minimum size to
+                    # the stack (hidden pages included).
+                    holder.setSizePolicy(
+                        QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored
+                    )
                 lay = QVBoxLayout(holder)
                 lay.setContentsMargins(0, 0, 0, 0)
                 holder._lazy_build = build
@@ -419,7 +583,9 @@ class SettingsDialog(QDialog):
                 capture = getattr(self, "_capture", None)
                 if capture is not None:
                     # A lazy page's creator adding its real widget: put it in the holder.
-                    capture.layout().addWidget(widget)
+                    capture.layout().addWidget(
+                        self._dialog._embedded_page_widget(widget)
+                    )
                     return self._stack.indexOf(capture)
                 idx = self._stack.addWidget(widget)
                 item = QListWidgetItem(label)
@@ -499,25 +665,77 @@ class SettingsDialog(QDialog):
         content_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.main_layout.addWidget(content_widget, 1)
 
+    @staticmethod
+    def _page_has_own_scroll(widget) -> bool:
+        """True when a page already scrolls its own overflow.
+
+        Such pages report a minimum size well below their preferred size:
+        their top-level QScrollArea absorbs the excess. Pages whose
+        minimum equals their preferred size (Advanced/Providers/Theme)
+        have no owning scroll area and would otherwise dictate the
+        embedded shell's size.
+        """
+        if isinstance(widget, QScrollArea):
+            return True
+        if not widget.findChildren(QScrollArea):
+            return False
+        min_hint = widget.minimumSizeHint()
+        size_hint = widget.sizeHint()
+        return (
+            min_hint.height() < size_hint.height() - 24
+            or min_hint.width() < size_hint.width() - 24
+        )
+
+    def _embedded_page_widget(self, widget):
+        """Scroll constraint at the embedded boundary for unscrollled pages.
+
+        Embedded only: pages that already own a scroll area pass through
+        untouched (no double scrolling); the rest get one boundary scroll
+        area at the holder, keeping the page's own 12px/10px margins and
+        making every control keyboard-reachable at compact heights.
+        Standalone dialogs keep their natural sizing.
+        """
+        if not self._embedded or self._page_has_own_scroll(widget):
+            return widget
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        scroll.setStyleSheet(
+            "QScrollArea { border: none; background: transparent; }"
+            " QScrollArea > QWidget > QWidget { background: transparent; }"
+        )
+        if scroll.viewport():
+            scroll.viewport().setStyleSheet("background: transparent;")
+        scroll.setWidget(widget)
+        return scroll
+
     def _create_card_frame(self, title_text: str = "") -> Tuple[QFrame, QVBoxLayout]:
         """Helper to create a compact Material 3 card container."""
+        # Raised card tint follows the surface polarity (white tint on dark,
+        # dark tint on light); alphas/radius are the Balanced card values.
+        from utils.color_utils import surface_overlay_rgb
+
+        _ov = surface_overlay_rgb(str(self.settings.value("background_color", "#141416")))
         card = QFrame()
         card.setObjectName("SectionCard")
-        card.setStyleSheet("""
-            QFrame#SectionCard {
-                background-color: rgba(255, 255, 255, 0.03);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 10px;
-            }
-            QFrame#SectionCard > QLabel {
+        card.setStyleSheet(f"""
+            QFrame#SectionCard {{
+                background-color: rgba({_ov}, 0.04);
+                border: 1px solid rgba({_ov}, 0.09);
+                border-radius: 12px;
+            }}
+            QFrame#SectionCard > QLabel {{
                 border: none !important;
                 background: transparent !important;
                 padding: 0px !important;
-            }
+            }}
         """)
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(10, 8, 10, 8)
-        card_layout.setSpacing(5)
+        card_layout.setContentsMargins(12, 8, 12, 8)
+        card_layout.setSpacing(8)
 
         if title_text:
             title_lbl = QLabel(title_text)
@@ -551,7 +769,14 @@ class SettingsDialog(QDialog):
         add("SLS", self._build_sls_tab)
         add("at0-m", lambda: tabs.create_at0m_tab(self))
         add("Companions", self._build_companions_tab)
-        add("Health", lambda: tabs.create_health_tab(self))
+        health_idx = add("Health", lambda: tabs.create_health_tab(self))
+        self._health_tab_index = health_idx
+        if self._embedded:
+            # Embedded Health stays registered (deep links and the shell's
+            # top-level Health tab build/select it) but leaves the sidebar:
+            # the shell tab owns it and shows it full-width. Standalone
+            # Settings keeps its sidebar entry.
+            self.tab_widget.setTabVisible(health_idx, False)
         add("Tools", lambda: tabs.create_tools_tab(self))
         add("Services", lambda: tabs.create_services_tab(self))
         add("Theme", lambda: tabs.create_style_tab(self))
@@ -645,6 +870,8 @@ class SettingsDialog(QDialog):
     def _on_tab_changed(self, index: int) -> None:
         """Handle tab change events."""
         tab_name = self.tab_widget.tabText(index)
+        if tab_name and tab_name.lower() != "health":
+            self._last_non_health_tab = tab_name
         if (
             tab_name == "Providers"
             and not self.morrenus_tab_initialized
@@ -909,26 +1136,72 @@ class SettingsDialog(QDialog):
     # key, title bar position, Remember origins, Simplify Denuvo, ignore
     # online fixes, Workshop downloader, All games online and title bar
     # search changes. All three paths now go through accept().
+    def _show_home_from_embedded(self) -> bool:
+        """Embedded Esc/close means "go Home" in the hosting main window."""
+        if not getattr(self, "_embedded", False) or getattr(self, "_embedded_paused", False):
+            return False
+        mw = getattr(self, "main_window", None) or self.parent()
+        if mw is None or not hasattr(mw, "show_home"):
+            return False
+        if getattr(mw, "_shell_transitioning", False) or getattr(mw, "_shell_shutting_down", False):
+            return False
+        mw.show_home()
+        return True
+
     def closeEvent(self, event) -> None:
         """Save settings and ensure no worker thread outlives this dialog."""
+        if getattr(self, "_embedded", False):
+            if self._show_home_from_embedded():
+                event.accept()
+                return
+            if self.isVisible() and not getattr(self, "_embedded_paused", False):
+                self._pause_for_embedded_hide()
+            event.accept()
+            return
         if self.isVisible() and not getattr(self, "_closing_saved", False):
             self.accept()
         event.accept()
+
+    def _save_and_stop_workers(self) -> None:
+        """Save once (caller sets ``_closing_saved``) and stop workers."""
+        self._save_all_settings()
+        self._stop_background_workers()
+        if hasattr(self, "_origins_movie") and self._origins_movie:
+            self._origins_movie.stop()
+            self._origins_movie = None
+
+    def _pause_for_embedded_hide(self) -> None:
+        """Leaving the embedded page: save + stop workers, keep the widget."""
+        if getattr(self, "_embedded_paused", False):
+            return
+        self._embedded_paused = True
+        if not getattr(self, "_closing_saved", False):
+            self._closing_saved = True
+            self._save_and_stop_workers()
+
+    def _resume_embedded(self) -> None:
+        """Returning to the embedded page: fresh save snapshot, live again."""
+        if not getattr(self, "_embedded_paused", False):
+            return
+        self._embedded_paused = False
+        self._closing_saved = False
+        self._capture_original_settings()
+        timer = getattr(self, "service_poll_timer", None)
+        if timer is not None:
+            timer.start(2000)
 
     def accept(self) -> None:
         """Save all settings and close."""
         if getattr(self, "_closing_saved", False):
             return
         self._closing_saved = True
-        self._save_all_settings()
-        self._stop_background_workers()
-        if hasattr(self, "_origins_movie") and self._origins_movie:
-            self._origins_movie.stop()
-            self._origins_movie = None
+        self._save_and_stop_workers()
         super().accept()
 
     def reject(self) -> None:
         """Esc / close: same as accept (there is no Cancel)."""
+        if self._show_home_from_embedded():
+            return
         self.accept()
 
     def _revert_to_original(self) -> None:

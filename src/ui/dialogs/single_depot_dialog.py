@@ -480,7 +480,7 @@ class SingleDepotSelectionDialog(QDialog):
                 background-color: rgba(255, 255, 255, 0.04);
                 color: rgba(255, 255, 255, 0.85);
                 border: 1px solid rgba(255, 255, 255, 0.12);
-                border-radius: 4px;
+                border-radius: 8px;
                 padding: 4px 12px;
                 font-size: 8.5pt;
                 font-weight: 500;
@@ -489,6 +489,19 @@ class SingleDepotSelectionDialog(QDialog):
                 background-color: rgba(255, 255, 255, 0.08);
                 border-color: {self.accent_color};
                 color: #FFFFFF;
+            }}
+            QPushButton:pressed {{
+                background-color: rgba(255, 255, 255, 0.14);
+                border-color: {self.accent_color};
+                color: #FFFFFF;
+            }}
+            QPushButton:focus {{
+                border: 2px solid {self.accent_color};
+            }}
+            QPushButton:disabled {{
+                background-color: rgba(255, 255, 255, 0.03);
+                color: rgba(255, 255, 255, 0.35);
+                border: 1px solid rgba(255, 255, 255, 0.08);
             }}
         """)
         file_sel_layout.addWidget(self.select_files_button, 1)
@@ -510,7 +523,7 @@ class SingleDepotSelectionDialog(QDialog):
 
         self.ok_btn = QPushButton("OK")
         self.ok_btn.setObjectName("ok_button")
-        self.ok_btn.setFixedHeight(28)
+        self.ok_btn.setFixedHeight(30)
         self.ok_btn.setMinimumWidth(80)
         self.ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.ok_btn.clicked.connect(self._on_ok_clicked)
@@ -518,20 +531,34 @@ class SingleDepotSelectionDialog(QDialog):
             QPushButton {{
                 background-color: {self.accent_color};
                 color: {btn_text_color};
-                border: none;
-                border-radius: 4px;
+                border: 1px solid {self.accent_color};
+                border-radius: 8px;
                 font-weight: bold;
-                padding: 4px 14px;
+                padding: 6px 16px;
             }}
             QPushButton:hover {{
-                background-color: #FFFFFF;
-                color: #111318;
+                background-color: {self.accent_color};
+                color: {btn_text_color};
+                border: 1px solid {btn_text_color};
+            }}
+            QPushButton:pressed {{
+                background-color: {self.accent_color};
+                color: {btn_text_color};
+                border: 1px solid {btn_text_color};
+            }}
+            QPushButton:focus {{
+                border: 2px solid {btn_text_color};
+            }}
+            QPushButton:disabled {{
+                background-color: rgba(255, 255, 255, 0.04);
+                color: rgba(255, 255, 255, 0.35);
+                border: 1px solid rgba(255, 255, 255, 0.08);
             }}
         """)
 
         cancel_btn = QPushButton("Cancel")
         cancel_btn.setObjectName("cancel_button")
-        cancel_btn.setFixedHeight(28)
+        cancel_btn.setFixedHeight(30)
         cancel_btn.setMinimumWidth(80)
         cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_btn.clicked.connect(self.reject)
@@ -540,12 +567,24 @@ class SingleDepotSelectionDialog(QDialog):
                 background-color: rgba(255, 255, 255, 0.05);
                 color: rgba(255, 255, 255, 0.8);
                 border: 1px solid rgba(255, 255, 255, 0.15);
-                border-radius: 4px;
-                padding: 4px 14px;
+                border-radius: 8px;
+                padding: 6px 16px;
             }}
             QPushButton:hover {{
                 background-color: rgba(255, 255, 255, 0.1);
                 color: #FFFFFF;
+            }}
+            QPushButton:pressed {{
+                background-color: rgba(255, 255, 255, 0.16);
+                color: #FFFFFF;
+            }}
+            QPushButton:focus {{
+                border: 2px solid rgba(255, 255, 255, 0.5);
+            }}
+            QPushButton:disabled {{
+                background-color: rgba(255, 255, 255, 0.03);
+                color: rgba(255, 255, 255, 0.35);
+                border: 1px solid rgba(255, 255, 255, 0.08);
             }}
         """)
 
@@ -1360,14 +1399,18 @@ class SingleDepotSelectionDialog(QDialog):
                 QPushButton {{
                     background-color: {self.accent_color};
                     color: {btn_text_color};
-                    border: none;
-                    border-radius: 4px;
+                    border: 1px solid {self.accent_color};
+                    border-radius: 8px;
                     font-weight: bold;
-                    padding: 4px 14px;
+                    padding: 6px 16px;
                 }}
                 QPushButton:hover {{
-                    background-color: #FFFFFF;
-                    color: #111318;
+                    background-color: {self.accent_color};
+                    color: {btn_text_color};
+                    border: 1px solid {btn_text_color};
+                }}
+                QPushButton:focus {{
+                    border: 2px solid {btn_text_color};
                 }}
             """)
 
@@ -1386,7 +1429,7 @@ class SingleDepotSelectionDialog(QDialog):
                     background-color: rgba(255, 255, 255, 0.04);
                     color: rgba(255, 255, 255, 0.85);
                     border: 1px solid rgba({ar}, {ag}, {ab}, 0.30);
-                    border-radius: 4px;
+                    border-radius: 8px;
                     padding: 4px 12px;
                     font-size: 8.5pt;
                     font-weight: 500;

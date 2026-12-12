@@ -14,14 +14,25 @@ TAB_ACCELA = "accela"
 TAB_ATOM = "at0m"
 TAB_STEAM = "steam"
 
+ALL_TABS = (TAB_ACCELA, TAB_ATOM, TAB_STEAM)
+
 
 class LibraryTabBar(QWidget):
     """
-    Modern pill-style tab navigation bar for the Game Library dialog.
-    Supports ACCELA, AT0-M, and Steam tabs with optional item count badges.
+    Flat Metro-inspired source bar for the Game Library.
+
+    Idle (no search query) it is a single-select tab strip: clicking a
+    button switches the normal source and emits ``current_tab_changed``.
+
+    While a search is active it becomes a set of toggle filters: clicking
+    a button narrows the search to that source, clicking it again removes
+    the filter (all sources), and the choice is reported through
+    ``source_filter_changed`` (a tab name, or ``None`` for all sources)
+    without disturbing the normal tab the search started from.
     """
 
     current_tab_changed = pyqtSignal(str)
+    source_filter_changed = pyqtSignal(object)
 
     def __init__(
         self,
@@ -31,6 +42,8 @@ class LibraryTabBar(QWidget):
         super().__init__(parent)
         self.accent_color = accent_color
         self._current_tab = TAB_ACCELA
+        self._search_mode = False
+        self._source_filter: Optional[str] = None
 
         self._counts = {
             TAB_ACCELA: 0,
@@ -46,22 +59,28 @@ class LibraryTabBar(QWidget):
     def _setup_ui(self) -> None:
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(4)
 
         self.btn_accela = QPushButton("ASSella")
         self.btn_accela.setCheckable(True)
         self.btn_accela.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_accela.clicked.connect(lambda: self.set_current_tab(TAB_ACCELA))
+        self.btn_accela.setAccessibleName("ASSella games")
+        self.btn_accela.setToolTip("ASSella games")
+        self.btn_accela.clicked.connect(lambda: self._on_button_clicked(TAB_ACCELA))
 
         self.btn_atom = QPushButton("AT0-M")
         self.btn_atom.setCheckable(True)
         self.btn_atom.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_atom.clicked.connect(lambda: self.set_current_tab(TAB_ATOM))
+        self.btn_atom.setAccessibleName("AT0-M games")
+        self.btn_atom.setToolTip("AT0-M games")
+        self.btn_atom.clicked.connect(lambda: self._on_button_clicked(TAB_ATOM))
 
         self.btn_steam = QPushButton("Steam (Beta)")
         self.btn_steam.setCheckable(True)
         self.btn_steam.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_steam.clicked.connect(lambda: self.set_current_tab(TAB_STEAM))
+        self.btn_steam.setAccessibleName("Steam games")
+        self.btn_steam.setToolTip("Steam games")
+        self.btn_steam.clicked.connect(lambda: self._on_button_clicked(TAB_STEAM))
 
         self._buttons = {
             TAB_ACCELA: self.btn_accela,
@@ -81,34 +100,94 @@ class LibraryTabBar(QWidget):
         """Add a widget (such as the Sort button) aligned to the right side of the tab bar."""
         self.layout().addWidget(widget)
 
+    def _on_button_clicked(self, tab: str) -> None:
+        if self._search_mode:
+            # Toggle narrowing: same source again un-filters to all sources.
+            self._source_filter = None if self._source_filter == tab else tab
+            self._update_tab_state()
+            self.source_filter_changed.emit(self._source_filter)
+            return
+        self.set_current_tab(tab)
+
+    # -- search-mode filter API ------------------------------------------------
+
+    def is_search_mode(self) -> bool:
+        return self._search_mode
+
+    def set_search_mode(self, enabled: bool) -> None:
+        """Switch between normal tabs and search source filters (no signals)."""
+        self._search_mode = bool(enabled)
+        if not self._search_mode:
+            self._source_filter = None
+        self._update_tab_state()
+
+    def current_source_filter(self) -> Optional[str]:
+        """The narrowed search source, or None when searching all sources."""
+        return self._source_filter if self._search_mode else None
+
+    def set_source_filter(self, tab: Optional[str]) -> None:
+        """Programmatically sync the narrowed source (never emits)."""
+        self._source_filter = tab if tab in ALL_TABS else None
+        self._update_tab_state()
+
+    # -- styles ------------------------------------------------------------------
+
     def _apply_styles(self) -> None:
+        # Ink/tints follow the library surface (parent dialog background,
+        # else the saved background): inactive tabs were white-on-light and
+        # the always-black checked ink vanished on dark accents.
+        from utils.color_utils import get_best_foreground_color, surface_overlay_rgb
+
+        _bg = str(getattr(self.parentWidget(), "background_color", "") or "")
+        if not _bg:
+            try:
+                from utils.settings import get_settings
+
+                _bg = str(get_settings().value("background_color", "#111318"))
+            except Exception as e:
+                logger.debug(f"[LibraryTabBar] Could not read background color: {e}")
+                _bg = "#111318"
+        _ov = surface_overlay_rgb(_bg)
+        _ink = get_best_foreground_color(_bg, dark_color="#121214", light_color="#FFFFFF")
+        # Flat Metro: no fills, light type, one subtle accent underline.
         style = f"""
             QPushButton {{
-                background-color: rgba(255, 255, 255, 0.05);
-                color: rgba(255, 255, 255, 0.7);
-                border: 1px solid rgba(255, 255, 255, 0.1);
-                border-bottom: none;
-                border-top-left-radius: 8px;
-                border-top-right-radius: 8px;
-                border-bottom-left-radius: 0px;
-                border-bottom-right-radius: 0px;
-                padding: 6px 18px;
-                font-size: 11.5px;
-                font-weight: 600;
-                min-height: 22px;
+                background-color: transparent;
+                color: rgba({_ov}, 0.72);
+                border: none;
+                border-bottom: 2px solid transparent;
+                border-radius: 0px;
+                padding: 6px 10px;
+                font-family: "Segoe UI", "Noto Sans", sans-serif;
+                font-size: 12px;
+                font-weight: 400;
+                letter-spacing: 0.4px;
+                min-height: 24px;
             }}
             QPushButton:hover {{
-                background-color: rgba(255, 255, 255, 0.1);
-                color: #FFFFFF;
-                border-color: rgba(255, 255, 255, 0.2);
-                border-bottom: none;
+                background-color: rgba({_ov}, 0.08);
+                color: {_ink};
+            }}
+            QPushButton:pressed {{
+                background-color: rgba({_ov}, 0.16);
+                color: {_ink};
+            }}
+            QPushButton:focus {{
+                border-bottom: 2px solid rgba({_ov}, 0.45);
+                color: {_ink};
             }}
             QPushButton:checked {{
-                background-color: {self.accent_color};
-                color: #000000;
-                border: 1px solid {self.accent_color};
-                border-bottom: none;
-                font-weight: bold;
+                background-color: transparent;
+                color: {_ink};
+                border-bottom: 2px solid {self.accent_color};
+                font-weight: 600;
+            }}
+            QPushButton:checked:hover {{
+                background-color: rgba({_ov}, 0.08);
+                color: {_ink};
+            }}
+            QPushButton:disabled {{
+                color: rgba({_ov}, 0.35);
             }}
         """
         for btn in self._buttons.values():
@@ -120,7 +199,7 @@ class LibraryTabBar(QWidget):
     def set_current_tab(self, tab: str) -> None:
         if tab not in self._buttons:
             tab = TAB_ACCELA
-        if self._current_tab == tab and self._buttons[tab].isChecked():
+        if self._current_tab == tab and self._buttons[tab].isChecked() and not self._search_mode:
             return
         self._current_tab = tab
         self._update_tab_state()
@@ -163,6 +242,10 @@ class LibraryTabBar(QWidget):
 
     def _update_tab_state(self) -> None:
         for tab_key, btn in self._buttons.items():
+            if self._search_mode:
+                checked = tab_key == self._source_filter
+            else:
+                checked = tab_key == self._current_tab
             btn.blockSignals(True)
-            btn.setChecked(tab_key == self._current_tab)
+            btn.setChecked(checked)
             btn.blockSignals(False)

@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""Offline tests for the Balanced screen rollout (Stage 6).
+
+Covers the screen-level overrides that fought the global theme:
+
+* Settings shell/nav/card + Downloads/Stealth/Health/ASSella tabs derive
+  ink/overlay polarity from the background (no vanishing white on light,
+  byte-identical alphas on dark), buttons are 8px/up-to-30px with
+  hover/pressed/focus/disabled states.
+* Library tabs: inactive ink follows the surface and the checked tab ink
+  contrasts with the accent fill (was always black).
+* Game Details: checked MaterialTile text keeps the ink that contrasts
+  with its accent fill under the light-surface sweep (was flipped dark).
+* Dashboard/status pager + terminal titles: headline/title ink is
+  canvas ink readable on the current surface (no opaque panels).
+
+A bare ``MainWindow.__new__`` shell (same pattern as
+``test_downloads_surface.py``) hosts the real ``_setup_ui``; a real
+``SettingsDialog`` is opened on top of it with hermetic QSettings.
+No network, no downloads, no modal dialogs (``hide()`` is used instead
+of ``close()`` so the Settings save path never runs).
+
+    QT_QPA_PLATFORM=offscreen python3 scripts/test_balanced_screens.py
+
+Set ``BALANCED_SCREEN_DIR=/path`` to also capture representative
+offscreen screenshots (main window, Settings, Library -- and Game
+Details when it constructs on the bare shell) into that directory.
+"""
+
+import os
+import re
+import sys
+import tempfile
+import unittest
+from collections import deque
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault(
+    "XDG_CONFIG_HOME", tempfile.mkdtemp(prefix="balanced-screens-config-")
+)
+os.environ.setdefault("XDG_RUNTIME_DIR", "/tmp")
+# The status pager would otherwise spawn its broadcast fetch thread.
+os.environ.setdefault("ASSELLA_BROADCAST_URL", "/nonexistent/broadcast.json")
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+LIGHT_BG = "#f5f7fa"
+DARK_ACCENT = "#2858b8"  # navy: white ink on it, black ink illegible on it
+
+
+def _app():
+    from PyQt6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
+
+
+class FakeSettings:
+    def __init__(self, values=None):
+        self._v = dict(values or {})
+
+    def value(self, key, default=None, type=None):  # noqa: A002 - Qt signature
+        result = self._v.get(key, default)
+        if type is bool:
+            return bool(result)
+        return result
+
+    def contains(self, key):
+        return key in self._v
+
+    def setValue(self, key, value):  # noqa: N802 - Qt signature
+        self._v[key] = value
+
+    def sync(self):
+        pass
+
+    def remove(self, key):
+        self._v.pop(key, None)
+
+
+def _hex_color(stylesheet: str, prop: str = "color") -> str | None:
+    match = re.search(rf"(?<![-\w]){prop}\s*:\s*(#[0-9a-fA-F]{{6}})\b", stylesheet or "")
+    return match.group(1) if match else None
+
+
+class BalancedScreensTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _app()
+        # Hermetic real QSettings for the dialogs that read get_settings().
+        from utils.settings import get_settings
+
+        settings = get_settings()
+        for key, value in (
+            ("background_color", LIGHT_BG),
+            ("accent_color", DARK_ACCENT),
+            ("titlebar_position", "top"),
+            ("check_updates_on_boot", False),
+            ("enable_remote_web_ui", False),
+            ("canary_welcome_seen", True),
+            ("update_check_interval_minutes", 0),
+            ("has_prompted_experimental", True),
+        ):
+            settings.setValue(key, value)
+        settings.sync()
+        cls._windows = []
+
+    def tearDown(self):
+        for window in self._windows:
+            window.hide()
+            window.deleteLater()
+        self._windows = []
+        self.app.processEvents()
+
+    # -- bare real-layout main window -------------------------------------
+
+    def make_window(self, background="#111318"):
+        from PyQt6.QtCore import QObject, QTimer
+        from PyQt6.QtWidgets import QMainWindow
+
+        from managers.job_queue_manager import JobQueueManager
+        from managers.ui_state_manager import UIStateManager
+        from ui.main_window import MainWindow
+
+        class FakeTaskManager(QObject):
+            def __init__(self, parent):
+                super().__init__(parent)
+                self.is_processing = False
+                self.game_data = {
+                    "appid": "987654321",
+                    "game_name": "Game Alpha",
+                    "job_type": "download",
+                }
+                self.current_job_metadata = {
+                    "appid": "987654321",
+                    "game_name": "Game Alpha",
+                }
+                self.current_job = "Game Alpha.zip"
+
+            def toggle_pause(self):
+                pass
+
+            def cancel_current_job(self):
+                pass
+
+            def cleanup(self):
+                pass
+
+        mw = MainWindow.__new__(MainWindow)
+        QMainWindow.__init__(mw)
+        mw.settings = FakeSettings(
+            {
+                "titlebar_position": "top",
+                "background_color": background,
+                "accent_color": DARK_ACCENT,
+                "update_check_interval_minutes": 0,
+            }
+        )
+        mw.accent_color = DARK_ACCENT
+        mw.background_color = background
+        mw.task_manager = FakeTaskManager(mw)
+        mw.ui_state = UIStateManager(mw)
+        mw.job_queue = JobQueueManager(mw)
+        mw.game_manager = None
+        mw.update_check_timer = QTimer(mw)
+        mw.update_check_timer.setSingleShot(True)
+        for attr, value in dict(
+            downloads_bar=None,
+            downloads_bar_name=None,
+            downloads_bar_detail=None,
+            downloads_bar_progress=None,
+            downloads_surface=None,
+            _downloads_open=False,
+            _downloads_saved_visibility=None,
+            _downloads_last_state=None,
+            _downloads_active_info=("", "", "", None),
+            _downloads_queue_rows=[],
+            _downloads_queue_count=0,
+            _downloads_escape_shortcut=None,
+            main_container=None,
+            main_layout=None,
+            drop_zone_container=None,
+            drop_zone_layout=None,
+            status_pager=None,
+            drop_text_label=None,
+            active_hubcap_label=None,
+            dashboard_widget=None,
+            progress_container=None,
+            progress_layout=None,
+            progress_bar=None,
+            speed_label=None,
+            media_pause_button=None,
+            media_cancel_button=None,
+            _sep_label=None,
+            bottom_widget=None,
+            bottom_layout=None,
+            log_output=None,
+            simplified_terminal=None,
+            stacked_terminal_widget=None,
+            resize_handles={},
+            key_sequence=deque(maxlen=4),
+        ).items():
+            setattr(mw, attr, value)
+        mw.sequence_timeout = QTimer(mw)
+        mw.sequence_timeout.setSingleShot(True)
+        mw.sequence_timeout.timeout.connect(mw.key_sequence.clear)
+
+        mw._setup_ui()
+        mw.resize(1000, 640)
+        mw.show()
+        self.app.processEvents()
+        self._windows.append(mw)
+        return mw
+
+    # -- settings shell -----------------------------------------------------
+
+    def test_settings_shell_uses_surface_ink_and_balanced_buttons(self):
+        mw = self.make_window()
+        from ui.dialogs.settings import SettingsDialog
+
+        dlg = SettingsDialog(mw)
+        self._windows.append(dlg)
+        sheet = dlg.styleSheet()
+        self.assertIn("border-radius: 8px", sheet)
+        self.assertIn("QPushButton:focus", sheet)
+        self.assertIn("QPushButton:pressed", sheet)
+        self.assertIn("QPushButton:disabled", sheet)
+        # Light surface: dialog ink is dark, never the old hard-coded white.
+        self.assertNotIn("color: #FFFFFF !important", sheet)
+        self.assertIn(LIGHT_BG, sheet)
+
+        nav = dlg._nav_list.styleSheet()
+        self.assertIn("border-radius: 8px", nav)
+        # Sidebar stays reachable at compact heights: scrollable + focusable.
+        from PyQt6.QtCore import Qt as _Qt
+
+        self.assertNotEqual(
+            dlg._nav_list.verticalScrollBarPolicy(),
+            _Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+        )
+        self.assertNotEqual(
+            dlg._nav_list.focusPolicy(), _Qt.FocusPolicy.NoFocus
+        )
+        # Selected-row ink contrasts with the (dark navy) accent fill.
+        selected_block = nav.split("item:selected")[1].split("}")[0]
+        selected_ink = _hex_color(selected_block)
+        from utils.color_utils import get_contrast_ratio
+
+        self.assertIsNotNone(selected_ink)
+        self.assertGreaterEqual(get_contrast_ratio(selected_ink, DARK_ACCENT), 4.5)
+
+    def test_assela_tab_labels_read_on_light_surface(self):
+        mw = self.make_window()
+        from PyQt6.QtWidgets import QLabel
+
+        from ui.dialogs.settings import SettingsDialog
+
+        dlg = SettingsDialog(mw)
+        self._windows.append(dlg)
+        dlg.show()  # first page (ASSella) is built on open
+        self.app.processEvents()
+        by_text = {
+            lbl.text(): lbl.styleSheet()
+            for lbl in dlg.findChildren(QLabel)
+            if lbl.text()
+        }
+        for label in ("Update Channel:", "Update Server:", "Download Animation:"):
+            self.assertIn(label, by_text, label)
+            self.assertNotIn("#FFFFFF", by_text[label], label)
+
+    # -- library tabs ---------------------------------------------------------
+
+    def test_library_tab_inactive_and_checked_ink_contrast(self):
+        from utils.color_utils import get_contrast_ratio
+
+        from ui.dialogs.library.tab_bar import LibraryTabBar
+
+        from PyQt6.QtWidgets import QDialog
+
+        class FakeParent(QDialog):
+            background_color = LIGHT_BG
+
+        parent = FakeParent()
+        self._windows.append(parent)
+        bar = LibraryTabBar(accent_color=DARK_ACCENT, parent=parent)
+        self._windows.append(bar)
+        plain = bar.btn_atom.styleSheet()
+        self.assertNotIn("rgba(255, 255, 255, 0.7)", plain)
+        self.assertIn("rgba(0, 0, 0, 0.72)", plain)  # light-surface inactive ink
+        checked = plain.split("QPushButton:checked")[1].split("}")[0]
+        checked_ink = _hex_color(checked)
+        self.assertIsNotNone(checked_ink)
+        # Flat Metro tabs: checked has no accent fill — the accent is the
+        # underline, and the label ink must contrast with the light
+        # canvas it actually sits on (not with the accent colour).
+        self.assertIn("background-color: transparent", checked)
+        self.assertIn(f"border-bottom: 2px solid {DARK_ACCENT}", checked)
+        self.assertGreaterEqual(get_contrast_ratio(checked_ink, LIGHT_BG), 4.5)
+        self.assertIn("border-radius: 0px", plain)
+        self.assertIn(":focus", plain)
+
+    # -- game details checked tile --------------------------------------------
+
+    def test_checked_tile_keeps_fill_contrasting_ink_on_light_surface(self):
+        from PyQt6.QtWidgets import QDialog
+
+        from ui.dialogs.game_details.widgets import MaterialTile
+        from ui.dialogs.game_details.window_style import adapt_child_stylesheets
+        from utils.color_utils import get_contrast_ratio
+
+        class FakeDlg(QDialog):
+            background_color = LIGHT_BG
+            accent_color = DARK_ACCENT
+
+        dlg = FakeDlg()
+        self._windows.append(dlg)
+        tile = MaterialTile("Update-All", "Include", dlg, is_toggle=True)
+        tile.update_state(True, DARK_ACCENT, active_sub="Include", inactive_sub="Exclude")
+        adapt_child_stylesheets(dlg)
+        ink = _hex_color(tile.title_lbl.styleSheet())
+        self.assertIsNotNone(ink)
+        self.assertGreaterEqual(get_contrast_ratio(ink, DARK_ACCENT), 4.5)
+
+        # Inactive tile text really sits on the window surface: it flips dark.
+        tile.update_state(False, DARK_ACCENT, active_sub="Include", inactive_sub="Exclude")
+        adapt_child_stylesheets(dlg)
+        self.assertNotIn("#FFFFFF", tile.title_lbl.styleSheet())
+
+    def test_window_style_dark_theme_unchanged_literals(self):
+        from ui.dialogs.game_details.window_style import build_stylesheet
+
+        css = build_stylesheet("#111318", "#a1c9fd")
+        self.assertIn("background-color: rgba(255, 255, 255, 0.08)", css)
+        self.assertIn("border-radius: 8px", css)
+        self.assertIn("QPushButton:focus", css)
+        self.assertIn("QPushButton:pressed", css)
+
+    # -- dashboard / status pager ----------------------------------------------
+
+    def test_status_pager_accent_readable_on_dark_panel(self):
+        from PyQt6.QtWidgets import QWidget
+
+        from ui.status_pager import StatusPagerWidget
+        from utils.color_utils import get_contrast_ratio
+
+        host = QWidget()
+        self._windows.append(host)
+        pager = StatusPagerWidget(host)
+        self._windows.append(pager)
+        # Unboxed headline on the (light, in this suite) canvas: primary
+        # ink readable on the canvas itself, no opaque LCD panel.
+        sheet = pager.styleSheet()
+        self.assertIn("transparent", sheet)
+        self.assertNotIn("rgba(18, 18, 22", sheet)
+        ink = _hex_color(sheet)
+        self.assertIsNotNone(ink)
+        self.assertGreaterEqual(get_contrast_ratio(ink, LIGHT_BG), 4.5)
+        # Pager is always visible: idle shows the ready line, warnings
+        # replace it and expiry returns to the visible idle line.
+        shown = lambda: getattr(pager.label, "full_text", pager.label.text())  # noqa: E731
+        self.assertFalse(pager.isHidden())
+        self.assertEqual(shown(), pager._IDLE_MSG)
+        pager.show_warning("Disk almost full", duration=1)
+        self.assertFalse(pager.isHidden())
+        self.assertIn("DISK ALMOST FULL", shown())
+        pager._on_broadcast_expired()
+        self.app.processEvents()
+        self.assertFalse(pager.isHidden())
+        self.assertEqual(shown(), pager._IDLE_MSG)
+
+    def test_main_window_download_bar_and_media_ink_on_light(self):
+        mw = self.make_window(background=LIGHT_BG)
+        mw._update_downloads_footer_style()
+        self.assertNotIn("#FFFFFF", mw.downloads_bar.styleSheet())
+        self.assertIn(":focus", mw.downloads_bar.styleSheet())
+        self.assertNotIn("#FFFFFF", mw.downloads_bar_name.styleSheet())
+        self.assertNotIn("#FFFFFF", mw.downloads_bar_detail.styleSheet())
+        self.assertIn(DARK_ACCENT, mw.downloads_bar_progress.styleSheet())
+        self.assertFalse(mw.downloads_bar.isVisible())  # idle: no bar noise
+
+        mw.update_media_buttons_style()
+        self.assertNotIn("color: #FFFFFF", mw.media_pause_button.styleSheet())
+        self.assertIn(":focus", mw.media_pause_button.styleSheet())
+        self.assertIn(":disabled", mw.media_pause_button.styleSheet())
+        # Icon-only controls: glyph + word in tooltip/accessible, hit-sized.
+        for control, word in (
+            (mw.media_pause_button, "Pause"),
+            (mw.media_cancel_button, "Stop"),
+        ):
+            self.assertEqual(control.text(), "")
+            self.assertFalse(control.icon().isNull())
+            self.assertEqual(control.toolTip(), word)
+            self.assertEqual(control.accessibleName(), word)
+            self.assertGreaterEqual(control.width(), 24)
+            self.assertGreaterEqual(control.height(), 24)
+
+    def test_terminal_title_ink_readable_on_dark_panel(self):
+        # List headings are plain canvas ink now; pin that the ink the
+        # terminal actually applies reads on the canvas (dark here).
+        from utils.color_utils import get_contrast_ratio
+
+        mw = self.make_window()
+        sheet = mw.simplified_terminal.updates_title.styleSheet()
+        ink = _hex_color(sheet)
+        self.assertIsNotNone(ink)
+        self.assertGreaterEqual(get_contrast_ratio(ink, "#111318"), 4.5)
+        self.assertEqual(
+            _hex_color(mw.simplified_terminal.history_title.styleSheet()), ink
+        )
+
+    # -- opt-in screenshots ------------------------------------------------------
+
+    def test_screenshots_when_enabled(self):
+        out_dir = os.environ.get("BALANCED_SCREEN_DIR")
+        if not out_dir:
+            self.skipTest("BALANCED_SCREEN_DIR not set")
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+
+        def grab(widget, name):
+            pixmap = widget.grab()
+            self.assertFalse(pixmap.isNull(), name)
+            self.assertTrue(pixmap.save(str(out / name)), name)
+
+        mw = self.make_window(background=LIGHT_BG)
+        grab(mw, "balanced_main.png")
+
+        from ui.dialogs.settings import SettingsDialog
+
+        dlg = SettingsDialog(mw)
+        self._windows.append(dlg)
+        dlg.resize(900, 620)
+        dlg.show()
+        self.app.processEvents()
+        grab(dlg, "balanced_settings.png")
+
+        try:
+            from ui.dialogs.gamelibrary import GameLibraryDialog
+
+            GameLibraryDialog._trigger_steam_scan = lambda self: None
+            library = GameLibraryDialog(mw)
+            self._windows.append(library)
+            library.show()
+            self.app.processEvents()
+            grab(library, "balanced_library.png")
+        except Exception as err:  # screenshot-only; core asserts already ran
+            self._diag(f"library screenshot skipped: {err!r}")
+
+        try:
+            from ui.dialogs.gamelibrary_v2 import GameDetailsDialogV2
+
+            details = GameDetailsDialogV2(
+                mw,
+                {
+                    "appid": "480",
+                    "game_name": "Spacewar (Fixture)",
+                    "buildid": "123456",
+                    "size_on_disk": 1024 * 1024,
+                },
+            )
+            self._windows.append(details)
+            details.show()
+            self.app.processEvents()
+            grab(details, "balanced_details.png")
+        except Exception as err:  # feasible only on a full MainWindow
+            self._diag(f"details screenshot skipped: {err!r}")
+
+    def _diag(self, message):
+        print(f"[balanced-screens] {message}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

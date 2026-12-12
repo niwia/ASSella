@@ -602,6 +602,7 @@ class TestLibraryRegressions(unittest.TestCase):
             _write_accela_marker(game_dir, "42")
 
             library = GameLibraryDialog.__new__(GameLibraryDialog)
+            library._embedded_paused = False
             library.game_manager = MagicMock()
             library.game_manager.get_game.return_value = {
                 "appid": "42",
@@ -624,6 +625,7 @@ class TestLibraryRegressions(unittest.TestCase):
             (lib / "steamapps" / "common").mkdir(parents=True)
 
             library = GameLibraryDialog.__new__(GameLibraryDialog)
+            library._embedded_paused = False
             library.game_manager = MagicMock()
             library.game_manager.get_game.return_value = {
                 "appid": "42",

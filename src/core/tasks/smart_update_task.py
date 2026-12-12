@@ -10,6 +10,7 @@ are reported as typed signals so the caller can explain what actually failed
 instead of silently falling back to a stale full zip.
 """
 
+import importlib.util
 import io
 import logging
 import time
@@ -272,7 +273,21 @@ class SmartUpdateTask(QObject):
             return
 
         if not pics_data:
-            reason = f"Steam PICS returned no data for AppID {self.appid}"
+            # A SOCKS route can silently yield no PICS data when PySocks is
+            # absent (e.g. ASSella launched with a system Python); name the
+            # fix instead of the generic diagnostic. No proxy URL/credential.
+            if str(proxy_url or "").strip().lower().startswith("socks") and (
+                importlib.util.find_spec("socks") is None
+            ):
+                reason = (
+                    f"Steam PICS lookup failed for AppID {self.appid} because PySocks "
+                    "is missing: the SOCKS proxy route requires the 'socks' module, "
+                    "which is not installed in ASSella's Python environment. "
+                    "Install PySocks in ASSella's Python environment and restart "
+                    "ASSella, then try again."
+                )
+            else:
+                reason = f"Steam PICS returned no data for AppID {self.appid}"
             logger.warning(f"[SmartUpdate] {reason}")
             self.pics_error.emit(reason)
             return
