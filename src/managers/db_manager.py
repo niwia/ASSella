@@ -287,7 +287,8 @@ class DatabaseManager:
 
     def _connect_db(self) -> Optional[sqlite3.Connection]:
         try:
-            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10)
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.row_factory = sqlite3.Row
             return conn
         except sqlite3.Error as e:

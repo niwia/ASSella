@@ -339,7 +339,7 @@ def main() -> int:
     check(cg.parse_size("1.5 GB") == 1_500_000_000 and cg.parse_size("512 KB") == 512_000
           and cg.parse_size("nonsense") == 0,
           "sizes parse the way the classic table writes them")
-    check(cg.fmt_size(2_000_000_000) == "2.0 GB" and cg.fmt_size(512_000) == "512 KB",
+    check(cg.fmt_size(2_000_000_000) == "1.86 GiB" and cg.fmt_size(512_000) == "500.00 KiB",
           "and format back the same way")
 
     # ------------------------------------------------------- Qt stays out

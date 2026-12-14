@@ -966,11 +966,12 @@ def _fmt_size_str(raw) -> str:
         val = float(raw)
     except (TypeError, ValueError):
         return ""
-    for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if val < 1024.0:
-            return f"{val:.2f} {unit}"
-        val /= 1024.0
-    return f"{val:.2f} PB"
+    from utils.text_format import format_size
+
+    # Canonical renders bad input as "Unknown"; bad input historically
+    # returned "" here, so map that one failure back.
+    out = format_size(val)
+    return "" if out == "Unknown" else out
 
 
 def resolve_unresolved_depot_names(

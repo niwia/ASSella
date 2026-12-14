@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path  # noqa: TC003 - needed at runtime to resolve annotations (527bd57)
 from typing import Any, Dict, List, Optional, Tuple
 
-from utils.yaml.core import _atomic_write, _create_backup, _normalize_flow_sections
+from utils.yaml.core import _atomic_write, _create_backup, _normalize_flow_sections, config_write_lock
 
 logger = logging.getLogger(__name__)
 
@@ -326,39 +326,40 @@ def write_sls_setting(path: Path, setting: SlsSetting, value: Any) -> Tuple[bool
     except (TypeError, ValueError) as e:
         return False, str(e)
 
-    content = _read(path)
-    if content is None:
-        return False, f"{path} not found."
-    try:
-        before = _load(content)
-    except Exception as e:
-        return False, f"config.yaml does not parse, not touching it: {e}"
+    with config_write_lock(path):
+        content = _read(path)
+        if content is None:
+            return False, f"{path} not found."
+        try:
+            before = _load(content)
+        except Exception as e:
+            return False, f"config.yaml does not parse, not touching it: {e}"
 
-    current = _get(before, setting.key)
-    if current is not None and _same(setting, current, wanted):
-        return True, "unchanged"
+        current = _get(before, setting.key)
+        if current is not None and _same(setting, current, wanted):
+            return True, "unchanged"
 
-    new_content = _apply(content, setting, text)
-    if new_content is None:
-        return False, f"{setting.key} cannot be rewritten safely; edit config.yaml by hand."
-    try:
-        after = _load(new_content)
-    except Exception as e:
-        logger.error(f"[SlsSettings] Edit of {setting.key} would break the YAML: {e}")
-        return False, "That change would break config.yaml; nothing was written."
-    if not _same(setting, _get(after, setting.key), wanted):
-        logger.error(f"[SlsSettings] {setting.key} would read back as {_get(after, setting.key)!r}, not {wanted!r}")
-        return False, "Could not write that value safely; nothing was written."
-    # Nothing else may change meaning.
-    for k in set(before) | set(after):
-        top = setting.key.split(".", 1)[0]
-        if k != top and before.get(k) != after.get(k):
-            logger.error(f"[SlsSettings] Edit of {setting.key} would also change {k}; refusing")
+        new_content = _apply(content, setting, text)
+        if new_content is None:
+            return False, f"{setting.key} cannot be rewritten safely; edit config.yaml by hand."
+        try:
+            after = _load(new_content)
+        except Exception as e:
+            logger.error(f"[SlsSettings] Edit of {setting.key} would break the YAML: {e}")
+            return False, "That change would break config.yaml; nothing was written."
+        if not _same(setting, _get(after, setting.key), wanted):
+            logger.error(f"[SlsSettings] {setting.key} would read back as {_get(after, setting.key)!r}, not {wanted!r}")
             return False, "Could not write that value safely; nothing was written."
+        # Nothing else may change meaning.
+        for k in set(before) | set(after):
+            top = setting.key.split(".", 1)[0]
+            if k != top and before.get(k) != after.get(k):
+                logger.error(f"[SlsSettings] Edit of {setting.key} would also change {k}; refusing")
+                return False, "Could not write that value safely; nothing was written."
 
-    _create_backup(path)
-    if not _atomic_write(path, new_content):
-        return False, "Writing config.yaml failed (see log)."
+        _create_backup(path)
+        if not _atomic_write(path, new_content):
+            return False, "Writing config.yaml failed (see log)."
     logger.info(f"[SlsSettings] {setting.key} = {text}")
     return True, "saved"
 

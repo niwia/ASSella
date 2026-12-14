@@ -2470,21 +2470,6 @@ class MainWindow(
                     return True
         return False
 
-    @staticmethod
-    def _compact_downloads_speed_text(speed_text, stealth=False) -> str:
-        """Footer detail line: only a real measured speed · numeric ETA.
-
-        Delegates to the shared parser in ``downloads_preview`` (also used
-        for the full-page header), so phase/file narration such as
-        ``"Hashing Replaced_Data/x.pak..."`` and placeholders such as
-        ``"ETA: Calculating..."`` never appear as metrics here — the full
-        raw line still reaches the tooltip/accessible description.
-        ``stealth`` prefixes ``[Stealth]`` for a live proxied job only.
-        """
-        from ui.widgets.downloads_preview import format_download_speed_text
-
-        return format_download_speed_text(speed_text, stealth=stealth)
-
     def _update_downloads_footer(self, state, name: str) -> None:
         """Paint one status snapshot onto the bottom download footer."""
         phase = str(getattr(state, "phase", "idle") or "idle")

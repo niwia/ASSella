@@ -319,7 +319,22 @@ jobs:
                        test_downloads_preview test_downloads_surface \
                        test_game_details_lazy test_home_search \
                        test_library_search test_shell_navigation \
-                       test_game_manager_mixins test_async_ui_actions; do
+                       test_game_manager_mixins test_async_ui_actions \
+                       test_assella_pending test_async_dialog_work \
+                       test_batch1_pipeline_fixes test_batch2_network_and_ui_fixes \
+                       test_build_selection_fixes test_depots_tab_mixins \
+                       test_desktop_shortcuts test_dialog_theming_and_layout \
+                       test_download_status test_incremental_screens \
+                       test_isp_bypass_hardening test_library_rules_and_classification \
+                       test_main_window_mixins test_manifest_controller \
+                       test_offline_gate test_owned_override_and_svg_ui \
+                       test_package_5_refactor test_placeholder_depot_resolution \
+                       test_prepared_download test_ratings_observer \
+                       test_rescan_library_setting test_rich_text_menus \
+                       test_search_fallback test_sls_detection_nixos \
+                       test_stale_bundle_buildid test_stealth_backoff \
+                       test_stealth_hardening test_steamless_ui_and_counts \
+                       test_uninstall_confirm_dialog test_verify_assurance; do
             echo "::group::$suite"
             # Bound hangs (especially offscreen modal dialogs) per suite.
             QT_QPA_PLATFORM=offscreen XDG_RUNTIME_DIR=/tmp \

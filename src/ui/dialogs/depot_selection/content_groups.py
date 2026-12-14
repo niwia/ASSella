@@ -74,12 +74,11 @@ def parse_size(text: str) -> int:
 
 
 def fmt_size(n: int) -> str:
-    v = float(n)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if v < 1000 or unit == "TB":
-            return f"{v:.0f} {unit}" if unit in ("B", "KB") else f"{v:.1f} {unit}"
-        v /= 1000
-    return f"{n} B"
+    from utils.text_format import format_size
+
+    out = format_size(n)
+    # Canonical renders zero/empty as "0.00 B"; this label historically showed "0 B".
+    return "0 B" if out == "0.00 B" else out
 
 
 def category_for(name: str, is_base: bool) -> str:

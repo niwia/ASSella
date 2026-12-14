@@ -28,6 +28,7 @@ from utils.yaml.core import (
     _remove_entry_from_section,
     _restrict_config_permissions,
     batch_config_edit,
+    config_write_lock,
     get_user_config_path,
 )
 from utils.yaml import core as _core
@@ -124,23 +125,24 @@ def clean_denuvo_games_section(config_path: Path) -> bool:
     if not config_path.exists():
         return False
     try:
-        content = _read_config_content(config_path)
-        if not content:
-            return False
+        with config_write_lock(config_path):
+            content = _read_config_content(config_path)
+            if not content:
+                return False
 
-        bounds = _get_section_bounds(content, "DenuvoGames")
-        if not bounds:
-            return False
+            bounds = _get_section_bounds(content, "DenuvoGames")
+            if not bounds:
+                return False
 
-        _, content_start, section_end = bounds
-        section_content = content[content_start:section_end]
-        if section_content.strip():
-            new_content = content[:content_start] + "\n" + content[section_end:]
-            _create_backup(config_path)
-            if _atomic_write(config_path, new_content):
-                logger.info(f"Successfully cleaned DenuvoGames block in {config_path}")
-                return True
-        return False
+            _, content_start, section_end = bounds
+            section_content = content[content_start:section_end]
+            if section_content.strip():
+                new_content = content[:content_start] + "\n" + content[section_end:]
+                _create_backup(config_path)
+                if _atomic_write(config_path, new_content):
+                    logger.info(f"Successfully cleaned DenuvoGames block in {config_path}")
+                    return True
+            return False
     except OSError as e:
         logger.error(f"Failed to clean DenuvoGames block in {config_path}: {e}")
         return False

@@ -22,6 +22,7 @@ from utils.yaml.core import (
     _get_config_content_if_enabled,
     _get_section_bounds,
     batch_config_edit,
+    config_write_lock,
 )
 from utils.yaml import core as _core
 
@@ -78,55 +79,56 @@ def remove_dlc_data(
 ) -> bool:
     """Remove a DLC or entire parent_app_id from DlcData section in SLSsteam config.yaml."""
     try:
-        content = _get_config_content_if_enabled(config_path, log_missing=True)
-        if content is _CONFIG_DISABLED or content is None:
-            return False
+        with config_write_lock(config_path):
+            content = _get_config_content_if_enabled(config_path, log_missing=True)
+            if content is _CONFIG_DISABLED or content is None:
+                return False
 
-        parent_app_id = str(parent_app_id).strip()
-        bounds = _get_section_bounds(content, "DlcData")
-        if not bounds:
-            return True
+            parent_app_id = str(parent_app_id).strip()
+            bounds = _get_section_bounds(content, "DlcData")
+            if not bounds:
+                return True
 
-        _, dlc_start, dlc_end = bounds
-        dlc_section = content[dlc_start:dlc_end]
-        parent_pattern = re.compile(
-            rf"^[ \t]+['\"]?{re.escape(parent_app_id)}['\"]?[ \t]*:[ \t]*(?:#[^\r\n]*)?$",
-            re.MULTILINE,
-        )
-        parent_match = parent_pattern.search(dlc_section)
-        if not parent_match:
-            return True
-
-        p_line_start = dlc_start + parent_match.start()
-        p_start = dlc_start + parent_match.end()
-        if p_start < len(content) and content[p_start] == "\r":
-            p_start += 1
-        if p_start < len(content) and content[p_start] == "\n":
-            p_start += 1
-
-        p_after = content[p_start:dlc_end]
-        next_parent = re.search(
-            r"^[ \t]+['\"]?[0-9A-Za-z_]+['\"]?[ \t]*:[ \t]*(?:#[^\r\n]*)?$",
-            p_after,
-            re.MULTILINE,
-        )
-        p_block_end = (p_start + next_parent.start()) if next_parent else dlc_end
-
-        if dlc_id is None:
-            # Remove entire parent section
-            new_content = content[:p_line_start] + content[p_block_end:]
-            return _atomic_write(config_path, new_content)
-        else:
-            # Remove specific DLC line
-            dlc_pattern = re.compile(
-                rf"^[ \t]*{re.escape(str(dlc_id))}[ \t]*:[^\r\n]*\r?\n?", re.MULTILINE
+            _, dlc_start, dlc_end = bounds
+            dlc_section = content[dlc_start:dlc_end]
+            parent_pattern = re.compile(
+                rf"^[ \t]+['\"]?{re.escape(parent_app_id)}['\"]?[ \t]*:[ \t]*(?:#[^\r\n]*)?$",
+                re.MULTILINE,
             )
-            target_block = content[p_start:p_block_end]
-            new_block, count = dlc_pattern.subn("", target_block)
-            if count > 0:
-                new_content = content[:p_start] + new_block + content[p_block_end:]
+            parent_match = parent_pattern.search(dlc_section)
+            if not parent_match:
+                return True
+
+            p_line_start = dlc_start + parent_match.start()
+            p_start = dlc_start + parent_match.end()
+            if p_start < len(content) and content[p_start] == "\r":
+                p_start += 1
+            if p_start < len(content) and content[p_start] == "\n":
+                p_start += 1
+
+            p_after = content[p_start:dlc_end]
+            next_parent = re.search(
+                r"^[ \t]+['\"]?[0-9A-Za-z_]+['\"]?[ \t]*:[ \t]*(?:#[^\r\n]*)?$",
+                p_after,
+                re.MULTILINE,
+            )
+            p_block_end = (p_start + next_parent.start()) if next_parent else dlc_end
+
+            if dlc_id is None:
+                # Remove entire parent section
+                new_content = content[:p_line_start] + content[p_block_end:]
                 return _atomic_write(config_path, new_content)
-            return True
+            else:
+                # Remove specific DLC line
+                dlc_pattern = re.compile(
+                    rf"^[ \t]*{re.escape(str(dlc_id))}[ \t]*:[^\r\n]*\r?\n?", re.MULTILINE
+                )
+                target_block = content[p_start:p_block_end]
+                new_block, count = dlc_pattern.subn("", target_block)
+                if count > 0:
+                    new_content = content[:p_start] + new_block + content[p_block_end:]
+                    return _atomic_write(config_path, new_content)
+                return True
 
     except Exception as e:
         logger.error(f"Failed to remove DLC data for '{parent_app_id}': {e}", exc_info=True)

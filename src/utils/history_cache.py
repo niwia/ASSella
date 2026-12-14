@@ -6,6 +6,7 @@ Persistent, disk-backed cache for game installation/processing history.
 
 import json
 import logging
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -29,6 +30,7 @@ class HistoryCache:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self._history: List[dict] = []
         self._dirty = False
         self._load()
@@ -57,23 +59,37 @@ class HistoryCache:
 
     def save(self) -> None:
         """Write the in-memory cache to disk. Non-blocking; errors are logged."""
-        with self._lock:
-            if not self._dirty:
-                return
-            data_to_write = list(self._history)
-            self._dirty = False
-
-        try:
-            cache_path = _get_history_path()
-            tmp_path = cache_path.with_suffix(".tmp")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data_to_write, f, indent=2)
-            tmp_path.replace(cache_path)
-            logger.debug(f"History cache saved ({len(data_to_write)} entries)")
-        except Exception as e:
-            logger.warning(f"Failed to save history cache: {e}")
+        # _save_lock held across snapshot+write+rename so concurrent
+        # save_async() threads cannot rename a stale snapshot over a
+        # newer one. _dirty is cleared only at snapshot time (under
+        # _save_lock); an add_entry during the write re-arms it and its
+        # queued save then writes the newer snapshot after this one.
+        with self._save_lock:
             with self._lock:
-                self._dirty = True
+                if not self._dirty:
+                    return
+                data_to_write = list(self._history)
+                self._dirty = False
+
+            tmp_path = None
+            try:
+                cache_path = _get_history_path()
+                with tempfile.NamedTemporaryFile(
+                    "w", dir=cache_path.parent, delete=False, encoding="utf-8"
+                ) as f:
+                    json.dump(data_to_write, f, indent=2)
+                    tmp_path = Path(f.name)
+                tmp_path.replace(cache_path)
+                logger.debug(f"History cache saved ({len(data_to_write)} entries)")
+            except Exception as e:
+                logger.warning(f"Failed to save history cache: {e}")
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError as cleanup_err:
+                        logger.debug(f"[HistoryCache] Could not remove temp save file: {cleanup_err}")
+                with self._lock:
+                    self._dirty = True
 
     def save_async(self) -> None:
         """Save cache to disk in a background daemon thread."""

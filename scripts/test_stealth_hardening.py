@@ -119,19 +119,34 @@ try:
     pool._warm_custom_url = None
 
     print("=== peer-dead state surfaces in status ===")
-    pool._stealth_last_verified = 0.0
-    pool._stealth_peer_dead = True
-    pool._warm_tunnel_holder[:] = [FakeMgr("warp")]
-    check(pool.get_stealth_warmup_state() == "offline",
-          "a peer-dead tunnel does not report ready")
-    status = pool.get_stealth_status()
-    check(status.get("peer_dead") is True, "status exposes peer_dead")
-    check(status.get("last_verified_age_s") is None, "status exposes unverified age as None")
-    pool._stealth_peer_dead = False
-    pool._stealth_last_verified = time.time() - 30
-    check(pool.get_stealth_warmup_state() == "ready", "verified tunnel reports ready")
-    check(abs(pool.get_stealth_status()["last_verified_age_s"] - 30) < 5,
-          "status exposes verification age")
+    import utils.settings as settings_mod
+
+    # get_stealth_warmup_state() resolves settings itself, so pin them (and
+    # the shared tunnel) here like the blocks above: with real QSettings
+    # stealth disabled, _get_warm_proxy_url() returns None whatever tunnel
+    # is held, and the "ready" branch below would depend on leaked state.
+    orig_get_settings = settings_mod.get_settings
+    orig_get_kuroko = tunnel_mod.get_kuroko
+    try:
+        settings_mod.get_settings = lambda: warp_settings()
+        tunnel_mod.get_kuroko = lambda: FakeMgr("warp")
+        pool._warm_tunnel_holder[:] = [FakeMgr("warp")]
+        pool._warm_custom_url = None
+        pool._stealth_last_verified = 0.0
+        pool._stealth_peer_dead = True
+        check(pool.get_stealth_warmup_state() == "offline",
+              "a peer-dead tunnel does not report ready")
+        status = pool.get_stealth_status()
+        check(status.get("peer_dead") is True, "status exposes peer_dead")
+        check(status.get("last_verified_age_s") is None, "status exposes unverified age as None")
+        pool._stealth_peer_dead = False
+        pool._stealth_last_verified = time.time() - 30
+        check(pool.get_stealth_warmup_state() == "ready", "verified tunnel reports ready")
+        check(abs(pool.get_stealth_status()["last_verified_age_s"] - 30) < 5,
+              "status exposes verification age")
+    finally:
+        settings_mod.get_settings = orig_get_settings
+        tunnel_mod.get_kuroko = orig_get_kuroko
 
     print("=== stop_stealth_tunnels tears everything down ===")
     shared = FakeMgr("warp")

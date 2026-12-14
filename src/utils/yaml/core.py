@@ -572,19 +572,20 @@ def _remove_entry_from_section(
 ) -> bool:
     """Remove matching lines only within a specific top-level YAML section."""
     try:
-        content = _read_config_content(config_path)
-        if content is None:
-            return False
+        with config_write_lock(config_path):
+            content = _read_config_content(config_path)
+            if content is None:
+                return False
 
-        new_content, removed = _remove_entry_in_memory(content, section_name, pattern)
-        if not removed:
-            return False
+            new_content, removed = _remove_entry_in_memory(content, section_name, pattern)
+            if not removed:
+                return False
 
-        if not _atomic_write(config_path, new_content):
-            return False
+            if not _atomic_write(config_path, new_content):
+                return False
 
-        logger.info(success_message)
-        return True
+            logger.info(success_message)
+            return True
     except OSError as e:
         logger.error(error_message.format(e=e), exc_info=True)
         return False
