@@ -261,6 +261,9 @@ def format_omega_summary(stats: Dict[str, Any]) -> str:
 
     route = _sanitize_summary_field(stats.get("requested_route"), "unavailable")
     region = _sanitize_summary_field(stats.get("requested_region"), "unavailable")
+    eff_route_raw = stats.get("effective_route")
+    eff_route_known = bool(stats.get("effective_route_known")) or (eff_route_raw is not None)
+    eff_region_raw = stats.get("effective_region")
 
     parts = [
         f"[OmegaSummary] engine={engine}",
@@ -278,6 +281,26 @@ def format_omega_summary(stats: Dict[str, Any]) -> str:
         f"requested_route={route}",
         f"requested_region={region}",
     ]
+    if eff_route_known:
+        if eff_route_raw is None:
+            parts.append("effective_route=none")
+        else:
+            parts.append(f"effective_route={_sanitize_summary_field(eff_route_raw, 'unavailable')}")
+        if eff_region_raw is not None:
+            parts.append(f"effective_region={_sanitize_summary_field(eff_region_raw, 'unavailable')}")
+    if stats.get("lancache_detected") is not None:
+        parts.append(f"lancache_detected={'true' if stats['lancache_detected'] else 'false'}")
+    if stats.get("fallback_occurred") is not None:
+        parts.append(f"fallback={'true' if stats['fallback_occurred'] else 'false'}")
+    if stats.get("fallback_reason"):
+        parts.append(f"fallback_reason={_sanitize_summary_field(stats['fallback_reason'], 'unknown')}")
+    if stats.get("auth_needed") is not None:
+        parts.append(f"auth_needed={'true' if stats['auth_needed'] else 'false'}")
+    if stats.get("auth_recovery_count") is not None:
+        try:
+            parts.append(f"auth_recoveries={max(0, int(stats['auth_recovery_count']))}")
+        except (TypeError, ValueError) as rec_err:
+            logger.debug(f"[OmegaSummary] Ignoring invalid auth_recovery_count telemetry: {rec_err}")
     if reused_bytes is not None:
         parts.append(f"reused_bytes={reused_bytes}")
     return " ".join(parts)
@@ -2461,6 +2484,14 @@ class OmegaDownloadTask(QObject):
         job_retries: Optional[int] = None
         requested_route_seen: Optional[str] = None
         requested_region_seen: Optional[str] = None
+        effective_route_known = False
+        effective_route_seen: Optional[str] = None
+        effective_region_seen: Optional[str] = None
+        lancache_detected_seen: Optional[bool] = None
+        fallback_occurred_seen: Optional[bool] = None
+        fallback_reason_seen: Optional[str] = None
+        auth_needed_seen: Optional[bool] = None
+        auth_recovery_count_seen: Optional[int] = None
         last_pct = self._highest_pct_emitted
         wire_prev = 0
         wire_time = time.time()
@@ -2550,8 +2581,12 @@ class OmegaDownloadTask(QObject):
                     changed_bps = max(0, int(ev.get("speed_limit_bps") or 0))
                 except (TypeError, ValueError) as field_err:
                     logger.debug(f"[OmegaTask] Ignoring invalid speed_limit_bps telemetry: {field_err}")
-            if ev.get("type") == "job_started":
-                route = str(ev.get("server_source") or "").strip().lower()
+            if ev.get("type") in ("job_started", "route_resolved"):
+                route = str(
+                    ev.get("effective_route")
+                    if ev.get("type") == "route_resolved"
+                    else (ev.get("server_source") or "")
+                ).strip().lower()
                 if route in ("explicit", "lancache"):
                     changed_na = True
                     changed_cell = 0
@@ -2660,6 +2695,14 @@ class OmegaDownloadTask(QObject):
                 "speed_limit_bps": getattr(self, "_speed_limit_bps", 0),
                 "requested_route": requested_route_seen,
                 "requested_region": requested_region_seen,
+                "effective_route_known": effective_route_known,
+                "effective_route": effective_route_seen,
+                "effective_region": effective_region_seen,
+                "lancache_detected": lancache_detected_seen,
+                "fallback_occurred": fallback_occurred_seen,
+                "fallback_reason": fallback_reason_seen,
+                "auth_needed": auth_needed_seen,
+                "auth_recovery_count": auth_recovery_count_seen,
                 "reused_bytes": sum(reused_by_depot.values()) if reused_by_depot else None,
             }
 
@@ -2800,6 +2843,32 @@ class OmegaDownloadTask(QObject):
                     f"Depot {did} done "
                     f"({ev.get('files_completed', 0)} files)"
                 )
+            elif etype == "route_resolved":
+                eff_r = ev.get("effective_route")
+                if eff_r is not None:
+                    eff_str = str(eff_r).strip().lower()
+                    effective_route_known = True
+                    effective_route_seen = eff_str or None
+                    if eff_str == "directory":
+                        rcell = int(ev.get("requested_cell_id", 0) or 0)
+                        effective_region_seen = "auto" if rcell <= 0 else f"cell_{rcell}"
+                    elif eff_str:
+                        effective_region_seen = "N/A"
+                if ev.get("lancache_detected") is not None:
+                    lancache_detected_seen = bool(ev.get("lancache_detected"))
+                if ev.get("fallback_occurred") is not None:
+                    fallback_occurred_seen = bool(ev.get("fallback_occurred"))
+                if ev.get("fallback_reason"):
+                    fallback_reason_seen = str(ev.get("fallback_reason"))
+                if ev.get("auth_needed") is not None:
+                    auth_needed_seen = bool(ev.get("auth_needed"))
+                if ev.get("auth_recovery_count") is not None:
+                    auth_recovery_count_seen = int(ev.get("auth_recovery_count") or 0)
+                if fallback_occurred_seen and effective_route_seen:
+                    req_r = str(ev.get("requested_route") or requested_route_seen or "lancache")
+                    reason_tag = f" ({fallback_reason_seen})" if fallback_reason_seen else ""
+                    self.progress.emit(f"[Omega] Switched content route {req_r} -> {effective_route_seen}{reason_tag}")
+                publish_stats()
             elif etype == "job_finished":
                 flush_flood(force=True)
                 flush_skipped(force=True)
@@ -2807,6 +2876,31 @@ class OmegaDownloadTask(QObject):
                 job_retries = int(ev.get("retries", 0) or 0)
                 job_chunks_fetched = int(ev.get("chunks_fetched", 0) or 0)
                 job_wire_bytes = int(ev.get("wire_bytes", 0) or 0)
+                if "requested_route" in ev and ev.get("requested_route"):
+                    requested_route_seen = str(ev["requested_route"]).strip().lower()
+                if "effective_route" in ev:
+                    effective_route_known = True
+                    raw_eff = ev.get("effective_route")
+                    if raw_eff is None:
+                        effective_route_seen = None
+                        effective_region_seen = None
+                    else:
+                        effective_route_seen = str(raw_eff).strip().lower() or None
+                        if effective_route_seen == "directory":
+                            rcell = int(ev.get("requested_cell_id", 0) or 0)
+                            effective_region_seen = "auto" if rcell <= 0 else f"cell_{rcell}"
+                        elif effective_route_seen:
+                            effective_region_seen = "N/A"
+                if "lancache_detected" in ev and ev.get("lancache_detected") is not None:
+                    lancache_detected_seen = bool(ev.get("lancache_detected"))
+                if "fallback_occurred" in ev and ev.get("fallback_occurred") is not None:
+                    fallback_occurred_seen = bool(ev.get("fallback_occurred"))
+                if ev.get("fallback_reason"):
+                    fallback_reason_seen = str(ev.get("fallback_reason"))
+                if "auth_needed" in ev and ev.get("auth_needed") is not None:
+                    auth_needed_seen = bool(ev.get("auth_needed"))
+                if "auth_recovery_count" in ev and ev.get("auth_recovery_count") is not None:
+                    auth_recovery_count_seen = int(ev.get("auth_recovery_count") or 0)
                 self._last_retries = job_retries
                 wire_total = job_wire_bytes
                 if wire_total > self.actual_download_bytes_for_this_job:

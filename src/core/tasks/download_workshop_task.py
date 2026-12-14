@@ -86,7 +86,7 @@ class DownloadWorkshopTask(QObject):
                 )
             except (TypeError, ValueError) as field_err:
                 logger.debug(f"[WorkshopDownload] Ignoring invalid speed_limit_bps telemetry: {field_err}")
-        if ev.get("type") == "job_started" and "requested_cell_id" in ev:
+        if ev.get("type") in ("job_started", "route_resolved") and "requested_cell_id" in ev:
             try:
                 self._effective_cell_id = max(0, int(ev.get("requested_cell_id") or 0))
             except (TypeError, ValueError) as field_err:
@@ -718,6 +718,14 @@ class DownloadWorkshopTask(QObject):
                     ws_reused = None
                     ws_route = None
                     ws_region = None
+                    ws_eff_route_known = False
+                    ws_eff_route = None
+                    ws_eff_region = None
+                    ws_lan_detected = None
+                    ws_fallback_occurred = None
+                    ws_fallback_reason = None
+                    ws_auth_needed = None
+                    ws_auth_recoveries = None
                     for line in proc.stdout:
                         if not self._is_running:
                             if omega_bin and proc.stdin is not None and proc.poll() is None:
@@ -830,11 +838,55 @@ class DownloadWorkshopTask(QObject):
 
                                     omega_failed = True
                                     self.log(f"    [Error] {redact_diagnostic_text(ev.get('message', ''))}")
+                                elif etype == "route_resolved":
+                                    if ev.get("effective_route") is not None:
+                                        ws_eff_route_known = True
+                                        ws_eff_route = str(ev.get("effective_route")).strip().lower() or None
+                                        if ws_eff_route == "directory":
+                                            rc = int(ev.get("requested_cell_id", 0) or 0)
+                                            ws_eff_region = "auto" if rc <= 0 else f"cell_{rc}"
+                                        elif ws_eff_route:
+                                            ws_eff_region = "N/A"
+                                    if ev.get("lancache_detected") is not None:
+                                        ws_lan_detected = bool(ev.get("lancache_detected"))
+                                    if ev.get("fallback_occurred") is not None:
+                                        ws_fallback_occurred = bool(ev.get("fallback_occurred"))
+                                    if ev.get("fallback_reason"):
+                                        ws_fallback_reason = str(ev.get("fallback_reason"))
+                                    if ev.get("auth_needed") is not None:
+                                        ws_auth_needed = bool(ev.get("auth_needed"))
+                                    if ev.get("auth_recovery_count") is not None:
+                                        ws_auth_recoveries = int(ev.get("auth_recovery_count") or 0)
                                 elif etype == "job_finished":
                                     ws_job_fin = True
                                     ws_job_wire = int(ev.get("wire_bytes", 0) or 0)
                                     ws_job_chunks = int(ev.get("chunks_fetched", 0) or 0)
                                     ws_job_retries = int(ev.get("retries", 0) or 0)
+                                    if ev.get("requested_route"):
+                                        ws_route = str(ev["requested_route"]).strip().lower()
+                                    if "effective_route" in ev:
+                                        ws_eff_route_known = True
+                                        raw_eff = ev.get("effective_route")
+                                        if raw_eff is None:
+                                            ws_eff_route = None
+                                            ws_eff_region = None
+                                        else:
+                                            ws_eff_route = str(raw_eff).strip().lower() or None
+                                            if ws_eff_route == "directory":
+                                                rc = int(ev.get("requested_cell_id", 0) or 0)
+                                                ws_eff_region = "auto" if rc <= 0 else f"cell_{rc}"
+                                            elif ws_eff_route:
+                                                ws_eff_region = "N/A"
+                                    if "lancache_detected" in ev and ev.get("lancache_detected") is not None:
+                                        ws_lan_detected = bool(ev.get("lancache_detected"))
+                                    if "fallback_occurred" in ev and ev.get("fallback_occurred") is not None:
+                                        ws_fallback_occurred = bool(ev.get("fallback_occurred"))
+                                    if ev.get("fallback_reason"):
+                                        ws_fallback_reason = str(ev.get("fallback_reason"))
+                                    if "auth_needed" in ev and ev.get("auth_needed") is not None:
+                                        ws_auth_needed = bool(ev.get("auth_needed"))
+                                    if "auth_recovery_count" in ev and ev.get("auth_recovery_count") is not None:
+                                        ws_auth_recoveries = int(ev.get("auth_recovery_count") or 0)
                                     if not ev.get("success"):
                                         omega_failed = True
                                 continue
@@ -929,6 +981,14 @@ class DownloadWorkshopTask(QObject):
                                     "speed_limit_bps": getattr(self, "_effective_speed_limit_bps", 0),
                                     "requested_route": ws_route,
                                     "requested_region": ws_region,
+                                    "effective_route_known": ws_eff_route_known,
+                                    "effective_route": ws_eff_route,
+                                    "effective_region": ws_eff_region,
+                                    "lancache_detected": ws_lan_detected,
+                                    "fallback_occurred": ws_fallback_occurred,
+                                    "fallback_reason": ws_fallback_reason,
+                                    "auth_needed": ws_auth_needed,
+                                    "auth_recovery_count": ws_auth_recoveries,
                                     "reused_bytes": ws_reused,
                                 }
                             )

@@ -423,6 +423,167 @@ else:
         self.assertNotIn("syntheticWsSecret", all_ws_text)
         self.assertNotIn("syntheticWsBasic", all_ws_text)
 
+    def test_stage2_lancache_fallback_telemetry_and_local_only_effective_route(self):
+        from core.tasks.omega_download_task import OmegaDownloadTask
+
+        # 1. Lancache requested -> broken cache falls back to directory cell 141 + auth recovery
+        worker_fb = Path(self.tmp) / "fake_fb.py"
+        _write_fake_worker(
+            worker_fb,
+            """
+import json
+events = [
+    {"type": "job_started", "job_id": "j-fb", "depots": 1, "speed_limit_bps": 0, "requested_cell_id": 0, "server_source": "lancache"},
+    {"type": "route_resolved", "requested_route": "lancache", "effective_route": "directory", "requested_cell_id": 141, "lancache_detected": True, "fallback_occurred": True, "fallback_reason": "http_unavailable", "auth_needed": False, "auth_recovery_count": 0},
+    {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 500, "total_files": 1},
+    {"type": "progress", "depot_id": 481, "completed_bytes": 1000, "total_bytes": 1000, "wire_bytes_total": 500},
+    {"type": "depot_finished", "depot_id": 481, "files_completed": 1, "files_skipped": 0, "files_removed": 0, "bytes_downloaded": 500},
+    {"type": "job_finished", "job_id": "j-fb", "success": True, "wire_bytes": 500, "chunks_fetched": 1, "retries": 2, "requested_route": "lancache", "effective_route": "directory", "requested_cell_id": 141, "lancache_detected": True, "fallback_occurred": True, "fallback_reason": "http_unavailable", "auth_needed": True, "auth_recovery_count": 1},
+]
+for ev in events:
+    print(json.dumps(ev), flush=True)
+""",
+        )
+        t_fb = OmegaDownloadTask()
+        t_fb.game_data = {"appid": "480"}
+        t_fb._current_worker_job_id = "j-fb"
+        logs_fb, speeds_fb = [], []
+        t_fb.progress.connect(logs_fb.append)
+        t_fb.speed_update.connect(speeds_fb.append)
+        with self.assertLogs("core.tasks.omega_download_task", level="INFO") as cm_fb:
+            self.assertTrue(t_fb._run_worker([sys.executable, str(worker_fb)], deque(maxlen=50)))
+        out_fb = "\n".join(cm_fb.output)
+        self.assertIn("requested_route=lancache", out_fb)
+        self.assertIn("requested_region=N/A", out_fb)
+        self.assertIn("effective_route=directory", out_fb)
+        self.assertIn("effective_region=cell_141", out_fb)
+        self.assertIn("lancache_detected=true", out_fb)
+        self.assertIn("fallback=true", out_fb)
+        self.assertIn("fallback_reason=http_unavailable", out_fb)
+        self.assertIn("auth_needed=true", out_fb)
+        self.assertIn("auth_recoveries=1", out_fb)
+        self.assertEqual(t_fb._launch_cell_id, 141)
+        self.assertFalse(t_fb._launch_region_not_applicable)
+        self.assertTrue(any("Switched content route lancache -> directory" in m for m in logs_fb))
+
+        # 2. Local-only verify from newer worker: effective_route explicitly None -> never invented
+        worker_loc = Path(self.tmp) / "fake_loc_s2.py"
+        _write_fake_worker(
+            worker_loc,
+            """
+import json
+events = [
+    {"type": "job_started", "job_id": "j-loc2", "depots": 1, "speed_limit_bps": 0, "requested_cell_id": 0, "server_source": "lancache"},
+    {"type": "job_finished", "job_id": "j-loc2", "success": True, "wire_bytes": 0, "chunks_fetched": 0, "retries": 0, "requested_route": "lancache", "effective_route": None, "requested_cell_id": 0, "lancache_detected": None, "fallback_occurred": False, "fallback_reason": None, "auth_needed": False, "auth_recovery_count": 0},
+]
+for ev in events:
+    print(json.dumps(ev), flush=True)
+""",
+        )
+        t_loc = OmegaDownloadTask()
+        t_loc.game_data = {"appid": "480"}
+        t_loc._current_worker_job_id = "j-loc2"
+        with self.assertLogs("core.tasks.omega_download_task", level="INFO") as cm_loc:
+            self.assertTrue(t_loc._run_worker([sys.executable, str(worker_loc)], deque(maxlen=50)))
+        out_loc = "\n".join(cm_loc.output)
+        self.assertIn("requested_route=lancache", out_loc)
+        self.assertIn("effective_route=none", out_loc)
+        self.assertIn("fallback=false", out_loc)
+        self.assertNotIn("lancache_detected=", out_loc)
+        self.assertIn("auth_needed=false", out_loc)
+
+        # 3. Workshop Stage 2 telemetry propagation
+        from core.tasks.download_workshop_task import DownloadWorkshopTask
+
+        ws_task = DownloadWorkshopTask()
+        lines_ws = [
+            json.dumps({
+                "type": "job_started",
+                "job_id": "ws-2",
+                "depots": 1,
+                "speed_limit_bps": 0,
+                "requested_cell_id": 0,
+                "server_source": "lancache",
+            }) + "\n",
+            json.dumps({
+                "type": "route_resolved",
+                "requested_route": "lancache",
+                "effective_route": "directory",
+                "requested_cell_id": 141,
+                "lancache_detected": False,
+                "fallback_occurred": True,
+                "fallback_reason": "no_cache",
+                "auth_needed": False,
+                "auth_recovery_count": 0,
+            }) + "\n",
+            json.dumps({
+                "type": "job_finished",
+                "job_id": "ws-2",
+                "success": True,
+                "wire_bytes": 123,
+                "chunks_fetched": 1,
+                "retries": 0,
+                "requested_route": "lancache",
+                "effective_route": "directory",
+                "requested_cell_id": 141,
+                "lancache_detected": False,
+                "fallback_occurred": True,
+                "fallback_reason": "no_cache",
+                "auth_needed": True,
+                "auth_recovery_count": 1,
+            }) + "\n",
+        ]
+        proc_ws = MagicMock()
+        proc_ws.stdout = iter(lines_ws)
+        proc_ws.returncode = 0
+        proc_ws.poll.return_value = 0
+        proc_ws.stdin = MagicMock()
+        fs_ws = MagicMock()
+        fs_ws.value.side_effect = lambda k, default=None, **kw: {
+            "download_engine": "omega_factor",
+            "download_cell_id": 141,
+        }.get(k, default)
+        out_dir_ws = Path(self.tmp) / "ws_out_s2"
+        out_dir_ws.mkdir()
+        mf_ws = Path(self.tmp) / "480_999_s2.manifest"
+        mf_ws.write_bytes(_make_manifest_bytes(480, 999))
+
+        with patch("core.tasks.download_workshop_task.get_settings", return_value=fs_ws), \
+             patch("core.download_engine.resolve_active_omega_binary", return_value="/bin/omega_factor"), \
+             patch("core.download_engine.omega_worker_missing_capabilities", return_value=[]), \
+             patch("utils.kuroko.resolve_stealth_proxy_url", return_value=(None, None)), \
+             patch("utils.kuroko.prompt_stealth_fallback", return_value="cancel"), \
+             patch("core.tasks.download_workshop_task.subprocess.Popen", return_value=proc_ws), \
+             patch.object(
+                 ws_task,
+                 "fetch_manifest",
+                 return_value={
+                     "appid": "480",
+                     "manifest_id": "999",
+                     "depot_key": "ab" * 32,
+                     "manifest_path": str(mf_ws),
+                 },
+             ), \
+             patch.object(ws_task, "key_exists", return_value=True):
+            with self.assertLogs("core.tasks.download_workshop_task", level="INFO") as cm_ws2:
+                ws_task.run({
+                    "wids": ["111"],
+                    "api_key": "k",
+                    "max_downloads": 4,
+                    "cellid": 141,
+                    "steam_integration": False,
+                    "dest_path": str(out_dir_ws),
+                })
+
+        ws2_out = "\n".join(cm_ws2.output)
+        self.assertIn("effective_route=directory", ws2_out)
+        self.assertIn("effective_region=cell_141", ws2_out)
+        self.assertIn("lancache_detected=false", ws2_out)
+        self.assertIn("fallback=true", ws2_out)
+        self.assertIn("fallback_reason=no_cache", ws2_out)
+        self.assertIn("auth_needed=true", ws2_out)
+        self.assertIn("auth_recoveries=1", ws2_out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
