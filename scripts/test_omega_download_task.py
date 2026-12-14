@@ -2127,6 +2127,54 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertTrue(any("Speed: 19.1 MB/s | ETA: 4s remaining" in s for s in speeds_inc), speeds_inc)
         self.assertEqual(task_inc.actual_download_bytes_for_this_job, 120_000_000)
 
+    def test_wire_progress_updates_speed_and_bytes_without_inflating_pct(self):
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        pcts, speeds = [], []
+        task.progress_percentage.connect(pcts.append)
+        task.speed_update.connect(speeds.append)
+
+        # In-flight wire snapshots (incl. stale out-of-order 100k) drive speed & wire bytes
+        # before ChunkCompleted, without advancing assembled % or double-counting later.
+        events = [
+            {"type": "job_started", "job_id": "j-wire", "depots": 1},
+            {"type": "job_plan", "depots": 1, "total_bytes": 1_000_000, "total_compressed_bytes": 500_000, "total_files": 1},
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1_000_000, "total_compressed_bytes": 500_000, "total_files": 1},
+            {"type": "file_plan", "depot_id": 481, "filename": "big.bin", "fetch_chunks": 1, "fetch_wire_bytes": 500_000, "reused_bytes": 0},
+            {"type": "wire_progress", "wire_bytes_total": 250_000},
+            {"type": "wire_progress", "wire_bytes_total": 100_000},
+            {"type": "chunk_completed", "depot_id": 481, "bytes": 1_000_000, "wire_bytes_total": 500_000, "useful_wire_bytes": 500_000},
+            {"type": "job_finished", "job_id": "j-wire", "success": True, "wire_bytes": 500_000, "chunks_fetched": 1, "retries": 0},
+        ]
+        # Before chunk_completed arrives, pcts stays [] while speeds and wire bytes are already populated.
+        seen_during_wire = {}
+        t_clock = {"v": 1000.0}
+
+        def step():
+            t_clock["v"] += 0.6
+            return t_clock["v"]
+
+        original_emit_speed = task._emit_speed
+
+        def capture_speed(msg):
+            if task.actual_download_bytes_for_this_job == 250_000 and "pct_at_wire" not in seen_during_wire:
+                seen_during_wire["pct_at_wire"] = list(pcts)
+                seen_during_wire["msg"] = msg
+            original_emit_speed(msg)
+
+        task._emit_speed = capture_speed
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in events) + "\n").encode())
+        with patch("core.tasks.omega_download_task.time.time", side_effect=step):
+            self.assertTrue(task._read_events())
+        self.assertEqual(seen_during_wire.get("pct_at_wire"), [])
+        self.assertIn("ETA:", seen_during_wire.get("msg", ""))
+        self.assertEqual(pcts, [99, 100])
+        self.assertEqual(task.actual_download_bytes_for_this_job, 500_000)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

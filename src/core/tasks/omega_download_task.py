@@ -2820,7 +2820,15 @@ class OmegaDownloadTask(QObject):
                         )
                 emit_pct(fallback_total=total)
                 sample_speed(
-                    ev_wire,
+                    max_wire_seen,
+                    sum(verified_by_depot.values()),
+                )
+            elif etype == "wire_progress":
+                wb = int(ev.get("wire_bytes_total", 0) or 0)
+                if wb > max_wire_seen:
+                    max_wire_seen = wb
+                sample_speed(
+                    max_wire_seen,
                     sum(verified_by_depot.values()),
                 )
             elif etype == "phase":
@@ -2867,7 +2875,7 @@ class OmegaDownloadTask(QObject):
                         )
                 emit_pct()
                 sample_speed(
-                    cw or self.actual_download_bytes_for_this_job,
+                    max_wire_seen or self.actual_download_bytes_for_this_job,
                     sum(verified_by_depot.values()),
                 )
             elif etype == "file_completed":

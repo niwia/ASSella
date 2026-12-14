@@ -81,6 +81,8 @@ const DEDUP_LRU_BYTES: usize = 32 * 1024 * 1024;
 const PHASE_EVENT_MIN_BYTES: u64 = 32 * 1024 * 1024;
 /// Throttle for mid-file Progress events emitted from the chunk path.
 const PROGRESS_INTERVAL_MS: u64 = 250;
+/// Cadence for job-wide wire-byte snapshots while network chunks are in flight.
+const WIRE_PROGRESS_INTERVAL_MS: u64 = 350;
 
 /// Hash-probe outcome: (skipped mtime if the installed file is already
 /// valid, exact bytes hashed, per-chunk positional matches for the planner
@@ -415,6 +417,10 @@ pub enum OmegaEvent {
         wire_bytes_total: u64,
         #[serde(default)]
         useful_wire_bytes: u64,
+    },
+    /// Periodic job-wide snapshot of received network bytes while chunks are still in flight.
+    WireProgress {
+        wire_bytes_total: u64,
     },
     ChunkFailed {
         depot_id: u32,
@@ -834,6 +840,7 @@ struct LazyFetcher {
     inner: OnceCell<Arc<SmartFetcher>>,
     aimd_stop: CancellationToken,
     aimd_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    wire_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl LazyFetcher {
@@ -866,6 +873,7 @@ impl LazyFetcher {
             inner: OnceCell::new(),
             aimd_stop: CancellationToken::new(),
             aimd_handle: std::sync::Mutex::new(None),
+            wire_handle: std::sync::Mutex::new(None),
         }
     }
 
@@ -945,6 +953,38 @@ impl LazyFetcher {
                 );
                 if let Ok(mut slot) = self.aimd_handle.lock() {
                     *slot = Some(h);
+                }
+            }
+            {
+                let sf_w = sf.clone();
+                let events_w = self.events.clone();
+                let stop_w = self.aimd_stop.clone();
+                let cancel_w = self.control.cancel_token();
+                let wh = tokio::spawn(async move {
+                    let period = Duration::from_millis(WIRE_PROGRESS_INTERVAL_MS);
+                    let mut tick =
+                        tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut last_sent = 0u64;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = stop_w.cancelled() => break,
+                            _ = cancel_w.cancelled() => break,
+                            _ = tick.tick() => {
+                                let cur = sf_w.wire_bytes();
+                                if cur > last_sent {
+                                    last_sent = cur;
+                                    let _ = events_w.try_send(OmegaEvent::WireProgress {
+                                        wire_bytes_total: cur,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
+                if let Ok(mut slot) = self.wire_handle.lock() {
+                    *slot = Some(wh);
                 }
             }
 
@@ -1041,6 +1081,10 @@ impl LazyFetcher {
         if let Some(h) = h {
             let _ = h.await;
         }
+        let wh = self.wire_handle.lock().ok().and_then(|mut s| s.take());
+        if let Some(wh) = wh {
+            let _ = wh.await;
+        }
         let (eff_route, eff_cell) = {
             let st = self.route_state.lock().unwrap_or_else(|p| p.into_inner());
             (st.effective_route, st.effective_cell_id)
@@ -1054,6 +1098,12 @@ impl LazyFetcher {
                 hints,
             );
         }
+    }
+}
+
+impl Drop for LazyFetcher {
+    fn drop(&mut self) {
+        self.aimd_stop.cancel();
     }
 }
 

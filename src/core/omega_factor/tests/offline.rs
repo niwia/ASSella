@@ -5821,3 +5821,87 @@ async fn job_plan_cross_depot_ownership_and_accurate_verify_bytes() {
         OmegaEvent::JobFinished { verified_bytes, .. } if *verified_bytes == expected_ver3
     )));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_in_flight_chunk_emits_wire_progress_before_completion() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut state = 0x1234_5678u32;
+    let content: Vec<u8> = (0..64 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state & 0xFF) as u8
+        })
+        .collect();
+    let (cid, wire) = make_wire_chunk(&content);
+    let split = wire.len() / 2;
+    assert!(split > 0);
+    let manifest = serialize_manifest(&[TestFile {
+        name: "slow.bin".into(),
+        content: content.clone(),
+        chunks: vec![(
+            cid,
+            SteamAdler32::compute(&content).0,
+            content.len() as u32,
+            0,
+        )],
+    }]);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let wire_srv = wire.clone();
+    let srv_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                wire_srv.len()
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&wire_srv[..split]).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+            sock.write_all(&wire_srv[split..]).await.unwrap();
+            sock.flush().await.unwrap();
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mp = tmp.path().join("731.manifest");
+    std::fs::write(&mp, &manifest).unwrap();
+    let out = tmp.path().join("out");
+
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path: mp,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![
+        Server::parse_explicit(&format!("http://{addr}")).unwrap()
+    ]);
+
+    let (tx, drain) = drain_events();
+    let rep = omega_factor::run_job(req, Control::new(1), tx)
+        .await
+        .unwrap();
+    srv_task.abort();
+    assert!(rep.success());
+    assert_eq!(std::fs::read(out.join("slow.bin")).unwrap(), content);
+
+    let events = drain.await.unwrap();
+    let first_wire_idx = events.iter().position(
+        |e| matches!(e, OmegaEvent::WireProgress { wire_bytes_total } if *wire_bytes_total > 0),
+    );
+    let chunk_done_idx = events
+        .iter()
+        .position(|e| matches!(e, OmegaEvent::ChunkCompleted { .. }));
+    assert!(
+        first_wire_idx.is_some() && first_wire_idx < chunk_done_idx,
+        "expected WireProgress before ChunkCompleted: wire={first_wire_idx:?} chunk={chunk_done_idx:?}"
+    );
+}
