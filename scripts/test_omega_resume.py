@@ -375,10 +375,16 @@ class TestOmegaResume(unittest.TestCase):
         from PyQt6.QtCore import QSettings
         from core.tasks.download_depots_task import DownloadDepotsTask
 
+        from steam.core.manifest import DepotManifest
+
         resume_dir = Path(self.tmp) / "resume_src"
         resume_dir.mkdir()
         saved_mf = resume_dir / "481_999.manifest"
-        saved_mf.write_bytes(b"valid-manifest-bytes")
+        dm = DepotManifest()
+        dm.metadata.depot_id = 481
+        dm.metadata.gid_manifest = 999
+        valid_bytes = dm.serialize(compress=False)
+        saved_mf.write_bytes(valid_bytes)
 
         game_data = {
             "appid": "480",
@@ -394,13 +400,12 @@ class TestOmegaResume(unittest.TestCase):
         with patch("core.tasks.download_depots_task.get_settings", return_value=s), \
              patch("core.tasks.download_depots_task.get_dotnet_path", return_value="dotnet"), \
              patch("tempfile.gettempdir", return_value=self.tmp), \
-             patch("utils.manifest_resolver.sanitize_manifest_file"), \
-             patch("utils.manifest_resolver.is_valid_manifest", return_value=True):
+             patch("utils.manifest_resolver.sanitize_manifest_file"):
             cmds, skipped, _ = ddm._prepare_downloads(game_data, ["481"], str(out_dir))
         self.assertEqual(skipped, [])
         mf_flag = cmds[0][cmds[0].index("-manifestfile") + 1]
         self.assertTrue(Path(mf_flag).is_file())
-        self.assertEqual(Path(mf_flag).read_bytes(), b"valid-manifest-bytes")
+        self.assertEqual(Path(mf_flag).read_bytes(), valid_bytes)
         # Selective filelist forwarded from the resume payload reaches argv.
         self.assertIn("-filelist", cmds[0])
         fl_flag = cmds[0][cmds[0].index("-filelist") + 1]
@@ -740,13 +745,18 @@ class TestOmegaResume(unittest.TestCase):
     def test_prepare_downloads_recovers_from_local_ddm_and_manifests_without_network(self):
         from PyQt6.QtCore import QSettings
         from core.tasks.download_depots_task import DownloadDepotsTask
+        from steam.core.manifest import DepotManifest
 
         dest_lib = Path(self.tmp) / "SteamLib"
         game_dir = dest_lib / "steamapps" / "common" / "Spacewar"
         ddm_dir = game_dir / ".DepotDownloader"
         ddm_dir.mkdir(parents=True)
         local_mf = ddm_dir / "481_999.manifest"
-        local_mf.write_bytes(b"cached-ddm-manifest-bytes")
+        dm = DepotManifest()
+        dm.metadata.depot_id = 481
+        dm.metadata.gid_manifest = 999
+        valid_ddm_bytes = dm.serialize(compress=False)
+        local_mf.write_bytes(valid_ddm_bytes)
 
         game_data = {
             "appid": "480",
@@ -765,24 +775,41 @@ class TestOmegaResume(unittest.TestCase):
              patch("core.steam_helpers.is_path_in_steam_library", return_value=True), \
              patch("utils.game_modes.resolve_install_layout", return_value=(False, str(game_dir))), \
              patch("utils.manifest_resolver.sanitize_manifest_file"), \
-             patch("utils.manifest_resolver.is_valid_manifest", return_value=True), \
              patch("core.morrenus_api.generate_single_manifest") as gen_mock:
             cmds, skipped, _ = ddm._prepare_downloads(game_data, ["481"], str(dest_lib))
         gen_mock.assert_not_called()
         self.assertEqual(skipped, [])
         mf_flag = cmds[0][cmds[0].index("-manifestfile") + 1]
-        self.assertEqual(Path(mf_flag).read_bytes(), b"cached-ddm-manifest-bytes")
+        self.assertEqual(Path(mf_flag).read_bytes(), valid_ddm_bytes)
 
     def test_prepare_downloads_sanitizes_before_validating_local_manifest(self):
         from PyQt6.QtCore import QSettings
         from core.tasks.download_depots_task import DownloadDepotsTask
+        from steam.core.manifest import DepotManifest
+        import utils.manifest_resolver as resolver
 
         dest_lib = Path(self.tmp) / "SteamLibSan"
         game_dir = dest_lib / "steamapps" / "common" / "Spacewar"
         ddm_dir = game_dir / ".DepotDownloader"
         ddm_dir.mkdir(parents=True)
         local_mf = ddm_dir / "481_999.manifest"
-        local_mf.write_bytes(b"wrapped-manifest-bytes")
+        dm = DepotManifest()
+        dm.metadata.depot_id = 481
+        dm.metadata.gid_manifest = 999
+        mapping = dm.payload.mappings.add()
+        mapping.filename = "bin/game\x00.exe"
+        mapping.size = 0
+        mapping.flags = 0x20
+        local_mf.write_bytes(dm.serialize(compress=False))
+
+        dm_clean = DepotManifest()
+        dm_clean.metadata.depot_id = 481
+        dm_clean.metadata.gid_manifest = 999
+        clean_mapping = dm_clean.payload.mappings.add()
+        clean_mapping.filename = "bin/game.exe"
+        clean_mapping.size = 0
+        clean_mapping.flags = 0x20
+        expected_clean_bytes = dm_clean.serialize(compress=False)
 
         game_data = {
             "appid": "480",
@@ -796,29 +823,31 @@ class TestOmegaResume(unittest.TestCase):
         temp_root.mkdir()
         ddm = DownloadDepotsTask()
         call_order = []
+        real_sanitize = resolver.sanitize_manifest_file
+        real_validate = resolver.validate_manifest_identity
 
-        def fake_sanitize(path):
+        def tracked_sanitize(path):
             call_order.append("sanitize")
-            Path(path).write_bytes(b"clean-manifest-bytes")
+            return real_sanitize(path)
 
-        def fake_validate(path):
+        def tracked_validate(path, **kwargs):
             call_order.append("validate")
-            return Path(path).read_bytes() == b"clean-manifest-bytes"
+            return real_validate(path, **kwargs)
 
         with patch("core.tasks.download_depots_task.get_settings", return_value=s), \
              patch("core.tasks.download_depots_task.get_dotnet_path", return_value="dotnet"), \
              patch("tempfile.gettempdir", return_value=str(temp_root)), \
              patch("core.steam_helpers.is_path_in_steam_library", return_value=True), \
              patch("utils.game_modes.resolve_install_layout", return_value=(False, str(game_dir))), \
-             patch("utils.manifest_resolver.sanitize_manifest_file", side_effect=fake_sanitize), \
-             patch("utils.manifest_resolver.is_valid_manifest", side_effect=fake_validate), \
+             patch("utils.manifest_resolver.sanitize_manifest_file", side_effect=tracked_sanitize), \
+             patch("utils.manifest_resolver.validate_manifest_identity", side_effect=tracked_validate), \
              patch("core.morrenus_api.generate_single_manifest") as gen_mock:
             cmds, skipped, _ = ddm._prepare_downloads(game_data, ["481"], str(dest_lib))
         self.assertEqual(call_order[:2], ["sanitize", "validate"])
         gen_mock.assert_not_called()
         self.assertEqual(skipped, [])
         mf_flag = cmds[0][cmds[0].index("-manifestfile") + 1]
-        self.assertEqual(Path(mf_flag).read_bytes(), b"clean-manifest-bytes")
+        self.assertEqual(Path(mf_flag).read_bytes(), expected_clean_bytes)
 
     def test_cli_move_manifests_falls_back_to_game_ddm_dir(self):
         import logging

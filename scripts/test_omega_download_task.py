@@ -1170,14 +1170,18 @@ class TestOmegaDownloadTask(unittest.TestCase):
             "manifests": {"481": "999"},
             "depots": {"481": {"size": "1000", "key": "ab" * 32}},
         }
+        from steam.core.manifest import DepotManifest
+
+        dm = DepotManifest()
+        dm.metadata.depot_id = 481
+        dm.metadata.gid_manifest = 999
         tmp_man_dir = os.path.join(self.tmp, "mistwalker_manifests")
         os.makedirs(tmp_man_dir, exist_ok=True)
-        Path(tmp_man_dir, "481_999.manifest").write_bytes(b"valid-enough-bytes")
+        Path(tmp_man_dir, "481_999.manifest").write_bytes(dm.serialize(compress=False))
         with patch("core.tasks.download_depots_task.get_settings", return_value=s), \
              patch("core.tasks.download_depots_task.get_dotnet_path", return_value="dotnet"), \
              patch("tempfile.gettempdir", return_value=self.tmp), \
-             patch("utils.manifest_resolver.sanitize_manifest_file"), \
-             patch("utils.manifest_resolver.is_valid_manifest", return_value=True):
+             patch("utils.manifest_resolver.sanitize_manifest_file"):
             cmds, skipped, _ = ddm._prepare_downloads(gdata, ["481"], self.out_dir)
         self.assertEqual(skipped, [])
         self.assertEqual(cmds[0][cmds[0].index("-cellid") + 1], "31")

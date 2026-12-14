@@ -407,7 +407,7 @@ class ProcessZipTask:
                         except Exception as _lua_arch_err:
                             logger.debug(f"Failed to archive LUA backup: {_lua_arch_err}")
 
-                from utils.manifest_resolver import check_manifest_identity, sanitize_manifest_bytes
+                from utils.manifest_resolver import sanitize_manifest_bytes, validate_manifest_identity
 
                 manifest_files = {}
                 for f in zip_ref.namelist():
@@ -422,7 +422,7 @@ class ProcessZipTask:
                         parts = base_name[:-len(".manifest")].split("_")
                         exp_did = parts[0] if len(parts) == 2 and parts[0].isdigit() else None
                         exp_gid = parts[1] if len(parts) == 2 and parts[1].isdigit() else None
-                        id_res = check_manifest_identity(
+                        id_res = validate_manifest_identity(
                             mf_data,
                             expected_depot_id=exp_did,
                             expected_manifest_id=exp_gid,
@@ -523,13 +523,13 @@ class ProcessZipTask:
                                         game_data.setdefault("manifests", {})[did] = mid
                                     if mf_file.name not in manifest_files:
                                         try:
-                                            from utils.manifest_resolver import check_manifest_identity, sanitize_manifest_bytes
+                                            from utils.manifest_resolver import sanitize_manifest_bytes, validate_manifest_identity
                                             raw_bytes = mf_file.read_bytes()
                                             try:
                                                 raw_bytes = sanitize_manifest_bytes(raw_bytes)
                                             except Exception as e:
                                                 logger.warning(f"[ProcessZipTask] manifest {mf_file.name} could not be sanitised: {e}")
-                                            id_res = check_manifest_identity(
+                                            id_res = validate_manifest_identity(
                                                 raw_bytes,
                                                 expected_depot_id=did,
                                                 expected_manifest_id=mid,
@@ -1105,7 +1105,7 @@ class ProcessZipTask:
                                 actual_mid = str(m_mid) if m_mid else None
 
                                 # Check if already on disk (durable cache first, legacy temp last).
-                                from utils.manifest_resolver import check_manifest_identity
+                                from utils.manifest_resolver import validate_manifest_identity
                                 for s_dir in [
                                     Path(get_base_path()) / "manifests",
                                     Path(tempfile.gettempdir()) / "mistwalker_manifests",
@@ -1117,7 +1117,7 @@ class ProcessZipTask:
                                         if cand.exists():
                                             try:
                                                 cand_bytes = cand.read_bytes()
-                                                id_res = check_manifest_identity(
+                                                id_res = validate_manifest_identity(
                                                     cand_bytes,
                                                     expected_depot_id=m_did,
                                                     expected_manifest_id=actual_mid,
@@ -1138,7 +1138,7 @@ class ProcessZipTask:
                                         if len(parts) == 2 and parts[1].isdigit():
                                             try:
                                                 cand_bytes = mf.read_bytes()
-                                                id_res = check_manifest_identity(
+                                                id_res = validate_manifest_identity(
                                                     cand_bytes,
                                                     expected_depot_id=m_did,
                                                     allow_zip=True,

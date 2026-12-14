@@ -716,7 +716,6 @@ class DownloadWorkshopTask(QObject):
                     ws_job_chunks = None
                     ws_job_retries = None
                     ws_reused = None
-                    ws_verified = None
                     ws_route = None
                     ws_region = None
                     for line in proc.stdout:
@@ -760,8 +759,6 @@ class DownloadWorkshopTask(QObject):
                                         ws_wire_max = max(ws_wire_max, int(ev.get("wire_bytes_total") or 0))
                                     if "reused_bytes" in ev:
                                         ws_reused = int(ev.get("reused_bytes") or 0)
-                                    if "verified_bytes" in ev:
-                                        ws_verified = int(ev.get("verified_bytes") or 0)
                                     if tot > 0:
                                         item_percent = (comp / tot) * 100.0
                                         total_percent = int(((idx + (item_percent / 100.0)) / total_items) * 100)
@@ -822,13 +819,17 @@ class DownloadWorkshopTask(QObject):
                                     ws_files_comp = int(ev.get("files_completed", ws_files_comp) or ws_files_comp)
                                     ws_files_skip = int(ev.get("files_skipped", ws_files_skip) or ws_files_skip)
                                 elif etype == "chunk_failed":
+                                    from core.tasks.omega_download_task import redact_diagnostic_text
+
                                     self._ws_flood += 1
-                                    self._ws_flood_last_line = str(ev.get("message", ""))
+                                    self._ws_flood_last_line = redact_diagnostic_text(ev.get("message", ""))
                                     if self._ws_flood_last == 0.0:
                                         self._ws_flood_last = time.time()
                                 elif etype == "depot_failed":
+                                    from core.tasks.omega_download_task import redact_diagnostic_text
+
                                     omega_failed = True
-                                    self.log(f"    [Error] {ev.get('message', '')}")
+                                    self.log(f"    [Error] {redact_diagnostic_text(ev.get('message', ''))}")
                                 elif etype == "job_finished":
                                     ws_job_fin = True
                                     ws_job_wire = int(ev.get("wire_bytes", 0) or 0)
@@ -839,16 +840,20 @@ class DownloadWorkshopTask(QObject):
                                 continue
                         _ll = line_str.lower()
                         if "chunk" in _ll and ("error" in _ll or "timeout" in _ll or "failed" in _ll):
+                            from core.tasks.omega_download_task import redact_diagnostic_text
+
                             _now = time.time()
                             self._ws_flood += 1
-                            self._ws_flood_last_line = line_str
+                            self._ws_flood_last_line = redact_diagnostic_text(line_str)
                             if self._ws_flood_last == 0.0:
                                 self._ws_flood_last = _now
                             if _now - self._ws_flood_last >= 5.0:
                                 if self._ws_flood > 1:
-                                    self.log(f"    [chunk retry] {self._ws_flood} chunk errors. Last: {line_str}")
+                                    self.log(
+                                        f"    [chunk retry] {self._ws_flood} chunk errors. Last: {self._ws_flood_last_line}"
+                                    )
                                 else:
-                                    self.log(f"    {line_str}")
+                                    self.log(f"    {self._ws_flood_last_line}")
                                 self._ws_flood = 0
                                 self._ws_flood_last = _now
                                 self._ws_flood_last_line = ""
@@ -858,7 +863,9 @@ class DownloadWorkshopTask(QObject):
                         if line_str.strip().startswith("Downloading depot "):
                             # DDM (and non-machine) status: region only, no cap.
                             self._emit_status_label(phase_text="Downloading...")
-                        self.log(f"    {line_str}")
+                        from core.tasks.omega_download_task import redact_diagnostic_text
+
+                        self.log(f"    {redact_diagnostic_text(line_str)}")
 
                         # Calculate dynamic multi-item progress
                         match = percentage_regex.search(line_str)
@@ -919,11 +926,10 @@ class DownloadWorkshopTask(QObject):
                                     ),
                                     "retries": ws_job_retries if ws_job_fin else None,
                                     "elapsed_s": max(0.0, time.monotonic() - ws_start_mono),
-                                    "speed_limit_bps": getattr(self, "_speed_limit_bps", 0),
+                                    "speed_limit_bps": getattr(self, "_effective_speed_limit_bps", 0),
                                     "requested_route": ws_route,
                                     "requested_region": ws_region,
                                     "reused_bytes": ws_reused,
-                                    "verified_bytes": ws_verified,
                                 }
                             )
                         )

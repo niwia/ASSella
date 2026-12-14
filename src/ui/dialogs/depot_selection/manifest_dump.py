@@ -220,12 +220,12 @@ def prepare_manifest_dump(
     mid_str = str(manifest_id).strip() if manifest_id else ""
 
     if mid_str:
-        from utils.manifest_resolver import check_manifest_identity, copy_validated_manifest, write_validated_manifest_bytes
+        from utils.manifest_resolver import copy_validated_manifest, validate_manifest_identity, write_validated_manifest_bytes
 
         # Check if the requested manifest already exists in the extracted bundle / temp dir
         target_file = Path(temp_dir) / f"{depot_id}_{mid_str}.manifest"
         if target_file.exists() and target_file.stat().st_size > 0:
-            chk = check_manifest_identity(
+            chk = validate_manifest_identity(
                 target_file,
                 expected_depot_id=depot_id,
                 expected_manifest_id=mid_str,

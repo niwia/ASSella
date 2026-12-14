@@ -1133,6 +1133,28 @@ class TestSelectorCallSiteFailures(unittest.TestCase):
         rich_mock.assert_not_called()
 
 
+def _valid_v4_manifest(depot_id: int, manifest_id: int) -> bytes:
+    def _varint(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            out.append(b | 0x80 if v else b)
+            if not v:
+                return bytes(out)
+
+    name = b"bin/game.exe"
+    mapping = _varint((1 << 3) | 2) + _varint(len(name)) + name + _varint((2 << 3) | 0) + b"\x00"
+    payload = _varint((1 << 3) | 2) + _varint(len(mapping)) + mapping
+    meta = _varint((1 << 3) | 0) + _varint(int(depot_id)) + _varint((2 << 3) | 0) + _varint(int(manifest_id))
+    return (
+        b"\xd0\x17\xf6\x71" + len(payload).to_bytes(4, "little") + payload
+        + b"\xbe\x12\x48\x1f" + len(meta).to_bytes(4, "little") + meta
+        + b"\x17\xb8\x81\x1b\x00\x00\x00\x00"
+        + b"\xab\x15\xc4\x32"
+    )
+
+
 class TestPreparePolicy(unittest.TestCase):
     def setUp(self):
         self.app = _app()
@@ -1141,7 +1163,7 @@ class TestPreparePolicy(unittest.TestCase):
         os.makedirs(self.out_dir)
         legacy = Path(self.tmp) / "mistwalker_manifests"
         legacy.mkdir(parents=True)
-        (legacy / "481_999.manifest").write_bytes(b"valid-enough-bytes")
+        (legacy / "481_999.manifest").write_bytes(_valid_v4_manifest(481, 999))
 
     def _prepare(self, settings, manifests=None, assert_ok=True, **kw):
         from core.tasks.download_depots_task import DownloadDepotsTask
@@ -1156,8 +1178,7 @@ class TestPreparePolicy(unittest.TestCase):
         with patch("core.tasks.download_depots_task.get_settings", return_value=settings), \
              patch("core.tasks.download_depots_task.get_dotnet_path", return_value="dotnet"), \
              patch("tempfile.gettempdir", return_value=self.tmp), \
-             patch("utils.manifest_resolver.sanitize_manifest_file"), \
-             patch("utils.manifest_resolver.is_valid_manifest", return_value=True):
+             patch("utils.manifest_resolver.sanitize_manifest_file"):
             cmds, skipped, _sizes = task._prepare_downloads(
                 gdata, ["481"], self.out_dir, **kw
             )
@@ -1203,7 +1224,7 @@ class TestPreparePolicy(unittest.TestCase):
 
         def fake_gen(depot_id, manifest_id, depot_key=None, proxy_url=None, require_proxy=False):
             calls.append((proxy_url, require_proxy))
-            return (b"valid-manifest-bytes", None)
+            return (_valid_v4_manifest(int(depot_id), int(manifest_id)), None)
 
         fs = self._settings()
         with patch("core.morrenus_api.generate_single_manifest", side_effect=fake_gen):

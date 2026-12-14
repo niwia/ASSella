@@ -407,9 +407,9 @@ class SmartUpdateTask(QObject):
                         proxy_url=proxy_url, require_proxy=require_proxy,
                     )
                     if raw_bytes and not s_err:
-                        from utils.manifest_resolver import check_manifest_identity, sanitize_manifest_bytes
+                        from utils.manifest_resolver import sanitize_manifest_bytes, validate_manifest_identity
                         clean_bytes = sanitize_manifest_bytes(raw_bytes)
-                        id_res = check_manifest_identity(
+                        id_res = validate_manifest_identity(
                             clean_bytes,
                             expected_depot_id=d_id,
                             expected_manifest_id=d_gid,

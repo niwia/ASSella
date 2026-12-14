@@ -91,7 +91,9 @@ _PAYLOAD_MAGICS = (0x71F617D0, 0x1B81B817)
 _METADATA_MAGICS = (0x1F4812BE, 0x1F4DB10B)
 _SIGNATURE_MAGICS = (0x1B81B813, 0x1B81B817)
 _EOF_MAGICS = (0x32C415AB, 0xD64BF064)
-_MAX_MANIFEST_BYTES = 256 * 1024 * 1024
+_MAX_MANIFEST_BYTES = 128 * 1024 * 1024
+_FLAG_DIRECTORY = 0x40
+_FLAG_SYMLINK = 0x200
 
 
 @dataclass(frozen=True)
@@ -125,8 +127,174 @@ def _read_varint(buf: bytes, pos: int, end: int) -> Tuple[int, int]:
         shift += 7
 
 
+def _validate_chunk_data(section: bytes) -> Tuple[Optional[int], int]:
+    """Validate protobuf framing and fields inside ``FileMapping.ChunkData``."""
+    pos = 0
+    end = len(section)
+    offset: Optional[int] = None
+    orig_size = 0
+    while pos < end:
+        tag, pos = _read_varint(section, pos, end)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 0:
+            raise ValueError("invalid protobuf field number 0 in chunk")
+        if wire_type == 0:
+            val, pos = _read_varint(section, pos, end)
+            if field_num in (1,):
+                raise ValueError("invalid wire type for chunk sha")
+            if field_num == 2 and val > 0xFFFFFFFF:
+                raise ValueError("chunk crc varint exceeds uint32")
+            elif field_num == 3:
+                offset = int(val)
+            elif field_num == 4:
+                if val > 0xFFFFFFFF:
+                    raise ValueError("chunk cb_original exceeds uint32")
+                orig_size = int(val)
+            elif field_num == 5 and val > 0xFFFFFFFF:
+                raise ValueError("chunk cb_compressed exceeds uint32")
+        elif wire_type == 1:
+            if pos + 8 > end:
+                raise ValueError("truncated protobuf fixed64 in chunk")
+            pos += 8
+        elif wire_type == 2:
+            if field_num in (2, 3, 4, 5):
+                raise ValueError("invalid wire type for scalar chunk field")
+            length, pos = _read_varint(section, pos, end)
+            if length > end - pos:
+                raise ValueError("truncated protobuf length-delimited field in chunk")
+            chunk_bytes = section[pos : pos + length]
+            pos += length
+            if field_num == 1 and length not in (0, 20):
+                raise ValueError(f"invalid chunk SHA length {length}")
+            _ = chunk_bytes
+        elif wire_type == 5:
+            if pos + 4 > end:
+                raise ValueError("truncated protobuf fixed32 in chunk")
+            pos += 4
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wire_type} in chunk")
+    return offset, orig_size
+
+
+def _validate_file_mapping(section: bytes) -> None:
+    """Validate nested protobuf framing and chunk tiling of ``FileMapping``."""
+    pos = 0
+    end = len(section)
+    size = 0
+    flags = 0
+    has_linktarget = False
+    chunks: List[Tuple[Optional[int], int]] = []
+
+    while pos < end:
+        tag, pos = _read_varint(section, pos, end)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 0:
+            raise ValueError("invalid protobuf field number 0 in file mapping")
+        if wire_type == 0:
+            val, pos = _read_varint(section, pos, end)
+            if field_num in (1, 4, 5, 6, 7):
+                raise ValueError(f"invalid wire type for file mapping field {field_num}")
+            if field_num == 2:
+                size = int(val)
+            elif field_num == 3:
+                if val > 0xFFFFFFFF:
+                    raise ValueError("file mapping flags exceed uint32")
+                flags = int(val)
+        elif wire_type == 1:
+            if pos + 8 > end:
+                raise ValueError("truncated protobuf fixed64 in file mapping")
+            pos += 8
+        elif wire_type == 2:
+            if field_num in (2, 3):
+                raise ValueError(f"invalid wire type for scalar file mapping field {field_num}")
+            length, pos = _read_varint(section, pos, end)
+            if length > end - pos:
+                raise ValueError("truncated protobuf length-delimited field in file mapping")
+            field_bytes = section[pos : pos + length]
+            pos += length
+            if field_num == 1:
+                try:
+                    field_bytes.decode("utf-8")
+                except UnicodeDecodeError as e:
+                    raise ValueError(f"invalid UTF-8 filename in file mapping: {e}") from e
+            elif field_num in (4, 5):
+                if length not in (0, 20):
+                    raise ValueError(f"invalid SHA length {length} in file mapping field {field_num}")
+            elif field_num == 6:
+                chunks.append(_validate_chunk_data(field_bytes))
+            elif field_num == 7:
+                try:
+                    field_bytes.decode("utf-8")
+                except UnicodeDecodeError as e:
+                    raise ValueError(f"invalid UTF-8 linktarget in file mapping: {e}") from e
+                has_linktarget = bool(field_bytes)
+        elif wire_type == 5:
+            if pos + 4 > end:
+                raise ValueError("truncated protobuf fixed32 in file mapping")
+            pos += 4
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wire_type} in file mapping")
+
+    is_dir = bool(flags & _FLAG_DIRECTORY)
+    is_symlink = bool(flags & _FLAG_SYMLINK) or has_linktarget
+    if not is_dir and not is_symlink and size > 0:
+        if not chunks:
+            raise ValueError("non-empty regular file has no chunks")
+        if any(off is not None for off, _ in chunks):
+            if any(off is None for off, _ in chunks):
+                raise ValueError("mixed offset/offsetless chunks in file mapping")
+            ordered = sorted((int(off), orig) for off, orig in chunks)  # type: ignore[arg-type]
+            cursor = 0
+            for off, orig in ordered:
+                if off != cursor:
+                    raise ValueError(f"chunk offset gap/overlap (expected {cursor}, got {off})")
+                cursor += orig
+            if cursor != size:
+                raise ValueError(f"chunk sizes sum to {cursor}, expected {size}")
+
+
+def _validate_payload_protobuf(section: bytes) -> None:
+    """Validate ``ContentManifestPayload`` and every nested ``FileMapping``."""
+    pos = 0
+    end = len(section)
+    while pos < end:
+        tag, pos = _read_varint(section, pos, end)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 0:
+            raise ValueError("invalid protobuf field number 0 in payload")
+        if wire_type == 0:
+            if field_num == 1:
+                raise ValueError("invalid wire type for payload mappings")
+            _, pos = _read_varint(section, pos, end)
+        elif wire_type == 1:
+            if field_num == 1:
+                raise ValueError("invalid wire type for payload mappings")
+            if pos + 8 > end:
+                raise ValueError("truncated protobuf fixed64 in payload")
+            pos += 8
+        elif wire_type == 2:
+            length, pos = _read_varint(section, pos, end)
+            if length > end - pos:
+                raise ValueError("truncated protobuf length-delimited field in payload")
+            mapping_bytes = section[pos : pos + length]
+            pos += length
+            if field_num == 1:
+                _validate_file_mapping(mapping_bytes)
+        elif wire_type == 5:
+            if field_num == 1:
+                raise ValueError("invalid wire type for payload mappings")
+            if pos + 4 > end:
+                raise ValueError("truncated protobuf fixed32 in payload")
+            pos += 4
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wire_type} in payload")
+
+
 def _validate_protobuf_wire(section: bytes, *, parse_metadata: bool = False) -> Tuple[Optional[int], Optional[int]]:
-    """Validate protobuf wire framing across ``section``.
+    """Validate protobuf wire framing across ``Metadata`` or ``Signature`` sections.
 
     When ``parse_metadata`` is True, extracts ``depot_id`` (field 1, uint32)
     and ``gid_manifest`` (field 2, uint64) from ``ContentManifestMetadata``.
@@ -151,13 +319,15 @@ def _validate_protobuf_wire(section: bytes, *, parse_metadata: bool = False) -> 
                     depot_id = int(val)
                 elif field_num == 2:
                     manifest_id = int(val & 0xFFFFFFFFFFFFFFFF)
+                elif field_num in (3, 7, 8, 9) and val > 0xFFFFFFFF:
+                    raise ValueError(f"metadata uint32 field {field_num} overflow")
         elif wire_type == 1:
             if pos + 8 > end:
                 raise ValueError("truncated protobuf fixed64")
             pos += 8
         elif wire_type == 2:
-            if parse_metadata and field_num in (1, 2):
-                raise ValueError("invalid wire type for metadata identity field")
+            if parse_metadata and field_num in (1, 2, 3, 4, 5, 6, 7, 8, 9):
+                raise ValueError("invalid wire type for scalar metadata field")
             length, pos = _read_varint(section, pos, end)
             if length > end - pos:
                 raise ValueError("truncated protobuf length-delimited field")
@@ -187,7 +357,8 @@ def _unwrap_single_zip_manifest(raw: bytes) -> Tuple[Optional[bytes], Optional[s
                 return None, f"unexpected ZIP member {entry.filename!r}; expected 'z' or *.manifest"
             if entry.file_size > _MAX_MANIFEST_BYTES:
                 return None, f"ZIP manifest entry exceeds max size ({entry.file_size} bytes)"
-            inner = zf.read(entry)
+            with zf.open(entry, "r") as member_stream:
+                inner = member_stream.read(_MAX_MANIFEST_BYTES + 1)
             if len(inner) > _MAX_MANIFEST_BYTES:
                 return None, f"uncompressed manifest exceeds max size ({len(inner)} bytes)"
             if inner[:4] == b"PK\x03\x04":
@@ -206,6 +377,10 @@ def _inspect_manifest_bytes(raw: bytes, *, allow_zip: bool = True) -> ManifestVa
     raw_bytes = bytes(raw)
     if not raw_bytes:
         return ManifestValidationResult(False, False, "manifest payload is empty")
+    if len(raw_bytes) > _MAX_MANIFEST_BYTES:
+        return ManifestValidationResult(
+            False, False, f"manifest payload exceeds max size ({len(raw_bytes)} bytes)"
+        )
     if len(raw_bytes) < 12:
         return ManifestValidationResult(
             False, False, f"manifest payload too small ({len(raw_bytes)} bytes)"
@@ -234,7 +409,10 @@ def _inspect_manifest_bytes(raw: bytes, *, allow_zip: bool = True) -> ManifestVa
     pos = 0
     total_len = len(stream)
     payload_seen = False
+    is_v5_payload = False
     has_metadata = False
+    signature_seen = False
+    eof_seen = False
     depot_id: Optional[int] = None
     manifest_id: Optional[int] = None
 
@@ -243,6 +421,7 @@ def _inspect_manifest_bytes(raw: bytes, *, allow_zip: bool = True) -> ManifestVa
         pos += 4
 
         if magic in _EOF_MAGICS:
+            eof_seen = True
             break
 
         if not payload_seen and magic not in _PAYLOAD_MAGICS and magic not in _METADATA_MAGICS and magic not in _SIGNATURE_MAGICS:
@@ -273,8 +452,15 @@ def _inspect_manifest_bytes(raw: bytes, *, allow_zip: bool = True) -> ManifestVa
         pos += sec_len
 
         if magic == 0x71F617D0 or (magic == 0x1B81B817 and not payload_seen):
+            if payload_seen:
+                return ManifestValidationResult(
+                    False,
+                    False,
+                    "duplicate manifest payload section",
+                    compressed=compressed,
+                )
             try:
-                _validate_protobuf_wire(section, parse_metadata=False)
+                _validate_payload_protobuf(section)
             except ValueError as e:
                 return ManifestValidationResult(
                     False,
@@ -283,6 +469,7 @@ def _inspect_manifest_bytes(raw: bytes, *, allow_zip: bool = True) -> ManifestVa
                     compressed=compressed,
                 )
             payload_seen = True
+            is_v5_payload = magic == 0x1B81B817
         elif magic in _METADATA_MAGICS:
             try:
                 sec_depot, sec_gid = _validate_protobuf_wire(section, parse_metadata=True)
@@ -293,7 +480,15 @@ def _inspect_manifest_bytes(raw: bytes, *, allow_zip: bool = True) -> ManifestVa
                     f"malformed manifest metadata protobuf: {e}",
                     compressed=compressed,
                 )
-            if not has_metadata:
+            if has_metadata:
+                if sec_depot != depot_id or sec_gid != manifest_id:
+                    return ManifestValidationResult(
+                        False,
+                        False,
+                        "conflicting duplicate manifest metadata sections",
+                        compressed=compressed,
+                    )
+            else:
                 has_metadata = True
                 depot_id = sec_depot
                 manifest_id = sec_gid
@@ -307,6 +502,7 @@ def _inspect_manifest_bytes(raw: bytes, *, allow_zip: bool = True) -> ManifestVa
                     f"malformed manifest signature protobuf: {e}",
                     compressed=compressed,
                 )
+            signature_seen = True
         else:
             # Unknown forward-compatible section after payload; length already bounds-checked.
             continue
@@ -316,6 +512,29 @@ def _inspect_manifest_bytes(raw: bytes, *, allow_zip: bool = True) -> ManifestVa
             False,
             False,
             "manifest is missing payload section",
+            compressed=compressed,
+        )
+
+    if not eof_seen:
+        if pos < total_len:
+            return ManifestValidationResult(
+                False,
+                False,
+                f"truncated trailer or end-of-manifest marker ({total_len - pos} trailing bytes)",
+                compressed=compressed,
+            )
+        if has_metadata or signature_seen or is_v5_payload:
+            return ManifestValidationResult(
+                False,
+                False,
+                "missing end-of-manifest marker",
+                compressed=compressed,
+            )
+    elif pos < total_len:
+        return ManifestValidationResult(
+            False,
+            False,
+            f"unexpected trailing bytes after end-of-manifest marker ({total_len - pos} bytes)",
             compressed=compressed,
         )
 
@@ -350,9 +569,12 @@ def _read_manifest_source(data: Union[bytes, bytearray, str, Path]) -> Tuple[Opt
         except OSError as e:
             return None, f"manifest read error: {e}"
     if isinstance(data, (bytes, bytearray)):
-        raw = bytes(data)
+        raw = bytes(raw_val := data)
         if not raw:
             return None, "manifest payload is empty"
+        if len(raw) > _MAX_MANIFEST_BYTES:
+            return None, f"manifest payload exceeds max size ({len(raw)} bytes)"
+        _ = raw_val
         return raw, None
     return None, "unsupported manifest input type"
 
@@ -551,53 +773,6 @@ def is_valid_manifest(data: Union[bytes, str, Path]) -> bool:
     return ok
 
 
-_REAL_IS_VALID_MANIFEST = is_valid_manifest
-
-
-def check_manifest_identity(
-    data: Union[bytes, bytearray, str, Path],
-    expected_depot_id: Optional[Union[str, int]] = None,
-    expected_manifest_id: Optional[Union[str, int]] = None,
-    *,
-    allow_zip: bool = True,
-    require_identity: bool = False,
-    honor_is_valid_patch: bool = True,
-) -> ManifestValidationResult:
-    """Validate manifest identity strictly, honoring explicit unit-test patches."""
-    if honor_is_valid_patch and is_valid_manifest is not _REAL_IS_VALID_MANIFEST:
-        if isinstance(data, (str, Path)):
-            p = Path(data)
-            if not p.is_file():
-                return ManifestValidationResult(False, False, "manifest file missing on disk")
-            if p.stat().st_size == 0:
-                return ManifestValidationResult(False, False, "manifest file is empty (0 bytes)")
-        patched_ok = bool(is_valid_manifest(data))
-        if not patched_ok:
-            return ManifestValidationResult(False, False, "manifest rejected by validator")
-        raw, read_err = _read_manifest_source(data)
-        if raw is not None:
-            parsed = validate_manifest_identity(
-                raw,
-                expected_depot_id=expected_depot_id,
-                expected_manifest_id=expected_manifest_id,
-                allow_zip=allow_zip,
-                require_identity=require_identity,
-            )
-            if parsed.mismatch:
-                return parsed
-            if parsed.structurally_valid:
-                return parsed
-        return ManifestValidationResult(True, True, "ok (patched validator)")
-
-    return validate_manifest_identity(
-        data,
-        expected_depot_id=expected_depot_id,
-        expected_manifest_id=expected_manifest_id,
-        allow_zip=allow_zip,
-        require_identity=require_identity,
-    )
-
-
 def atomic_write_bytes(dest_path: Union[str, Path], payload: bytes) -> None:
     """Write ``payload`` atomically to ``dest_path`` with fsync and temp cleanup."""
     dest = Path(dest_path)
@@ -646,7 +821,6 @@ def write_validated_manifest_bytes(
     require_identity: bool = False,
     sanitize: bool = False,
     write_sha: bool = False,
-    honor_is_valid_patch: bool = True,
 ) -> Tuple[bool, str, Optional[bytes]]:
     """Validate manifest bytes first and publish atomically (never clobbering on error)."""
     if not isinstance(raw_bytes, (bytes, bytearray)):
@@ -655,13 +829,12 @@ def write_validated_manifest_bytes(
     if sanitize:
         data = sanitize_manifest_bytes(data)
 
-    res = check_manifest_identity(
+    res = validate_manifest_identity(
         data,
         expected_depot_id=expected_depot_id,
         expected_manifest_id=expected_manifest_id,
         allow_zip=allow_zip,
         require_identity=require_identity,
-        honor_is_valid_patch=honor_is_valid_patch,
     )
     if not res.valid:
         return False, res.reason, None
@@ -683,7 +856,6 @@ def copy_validated_manifest(
     require_identity: bool = False,
     sanitize: bool = False,
     write_sha: bool = False,
-    honor_is_valid_patch: bool = True,
 ) -> Tuple[bool, str, Optional[bytes]]:
     """Read source manifest once into memory, validate, and publish atomically."""
     raw, read_err = _read_manifest_source(src_path)
@@ -698,7 +870,6 @@ def copy_validated_manifest(
         require_identity=require_identity,
         sanitize=sanitize,
         write_sha=write_sha,
-        honor_is_valid_patch=honor_is_valid_patch,
     )
 
 

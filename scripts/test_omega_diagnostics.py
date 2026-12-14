@@ -59,7 +59,11 @@ class TestOmegaDiagnostics(unittest.TestCase):
     def setUp(self):
         from PyQt6.QtWidgets import QApplication
         self.app = QApplication.instance() or QApplication([])
+        self.repo_root = Path(__file__).resolve().parent.parent
         self.tmp = tempfile.mkdtemp(prefix="omega-diag-")
+        orig_cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(lambda: os.chdir(orig_cwd))
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
 
     def test_success_summary_and_nonfatal_warning_redaction(self):
@@ -73,6 +77,7 @@ class TestOmegaDiagnostics(unittest.TestCase):
             f"""
 import json, sys
 print("omega_factor: pruning deferred: legacy depots [99] key={secret_key} proxy={secret_proxy} url=https://cdn.example/x?__token__=tok123", file=sys.stderr, flush=True)
+print("warning: token=syntheticSecret Authorization: Basic c3ludGhldGljOnBhc3M= Authorization: Bearer tokBearer123 cookie=sess_xyz", file=sys.stderr, flush=True)
 events = [
     {{"type": "job_started", "job_id": "j-ok", "depots": 2, "speed_limit_bps": 1048576, "requested_cell_id": 141, "server_source": "directory"}},
     {{"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1000, "total_compressed_bytes": 600, "total_files": 2}},
@@ -113,12 +118,30 @@ for ev in events:
         self.assertIn("requested_route=directory", joined)
         self.assertIn("requested_region=cell_141", joined)
         self.assertIn("reused_bytes=400", joined)
-        self.assertIn("verified_bytes=100", joined)
+        self.assertNotIn("verified_bytes", joined)
         self.assertIn("[OmegaWarning]", joined)
         self.assertIn("pruning deferred", joined)
         self.assertNotIn(secret_key, joined)
         self.assertNotIn("s3cretpass", joined)
         self.assertNotIn("tok123", joined)
+        self.assertNotIn("syntheticSecret", joined)
+        self.assertNotIn("c3ludGhldGljOnBhc3M=", joined)
+        self.assertNotIn("tokBearer123", joined)
+        self.assertNotIn("sess_xyz", joined)
+
+        # Worker-supplied strings in summary stats must strip newlines and redact secrets.
+        from core.tasks.omega_download_task import format_omega_summary
+
+        sanitized = format_omega_summary({
+            "engine": "omega_factor\nFAKE_ENGINE",
+            "appid": "480\npassword=leakpw",
+            "requested_route": "directory\ntoken=leakTok",
+            "requested_region": "cell_1\rAuthorization: Basic leakBasic",
+        })
+        self.assertNotIn("\n", sanitized)
+        self.assertNotIn("\r", sanitized)
+        for leaked in ("leakpw", "leakTok", "leakBasic"):
+            self.assertNotIn(leaked, sanitized)
 
     def test_failed_and_abnormal_exit_and_local_verify_summaries(self):
         from core.tasks.omega_download_task import OmegaDownloadTask
@@ -145,20 +168,22 @@ for ev in [
         with self.assertLogs("core.tasks.omega_download_task", level="INFO") as cm_ver:
             self.assertTrue(t_ver._run_worker([sys.executable, str(worker_verify)], deque(maxlen=50)))
         out_ver = "\n".join(cm_ver.output)
-        self.assertIn("wire_bytes=0 (local_verify)", out_ver)
-        self.assertIn("verified_bytes=50000", out_ver)
+        self.assertIn("wire_bytes=0", out_ver)
+        self.assertNotIn("local_verify", out_ver)
+        self.assertNotIn("verified_bytes", out_ver)
         self.assertIn("requested_route=lancache", out_ver)
         self.assertIn("requested_region=N/A", out_ver)
 
-        # 2. Failed worker (clean job_finished success=False)
+        # 2. Failed worker (clean job_finished success=False) + token/auth redaction
         worker_fail = Path(self.tmp) / "fake_fail.py"
         _write_fake_worker(
             worker_fail,
             """
-import json
+import json, sys
+print("stderr_detail token=syntheticSecret Authorization: Basic syntheticBasic", file=sys.stderr, flush=True)
 for ev in [
     {"type": "job_started", "job_id": "j-fail", "depots": 1, "speed_limit_bps": 0, "requested_cell_id": 0, "server_source": "directory"},
-    {"type": "depot_failed", "depot_id": 481, "message": "403 forbidden"},
+    {"type": "depot_failed", "depot_id": 481, "message": "403 forbidden Authorization: Bearer syntheticBearer __token__=qsSecret"},
     {"type": "job_finished", "job_id": "j-fail", "success": False, "wire_bytes": 120, "chunks_fetched": 1, "retries": 2},
 ]:
     print(json.dumps(ev), flush=True)
@@ -167,13 +192,19 @@ for ev in [
         t_fail = OmegaDownloadTask()
         t_fail.game_data = {"appid": "480"}
         t_fail._current_worker_job_id = "j-fail"
+        prog_msgs = []
+        t_fail.progress.connect(prog_msgs.append)
+        stderr_fail = deque(maxlen=50)
         with self.assertLogs("core.tasks.omega_download_task", level="INFO") as cm_fail:
-            self.assertFalse(t_fail._run_worker([sys.executable, str(worker_fail)], deque(maxlen=50)))
+            self.assertFalse(t_fail._run_worker([sys.executable, str(worker_fail)], stderr_fail))
         out_fail = "\n".join(cm_fail.output)
         self.assertIn("worker_outcome=failed", out_fail)
         self.assertIn("depots=0/1", out_fail)
         self.assertIn("wire_bytes=120", out_fail)
         self.assertIn("retries=2", out_fail)
+        all_fail_text = out_fail + "\n" + "\n".join(prog_msgs) + "\n" + t_fail._last_error_detail
+        for secret in ("syntheticSecret", "syntheticBasic", "syntheticBearer", "qsSecret"):
+            self.assertNotIn(secret, all_fail_text)
 
         # 3. Abnormal exit without job_finished
         worker_crash = Path(self.tmp) / "fake_crash.py"
@@ -282,6 +313,9 @@ else:
                 )
 
         self.assertEqual(completed, [1])
+        self.assertEqual(task.download_dir, str(game_dir))
+        self.assertTrue((game_dir / ".omega" / "pending-finalization.json").is_file())
+        self.assertFalse((self.repo_root / ".omega").exists())
         self.assertEqual(task.actual_download_bytes_for_this_job, 1000)
         joined = "\n".join(cm_rot.output)
         self.assertIn("attempt=1 worker_outcome=failed", joined)
@@ -292,6 +326,92 @@ else:
         self.assertIn("finalization=pending", joined)
         self.assertNotIn("p1", joined)
         self.assertNotIn("p2", joined)
+
+    def test_workshop_summary_reports_effective_speed_limit_and_redacts_errors(self):
+        from core.tasks.download_workshop_task import DownloadWorkshopTask
+
+        task = DownloadWorkshopTask()
+        logs, errors, completed = [], [], []
+        task.progress.connect(logs.append)
+        task.error.connect(errors.append)
+        task.completed.connect(lambda: completed.append(1))
+
+        lines = [
+            json.dumps({
+                "type": "job_started",
+                "job_id": "ws-1",
+                "depots": 1,
+                "speed_limit_bps": 500_000,
+                "requested_cell_id": 141,
+                "server_source": "directory",
+            }) + "\n",
+            json.dumps({
+                "type": "depot_failed",
+                "depot_id": 480,
+                "message": "token=syntheticWsSecret Authorization: Basic syntheticWsBasic",
+            }) + "\n",
+            json.dumps({
+                "type": "job_finished",
+                "job_id": "ws-1",
+                "success": False,
+                "wire_bytes": 0,
+                "chunks_fetched": 0,
+                "retries": 1,
+            }) + "\n",
+        ]
+        proc = MagicMock()
+        proc.stdout = iter(lines)
+        proc.returncode = 1
+        proc.poll.return_value = 1
+        proc.stdin = MagicMock()
+
+        fs = MagicMock()
+        fs.value.side_effect = lambda k, default=None, **kw: {
+            "download_engine": "omega_factor",
+            "download_speed_limit_mbps": 0.5,
+            "download_cell_id": 141,
+        }.get(k, default)
+
+        out_dir = Path(self.tmp) / "ws_out"
+        out_dir.mkdir()
+        mf_path = Path(self.tmp) / "480_999.manifest"
+        mf_path.write_bytes(_make_manifest_bytes(480, 999))
+
+        with patch("core.tasks.download_workshop_task.get_settings", return_value=fs), \
+             patch("core.download_engine.resolve_active_omega_binary", return_value="/bin/omega_factor"), \
+             patch("core.download_engine.omega_worker_missing_capabilities", return_value=[]), \
+             patch("utils.kuroko.resolve_stealth_proxy_url", return_value=(None, None)), \
+             patch("utils.kuroko.prompt_stealth_fallback", return_value="cancel"), \
+             patch("core.tasks.download_workshop_task.subprocess.Popen", return_value=proc), \
+             patch.object(
+                 task,
+                 "fetch_manifest",
+                 return_value={
+                     "appid": "480",
+                     "manifest_id": "999",
+                     "depot_key": "ab" * 32,
+                     "manifest_path": str(mf_path),
+                 },
+             ), \
+             patch.object(task, "key_exists", return_value=True):
+            with self.assertLogs("core.tasks.download_workshop_task", level="INFO") as cm_ws:
+                task.run({
+                    "wids": ["111"],
+                    "api_key": "k",
+                    "max_downloads": 4,
+                    "cellid": 141,
+                    "steam_integration": False,
+                    "dest_path": str(out_dir),
+                })
+
+        ws_out = "\n".join(cm_ws.output)
+        self.assertIn("[OmegaSummary]", ws_out)
+        self.assertIn("speed_limit=500000B/s", ws_out)
+        self.assertNotIn("speed_limit=unlimited", ws_out)
+        self.assertNotIn("verified_bytes", ws_out)
+        all_ws_text = ws_out + "\n" + "\n".join(logs)
+        self.assertNotIn("syntheticWsSecret", all_ws_text)
+        self.assertNotIn("syntheticWsBasic", all_ws_text)
 
 
 if __name__ == "__main__":

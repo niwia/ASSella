@@ -598,10 +598,17 @@ class TestRecoverySeamRegressions(unittest.TestCase):
             "depots": {"481": {"size": "100", "key": "ab" * 32}},
             "selected_files_list": ["bin/game.exe"],
         }
+        from steam.core.manifest import DepotManifest
+
+        dm = DepotManifest()
+        dm.metadata.depot_id = 481
+        dm.metadata.gid_manifest = 999
+        good_mf = dm.serialize(compress=False)
         dest = Path(self.tmp) / "lib"
         (dest / "depotcache").mkdir(parents=True)
-        (dest / "depotcache" / "481_999.manifest").write_bytes(bytes([0xD0, 0x17, 0xF6, 0x71]) + b"x" * 64)
-        with patch.object(ddm_mod.tempfile, "mkstemp", side_effect=_flaky_mkstemp),              patch("utils.manifest_resolver.is_valid_manifest", return_value=True),              patch("core.morrenus_api.generate_single_manifest", return_value=(b"dummy", None)):
+        (dest / "depotcache" / "481_999.manifest").write_bytes(good_mf)
+        with patch.object(ddm_mod.tempfile, "mkstemp", side_effect=_flaky_mkstemp), \
+             patch("core.morrenus_api.generate_single_manifest", return_value=(good_mf, None)):
             with self.assertRaises(RuntimeError) as ctx:
                 task._prepare_downloads(gd, ["481"], str(dest), require_dotnet=False)
         self.assertIn("refusing to download unfiltered", str(ctx.exception))

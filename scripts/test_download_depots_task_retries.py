@@ -91,9 +91,7 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         self.assertEqual(self.task._current_depot_downloaded_bytes, 0)
         self.assertEqual(self.task._current_depot_errors, 0)
 
-    @patch("core.morrenus_api.generate_single_manifest", return_value=(b"dummy", None))
-    @patch("utils.manifest_resolver.is_valid_manifest", return_value=True)
-    def test_02_keys_path_created_with_0600_mode(self, mock_is_valid, mock_gen):
+    def test_02_keys_path_created_with_0600_mode(self):
         """Per-attempt keys file must be exclusive (mkstemp) and owner-only (0o600)."""
         temp_dir = tempfile.gettempdir()
         keys_path = os.path.join(temp_dir, "mistwalker_keys.vdf")
@@ -107,11 +105,13 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         mf_dir = os.path.join(temp_dir, "mistwalker_manifests")
         os.makedirs(mf_dir, exist_ok=True)
         mf_path = os.path.join(mf_dir, "12346_99999.manifest")
+        valid_mf = _make_manifest_bytes(12346, 99999)
         with open(mf_path, "wb") as f:
-            f.write(b"\x00" * 64)
+            f.write(valid_mf)
 
         try:
-            with patch("core.tasks.download_depots_task.get_dotnet_path", return_value="dotnet"):
+            with patch("core.tasks.download_depots_task.get_dotnet_path", return_value="dotnet"), \
+                 patch("core.morrenus_api.generate_single_manifest", return_value=(valid_mf, None)):
                 commands, _skipped, _sizes = self.task._prepare_downloads(game_data, ["12346"], "/tmp")
             self.assertTrue(commands)
             # Keys path comes from the prepared command: per-attempt name,
@@ -363,7 +363,7 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         os.makedirs(mf_dir, exist_ok=True)
         mf_path = os.path.join(mf_dir, f"{depot_id}_{manifest_id}.manifest")
         with open(mf_path, "wb") as f:
-            f.write(b"valid_manifest_payload")
+            f.write(_make_manifest_bytes(int(depot_id), int(manifest_id)))
 
         dest_dir = tempfile.mkdtemp()
         self.task.download_dir = dest_dir
@@ -404,7 +404,6 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
 
         try:
             with patch.object(ddt, "get_settings", return_value=mock_settings), \
-                 patch("utils.manifest_resolver.is_valid_manifest", return_value=True), \
                  patch("core.morrenus_api.generate_single_manifest") as mock_wudrm, \
                  patch("utils.helpers.ensure_dotnet_availability", return_value=True), \
                  patch.object(self.task, "_prepare_downloads", return_value=([cmd], [], [2500])):
@@ -437,7 +436,7 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         os.makedirs(mf_dir, exist_ok=True)
         mf_path = os.path.join(mf_dir, f"{depot_id}_{manifest_id}.manifest")
         with open(mf_path, "wb") as f:
-            f.write(b"valid_manifest_payload")
+            f.write(_make_manifest_bytes(int(depot_id), int(manifest_id)))
 
         cmd = [
             "dotnet", "DepotDownloaderMod.dll",
@@ -463,7 +462,6 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
 
         try:
             with patch.object(ddt, "get_settings", return_value=mock_settings), \
-                 patch("utils.manifest_resolver.is_valid_manifest", return_value=True), \
                  patch("core.morrenus_api.generate_single_manifest") as mock_wudrm, \
                  patch("utils.helpers.ensure_dotnet_availability", return_value=True), \
                  patch.object(self.task, "_prepare_downloads", return_value=([cmd], [], [2500])):
@@ -521,8 +519,6 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
 
         try:
             with patch.object(ddt, "get_settings", return_value=mock_settings), \
-                 patch("utils.manifest_resolver.is_valid_manifest", return_value=False), \
-                 patch("utils.manifest_resolver.validate_manifest_reason", return_value=(False, "manifest payload too small (7 bytes)")), \
                  patch("core.morrenus_api.generate_single_manifest", return_value=(None, "HTTP 503 Service Unavailable")) as mock_wudrm, \
                  patch("utils.helpers.ensure_dotnet_availability", return_value=True), \
                  patch.object(self.task, "_prepare_downloads", return_value=([cmd], [], [2500])):
@@ -583,7 +579,7 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         os.makedirs(mf_dir, exist_ok=True)
         mf_path = os.path.join(mf_dir, f"{depot_id}_{manifest_id}.manifest")
         with open(mf_path, "wb") as f:
-            f.write(b"valid_manifest_payload")
+            f.write(_make_manifest_bytes(int(depot_id), int(manifest_id)))
 
         cmd = [
             "dotnet", "DepotDownloaderMod.dll",
@@ -616,7 +612,6 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
 
         try:
             with patch.object(ddt, "get_settings", return_value=mock_settings), \
-                 patch("utils.manifest_resolver.is_valid_manifest", return_value=True), \
                  patch("core.morrenus_api.generate_single_manifest") as mock_wudrm, \
                  patch("utils.helpers.ensure_dotnet_availability", return_value=True), \
                  patch.object(self.task, "_prepare_downloads", return_value=([cmd], [], [2500])):
@@ -793,8 +788,7 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
                 Path(fixed_path).write_bytes(stale_bytes)
 
                 with patch("core.tasks.download_depots_task.get_dotnet_path", return_value="dotnet"), \
-                     patch("utils.manifest_resolver.is_valid_manifest", return_value=True), \
-                     patch("core.morrenus_api.generate_single_manifest", return_value=(b"dummy", None)) as mock_gen:
+                     patch("core.morrenus_api.generate_single_manifest", return_value=(manifest_bytes, None)) as mock_gen:
                     commands, _skipped, _sizes = self.task._prepare_downloads(
                         game_data, [depot_id], "/tmp")
                 self.assertTrue(commands)

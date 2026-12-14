@@ -65,8 +65,8 @@ def verify_or_download_manifest(
                         for md in m_dirs:
                             mf_file = md / f"{d_id}_{m_id}.manifest"
                             if mf_file.is_file():
-                                from utils.manifest_resolver import check_manifest_identity
-                                id_res = check_manifest_identity(
+                                from utils.manifest_resolver import validate_manifest_identity
+                                id_res = validate_manifest_identity(
                                     mf_file,
                                     expected_depot_id=d_id,
                                     expected_manifest_id=m_id,
@@ -116,7 +116,7 @@ def verify_or_download_manifest(
                         except Exception as e:
                             logger.debug(f"[ManifestFetcher] Failed to read LUA from cached zip: {e}")
 
-                    from utils.manifest_resolver import check_manifest_identity
+                    from utils.manifest_resolver import validate_manifest_identity
                     manifest_files = [
                         f for f in zip_ref.namelist()
                         if f.endswith(".manifest")
@@ -130,7 +130,7 @@ def verify_or_download_manifest(
                             except Exception as rd_err:
                                 logger.debug(f"[ManifestFetcher] Could not read ZIP member {zip_member}: {rd_err}")
                                 continue
-                            id_res = check_manifest_identity(
+                            id_res = validate_manifest_identity(
                                 member_bytes,
                                 expected_depot_id=parts[0],
                                 expected_manifest_id=parts[1],
@@ -173,7 +173,7 @@ def verify_or_download_manifest(
                             if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
                                 did, mid = parts[0], parts[1]
                                 if did in known_app_depots:
-                                    id_res = check_manifest_identity(
+                                    id_res = validate_manifest_identity(
                                         mf_file,
                                         expected_depot_id=did,
                                         expected_manifest_id=mid,
@@ -308,9 +308,9 @@ def verify_or_download_manifest(
                     logger.info(f"[ManifestFetcher] Fetching updated manifest for depot {s_did} (GID {s_mid}) via single manifest API...")
                     raw_bytes, s_err = morrenus_api.generate_single_manifest(s_did, s_mid)
                     if raw_bytes and not s_err:
-                        from utils.manifest_resolver import check_manifest_identity, sanitize_manifest_bytes
+                        from utils.manifest_resolver import sanitize_manifest_bytes, validate_manifest_identity
                         clean_bytes = sanitize_manifest_bytes(raw_bytes)
-                        id_res = check_manifest_identity(
+                        id_res = validate_manifest_identity(
                             clean_bytes,
                             expected_depot_id=s_did,
                             expected_manifest_id=s_mid,

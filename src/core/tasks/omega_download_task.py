@@ -187,24 +187,38 @@ def _fmt_eta(seconds: float) -> str:
 
 _HEX64_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
 _TOKEN_PARAM_RE = re.compile(r"(__token__=)[^&\s\"']+")
-_AUTH_HEADER_RE = re.compile(r"(?i)(authorization:\s*bearer\s+)\S+")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)((?:proxy-)?authorization\s*:\s*(?:[a-z][a-z0-9_-]*\s+)?)([^\s,;\"'\r\n]+)"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)(\b(?:__token__|access_token|refresh_token|id_token|api_key|apikey|depot_key|depotkey|password|passwd|secret|token|auth_token|cookie|session_id|set-cookie|x-api-key)\s*[=:]\s*)([^\s&;\"'\r\n]+)"
+)
 
 
 def redact_diagnostic_text(text: Any) -> str:
-    """Redact proxy URLs, 64-hex depot keys, and auth tokens from log lines."""
+    """Redact proxy URLs, 64-hex depot keys, auth headers, and secret tokens."""
     raw = _redact_proxy_text(str(text or ""))
     raw = _HEX64_RE.sub("<key-redacted>", raw)
     raw = _TOKEN_PARAM_RE.sub(r"\1<redacted>", raw)
     raw = _AUTH_HEADER_RE.sub(r"\1<redacted>", raw)
+    raw = _SECRET_KV_RE.sub(r"\1<redacted>", raw)
     return raw
+
+
+def _sanitize_summary_field(value: Any, default: str = "unavailable") -> str:
+    """Single-line, credential-free field formatter for worker-supplied strings."""
+    if value is None:
+        return default
+    cleaned = redact_diagnostic_text(value).replace("\r", " ").replace("\n", " ").strip()
+    return cleaned or default
 
 
 def format_omega_summary(stats: Dict[str, Any]) -> str:
     """Format one concise, credential-free ``[OmegaSummary]`` log line."""
-    engine = stats.get("engine") or "omega_factor"
-    appid = stats.get("appid") or "unknown"
+    engine = _sanitize_summary_field(stats.get("engine"), "omega_factor")
+    appid = _sanitize_summary_field(stats.get("appid"), "unknown")
     attempt = stats.get("attempt", 1)
-    outcome = stats.get("outcome") or "failed"
+    outcome = _sanitize_summary_field(stats.get("outcome"), "failed")
 
     dep_done = stats.get("depots_completed")
     dep_req = stats.get("depots_requested")
@@ -221,13 +235,10 @@ def format_omega_summary(stats: Dict[str, Any]) -> str:
 
     wire_bytes = stats.get("wire_bytes")
     stats_complete = bool(stats.get("stats_complete", False))
-    verified_bytes = stats.get("verified_bytes")
     reused_bytes = stats.get("reused_bytes")
 
     if wire_bytes is None:
         wire_str = "unavailable"
-    elif wire_bytes == 0 and verified_bytes:
-        wire_str = "0 (local_verify)" if stats_complete else "0 (partial,local_verify)"
     else:
         wire_str = str(wire_bytes) if stats_complete else f"{wire_bytes} (partial)"
 
@@ -247,8 +258,8 @@ def format_omega_summary(stats: Dict[str, Any]) -> str:
     else:
         limit_str = f"{int(bps)}B/s"
 
-    route = stats.get("requested_route") or "unavailable"
-    region = stats.get("requested_region") or "unavailable"
+    route = _sanitize_summary_field(stats.get("requested_route"), "unavailable")
+    region = _sanitize_summary_field(stats.get("requested_region"), "unavailable")
 
     parts = [
         f"[OmegaSummary] engine={engine}",
@@ -268,8 +279,6 @@ def format_omega_summary(stats: Dict[str, Any]) -> str:
     ]
     if reused_bytes is not None:
         parts.append(f"reused_bytes={reused_bytes}")
-    if verified_bytes is not None:
-        parts.append(f"verified_bytes={verified_bytes}")
     return " ".join(parts)
 
 
@@ -277,7 +286,7 @@ def emit_nonfatal_omega_warnings(stderr_lines: Any, target_logger: logging.Logge
     """Surface bounded, redacted nonfatal worker warnings even on success."""
     seen = []
     for raw_line in list(stderr_lines or []):
-        line = str(raw_line or "").strip()
+        line = str(raw_line or "").replace("\r", " ").replace("\n", " ").strip()
         if not line:
             continue
         low = line.lower()
@@ -1362,7 +1371,9 @@ class OmegaDownloadTask(QObject):
                 )
                 skipped_depots = list(prepared.skipped_depots)
                 depot_sizes = prepared.depot_sizes
-                self.download_dir = helper.download_dir
+                self.download_dir = (
+                    helper.download_dir or getattr(prepared, "download_dir", "") or ""
+                )
 
                 if not prepared.depots:
                     if skipped_depots:
@@ -1612,7 +1623,7 @@ class OmegaDownloadTask(QObject):
                 tail = "\n".join(list(stderr_tail)[-5:]).strip()
                 if tail:
                     parts.append(f"Worker output:\n{tail}")
-                full_detail = _redact_proxy_text(
+                full_detail = redact_diagnostic_text(
                     "\n".join(parts)
                     or "omega_factor exited without completing the job"
                 )
@@ -1655,8 +1666,9 @@ class OmegaDownloadTask(QObject):
                 return
 
             if getattr(self, "_worker_attempt_count", 1) > 1:
+                safe_appid = _sanitize_summary_field(game_data.get("appid"), "unknown")
                 logger.info(
-                    f"[OmegaSummary] job_totals appid={game_data.get('appid', 'unknown')} "
+                    f"[OmegaSummary] job_totals appid={safe_appid} "
                     f"attempts={self._worker_attempt_count} worker_outcome=success "
                     f"cumulative_wire_bytes={cumulative_wire_bytes} "
                     f"cumulative_chunks={cumulative_chunks if chunks_known else 'unavailable'} "
@@ -2036,7 +2048,7 @@ class OmegaDownloadTask(QObject):
         path still exists needs no override. Wrong-GID files are never
         substituted (exact depot_GID filename only).
         """
-        from utils.manifest_resolver import check_manifest_identity
+        from utils.manifest_resolver import validate_manifest_identity
 
         overrides: Dict[str, str] = {}
         missing: list = []
@@ -2045,7 +2057,7 @@ class OmegaDownloadTask(QObject):
             gid = str(entry.get("manifest_id") or "").strip()
             target = str(entry.get("manifest_path") or "")
             if target and os.path.isfile(target) and os.path.getsize(target) > 0:
-                target_check = check_manifest_identity(
+                target_check = validate_manifest_identity(
                     target,
                     expected_depot_id=did or None,
                     expected_manifest_id=gid or None,
@@ -2065,7 +2077,7 @@ class OmegaDownloadTask(QObject):
             for cand_dir in self._durable_manifest_dirs():
                 cand = os.path.join(cand_dir, fname)
                 if os.path.isfile(cand) and os.path.getsize(cand) > 0:
-                    cand_check = check_manifest_identity(
+                    cand_check = validate_manifest_identity(
                         cand,
                         expected_depot_id=did,
                         expected_manifest_id=gid,
@@ -2648,7 +2660,6 @@ class OmegaDownloadTask(QObject):
                 "requested_route": requested_route_seen,
                 "requested_region": requested_region_seen,
                 "reused_bytes": sum(reused_by_depot.values()) if reused_by_depot else None,
-                "verified_bytes": sum(verified_by_depot.values()) if verified_by_depot else None,
             }
 
         for raw in proc.stdout:
@@ -2764,14 +2775,14 @@ class OmegaDownloadTask(QObject):
                 self._emit_progress(f"Removed stale file: {ev.get('filename', '')}")
             elif etype == "chunk_failed":
                 flood_count += 1
-                flood_last = str(ev.get("message", ""))
+                flood_last = redact_diagnostic_text(ev.get("message", ""))
                 self._last_error_detail = flood_last
                 flush_flood()
             elif etype == "depot_failed":
                 did = ev.get("depot_id")
                 if did is not None:
                     failed_depots.add(did)
-                self._last_error_detail = str(ev.get("message", ""))
+                self._last_error_detail = redact_diagnostic_text(ev.get("message", ""))
                 self._emit_progress(
                     f"ERROR: depot {ev.get('depot_id')} failed: {self._last_error_detail}"
                 )

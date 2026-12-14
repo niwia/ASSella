@@ -1739,13 +1739,13 @@ def trigger_rollback_job(dialog, depot_id, build_id: str, manifest_id: str = Non
     global_manifests_dir = get_base_path() / "manifests"
     global_manifests_dir.mkdir(parents=True, exist_ok=True)
 
-    from utils.manifest_resolver import check_manifest_identity, write_validated_manifest_bytes
+    from utils.manifest_resolver import validate_manifest_identity, write_validated_manifest_bytes
 
     missing_manifests = {
         did: mid for did, mid in depots_map.items()
         if not (
             (global_manifests_dir / f"{did}_{mid}.manifest").is_file()
-            and check_manifest_identity(
+            and validate_manifest_identity(
                 global_manifests_dir / f"{did}_{mid}.manifest",
                 expected_depot_id=did,
                 expected_manifest_id=mid,
@@ -1770,7 +1770,7 @@ def trigger_rollback_job(dialog, depot_id, build_id: str, manifest_id: str = Non
             from core.manifest_provider import generate_single_manifest
             for d_id, m_id in missing_manifests.items():
                 mf_dest = global_manifests_dir / f"{d_id}_{m_id}.manifest"
-                if mf_dest.is_file() and check_manifest_identity(
+                if mf_dest.is_file() and validate_manifest_identity(
                     mf_dest,
                     expected_depot_id=d_id,
                     expected_manifest_id=m_id,

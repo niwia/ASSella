@@ -1206,7 +1206,7 @@ class CLITaskManager:
                     shutil.rmtree(owned_manifest_dir)
                 return
 
-            from utils.manifest_resolver import check_manifest_identity, copy_validated_manifest
+            from utils.manifest_resolver import copy_validated_manifest, validate_manifest_identity
 
             moved_count = 0
             for depot_id, manifest_gid in manifests_map.items():
@@ -1225,7 +1225,7 @@ class CLITaskManager:
                     if not os.path.isfile(src):
                         continue
                     if os.path.abspath(src) == os.path.abspath(dest):
-                        if check_manifest_identity(
+                        if validate_manifest_identity(
                             src,
                             expected_depot_id=depot_id,
                             expected_manifest_id=manifest_gid,
@@ -1249,7 +1249,7 @@ class CLITaskManager:
                         f"Ignoring invalid manifest {src} for {manifest_filename}: {reason}"
                     )
                 if not copied_ok and os.path.isfile(dest):
-                    if not check_manifest_identity(
+                    if not validate_manifest_identity(
                         dest,
                         expected_depot_id=depot_id,
                         expected_manifest_id=manifest_gid,

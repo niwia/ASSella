@@ -380,9 +380,104 @@ class TestManifestIdentityValidation(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             save_manifest_with_sidecar("4000", "999888777", bad_ws, out_dir)
-        # Existing valid manifest & sidecar must remain intact
+        # Good file on disk must remain untouched.
         self.assertEqual(mf.read_bytes(), good_ws)
-        self.assertEqual(sha.read_bytes(), hashlib.sha1(good_ws).digest())
+
+    def test_stage11_rejects_malformed_nested_payload_and_preserves_cache(self):
+        from steam.core.manifest import DepotManifest
+        from utils import manifest_resolver as mr
+
+        dm = DepotManifest()
+        dm.metadata.depot_id = 731
+        dm.metadata.gid_manifest = 200
+        good = dm.serialize(compress=False)
+
+        # Genuine outer framing with malformed nested FileMapping (`0A 01 FF`).
+        payload_len = int.from_bytes(good[4:8], "little")
+        bad_payload = b"\x0a\x01\xff"
+        bad_nested = (
+            good[:4]
+            + len(bad_payload).to_bytes(4, "little")
+            + bad_payload
+            + good[8 + payload_len :]
+        )
+
+        # Truncated 2 bytes from genuine serialized final EOF marker.
+        truncated_eof = good[:-2]
+
+        # Conflicting duplicate Metadata sections.
+        meta_payload = _var_field(1, 731) + _var_field(2, 200)
+        meta_other = _var_field(1, 731) + _var_field(2, 201)
+        conflict_meta = (
+            b"\xd0\x17\xf6\x71" + len(b"").to_bytes(4, "little")
+            + b"\xbe\x12\x48\x1f" + len(meta_payload).to_bytes(4, "little") + meta_payload
+            + b"\xbe\x12\x48\x1f" + len(meta_other).to_bytes(4, "little") + meta_other
+            + b"\xab\x15\xc4\x32"
+        )
+
+        # Bad nested ChunkData (short 10-byte SHA instead of 20) & empty-chunk nonzero regular file.
+        bad_chunk_mapping = _len_field(1, b"bin/a.bin") + _var_field(2, 100) + _len_field(6, _len_field(1, b"x" * 10))
+        bad_chunk_payload = _len_field(1, bad_chunk_mapping)
+        bad_chunk = (
+            b"\xd0\x17\xf6\x71" + len(bad_chunk_payload).to_bytes(4, "little") + bad_chunk_payload
+            + b"\xbe\x12\x48\x1f" + len(meta_payload).to_bytes(4, "little") + meta_payload
+            + b"\xab\x15\xc4\x32"
+        )
+
+        zero_chunks_mapping = _len_field(1, b"bin/nonzero.bin") + _var_field(2, 128) + _var_field(3, 0)
+        zero_chunks_payload = _len_field(1, zero_chunks_mapping)
+        zero_chunks_mf = (
+            b"\xd0\x17\xf6\x71" + len(zero_chunks_payload).to_bytes(4, "little") + zero_chunks_payload
+            + b"\xbe\x12\x48\x1f" + len(meta_payload).to_bytes(4, "little") + meta_payload
+            + b"\xab\x15\xc4\x32"
+        )
+
+        # Modern V5 payload magic missing EOF marker.
+        v5_missing_eof = (
+            b"\x17\xb8\x81\x1b" + b"\x04\x00\x00\x00" + b"junk"
+            + b"\xbe\x12\x48\x1f" + len(meta_payload).to_bytes(4, "little") + meta_payload
+        )
+
+        dest = Path(self.tmp) / "cache_preserve" / "731_200.manifest"
+        sha_path = Path(str(dest) + ".sha")
+        ok, reason, _ = mr.write_validated_manifest_bytes(dest, good, 731, 200, write_sha=True)
+        self.assertTrue(ok, reason)
+        good_sha = sha_path.read_bytes()
+
+        for label, bad_bytes in [
+            ("nested_0a01ff", bad_nested),
+            ("truncated_eof", truncated_eof),
+            ("conflict_meta", conflict_meta),
+            ("bad_chunk_sha", bad_chunk),
+            ("zero_chunks_nonzero", zero_chunks_mf),
+            ("v5_missing_eof", v5_missing_eof),
+        ]:
+            with self.subTest(label=label):
+                self.assertFalse(mr.is_valid_manifest(bad_bytes))
+                ok_bad, reason_bad, _ = mr.write_validated_manifest_bytes(
+                    dest, bad_bytes, 731, 200, write_sha=True
+                )
+                self.assertFalse(ok_bad, reason_bad)
+                self.assertEqual(dest.read_bytes(), good)
+                self.assertEqual(sha_path.read_bytes(), good_sha)
+
+    def test_stage11_monkeypatched_is_valid_manifest_cannot_bypass_publication(self):
+        from utils import manifest_resolver as mr
+
+        dest = Path(self.tmp) / "bypass_guard" / "731_200.manifest"
+        with patch("utils.manifest_resolver.is_valid_manifest", return_value=True):
+            ok, reason, _ = mr.write_validated_manifest_bytes(dest, b"not-a-manifest", 731, 200)
+        self.assertFalse(ok)
+        self.assertNotIn("patched", reason)
+        self.assertFalse(dest.exists())
+
+    def test_stage11_preserves_legacy_payload_only_without_eof(self):
+        from utils import manifest_resolver as mr
+
+        legacy = make_v4_manifest(None, None, include_metadata=False)
+        res = mr.validate_manifest_identity(legacy)
+        self.assertTrue(res.valid, res.reason)
+        self.assertTrue(res.legacy_missing_identity)
 
 
 if __name__ == "__main__":

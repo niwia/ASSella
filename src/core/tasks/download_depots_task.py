@@ -1531,7 +1531,7 @@ class DownloadDepotsTask(QObject):
 
             # Fallback 2: check if any {depot_id}_*.manifest exists on disk (manifest_dir, base manifests, depotcache)
             if not manifest_id:
-                from utils.manifest_resolver import check_manifest_identity
+                from utils.manifest_resolver import validate_manifest_identity
                 for search_dir in [
                     manifest_dir,
                     os.path.join(get_base_path(), "manifests"),
@@ -1544,7 +1544,7 @@ class DownloadDepotsTask(QObject):
                                     parts = fn[:-len(".manifest")].split("_")
                                     if len(parts) == 2 and parts[1].isdigit():
                                         cand_path = os.path.join(search_dir, fn)
-                                        id_res = check_manifest_identity(
+                                        id_res = validate_manifest_identity(
                                             cand_path,
                                             expected_depot_id=depot_id_str,
                                             allow_zip=True,
@@ -1653,7 +1653,7 @@ class DownloadDepotsTask(QObject):
             # Fallback 1: check if the manifest exists locally in depotcache,
             # the game's .DepotDownloader folder, or ACCELA's manifests cache.
             if not os.path.exists(manifest_file_path) or os.path.getsize(manifest_file_path) == 0:
-                from utils.manifest_resolver import check_manifest_identity, sanitize_manifest_file
+                from utils.manifest_resolver import sanitize_manifest_file, validate_manifest_identity
 
                 local_candidates = []
                 _handoff_dir = game_data.get("_manifest_dir")
@@ -1685,7 +1685,7 @@ class DownloadDepotsTask(QObject):
                                 sanitize_manifest_file(tmp_cand_path)
                             except Exception as san_err:
                                 logger.debug(f"[DownloadDepotsTask] Local manifest sanitize skipped ({local_mf_cand}): {san_err}")
-                            cand_res = check_manifest_identity(
+                            cand_res = validate_manifest_identity(
                                 tmp_cand_path,
                                 expected_depot_id=depot_id,
                                 expected_manifest_id=manifest_id,
@@ -1795,8 +1795,8 @@ class DownloadDepotsTask(QObject):
 
             # Pre-download Sanity Check: Ensure valid identity-verified manifest file exists on disk
             from utils.manifest_resolver import (
-                check_manifest_identity,
                 sanitize_manifest_file,
+                validate_manifest_identity,
                 write_validated_manifest_bytes,
             )
             try:
@@ -1805,7 +1805,7 @@ class DownloadDepotsTask(QObject):
             except Exception as _m_san_err:
                 logger.debug(f"[DownloadDepotsTask] Failed to sanitize manifest {manifest_file_path}: {_m_san_err}")
 
-            pre_res = check_manifest_identity(
+            pre_res = validate_manifest_identity(
                 manifest_file_path,
                 expected_depot_id=depot_id,
                 expected_manifest_id=manifest_id,

@@ -64,6 +64,9 @@ impl DepotManifest {
     fn parse_sections(data: &[u8]) -> Result<Self, ManifestError> {
         let mut payload: Option<Vec<ManifestFile>> = None;
         let mut metadata: Option<RawMetadata> = None;
+        let mut is_v5_payload = false;
+        let mut signature_seen = false;
+        let mut eof_seen = false;
         let mut pos = 0usize;
 
         while pos + 4 <= data.len() {
@@ -74,7 +77,10 @@ impl DepotManifest {
                 0x71F6_17D0 => SectionKind::Payload,                      // V4 Payload
                 0x1F4D_B10B | 0x1F48_12BE => SectionKind::Metadata,       // V5 | V4
                 0x1B81_B813 | 0x1B81_B817 => SectionKind::Signature,      // V5 | V4 Signature
-                0xD64B_F064 | 0x32C4_15AB => break,                       // EndOfManifest V5 | V4
+                0xD64B_F064 | 0x32C4_15AB => {
+                    eof_seen = true;
+                    break;
+                } // EndOfManifest V5 | V4
                 _ => {
                     // Unknown section before a Payload is unrecognized/garbage;
                     // after Payload, skip via its bounds-checked length prefix.
@@ -115,22 +121,52 @@ impl DepotManifest {
             pos += len;
             match kind {
                 SectionKind::Payload => {
-                    if payload.is_none() {
-                        let files = parse_payload(section)?;
-                        payload = Some(files);
+                    if payload.is_some() {
+                        return Err(ManifestError::Malformed(
+                            "duplicate manifest payload section".into(),
+                        ));
                     }
+                    let files = parse_payload(section)?;
+                    payload = Some(files);
+                    is_v5_payload = magic == 0x1B81_B817;
                 }
                 SectionKind::Metadata => {
-                    if metadata.is_none() {
-                        let m = parse_metadata(section)?;
+                    let m = parse_metadata(section)?;
+                    if let Some(existing) = &metadata {
+                        if existing.depot_id != m.depot_id
+                            || existing.gid_manifest != m.gid_manifest
+                        {
+                            return Err(ManifestError::Malformed(
+                                "conflicting duplicate manifest metadata sections".into(),
+                            ));
+                        }
+                    } else {
                         metadata = Some(m);
                     }
                 }
-                SectionKind::Signature => {}
+                SectionKind::Signature => {
+                    signature_seen = true;
+                }
             }
         }
 
         let files = payload.ok_or(ManifestError::MissingSection)?;
+        if !eof_seen {
+            if pos < data.len() {
+                return Err(ManifestError::Malformed(
+                    "truncated trailer or end-of-manifest marker".into(),
+                ));
+            }
+            if metadata.is_some() || signature_seen || is_v5_payload {
+                return Err(ManifestError::Malformed(
+                    "missing end-of-manifest marker".into(),
+                ));
+            }
+        } else if pos < data.len() {
+            return Err(ManifestError::Malformed(
+                "unexpected trailing bytes after end-of-manifest marker".into(),
+            ));
+        }
         let meta = metadata.unwrap_or_default();
         Ok(Self {
             depot_id: meta.depot_id.map(DepotId),
