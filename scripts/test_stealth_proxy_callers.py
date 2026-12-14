@@ -223,16 +223,39 @@ class _SyncExecutor:
         return fn(*args, **kwargs)
 
 
+def _make_manifest_bytes(depot_id: int, manifest_id: int, marker: str = "bin/game.exe") -> bytes:
+    def _varint(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            out.append(b | 0x80 if v else b)
+            if not v:
+                return bytes(out)
+    mapping = _varint((1 << 3) | 2) + _varint(len(marker.encode())) + marker.encode() + _varint((2 << 3) | 0) + b"\x00"
+    payload = _varint((1 << 3) | 2) + _varint(len(mapping)) + mapping
+    meta = _varint((1 << 3) | 0) + _varint(int(depot_id)) + _varint((2 << 3) | 0) + _varint(int(manifest_id))
+    return (
+        b"\xd0\x17\xf6\x71" + len(payload).to_bytes(4, "little") + payload
+        + b"\xbe\x12\x48\x1f" + len(meta).to_bytes(4, "little") + meta
+        + b"\x17\xb8\x81\x1b\x00\x00\x00\x00"
+        + b"\xab\x15\xc4\x32"
+    )
+
+
 class _RecorderFn:
-    def __init__(self, result=None, exc=None):
+    def __init__(self, result=None, exc=None, fn=None):
         self.result = result
         self.exc = exc
+        self.fn = fn
         self.calls = []
 
     def __call__(self, *args, **kwargs):
         self.calls.append((args, kwargs))
         if self.exc is not None:
             raise self.exc
+        if self.fn is not None:
+            return self.fn(*args, **kwargs)
         return self.result
 
 
@@ -498,7 +521,7 @@ class TestUpdateAllClassicFallbackProxy(unittest.TestCase):
                 stack.enter_context(patch.object(_smart_mod_u, "DepotKeyManager", FakeDKM))
                 stack.enter_context(patch.object(
                     _smart_mod_u.morrenus_api, "generate_single_manifest",
-                    _RecorderFn(result=(b"m", None))))
+                    _RecorderFn(fn=lambda did, gid, **kw: (_make_manifest_bytes(int(did), int(gid)), None))))
                 stack.enter_context(patch.object(
                     _smart_mod_u, "get_settings", lambda: settings_fake))
             if real_acquire:
@@ -689,7 +712,7 @@ class TestProcessZipRequiredRoute(unittest.TestCase):
             lines += [f'addappid({did}, 1, "{self._KEY}")\n' for did in lua_depots]
             members[f"{appid}.lua"] = "".join(lines)
         for did, gid in (manifests or {}).items():
-            members[f"{did}_{gid}.manifest"] = f"fake-manifest-{did}".encode()
+            members[f"{did}_{gid}.manifest"] = _make_manifest_bytes(int(did), int(gid))
         with zipfile.ZipFile(zpath, "w") as zf:
             for name, data in members.items():
                 zf.writestr(name, data)
@@ -765,7 +788,7 @@ class TestProcessZipRequiredRoute(unittest.TestCase):
             appid=4242, lua_depots=[10], manifests={10: "999"},
             filename="4242.zip", metadata={"appid": "4242"},
             run_kwargs={"proxy_url": _PROXY, "require_proxy": True},
-            pics_result=self._pics_ab(), gen_result=(b"manifest-11", None),
+            pics_result=self._pics_ab(), gen_result=(_make_manifest_bytes(11, 555), None),
         )
         self.assertIsNone(out["exc"], out["exc"])
         self._assert_routed(out["pics"])
@@ -818,7 +841,7 @@ class TestProcessZipRequiredRoute(unittest.TestCase):
             filename="4545.zip",
             metadata={"appid": "4545", "_require_proxy": True},
             run_kwargs={},
-            pics_result=self._pics_ab(), gen_result=(b"manifest-11", None),
+            pics_result=self._pics_ab(), gen_result=(_make_manifest_bytes(11, 555), None),
             acquire_result=(_SECRET_URL, mgr, True),
         )
         self.assertIsNone(out["exc"], out["exc"])
@@ -966,7 +989,7 @@ class TestProcessZipRequiredRoute(unittest.TestCase):
             metadata={"appid": "5151", "_require_proxy": True},
             run_kwargs={"proxy_url": "socks5://127.0.0.1:1080",
                         "require_proxy": False},
-            pics_result=self._pics_ab(), gen_result=(b"manifest-11", None),
+            pics_result=self._pics_ab(), gen_result=(_make_manifest_bytes(11, 555), None),
         )
         self.assertIsNone(out["exc"], out["exc"])
         self._assert_routed(out["pics"])  # _PROXY is the socks5h form

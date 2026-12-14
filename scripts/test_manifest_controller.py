@@ -16,6 +16,26 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 
+def _make_manifest_bytes(depot_id: int, manifest_id: int, marker: str = "bin/game.exe") -> bytes:
+    def _varint(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            out.append(b | 0x80 if v else b)
+            if not v:
+                return bytes(out)
+    mapping = _varint((1 << 3) | 2) + _varint(len(marker.encode())) + marker.encode() + _varint((2 << 3) | 0) + b"\x00"
+    payload = _varint((1 << 3) | 2) + _varint(len(mapping)) + mapping
+    meta = _varint((1 << 3) | 0) + _varint(int(depot_id)) + _varint((2 << 3) | 0) + _varint(int(manifest_id))
+    return (
+        b"\xd0\x17\xf6\x71" + len(payload).to_bytes(4, "little") + payload
+        + b"\xbe\x12\x48\x1f" + len(meta).to_bytes(4, "little") + meta
+        + b"\x17\xb8\x81\x1b\x00\x00\x00\x00"
+        + b"\xab\x15\xc4\x32"
+    )
+
+
 class ManifestControllerTests(unittest.TestCase):
     def setUp(self):
         from core import manifest_provider as mp
@@ -135,7 +155,7 @@ class ManifestControllerTests(unittest.TestCase):
             ), patch("utils.helpers.get_base_path", return_value=base), patch(
                 "requests.post", return_value=fake_resp
             ), patch.object(
-                self.mp, "generate_single_manifest", return_value=(b"ws-manifest", None)
+                self.mp, "generate_single_manifest", return_value=(_make_manifest_bytes(4000, 999888777), None)
             ) as mock_gen, patch.object(
                 self.mp, "providers_with"
             ) as mock_ws_providers:

@@ -1048,14 +1048,12 @@ def unpack_and_process_manifest(
             namelist = zf.namelist()
             if namelist:
                 inner_data = zf.read(namelist[0])
-                # Verify magic 0x71F617D0 (d0 17 f6 71) or valid DepotManifest
-                if len(inner_data) >= 4 and inner_data[:4] == b"\xd0\x17\xf6\x71":
-                    return inner_data
-                from utils.manifest_resolver import is_valid_manifest
-                if is_valid_manifest(inner_data):
+                from utils.manifest_resolver import validate_manifest_identity
+                id_res = validate_manifest_identity(inner_data, allow_zip=False)
+                if id_res.structurally_valid:
                     return inner_data
                 logger.warning(
-                    f"Extracted CDN inner payload ({len(inner_data)} bytes) is not a valid Valve manifest; discarding."
+                    f"Extracted CDN inner payload ({len(inner_data)} bytes) is not a valid Valve manifest ({id_res.reason}); discarding."
                 )
                 return None
     except Exception as e:

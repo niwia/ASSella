@@ -56,6 +56,26 @@ def wrote_keys(temp_root, depot_id="1234"):
     return Path(temp_root) / f"selective_manifests_{depot_id}" / "depot.keys"
 
 
+def _make_manifest_bytes(depot_id: int, manifest_id: int, marker: str = "bin/game.exe") -> bytes:
+    def _varint(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            out.append(b | 0x80 if v else b)
+            if not v:
+                return bytes(out)
+    mapping = _varint((1 << 3) | 2) + _varint(len(marker.encode())) + marker.encode() + _varint((2 << 3) | 0) + b"\x00"
+    payload = _varint((1 << 3) | 2) + _varint(len(mapping)) + mapping
+    meta = _varint((1 << 3) | 0) + _varint(int(depot_id)) + _varint((2 << 3) | 0) + _varint(int(manifest_id))
+    return (
+        b"\xd0\x17\xf6\x71" + len(payload).to_bytes(4, "little") + payload
+        + b"\xbe\x12\x48\x1f" + len(meta).to_bytes(4, "little") + meta
+        + b"\x17\xb8\x81\x1b\x00\x00\x00\x00"
+        + b"\xab\x15\xc4\x32"
+    )
+
+
 def main() -> int:
     from ui.dialogs.depot_selection import manifest_dump as md
 
@@ -131,14 +151,14 @@ def main() -> int:
         hubcap.mkdir()
         make_bundle(hubcap / "accela_fetch_1234.zip", lua=LUA,
                     members={
-                        "1234_default111.manifest": b"default",
-                        "1234_override999.manifest": b"override",
+                        "1234_111000.manifest": _make_manifest_bytes(1234, 111000),
+                        "1234_999000.manifest": _make_manifest_bytes(1234, 999000),
                     })
-        dump = md.prepare_manifest_dump(1234, "1234", manifest_id="override999",
+        dump = md.prepare_manifest_dump(1234, "1234", manifest_id="999000",
                                         manifests_dir=hubcap, temp_root=str(Path(tmp) / "work"))
-        check(dump.manifest_id == "override999",
+        check(dump.manifest_id == "999000",
               "explicit manifest_id override selects the requested manifest")
-        check(dump.manifest_file.endswith("1234_override999.manifest"),
+        check(dump.manifest_file.endswith("1234_999000.manifest"),
               "manifest_file points to the overridden manifest")
 
     print("\n=== a bundle without the depot prefix still yields a manifest ===")

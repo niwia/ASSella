@@ -89,20 +89,33 @@ def _generate_recovered_manifests(items, manifest_dirs, cancelled, progress_cb=N
         except Exception as e:
             raw_bytes, g_err = None, str(e)
         if raw_bytes:
-            try:
-                from utils.manifest_resolver import sanitize_manifest_bytes
+            from utils.manifest_resolver import write_validated_manifest_bytes
 
-                raw_bytes = sanitize_manifest_bytes(raw_bytes)
-            except Exception as e:
-                logger.debug(f"[DepotSelection] Manifest sanitize unavailable for {r_did}_{r_mid}: {e}")
+            saved_any = False
+            v_reason = ""
             for s_dir in manifest_dirs:
                 try:
-                    s_dir.mkdir(parents=True, exist_ok=True)
-                    (s_dir / f"{r_did}_{r_mid}.manifest").write_bytes(raw_bytes)
+                    ok, v_reason, _ = write_validated_manifest_bytes(
+                        s_dir / f"{r_did}_{r_mid}.manifest",
+                        raw_bytes,
+                        expected_depot_id=r_did,
+                        expected_manifest_id=r_mid,
+                        allow_zip=True,
+                        sanitize=True,
+                    )
+                    if not ok:
+                        logger.warning(
+                            f"[DepotSelection] Rejected invalid manifest for {r_did}_{r_mid}: {v_reason}"
+                        )
+                        break
+                    saved_any = True
                 except Exception as e:
                     logger.debug(f"[DepotSelection] Could not write manifest for {r_did}_{r_mid} to {s_dir}: {e}")
-            generated[str(r_did)] = str(r_mid)
-            logger.info(f"[DepotSelection] Generated manifest for recovered depot {r_did}_{r_mid}")
+            if saved_any:
+                generated[str(r_did)] = str(r_mid)
+                logger.info(f"[DepotSelection] Generated manifest for recovered depot {r_did}_{r_mid}")
+            else:
+                failed.append((str(r_did), v_reason or "generated manifest failed validation"))
         else:
             failed.append((str(r_did), str(g_err)))
             logger.warning(f"[DepotSelection] Failed to generate manifest for recovered depot {r_did}: {g_err}")

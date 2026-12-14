@@ -2414,31 +2414,51 @@ class PostInstallMixin:
                     shutil.rmtree(owned_manifest_dir, ignore_errors=True)
                 return
 
+            from utils.manifest_resolver import copy_validated_manifest
+
             for depot_id, manifest_gid in manifests_map.items():
                 manifest_filename = f"{depot_id}_{manifest_gid}.manifest"
                 dest_path = os.path.join(target_depotcache_dir, manifest_filename)
 
-                # Find source file in candidate directories
+                # Find valid identity-verified source file across candidates
                 source_path = None
                 for c_dir in candidate_dirs:
                     cand = os.path.join(c_dir, manifest_filename)
-                    if os.path.exists(cand):
+                    if os.path.isfile(cand):
+                        if central_depotcache_dir:
+                            c_dst = os.path.join(central_depotcache_dir, manifest_filename)
+                            try:
+                                ok, reason, _ = copy_validated_manifest(
+                                    cand,
+                                    c_dst,
+                                    expected_depot_id=depot_id,
+                                    expected_manifest_id=manifest_gid,
+                                    allow_zip=True,
+                                )
+                                if ok:
+                                    logger.info(f"Copied manifest {manifest_filename} to Steam's central depotcache")
+                                else:
+                                    logger.warning(f"Skipping invalid manifest {cand} ({manifest_filename}): {reason}")
+                                    continue
+                            except Exception as e:
+                                logger.error(f"Failed to copy manifest to central depotcache: {e}")
+
                         source_path = cand
                         break
 
-                if source_path:
-                    if central_depotcache_dir:
-                        try:
-                            shutil.copy2(source_path, os.path.join(central_depotcache_dir, manifest_filename))
-                            logger.info(f"Copied manifest {manifest_filename} to Steam's central depotcache")
-                        except Exception as e:
-                            logger.error(f"Failed to copy manifest to central depotcache: {e}")
-
-                    if not os.path.exists(dest_path) or not os.path.samefile(source_path, dest_path):
-                        try:
-                            shutil.copy2(source_path, dest_path)
-                        except Exception as e:
-                            logger.error(f"Failed to copy manifest to target depotcache: {e}")
+                if source_path and (not os.path.exists(dest_path) or not os.path.samefile(source_path, dest_path)):
+                    try:
+                        ok, reason, _ = copy_validated_manifest(
+                            source_path,
+                            dest_path,
+                            expected_depot_id=depot_id,
+                            expected_manifest_id=manifest_gid,
+                            allow_zip=True,
+                        )
+                        if not ok:
+                            logger.warning(f"Skipped copying invalid manifest to target depotcache ({manifest_filename}): {reason}")
+                    except Exception as e:
+                        logger.error(f"Failed to copy manifest to target depotcache: {e}")
 
             if owned_manifest_dir and os.path.exists(owned_manifest_dir):
                 shutil.rmtree(owned_manifest_dir, ignore_errors=True)
@@ -2483,34 +2503,43 @@ class PostInstallMixin:
             logger.warning(f"Could not create .DepotDownloader dir for delta cache: {e}")
             return
 
+        from utils.manifest_resolver import copy_validated_manifest
+
         seeded = 0
         for depot_id, manifest_gid in manifests_map.items():
             manifest_filename = f"{depot_id}_{manifest_gid}.manifest"
-            src = os.path.join(depotcache_dir, manifest_filename)
-            if not os.path.exists(src):
-                fallback_src = get_base_path() / "manifests" / manifest_filename
-                if fallback_src.exists():
-                    src = str(fallback_src)
-                else:
-                    logger.debug(f"Delta cache: manifest not found in depotcache, skipping: {manifest_filename}")
-                    continue
-
+            candidates = [
+                os.path.join(depotcache_dir, manifest_filename),
+                str(get_base_path() / "manifests" / manifest_filename),
+            ]
             dst = os.path.join(ddm_dir, manifest_filename)
-            sha_dst = dst + ".sha"
-            try:
-                shutil.copy2(src, dst)
-                # Compute SHA1 of the manifest file — DDM validates this sidecar
-                # to confirm the cached manifest hasn't been corrupted.
-                sha1 = hashlib.sha1()
-                with open(dst, "rb") as f:
-                    for chunk in iter(lambda: f.read(65536), b""):
-                        sha1.update(chunk)
-                with open(sha_dst, "wb") as f:
-                    f.write(sha1.digest())  # raw bytes, not hex — matches DDM's FileSHAHash()
-                seeded += 1
-                logger.debug(f"Delta cache seeded: {manifest_filename} → .DepotDownloader/")
-            except OSError as e:
-                logger.warning(f"Failed to seed delta cache for {manifest_filename}: {e}")
+            seeded_this = False
+            any_exists = False
+            for src in candidates:
+                if not os.path.isfile(src):
+                    continue
+                any_exists = True
+                try:
+                    ok, reason, _ = copy_validated_manifest(
+                        src,
+                        dst,
+                        expected_depot_id=depot_id,
+                        expected_manifest_id=manifest_gid,
+                        allow_zip=True,
+                        write_sha=True,
+                    )
+                    if ok:
+                        seeded += 1
+                        seeded_this = True
+                        logger.debug(f"Delta cache seeded: {manifest_filename} → .DepotDownloader/")
+                        break
+                    logger.warning(f"Delta cache skipped invalid candidate {src} for {manifest_filename}: {reason}")
+                except OSError as e:
+                    logger.warning(f"Failed to seed delta cache for {manifest_filename}: {e}")
+            if not any_exists:
+                logger.debug(f"Delta cache: manifest not found in depotcache, skipping: {manifest_filename}")
+            elif not seeded_this:
+                logger.warning(f"Delta cache: no valid identity-verified manifest available for {manifest_filename}")
 
         # Ensure .assella marker is written for ASSella managed games (never for AT0-M native Steam)
         if not self._is_native_steam_download():

@@ -407,8 +407,22 @@ class SmartUpdateTask(QObject):
                         proxy_url=proxy_url, require_proxy=require_proxy,
                     )
                     if raw_bytes and not s_err:
-                        zf.writestr(f"{d_id}_{d_gid}.manifest", raw_bytes)
-                        gen_mapping[d_id] = d_gid
+                        from utils.manifest_resolver import check_manifest_identity, sanitize_manifest_bytes
+                        clean_bytes = sanitize_manifest_bytes(raw_bytes)
+                        id_res = check_manifest_identity(
+                            clean_bytes,
+                            expected_depot_id=d_id,
+                            expected_manifest_id=d_gid,
+                            allow_zip=True,
+                        )
+                        if id_res.valid:
+                            zf.writestr(f"{d_id}_{d_gid}.manifest", clean_bytes)
+                            gen_mapping[d_id] = d_gid
+                        else:
+                            fail_reason = f"Generated manifest rejected for depot {d_id} ({d_gid}): {id_res.reason}"
+                            logger.warning(f"[SmartUpdate] {fail_reason}")
+                            all_singles_ok = False
+                            break
                     else:
                         fail_reason = s_err or f"Failed to generate manifest for depot {d_id}"
                         logger.warning(

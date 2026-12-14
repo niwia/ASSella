@@ -666,33 +666,29 @@ class DownloadDepotsTask(QObject):
                     dest_manifest_path = os.path.join(dest_depot_downloader, f"{depot_id}_{manifest_id}.manifest")
 
                     if os.path.exists(manifest_file_path):
-                        try:
-                            from utils.manifest_resolver import sanitize_manifest_file
-                            sanitize_manifest_file(manifest_file_path)
-                        except Exception:
-                            pass
-                        shutil.copy2(manifest_file_path, dest_manifest_path)
+                        from utils.manifest_resolver import copy_validated_manifest
+                        ok, reason, _ = copy_validated_manifest(
+                            manifest_file_path,
+                            dest_manifest_path,
+                            expected_depot_id=depot_id,
+                            expected_manifest_id=manifest_id,
+                            allow_zip=True,
+                            sanitize=True,
+                            write_sha=True,
+                        )
+                        if ok:
+                            _sidecar_written_count += 1
+                            logger.info(f"Successfully copied manifest and created SHA sidecar for depot {depot_id} to enable delta patching.")
 
-                        # Calculate SHA1 hash of the manifest file
-                        sha1 = hashlib.sha1()
-                        with open(dest_manifest_path, "rb") as f:
-                            while chunk := f.read(8192):
-                                sha1.update(chunk)
-
-                        # Write the raw bytes of the SHA1 hash to the .sha file (as expected by DDM's Util.LoadManifestFromFile)
-                        with open(dest_manifest_path + ".sha", "wb") as f:
-                            f.write(sha1.digest())
-
-                        _sidecar_written_count += 1
-                        logger.info(f"Successfully copied manifest and created SHA sidecar for depot {depot_id} to enable delta patching.")
-
-                        try:
-                            from utils.manifest_resolver import restore_depot_symlinks
-                            restored_symlinks = restore_depot_symlinks(dest_manifest_path, self.download_dir)
-                            if restored_symlinks:
-                                logger.info(f"Restored {len(restored_symlinks)} symlinks for depot {depot_id}")
-                        except Exception as e:
-                            logger.debug(f"Failed restoring symlinks for depot {depot_id}: {e}")
+                            try:
+                                from utils.manifest_resolver import restore_depot_symlinks
+                                restored_symlinks = restore_depot_symlinks(dest_manifest_path, self.download_dir)
+                                if restored_symlinks:
+                                    logger.info(f"Restored {len(restored_symlinks)} symlinks for depot {depot_id}")
+                            except Exception as e:
+                                logger.debug(f"Failed restoring symlinks for depot {depot_id}: {e}")
+                        else:
+                            logger.warning(f"Skipping invalid manifest sidecar seed for depot {depot_id} ({manifest_id}): {reason}")
                     else:
                         logger.warning(f"Manifest file not found at {manifest_file_path}, skipping delta manifest setup.")
                 except Exception as e:
@@ -968,17 +964,27 @@ class DownloadDepotsTask(QObject):
             return
 
         try:
-            from utils.manifest_resolver import sanitize_manifest_file
-            for fname in os.listdir(temp_manifest_dir):
+            from utils.manifest_resolver import copy_validated_manifest
+            for fname in sorted(os.listdir(temp_manifest_dir)):
                 if fname.endswith(".manifest"):
                     src = os.path.join(temp_manifest_dir, fname)
-                    try:
-                        sanitize_manifest_file(src)
-                    except Exception:
-                        pass
                     dst = os.path.join(central_depotcache_dir, fname)
-                    shutil.copy2(src, dst)
-                    logger.info(f"Copied manifest {fname} to Steam's central depotcache")
+                    stem = fname[:-len(".manifest")]
+                    parts = stem.split("_")
+                    exp_depot = parts[0] if len(parts) == 2 and parts[0].isdigit() else None
+                    exp_gid = parts[1] if len(parts) == 2 and parts[1].isdigit() else None
+                    ok, reason, _ = copy_validated_manifest(
+                        src,
+                        dst,
+                        expected_depot_id=exp_depot,
+                        expected_manifest_id=exp_gid,
+                        allow_zip=True,
+                        sanitize=True,
+                    )
+                    if ok:
+                        logger.info(f"Copied manifest {fname} to Steam's central depotcache")
+                    else:
+                        logger.warning(f"Skipped invalid manifest {fname} for central depotcache: {reason}")
         except Exception as e:
             logger.error(f"Failed to copy manifests to central depotcache: {e}")
 
@@ -1520,6 +1526,7 @@ class DownloadDepotsTask(QObject):
 
             # Fallback 2: check if any {depot_id}_*.manifest exists on disk (manifest_dir, base manifests, depotcache)
             if not manifest_id:
+                from utils.manifest_resolver import check_manifest_identity
                 for search_dir in [
                     manifest_dir,
                     os.path.join(get_base_path(), "manifests"),
@@ -1527,11 +1534,26 @@ class DownloadDepotsTask(QObject):
                 ]:
                     if os.path.exists(search_dir):
                         try:
-                            for fn in os.listdir(search_dir):
+                            for fn in sorted(os.listdir(search_dir)):
                                 if fn.startswith(f"{depot_id_str}_") and fn.endswith(".manifest"):
                                     parts = fn[:-len(".manifest")].split("_")
                                     if len(parts) == 2 and parts[1].isdigit():
-                                        manifest_id = parts[1]
+                                        cand_path = os.path.join(search_dir, fn)
+                                        id_res = check_manifest_identity(
+                                            cand_path,
+                                            expected_depot_id=depot_id_str,
+                                            allow_zip=True,
+                                        )
+                                        if not id_res.valid:
+                                            logger.warning(
+                                                f"[DownloadDepotsTask] Skipping invalid manifest candidate {cand_path}: {id_res.reason}"
+                                            )
+                                            continue
+                                        manifest_id = (
+                                            str(id_res.manifest_id)
+                                            if id_res.manifest_id is not None
+                                            else parts[1]
+                                        )
                                         logger.info(
                                             f"[DownloadDepotsTask] Recovered manifest ID {manifest_id} for depot {depot_id_str} from disk ({fn})"
                                         )
@@ -1603,19 +1625,30 @@ class DownloadDepotsTask(QObject):
                 and os.path.getsize(resume_manifest) > 0
             ):
                 try:
-                    import shutil
-                    os.makedirs(manifest_dir, exist_ok=True)
-                    shutil.copy(resume_manifest, manifest_file_path)
-                    self.progress.emit(
-                        f"Restored manifest for resume: {depot_id}_{manifest_id}.manifest"
+                    from utils.manifest_resolver import copy_validated_manifest
+                    ok, reason, _ = copy_validated_manifest(
+                        resume_manifest,
+                        manifest_file_path,
+                        expected_depot_id=depot_id,
+                        expected_manifest_id=manifest_id,
+                        allow_zip=True,
+                        sanitize=True,
                     )
+                    if ok:
+                        self.progress.emit(
+                            f"Restored manifest for resume: {depot_id}_{manifest_id}.manifest"
+                        )
+                    else:
+                        logger.warning(
+                            f"[DownloadDepotsTask] Rejected resume manifest {resume_manifest} for depot {depot_id} ({manifest_id}): {reason}"
+                        )
                 except Exception as e:
                     self.progress.emit(f"Warning: Failed to copy resume manifest: {e}")
 
             # Fallback 1: check if the manifest exists locally in depotcache,
             # the game's .DepotDownloader folder, or ACCELA's manifests cache.
             if not os.path.exists(manifest_file_path) or os.path.getsize(manifest_file_path) == 0:
-                from utils.manifest_resolver import is_valid_manifest, manifest_gid_of, sanitize_manifest_file
+                from utils.manifest_resolver import check_manifest_identity, sanitize_manifest_file
 
                 local_candidates = []
                 _handoff_dir = game_data.get("_manifest_dir")
@@ -1633,47 +1666,53 @@ class DownloadDepotsTask(QObject):
                 ]
                 for local_mf_cand in local_candidates:
                     if os.path.isfile(local_mf_cand) and os.path.getsize(local_mf_cand) > 0:
+                        tmp_cand_path = None
                         try:
                             import shutil
                             os.makedirs(manifest_dir, exist_ok=True)
-                            shutil.copy2(local_mf_cand, manifest_file_path)
+                            fd, tmp_cand_path = tempfile.mkstemp(
+                                prefix=f".{depot_id}_{manifest_id}.cand-",
+                                dir=manifest_dir,
+                            )
+                            os.close(fd)
+                            shutil.copy2(local_mf_cand, tmp_cand_path)
                             try:
-                                sanitize_manifest_file(manifest_file_path)
+                                sanitize_manifest_file(tmp_cand_path)
                             except Exception as san_err:
                                 logger.debug(f"[DownloadDepotsTask] Local manifest sanitize skipped ({local_mf_cand}): {san_err}")
-                            if not is_valid_manifest(manifest_file_path):
-                                try:
-                                    os.remove(manifest_file_path)
-                                except OSError as rm_err:
-                                    logger.debug(f"[DownloadDepotsTask] Could not remove invalid cached manifest {manifest_file_path}: {rm_err}")
-                                continue
-                            # Filename GID can lie: a stale cache copy may hold a
-                            # different manifest internally. Reject only the copy.
-                            internal_gid = manifest_gid_of(manifest_file_path)
-                            try:
-                                requested_gid = int(str(manifest_id).strip())
-                            except (TypeError, ValueError):
-                                requested_gid = None
-                            if internal_gid is not None and requested_gid is not None and internal_gid != requested_gid:
+                            cand_res = check_manifest_identity(
+                                tmp_cand_path,
+                                expected_depot_id=depot_id,
+                                expected_manifest_id=manifest_id,
+                                allow_zip=True,
+                            )
+                            if not cand_res.valid:
                                 logger.warning(
-                                    f"[DownloadDepotsTask] Cached manifest GID mismatch for depot {depot_id}: "
-                                    f"requested {requested_gid}, internal {internal_gid}; discarding copy {manifest_file_path}"
+                                    f"[DownloadDepotsTask] Cached manifest rejected for depot {depot_id} ({manifest_id}) at {local_mf_cand}: {cand_res.reason}"
                                 )
                                 try:
-                                    os.remove(manifest_file_path)
+                                    os.remove(tmp_cand_path)
                                 except OSError as rm_err:
-                                    logger.debug(f"[DownloadDepotsTask] Could not remove GID-mismatched cached manifest {manifest_file_path}: {rm_err}")
+                                    logger.debug(f"[DownloadDepotsTask] Could not remove invalid cached manifest {tmp_cand_path}: {rm_err}")
                                 continue
+                            os.replace(tmp_cand_path, manifest_file_path)
+                            tmp_cand_path = None
                             self.progress.emit(
                                 f"Recovered manifest from local cache: {depot_id}_{manifest_id}.manifest"
                             )
                             break
                         except Exception as e:
+                            if tmp_cand_path and os.path.exists(tmp_cand_path):
+                                try:
+                                    os.remove(tmp_cand_path)
+                                except OSError:
+                                    pass
                             self.progress.emit(f"Warning: Failed to copy local cached manifest: {e}")
 
             # Fallback 2: if manifest is missing or empty, generate single manifest directly via at0-m/Hubcap
             prep_gen_err = ""
             if not os.path.exists(manifest_file_path) or os.path.getsize(manifest_file_path) == 0:
+                from utils.manifest_resolver import write_validated_manifest_bytes
                 self.progress.emit(f"Manifest file {os.path.basename(manifest_file_path)} is missing/invalid. Requesting manifest via at0-m (Steam CDN) / Hubcap...")
                 try:
                     from core import morrenus_api
@@ -1692,13 +1731,24 @@ class DownloadDepotsTask(QObject):
                     if gen_err:
                         prep_gen_err = redact_proxy_text(gen_err)
                     if manifest_bytes:
-                        os.makedirs(os.path.dirname(manifest_file_path), exist_ok=True)
-                        with open(manifest_file_path, "wb") as mf:
-                            mf.write(manifest_bytes)
-                        self.progress.emit(f"Successfully generated single manifest: {os.path.basename(manifest_file_path)}")
+                        ok, v_reason, _ = write_validated_manifest_bytes(
+                            manifest_file_path,
+                            manifest_bytes,
+                            expected_depot_id=depot_id,
+                            expected_manifest_id=manifest_id,
+                            allow_zip=True,
+                            sanitize=True,
+                        )
+                        if ok:
+                            self.progress.emit(f"Successfully generated single manifest: {os.path.basename(manifest_file_path)}")
+                        else:
+                            msg = f"Generated manifest rejected for depot {depot_id} ({manifest_id}): {v_reason}"
+                            logger.warning(f"[DownloadDepotsTask] {msg}")
+                            prep_gen_err = f"{prep_gen_err}; {msg}" if prep_gen_err else msg
                     else:
                         logger.warning(f"Single manifest generation failed ({gen_err}). Falling back to bundle download...")
                         import zipfile
+                        from utils.steam_manifest import tolerant_read_zip_member
                         app_id = appid_str
                         target_branch = game_data.get("branch") or morrenus_api.get_selected_branch(app_id)
                         _bundle_kw = proxy_provider_kwargs(
@@ -1714,23 +1764,55 @@ class DownloadDepotsTask(QObject):
                             with zipfile.ZipFile(fpath, "r") as zip_ref:
                                 for item_name in zip_ref.namelist():
                                     if item_name.endswith(".manifest"):
-                                        dest_item_path = os.path.join(manifest_dir, os.path.basename(item_name))
-                                        with open(dest_item_path, "wb") as mf:
-                                            mf.write(zip_ref.read(item_name))
-                                        self.progress.emit(f"Successfully extracted fallback manifest: {os.path.basename(dest_item_path)}")
+                                        base_mf = os.path.basename(item_name)
+                                        stem_parts = base_mf[:-len(".manifest")].split("_")
+                                        item_did = stem_parts[0] if len(stem_parts) == 2 and stem_parts[0].isdigit() else depot_id
+                                        item_gid = stem_parts[1] if len(stem_parts) == 2 and stem_parts[1].isdigit() else None
+                                        dest_item_path = os.path.join(manifest_dir, base_mf)
+                                        raw_member = tolerant_read_zip_member(zip_ref, item_name, zip_path=fpath)
+                                        ok, m_reason, _ = write_validated_manifest_bytes(
+                                            dest_item_path,
+                                            raw_member,
+                                            expected_depot_id=item_did,
+                                            expected_manifest_id=item_gid,
+                                            allow_zip=True,
+                                            sanitize=True,
+                                        )
+                                        if ok:
+                                            self.progress.emit(f"Successfully extracted fallback manifest: {base_mf}")
+                                        else:
+                                            logger.warning(
+                                                f"[DownloadDepotsTask] Skipping invalid bundle member {base_mf}: {m_reason}"
+                                            )
                 except Exception as e:
                     prep_gen_err = redact_proxy_text(e)
                     self.progress.emit(f"Warning: Failed to fetch fallback manifest from Hubcap: {redact_proxy_text(e)}")
 
-            # Pre-download Sanity Check: Ensure valid non-empty manifest file exists on disk
-            from utils.manifest_resolver import sanitize_manifest_file, is_valid_manifest, validate_manifest_reason
+            # Pre-download Sanity Check: Ensure valid identity-verified manifest file exists on disk
+            from utils.manifest_resolver import (
+                check_manifest_identity,
+                sanitize_manifest_file,
+                write_validated_manifest_bytes,
+            )
             try:
-                sanitize_manifest_file(manifest_file_path)
+                if os.path.exists(manifest_file_path):
+                    sanitize_manifest_file(manifest_file_path)
             except Exception as _m_san_err:
                 logger.debug(f"[DownloadDepotsTask] Failed to sanitize manifest {manifest_file_path}: {_m_san_err}")
 
-            if not os.path.exists(manifest_file_path) or not is_valid_manifest(manifest_file_path):
-                _, pre_reason = validate_manifest_reason(manifest_file_path)
+            pre_res = check_manifest_identity(
+                manifest_file_path,
+                expected_depot_id=depot_id,
+                expected_manifest_id=manifest_id,
+                allow_zip=True,
+            )
+            if not pre_res.valid:
+                pre_reason = pre_res.reason
+                if os.path.exists(manifest_file_path):
+                    try:
+                        os.remove(manifest_file_path)
+                    except OSError as rm_err:
+                        logger.debug(f"[DownloadDepotsTask] Failed removing invalid manifest {manifest_file_path}: {rm_err}")
                 # Try emergency wudrm recovery before giving up
                 emergency_ok = False
                 em_err = ""
@@ -1754,16 +1836,18 @@ class DownloadDepotsTask(QObject):
                     if em_gen_err:
                         em_err = redact_proxy_text(em_gen_err)
                     if em_bytes:
-                        from utils.manifest_resolver import sanitize_manifest_bytes
-                        em_clean = sanitize_manifest_bytes(em_bytes)
-                        if is_valid_manifest(em_clean):
-                            os.makedirs(os.path.dirname(manifest_file_path), exist_ok=True)
-                            with open(manifest_file_path, "wb") as mf:
-                                mf.write(em_clean)
+                        ok, v_reason, _ = write_validated_manifest_bytes(
+                            manifest_file_path,
+                            em_bytes,
+                            expected_depot_id=depot_id,
+                            expected_manifest_id=manifest_id,
+                            allow_zip=True,
+                            sanitize=True,
+                        )
+                        if ok:
                             emergency_ok = True
                             self.progress.emit(f"Emergency recovered valid manifest for depot {depot_id} via wudrm/Steam CDN")
                         else:
-                            _, v_reason = validate_manifest_reason(em_clean)
                             em_err = f"recovered payload invalid ({v_reason})"
                 except Exception as _em_err:
                     em_err = redact_proxy_text(_em_err)

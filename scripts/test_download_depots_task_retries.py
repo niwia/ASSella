@@ -31,6 +31,26 @@ import core.tasks.download_depots_task as ddt
 from core.tasks.download_depots_task import DownloadDepotsTask
 
 
+def _make_manifest_bytes(depot_id: int, manifest_id: int, marker: str = "bin/game.exe") -> bytes:
+    def _varint(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            out.append(b | 0x80 if v else b)
+            if not v:
+                return bytes(out)
+    mapping = _varint((1 << 3) | 2) + _varint(len(marker.encode())) + marker.encode() + _varint((2 << 3) | 0) + b"\x00"
+    payload = _varint((1 << 3) | 2) + _varint(len(mapping)) + mapping
+    meta = _varint((1 << 3) | 0) + _varint(int(depot_id)) + _varint((2 << 3) | 0) + _varint(int(manifest_id))
+    return (
+        b"\xd0\x17\xf6\x71" + len(payload).to_bytes(4, "little") + payload
+        + b"\xbe\x12\x48\x1f" + len(meta).to_bytes(4, "little") + meta
+        + b"\x17\xb8\x81\x1b\x00\x00\x00\x00"
+        + b"\xab\x15\xc4\x32"
+    )
+
+
 class TestDownloadDepotsTaskRetries(unittest.TestCase):
     def setUp(self):
         self.task = DownloadDepotsTask()
@@ -148,7 +168,7 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         os.makedirs(mf_dir, exist_ok=True)
         mf_path = os.path.join(mf_dir, f"{depot_id}_{manifest_id}.manifest")
         with open(mf_path, "wb") as f:
-            f.write(b"mock_manifest_bytes")
+            f.write(_make_manifest_bytes(int(depot_id), int(manifest_id)))
 
         dest_dir = tempfile.mkdtemp()
         self.task.download_dir = dest_dir
@@ -646,7 +666,7 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         import zipfile as _zipfile
         from utils.manifest_resolver import validate_manifest_reason
 
-        member_bytes = b"\xd0\x17\xf6\x71" + b"\x00" * 16
+        member_bytes = b"\xd0\x17\xf6\x71\x00\x00\x00\x00\xab\x15\xc4\x32"
         buf = _io.BytesIO()
         with _zipfile.ZipFile(buf, "w") as zf:
             zf.writestr("111_22.manifest", member_bytes)
@@ -720,8 +740,8 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         key = "a" * 64
         appid, depot_id, gid = "4242", "4243", "99999"
         fname = f"{depot_id}_{gid}.manifest"
-        manifest_bytes = b"\xd0\x17\xf6\x71" + b"per-run-manifest-marker"
-        stale_bytes = b"\xd0\x17\xf6\x71" + b"stale-fixed-dir-marker"
+        manifest_bytes = _make_manifest_bytes(int(depot_id), int(gid), marker="per-run.bin")
+        stale_bytes = _make_manifest_bytes(int(depot_id), int(gid), marker="stale.bin")
         lua = (
             f'addappid({appid},0,"{key}") -- Test Game\n'
             f'addappid({depot_id},1,"{key}")\n'

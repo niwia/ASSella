@@ -1206,27 +1206,58 @@ class CLITaskManager:
                     shutil.rmtree(owned_manifest_dir)
                 return
 
+            from utils.manifest_resolver import check_manifest_identity, copy_validated_manifest
+
             moved_count = 0
             for depot_id, manifest_gid in manifests_map.items():
                 manifest_filename = f"{depot_id}_{manifest_gid}.manifest"
                 ddm_src = os.path.join(game_ddm_dir, manifest_filename) if game_ddm_dir else ""
                 dest = os.path.join(target_depotcache_dir, manifest_filename)
-                temp_src = ""
-                for cand_dir in candidate_dirs:
-                    cand = os.path.join(cand_dir, manifest_filename)
-                    if os.path.exists(cand):
-                        temp_src = cand
+                candidates = [
+                    os.path.join(cand_dir, manifest_filename)
+                    for cand_dir in candidate_dirs
+                ]
+                if ddm_src:
+                    candidates.append(ddm_src)
+
+                copied_ok = False
+                for src in candidates:
+                    if not os.path.isfile(src):
+                        continue
+                    if os.path.abspath(src) == os.path.abspath(dest):
+                        if check_manifest_identity(
+                            src,
+                            expected_depot_id=depot_id,
+                            expected_manifest_id=manifest_gid,
+                            allow_zip=True,
+                        ).valid:
+                            copied_ok = True
+                            break
+                        continue
+                    ok, reason, _ = copy_validated_manifest(
+                        src,
+                        dest,
+                        expected_depot_id=depot_id,
+                        expected_manifest_id=manifest_gid,
+                        allow_zip=True,
+                    )
+                    if ok:
+                        copied_ok = True
+                        moved_count += 1
                         break
-                if temp_src:
-                    if owned_manifest_dir and os.path.normpath(os.path.dirname(temp_src)) == os.path.normpath(owned_manifest_dir):
-                        shutil.move(temp_src, dest)
-                    else:
-                        # Legacy fixed-dir file: copy, never move/delete shared state.
-                        shutil.copy2(temp_src, dest)
-                    moved_count += 1
-                elif ddm_src and os.path.exists(ddm_src) and not os.path.exists(dest):
-                    shutil.copy2(ddm_src, dest)
-                    moved_count += 1
+                    self.logger.warning(
+                        f"Ignoring invalid manifest {src} for {manifest_filename}: {reason}"
+                    )
+                if not copied_ok and os.path.isfile(dest):
+                    if not check_manifest_identity(
+                        dest,
+                        expected_depot_id=depot_id,
+                        expected_manifest_id=manifest_gid,
+                        allow_zip=True,
+                    ).valid:
+                        self.logger.warning(
+                            f"Existing depotcache manifest {dest} failed validation and no valid replacement was found"
+                        )
 
             if moved_count:
                 self.logger.info(f"Moved {moved_count} manifest files to depotcache.")

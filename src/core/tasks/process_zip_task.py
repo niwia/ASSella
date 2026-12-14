@@ -407,17 +407,33 @@ class ProcessZipTask:
                         except Exception as _lua_arch_err:
                             logger.debug(f"Failed to archive LUA backup: {_lua_arch_err}")
 
+                from utils.manifest_resolver import check_manifest_identity, sanitize_manifest_bytes
+
                 manifest_files = {}
                 for f in zip_ref.namelist():
                     if f.endswith(".manifest"):
                         from utils.steam_manifest import tolerant_read_zip_member
                         mf_data = tolerant_read_zip_member(zip_ref, f, zip_path=zip_path)
+                        base_name = os.path.basename(f)
                         try:
-                            from utils.manifest_resolver import sanitize_manifest_bytes
                             mf_data = sanitize_manifest_bytes(mf_data)
                         except Exception as e:
-                            logger.warning(f"[ProcessZipTask] manifest {os.path.basename(f)} could not be sanitised: {e}")
-                        manifest_files[os.path.basename(f)] = mf_data
+                            logger.warning(f"[ProcessZipTask] manifest {base_name} could not be sanitised: {e}")
+                        parts = base_name[:-len(".manifest")].split("_")
+                        exp_did = parts[0] if len(parts) == 2 and parts[0].isdigit() else None
+                        exp_gid = parts[1] if len(parts) == 2 and parts[1].isdigit() else None
+                        id_res = check_manifest_identity(
+                            mf_data,
+                            expected_depot_id=exp_did,
+                            expected_manifest_id=exp_gid,
+                            allow_zip=True,
+                        )
+                        if not id_res.valid:
+                            logger.warning(
+                                f"[ProcessZipTask] Ignoring invalid manifest {base_name} from ZIP: {id_res.reason}"
+                            )
+                            continue
+                        manifest_files[base_name] = mf_data
 
                 for depot_id_manifest in manifest_files:
                     # Validate both halves: these become depotcache filenames
@@ -507,12 +523,23 @@ class ProcessZipTask:
                                         game_data.setdefault("manifests", {})[did] = mid
                                     if mf_file.name not in manifest_files:
                                         try:
+                                            from utils.manifest_resolver import check_manifest_identity, sanitize_manifest_bytes
                                             raw_bytes = mf_file.read_bytes()
                                             try:
-                                                from utils.manifest_resolver import sanitize_manifest_bytes
                                                 raw_bytes = sanitize_manifest_bytes(raw_bytes)
                                             except Exception as e:
                                                 logger.warning(f"[ProcessZipTask] manifest {mf_file.name} could not be sanitised: {e}")
+                                            id_res = check_manifest_identity(
+                                                raw_bytes,
+                                                expected_depot_id=did,
+                                                expected_manifest_id=mid,
+                                                allow_zip=True,
+                                            )
+                                            if not id_res.valid:
+                                                logger.warning(
+                                                    f"[ProcessZipTask] Ignoring invalid cached manifest {mf_file}: {id_res.reason}"
+                                                )
+                                                continue
                                             manifest_files[mf_file.name] = raw_bytes
                                         except Exception as e:
                                             logger.debug(f"[ProcessZipTask] could not read {mf_file}: {e}")
@@ -1077,10 +1104,11 @@ class ProcessZipTask:
                                 found_manifest = None
                                 actual_mid = str(m_mid) if m_mid else None
 
-                                # Check if already on disk (0ms)
+                                # Check if already on disk (durable cache first, legacy temp last).
+                                from utils.manifest_resolver import check_manifest_identity
                                 for s_dir in [
-                                    Path(tempfile.gettempdir()) / "mistwalker_manifests",
                                     Path(get_base_path()) / "manifests",
+                                    Path(tempfile.gettempdir()) / "mistwalker_manifests",
                                 ]:
                                     if not s_dir.exists():
                                         continue
@@ -1088,17 +1116,44 @@ class ProcessZipTask:
                                         cand = s_dir / f"{m_did}_{actual_mid}.manifest"
                                         if cand.exists():
                                             try:
-                                                found_manifest = cand.read_bytes()
-                                                break
+                                                cand_bytes = cand.read_bytes()
+                                                id_res = check_manifest_identity(
+                                                    cand_bytes,
+                                                    expected_depot_id=m_did,
+                                                    expected_manifest_id=actual_mid,
+                                                    allow_zip=True,
+                                                )
+                                                if id_res.valid:
+                                                    found_manifest = cand_bytes
+                                                    break
+                                                logger.warning(
+                                                    f"[ProcessZipTask] Ignoring invalid cached manifest {cand}: {id_res.reason}"
+                                                )
                                             except Exception as e:
                                                 logger.debug(f"[ProcessZipTask] could not read {cand}: {e}")
-                                    # Fallback: scan for any manifest matching this depot ID
-                                    for mf in s_dir.glob(f"{m_did}_*.manifest"):
+                                        continue
+                                    # Fallback only when manifest GID was not yet known
+                                    for mf in sorted(s_dir.glob(f"{m_did}_*.manifest")):
                                         parts = mf.stem.split("_")
                                         if len(parts) == 2 and parts[1].isdigit():
                                             try:
-                                                found_manifest = mf.read_bytes()
-                                                actual_mid = parts[1]
+                                                cand_bytes = mf.read_bytes()
+                                                id_res = check_manifest_identity(
+                                                    cand_bytes,
+                                                    expected_depot_id=m_did,
+                                                    allow_zip=True,
+                                                )
+                                                if not id_res.valid:
+                                                    logger.warning(
+                                                        f"[ProcessZipTask] Ignoring invalid cached manifest {mf}: {id_res.reason}"
+                                                    )
+                                                    continue
+                                                found_manifest = cand_bytes
+                                                actual_mid = (
+                                                    str(id_res.manifest_id)
+                                                    if id_res.manifest_id is not None
+                                                    else parts[1]
+                                                )
                                                 break
                                             except Exception as e:
                                                 logger.debug(f"[ProcessZipTask] could not read {mf}: {e}")
@@ -1186,21 +1241,41 @@ class ProcessZipTask:
                                 elif str(m_did) in fetched_results:
                                     actual_mid, raw_bytes, g_err = fetched_results[str(m_did)]
                                     if raw_bytes and not g_err:
-                                        found_manifest = raw_bytes
+                                        from utils.manifest_resolver import write_validated_manifest_bytes, sanitize_manifest_bytes
+                                        try:
+                                            clean_bytes = sanitize_manifest_bytes(raw_bytes)
+                                        except Exception as san_err:
+                                            logger.warning(f"[ProcessZipTask] manifest {m_did}_{actual_mid} could not be sanitised: {san_err}")
+                                            clean_bytes = raw_bytes
                                         # Durable cache only: the fixed shared temp
                                         # dir is never written (per-run dir below
                                         # carries this copy to downstream tasks).
+                                        saved_ok = False
+                                        v_reason = ""
                                         for s_dir in [
                                             Path(get_base_path()) / "manifests",
                                         ]:
                                             try:
-                                                s_dir.mkdir(parents=True, exist_ok=True)
-                                                (s_dir / f"{m_did}_{actual_mid}.manifest").write_bytes(raw_bytes)
+                                                ok, v_reason, validated_bytes = write_validated_manifest_bytes(
+                                                    s_dir / f"{m_did}_{actual_mid}.manifest",
+                                                    clean_bytes,
+                                                    expected_depot_id=m_did,
+                                                    expected_manifest_id=actual_mid,
+                                                    allow_zip=True,
+                                                )
+                                                if ok and validated_bytes is not None:
+                                                    found_manifest = validated_bytes
+                                                    saved_ok = True
+                                                else:
+                                                    logger.warning(
+                                                        f"[ProcessZipTask] Rejected invalid fetched manifest for depot {m_did} ({actual_mid}): {v_reason}"
+                                                    )
                                             except Exception as e:
                                                 logger.debug(f"[ProcessZipTask] could not cache the manifest in {s_dir}: {e}")
-                                        logger.info(
-                                            f"[ProcessZipTask] at0-m successfully fetched missing manifest {m_did}_{actual_mid}"
-                                        )
+                                        if saved_ok:
+                                            logger.info(
+                                                f"[ProcessZipTask] at0-m successfully fetched missing manifest {m_did}_{actual_mid}"
+                                            )
                                     elif g_err and "aborted" in str(g_err).lower():
                                         # Not a depot-specific failure: the breaker fired
                                         # because the network was already gone.
@@ -1516,15 +1591,24 @@ class ProcessZipTask:
                     # Per-run private dir: the fixed shared mistwalker_manifests
                     # dir is a read-only legacy fallback for other consumers,
                     # never written here (concurrent jobs must not collide).
+                    from utils.manifest_resolver import write_validated_manifest_bytes
                     manifest_dir = tempfile.mkdtemp(prefix="mistwalker_manifests_")
                     for name, content in manifest_files.items():
-                        try:
-                            from utils.manifest_resolver import sanitize_manifest_bytes
-                            content = sanitize_manifest_bytes(content)
-                        except Exception as e:
-                            logger.warning(f"[ProcessZipTask] manifest {name} could not be sanitised: {e}")
-                        with open(os.path.join(manifest_dir, name), "wb") as f:
-                            f.write(content)
+                        parts = name.replace(".manifest", "").split("_")
+                        exp_did = parts[0] if len(parts) == 2 and parts[0].isdigit() else None
+                        exp_gid = parts[1] if len(parts) == 2 and parts[1].isdigit() else None
+                        ok, reason, _ = write_validated_manifest_bytes(
+                            os.path.join(manifest_dir, name),
+                            content,
+                            expected_depot_id=exp_did,
+                            expected_manifest_id=exp_gid,
+                            allow_zip=True,
+                            sanitize=True,
+                        )
+                        if not ok:
+                            logger.warning(
+                                f"[ProcessZipTask] Skipping invalid manifest {name} during per-run staging: {reason}"
+                            )
                     game_data["_manifest_dir"] = manifest_dir
 
             if require_proxy:

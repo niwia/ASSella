@@ -391,12 +391,22 @@ def save_manifest_with_sidecar(
     manifest_file = out_path / f"{depot_id}_{manifest_id}.manifest"
     sha_file = out_path / f"{depot_id}_{manifest_id}.manifest.sha"
 
-    with open(manifest_file, "wb") as f:
-        f.write(manifest_bytes)
+    from utils.manifest_resolver import write_validated_manifest_bytes
 
-    sha1_digest = hashlib.sha1(manifest_bytes).digest()
-    with open(sha_file, "wb") as f:
-        f.write(sha1_digest)
+    ok, reason, written = write_validated_manifest_bytes(
+        manifest_file,
+        manifest_bytes,
+        expected_depot_id=depot_id,
+        expected_manifest_id=manifest_id,
+        allow_zip=True,
+        require_identity=False,
+        sanitize=False,
+        write_sha=True,
+    )
+    if not ok or written is None:
+        raise ValueError(
+            f"Refusing invalid manifest for depot {depot_id} ({manifest_id}): {reason}"
+        )
 
     logger.info(f"Saved manifest to {manifest_file} (SHA sidecar: {sha_file.name})")
     return manifest_file, sha_file

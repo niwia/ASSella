@@ -1739,9 +1739,19 @@ def trigger_rollback_job(dialog, depot_id, build_id: str, manifest_id: str = Non
     global_manifests_dir = get_base_path() / "manifests"
     global_manifests_dir.mkdir(parents=True, exist_ok=True)
 
+    from utils.manifest_resolver import check_manifest_identity, write_validated_manifest_bytes
+
     missing_manifests = {
         did: mid for did, mid in depots_map.items()
-        if not (global_manifests_dir / f"{did}_{mid}.manifest").exists()
+        if not (
+            (global_manifests_dir / f"{did}_{mid}.manifest").is_file()
+            and check_manifest_identity(
+                global_manifests_dir / f"{did}_{mid}.manifest",
+                expected_depot_id=did,
+                expected_manifest_id=mid,
+                allow_zip=True,
+            ).valid
+        )
     }
 
     if not missing_manifests:
@@ -1760,7 +1770,12 @@ def trigger_rollback_job(dialog, depot_id, build_id: str, manifest_id: str = Non
             from core.manifest_provider import generate_single_manifest
             for d_id, m_id in missing_manifests.items():
                 mf_dest = global_manifests_dir / f"{d_id}_{m_id}.manifest"
-                if mf_dest.exists():
+                if mf_dest.is_file() and check_manifest_identity(
+                    mf_dest,
+                    expected_depot_id=d_id,
+                    expected_manifest_id=m_id,
+                    allow_zip=True,
+                ).valid:
                     continue
                 data, err = generate_single_manifest(d_id, m_id)
                 if not data:
@@ -1769,8 +1784,20 @@ def trigger_rollback_job(dialog, depot_id, build_id: str, manifest_id: str = Non
                         f"(GID {m_id}): {err or 'the configured provider returned no data'}"
                     )
                     break
-                with open(mf_dest, "wb") as f:
-                    f.write(data)
+                ok, v_reason, _ = write_validated_manifest_bytes(
+                    mf_dest,
+                    data,
+                    expected_depot_id=d_id,
+                    expected_manifest_id=m_id,
+                    allow_zip=True,
+                    sanitize=True,
+                )
+                if not ok:
+                    error_msg = (
+                        f"Generated manifest for depot {d_id} "
+                        f"(GID {m_id}) failed validation: {v_reason}"
+                    )
+                    break
         except Exception as e:
             logger.error(f"Error generating manifests: {e}", exc_info=True)
             error_msg = str(e)

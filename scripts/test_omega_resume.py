@@ -128,6 +128,26 @@ def _embed_spec_intent(out_dir: Path, intent) -> None:
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
 
 
+def _make_manifest_bytes(depot_id: int, manifest_id: int, marker: str = "bin/game.exe") -> bytes:
+    def _varint(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            out.append(b | 0x80 if v else b)
+            if not v:
+                return bytes(out)
+    mapping = _varint((1 << 3) | 2) + _varint(len(marker.encode())) + marker.encode() + _varint((2 << 3) | 0) + b"\x00"
+    payload = _varint((1 << 3) | 2) + _varint(len(mapping)) + mapping
+    meta = _varint((1 << 3) | 0) + _varint(int(depot_id)) + _varint((2 << 3) | 0) + _varint(int(manifest_id))
+    return (
+        b"\xd0\x17\xf6\x71" + len(payload).to_bytes(4, "little") + payload
+        + b"\xbe\x12\x48\x1f" + len(meta).to_bytes(4, "little") + meta
+        + b"\x17\xb8\x81\x1b\x00\x00\x00\x00"
+        + b"\xab\x15\xc4\x32"
+    )
+
+
 class TestOmegaResume(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="omega-resume-test-")
@@ -212,7 +232,7 @@ class TestOmegaResume(unittest.TestCase):
     def test_build_resume_game_data_and_dismiss(self):
         game_dir = Path(self.tmp) / "SteamLib" / "steamapps" / "common" / "MyGame"
         manifest = Path(self.tmp) / "481_999.manifest"
-        manifest.write_bytes(b"manifest-payload-bytes")
+        manifest.write_bytes(_make_manifest_bytes(481, 999))
         _write_job_spec(
             game_dir,
             app_id=480,
@@ -808,7 +828,8 @@ class TestOmegaResume(unittest.TestCase):
         game_dir = dest_lib / "steamapps" / "common" / "Spacewar"
         ddm_dir = game_dir / ".DepotDownloader"
         ddm_dir.mkdir(parents=True)
-        (ddm_dir / "481_999.manifest").write_bytes(b"manifest-from-omega")
+        expected_bytes = _make_manifest_bytes(481, 999)
+        (ddm_dir / "481_999.manifest").write_bytes(expected_bytes)
 
         tm = CLITaskManager(MagicMock(), logging.getLogger("test"))
         tm.game_data = {"appid": "480", "installdir": "Spacewar", "manifests": {"481": "999"}}
@@ -818,7 +839,7 @@ class TestOmegaResume(unittest.TestCase):
             tm._move_manifests_to_depotcache()
         copied = dest_lib / "depotcache" / "481_999.manifest"
         self.assertTrue(copied.is_file())
-        self.assertEqual(copied.read_bytes(), b"manifest-from-omega")
+        self.assertEqual(copied.read_bytes(), expected_bytes)
 
     def test_steam_worker_connect_and_login_skips_redundant_wait_when_already_logged_on(self):
         from core.steam_api import _SteamClientWorker

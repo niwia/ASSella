@@ -59,6 +59,26 @@ RUST_INTENT_FIELDS = {
 }
 
 
+def _make_manifest_bytes(depot_id: int, manifest_id: int, marker: str = "bin/game.exe") -> bytes:
+    def _varint(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            out.append(b | 0x80 if v else b)
+            if not v:
+                return bytes(out)
+    mapping = _varint((1 << 3) | 2) + _varint(len(marker.encode())) + marker.encode() + _varint((2 << 3) | 0) + b"\x00"
+    payload = _varint((1 << 3) | 2) + _varint(len(mapping)) + mapping
+    meta = _varint((1 << 3) | 0) + _varint(int(depot_id)) + _varint((2 << 3) | 0) + _varint(int(manifest_id))
+    return (
+        b"\xd0\x17\xf6\x71" + len(payload).to_bytes(4, "little") + payload
+        + b"\xbe\x12\x48\x1f" + len(meta).to_bytes(4, "little") + meta
+        + b"\x17\xb8\x81\x1b\x00\x00\x00\x00"
+        + b"\xab\x15\xc4\x32"
+    )
+
+
 class TestIntentProducerContract(unittest.TestCase):
     def setUp(self):
         from PyQt6.QtWidgets import QApplication
@@ -479,8 +499,8 @@ class TestRecoverySeamRegressions(unittest.TestCase):
         task.dest_path = str(Path(self.tmp) / "lib")
         depotcache = Path(self.tmp) / "lib" / "depotcache"
         depotcache.mkdir(parents=True)
-        (depotcache / "481_999.manifest").write_bytes(b"manifest-481")
-        (depotcache / "482_888.manifest").write_bytes(b"manifest-482")
+        (depotcache / "481_999.manifest").write_bytes(_make_manifest_bytes(481, 999))
+        (depotcache / "482_888.manifest").write_bytes(_make_manifest_bytes(482, 888))
         dead_tmp = Path(self.tmp) / "mistwalker_manifests"
         entries = [
             {"depot_id": "481", "manifest_id": "999", "manifest_path": str(dead_tmp / "481_999.manifest")},

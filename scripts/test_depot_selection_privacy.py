@@ -94,13 +94,36 @@ def _generic_depots(n):
     }
 
 
+def _make_manifest_bytes(depot_id: int, manifest_id: int, marker: str = "bin/game.exe") -> bytes:
+    def _varint(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            out.append(b | 0x80 if v else b)
+            if not v:
+                return bytes(out)
+    mapping = _varint((1 << 3) | 2) + _varint(len(marker.encode())) + marker.encode() + _varint((2 << 3) | 0) + b"\x00"
+    payload = _varint((1 << 3) | 2) + _varint(len(mapping)) + mapping
+    meta = _varint((1 << 3) | 0) + _varint(int(depot_id)) + _varint((2 << 3) | 0) + _varint(int(manifest_id))
+    return (
+        b"\xd0\x17\xf6\x71" + len(payload).to_bytes(4, "little") + payload
+        + b"\xbe\x12\x48\x1f" + len(meta).to_bytes(4, "little") + meta
+        + b"\x17\xb8\x81\x1b\x00\x00\x00\x00"
+        + b"\xab\x15\xc4\x32"
+    )
+
+
 class _Recorder:
-    def __init__(self, result=None):
+    def __init__(self, result=None, fn=None):
         self.result = result
+        self.fn = fn
         self.calls = []
 
     def __call__(self, *a, **kw):
         self.calls.append((a, kw))
+        if self.fn is not None:
+            return self.fn(*a, **kw)
         return self.result
 
 
@@ -723,7 +746,7 @@ def main() -> int:
                 "10": {"manifests": {"public": {"gid": "888", "size": "10"}}},
                 "11": {"manifests": {"public": {"gid": "999", "size": "10"}}},
             }})
-        _smart_gen = _Recorder(result=(b"manifest-bytes", None))
+        _smart_gen = _Recorder(fn=lambda d, g, **kw: (_make_manifest_bytes(int(d), int(g)), None))
         _smart_mgr_calls = []
 
         class _SmartMgr:

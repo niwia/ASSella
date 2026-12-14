@@ -1710,19 +1710,30 @@ class ZipImportConfirmationDialog(QDialog):
                         logger.info(f"[ZipConfirmDialog] Auto-fetching missing manifest {d_id}_{m_id} via MRC/Steam CDN...")
                         raw_bytes, g_err = morrenus_api.generate_single_manifest(d_id, m_id, depot_key=d_key)
                         if raw_bytes and not g_err:
-                            fetched_manifests[f"{d_id}_{m_id}.manifest"] = raw_bytes
-                            # Also cache on disk for downstream tasks: durable
-                            # base manifests only (downstream already reads it);
-                            # never write the fixed shared temp dir.
+                            from utils.manifest_resolver import write_validated_manifest_bytes
                             from utils.helpers import get_base_path
+                            clean_written = None
                             for s_dir in [
                                 Path(get_base_path()) / "manifests",
                             ]:
                                 try:
-                                    s_dir.mkdir(parents=True, exist_ok=True)
-                                    (s_dir / f"{d_id}_{m_id}.manifest").write_bytes(raw_bytes)
+                                    ok, v_reason, clean_written = write_validated_manifest_bytes(
+                                        s_dir / f"{d_id}_{m_id}.manifest",
+                                        raw_bytes,
+                                        expected_depot_id=d_id,
+                                        expected_manifest_id=m_id,
+                                        allow_zip=True,
+                                        sanitize=True,
+                                    )
+                                    if not ok:
+                                        logger.warning(
+                                            f"[ZipConfirm] Rejected invalid manifest {d_id}_{m_id}: {v_reason}"
+                                        )
+                                        clean_written = None
                                 except Exception as e:
                                     logger.debug(f"[ZipConfirm] Could not write {d_id}_{m_id}.manifest: {e}")
+                            if clean_written is not None:
+                                fetched_manifests[f"{d_id}_{m_id}.manifest"] = clean_written
 
                     # Inject fetched manifests into zip file so ProcessZipTask reads them directly
                     if fetched_manifests and os.path.exists(self.zip_path):

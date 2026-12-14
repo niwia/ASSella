@@ -157,7 +157,7 @@ def sync_manifests_to_depotcache(appid: str, dest_path: str = "") -> int:
 
     copied = 0
     from utils.steam_manifest import tolerant_read_zip_member
-    from utils.manifest_resolver import sanitize_manifest_bytes, is_valid_manifest
+    from utils.manifest_resolver import write_validated_manifest_bytes
 
     for zip_path in manifests_dir.glob(f"accela_fetch_{appid}*.zip"):
         try:
@@ -165,19 +165,28 @@ def sync_manifests_to_depotcache(appid: str, dest_path: str = "") -> int:
                 for name in zf.namelist():
                     if name.endswith(".manifest"):
                         data = tolerant_read_zip_member(zf, name, zip_path=str(zip_path))
-                        data = sanitize_manifest_bytes(data)
-                        if not is_valid_manifest(data):
-                            logger.warning(f"[SteamHandoff] Skipping invalid manifest {name} in {zip_path.name}")
-                            continue
                         base_name = os.path.basename(name)
+                        parts = base_name[:-len(".manifest")].split("_")
+                        exp_depot = parts[0] if len(parts) == 2 and parts[0].isdigit() else None
+                        exp_gid = parts[1] if len(parts) == 2 and parts[1].isdigit() else None
                         for ddir in depotcache_dirs:
                             try:
-                                ddir.mkdir(parents=True, exist_ok=True)
                                 target = ddir / base_name
-                                if not target.exists() or target.stat().st_size != len(data):
-                                    target.write_bytes(data)
-                                    copied += 1
-                                    logger.info(f"[SteamHandoff] Synced manifest to depotcache: {target}")
+                                ok, reason, _ = write_validated_manifest_bytes(
+                                    target,
+                                    data,
+                                    expected_depot_id=exp_depot,
+                                    expected_manifest_id=exp_gid,
+                                    allow_zip=True,
+                                    sanitize=True,
+                                )
+                                if not ok:
+                                    logger.warning(
+                                        f"[SteamHandoff] Skipping invalid manifest {name} in {zip_path.name}: {reason}"
+                                    )
+                                    break
+                                copied += 1
+                                logger.info(f"[SteamHandoff] Synced manifest to depotcache: {target}")
                             except OSError as e:
                                 logger.debug(f"[SteamHandoff] Failed writing manifest to {ddir}: {e}")
         except Exception as e:

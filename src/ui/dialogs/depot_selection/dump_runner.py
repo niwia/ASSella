@@ -104,19 +104,27 @@ class _DumpThread(QThread):
                         depot_key=depot_key,
                     )
                     if raw_manifest:
-                        from utils.manifest_resolver import (
-                            is_valid_manifest,
-                            sanitize_manifest_bytes,
-                        )
+                        from utils.manifest_resolver import write_validated_manifest_bytes
 
-                        clean_manifest = sanitize_manifest_bytes(raw_manifest)
-                        if is_valid_manifest(clean_manifest):
-                            manifest_file = os.path.join(
-                                dump.temp_dir,
-                                f"{dump.depot_id}_{dump.manifest_id}.manifest",
-                            )
-                            Path(manifest_file).write_bytes(clean_manifest)
+                        candidate_file = os.path.join(
+                            dump.temp_dir,
+                            f"{dump.depot_id}_{dump.manifest_id}.manifest",
+                        )
+                        ok, reason, _ = write_validated_manifest_bytes(
+                            candidate_file,
+                            raw_manifest,
+                            expected_depot_id=dump.depot_id,
+                            expected_manifest_id=dump.manifest_id,
+                            allow_zip=True,
+                            sanitize=True,
+                        )
+                        if ok:
+                            manifest_file = candidate_file
                             using_omega = os.path.isfile(manifest_file)
+                        else:
+                            logger.warning(
+                                f"[DumpRunner] Rejected invalid generated manifest for {dump.depot_id}_{dump.manifest_id}: {reason}"
+                            )
                     else:
                         logger.debug(
                             f"[DumpRunner] Provider manifest generation unavailable ({gen_err}); falling back to DepotDownloader listing"

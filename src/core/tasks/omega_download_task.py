@@ -1852,6 +1852,8 @@ class OmegaDownloadTask(QObject):
         path still exists needs no override. Wrong-GID files are never
         substituted (exact depot_GID filename only).
         """
+        from utils.manifest_resolver import check_manifest_identity
+
         overrides: Dict[str, str] = {}
         missing: list = []
         for entry in spec_entries or []:
@@ -1859,7 +1861,18 @@ class OmegaDownloadTask(QObject):
             gid = str(entry.get("manifest_id") or "").strip()
             target = str(entry.get("manifest_path") or "")
             if target and os.path.isfile(target) and os.path.getsize(target) > 0:
-                continue
+                target_check = check_manifest_identity(
+                    target,
+                    expected_depot_id=did or None,
+                    expected_manifest_id=gid or None,
+                    allow_zip=True,
+                    require_identity=False,
+                )
+                if target_check.valid:
+                    continue
+                logger.warning(
+                    f"[OmegaTask] Existing saved manifest {target} rejected ({target_check.reason}); searching durable caches for depot {did} ({gid})"
+                )
             if not did or not gid or gid == "0":
                 missing.append(did)
                 continue
@@ -1868,8 +1881,19 @@ class OmegaDownloadTask(QObject):
             for cand_dir in self._durable_manifest_dirs():
                 cand = os.path.join(cand_dir, fname)
                 if os.path.isfile(cand) and os.path.getsize(cand) > 0:
-                    found = cand
-                    break
+                    cand_check = check_manifest_identity(
+                        cand,
+                        expected_depot_id=did,
+                        expected_manifest_id=gid,
+                        allow_zip=True,
+                        require_identity=True,
+                    )
+                    if cand_check.valid:
+                        found = cand
+                        break
+                    logger.warning(
+                        f"[OmegaTask] Ignoring invalid cached resume manifest {cand} for depot {did} ({gid}): {cand_check.reason}"
+                    )
             if found:
                 overrides[did] = found
             else:
@@ -1903,7 +1927,7 @@ class OmegaDownloadTask(QObject):
             return
         try:
             from utils.helpers import get_base_path
-            from utils.manifest_resolver import is_valid_manifest
+            from utils.manifest_resolver import copy_validated_manifest
 
             dest_dir = get_base_path() / "manifests"
             dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1917,12 +1941,21 @@ class OmegaDownloadTask(QObject):
                     continue
                 if os.path.abspath(dest) == os.path.abspath(mf):
                     continue
-                if not is_valid_manifest(mf):
-                    logger.debug(f"[OmegaTask] Skipping snapshot of invalid manifest {mf}")
+                ok, reason, _ = copy_validated_manifest(
+                    mf,
+                    dest,
+                    expected_depot_id=depot,
+                    expected_manifest_id=gid,
+                    allow_zip=True,
+                    require_identity=False,
+                    sanitize=False,
+                    write_sha=False,
+                )
+                if not ok:
+                    logger.warning(
+                        f"[OmegaTask] Refusing durable manifest snapshot for depot {depot} ({gid}) from {mf}: {reason}"
+                    )
                     continue
-                tmp = dest_dir / f".{dest.name}.tmp.{os.getpid()}"
-                shutil.copyfile(mf, tmp)
-                os.replace(tmp, dest)
             except OSError as err:
                 logger.debug(f"[OmegaTask] Manifest snapshot to {dest} failed: {err}")
 

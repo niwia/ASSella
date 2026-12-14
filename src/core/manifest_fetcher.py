@@ -64,7 +64,19 @@ def verify_or_download_manifest(
                     for d_id, m_id in (parsed_gd.get("manifests") or {}).items():
                         for md in m_dirs:
                             mf_file = md / f"{d_id}_{m_id}.manifest"
-                            if mf_file.exists():
+                            if mf_file.is_file():
+                                from utils.manifest_resolver import check_manifest_identity
+                                id_res = check_manifest_identity(
+                                    mf_file,
+                                    expected_depot_id=d_id,
+                                    expected_manifest_id=m_id,
+                                    allow_zip=True,
+                                )
+                                if not id_res.valid:
+                                    logger.warning(
+                                        f"[ManifestFetcher] Ignoring invalid cached manifest {mf_file}: {id_res.reason}"
+                                    )
+                                    continue
                                 zout.write(mf_file, arcname=mf_file.name)
                                 break
                 is_synthesized_from_lua = True
@@ -104,14 +116,31 @@ def verify_or_download_manifest(
                         except Exception as e:
                             logger.debug(f"[ManifestFetcher] Failed to read LUA from cached zip: {e}")
 
+                    from utils.manifest_resolver import check_manifest_identity
                     manifest_files = [
-                        os.path.basename(f)
-                        for f in zip_ref.namelist()
+                        f for f in zip_ref.namelist()
                         if f.endswith(".manifest")
                     ]
-                    for filename in manifest_files:
+                    for zip_member in manifest_files:
+                        filename = os.path.basename(zip_member)
                         parts = filename.replace(".manifest", "").split("_")
-                        if len(parts) == 2:
+                        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                            try:
+                                member_bytes = zip_ref.read(zip_member)
+                            except Exception as rd_err:
+                                logger.debug(f"[ManifestFetcher] Could not read ZIP member {zip_member}: {rd_err}")
+                                continue
+                            id_res = check_manifest_identity(
+                                member_bytes,
+                                expected_depot_id=parts[0],
+                                expected_manifest_id=parts[1],
+                                allow_zip=True,
+                            )
+                            if not id_res.valid:
+                                logger.warning(
+                                    f"[ManifestFetcher] Ignoring invalid ZIP manifest {filename}: {id_res.reason}"
+                                )
+                                continue
                             local_manifests[parts[0]] = parts[1]
             except Exception as e:
                 logger.warning(f"[ManifestFetcher] Failed to parse cached zip {cached_path}: {e}. Removing bad zip and redownloading.")
@@ -144,6 +173,17 @@ def verify_or_download_manifest(
                             if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
                                 did, mid = parts[0], parts[1]
                                 if did in known_app_depots:
+                                    id_res = check_manifest_identity(
+                                        mf_file,
+                                        expected_depot_id=did,
+                                        expected_manifest_id=mid,
+                                        allow_zip=True,
+                                    )
+                                    if not id_res.valid:
+                                        logger.warning(
+                                            f"[ManifestFetcher] Ignoring invalid standalone cached manifest {mf_file}: {id_res.reason}"
+                                        )
+                                        continue
                                     local_manifests[did] = mid
             except Exception as e:
                 logger.debug(f"[ManifestFetcher] Error scanning standalone manifests: {e}")
@@ -268,7 +308,22 @@ def verify_or_download_manifest(
                     logger.info(f"[ManifestFetcher] Fetching updated manifest for depot {s_did} (GID {s_mid}) via single manifest API...")
                     raw_bytes, s_err = morrenus_api.generate_single_manifest(s_did, s_mid)
                     if raw_bytes and not s_err:
-                        updated_manifests[s_did] = (s_mid, s_old_mid, raw_bytes)
+                        from utils.manifest_resolver import check_manifest_identity, sanitize_manifest_bytes
+                        clean_bytes = sanitize_manifest_bytes(raw_bytes)
+                        id_res = check_manifest_identity(
+                            clean_bytes,
+                            expected_depot_id=s_did,
+                            expected_manifest_id=s_mid,
+                            allow_zip=True,
+                        )
+                        if id_res.valid:
+                            updated_manifests[s_did] = (s_mid, s_old_mid, clean_bytes)
+                        else:
+                            logger.warning(
+                                f"[ManifestFetcher] Targeted update returned invalid manifest for depot {s_did} ({s_mid}): {id_res.reason}. Falling back to full zip download."
+                            )
+                            all_stale_ok = False
+                            break
                     else:
                         logger.warning(
                             f"[ManifestFetcher] Targeted update failed for depot {s_did} ({s_name}): {s_err}. "
@@ -278,14 +333,20 @@ def verify_or_download_manifest(
                         break
 
                 if all_stale_ok and updated_manifests:
+                    from utils.manifest_resolver import write_validated_manifest_bytes
                     for s_did, (s_mid, s_old_mid, m_bytes) in updated_manifests.items():
                         # Durable cache only; never write the fixed shared temp dir.
                         for s_dir in [Path(get_base_path()) / "manifests"]:
                             try:
-                                s_dir.mkdir(parents=True, exist_ok=True)
-                                (s_dir / f"{s_did}_{s_mid}.manifest").write_bytes(m_bytes)
-                            except Exception:
-                                pass
+                                write_validated_manifest_bytes(
+                                    s_dir / f"{s_did}_{s_mid}.manifest",
+                                    m_bytes,
+                                    expected_depot_id=s_did,
+                                    expected_manifest_id=s_mid,
+                                    allow_zip=True,
+                                )
+                            except Exception as w_err:
+                                logger.debug(f"[ManifestFetcher] Could not cache manifest {s_did}_{s_mid}: {w_err}")
                         local_manifests[s_did] = s_mid
                         refetched_depots.append(s_did)
 
@@ -350,21 +411,39 @@ def verify_or_download_manifest(
                         logger.info(f"[ManifestFetcher] Depot {t_did} is in Hubcap bundle! Fetching via generate...")
                         manifest_bytes, gen_err = morrenus_api.generate_single_manifest(t_did, t_mid)
                         if manifest_bytes:
+                            from utils.manifest_resolver import write_validated_manifest_bytes
+                            saved_valid = False
                             # Durable cache only; never write the fixed shared temp dir.
                             for s_dir in [Path(get_base_path()) / "manifests"]:
                                 try:
-                                    s_dir.mkdir(parents=True, exist_ok=True)
-                                    (s_dir / f"{t_did}_{t_mid}.manifest").write_bytes(manifest_bytes)
-                                except Exception:
-                                    pass
+                                    ok, v_reason, _ = write_validated_manifest_bytes(
+                                        s_dir / f"{t_did}_{t_mid}.manifest",
+                                        manifest_bytes,
+                                        expected_depot_id=t_did,
+                                        expected_manifest_id=t_mid,
+                                        allow_zip=True,
+                                        sanitize=True,
+                                    )
+                                    if ok:
+                                        saved_valid = True
+                                    else:
+                                        logger.warning(
+                                            f"[ManifestFetcher] Rejected invalid fetched manifest for depot {t_did} ({t_mid}): {v_reason}"
+                                        )
+                                except Exception as w_err:
+                                    logger.debug(f"[ManifestFetcher] Cache write error for {t_did}_{t_mid}: {w_err}")
 
-                            local_manifests[str(t_did)] = str(t_mid)
-                            refetched_depots.append(str(t_did))
-                            try:
-                                _db.clear_missing_hubcap_depot(app_id_str, t_did)
-                            except Exception:
-                                pass
-                            logger.info(f"[ManifestFetcher] ✓ Recovered depot {t_did} ({t_name}) and cleared from tracking.")
+                            if saved_valid:
+                                local_manifests[str(t_did)] = str(t_mid)
+                                refetched_depots.append(str(t_did))
+                                try:
+                                    _db.clear_missing_hubcap_depot(app_id_str, t_did)
+                                except Exception as clr_err:
+                                    logger.debug(f"[ManifestFetcher] Could not clear missing depot marker {t_did}: {clr_err}")
+                                logger.info(f"[ManifestFetcher] ✓ Recovered depot {t_did} ({t_name}) and cleared from tracking.")
+                                continue
+                            missing_depots_info_patch[str(t_did)] = {"hubcap_status": "invalid_manifest"}
+                            continue
                         else:
                             missing_depots_info_patch[str(t_did)] = {"hubcap_status": "failed"}
                     else:
@@ -384,16 +463,31 @@ def verify_or_download_manifest(
                         logger.info(f"[ManifestFetcher] Depot {missing_did} ({depot_name}) exists on Hubcap. Auto-fetching...")
                         manifest_bytes, gen_err = morrenus_api.generate_single_manifest(missing_did, missing_mid)
                         if manifest_bytes:
+                            from utils.manifest_resolver import write_validated_manifest_bytes
+                            saved_valid = False
                             # Durable cache only; never write the fixed shared temp dir.
                             for s_dir in [Path(get_base_path()) / "manifests"]:
                                 try:
-                                    s_dir.mkdir(parents=True, exist_ok=True)
-                                    (s_dir / f"{missing_did}_{missing_mid}.manifest").write_bytes(manifest_bytes)
-                                except Exception:
-                                    pass
-                            local_manifests[str(missing_did)] = str(missing_mid)
-                            refetched_depots.append(str(missing_did))
-                            continue
+                                    ok, v_reason, _ = write_validated_manifest_bytes(
+                                        s_dir / f"{missing_did}_{missing_mid}.manifest",
+                                        manifest_bytes,
+                                        expected_depot_id=missing_did,
+                                        expected_manifest_id=missing_mid,
+                                        allow_zip=True,
+                                        sanitize=True,
+                                    )
+                                    if ok:
+                                        saved_valid = True
+                                    else:
+                                        logger.warning(
+                                            f"[ManifestFetcher] Rejected invalid fetched manifest for depot {missing_did} ({missing_mid}): {v_reason}"
+                                        )
+                                except Exception as w_err:
+                                    logger.debug(f"[ManifestFetcher] Cache write error for {missing_did}_{missing_mid}: {w_err}")
+                            if saved_valid:
+                                local_manifests[str(missing_did)] = str(missing_mid)
+                                refetched_depots.append(str(missing_did))
+                                continue
 
                     status_tag = "not_found"
                     missing_depots_info_patch[str(missing_did)] = {"hubcap_status": status_tag}

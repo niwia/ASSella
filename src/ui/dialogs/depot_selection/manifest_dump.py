@@ -220,19 +220,43 @@ def prepare_manifest_dump(
     mid_str = str(manifest_id).strip() if manifest_id else ""
 
     if mid_str:
+        from utils.manifest_resolver import check_manifest_identity, copy_validated_manifest, write_validated_manifest_bytes
+
         # Check if the requested manifest already exists in the extracted bundle / temp dir
         target_file = Path(temp_dir) / f"{depot_id}_{mid_str}.manifest"
         if target_file.exists() and target_file.stat().st_size > 0:
-            manifest_path = target_file
-        else:
+            chk = check_manifest_identity(
+                target_file,
+                expected_depot_id=depot_id,
+                expected_manifest_id=mid_str,
+                allow_zip=True,
+            )
+            if chk.valid:
+                manifest_path = target_file
+            else:
+                logger.warning(
+                    f"[ManifestDump] Ignoring invalid staged manifest {target_file}: {chk.reason}"
+                )
+        if manifest_path is None:
             # Check persistent manifests folder
             try:
                 from utils.helpers import get_base_path
                 base_manifest = get_base_path() / "manifests" / f"{depot_id}_{mid_str}.manifest"
                 if base_manifest.exists() and base_manifest.stat().st_size > 0:
-                    import shutil
-                    shutil.copy(base_manifest, target_file)
-                    manifest_path = target_file
+                    ok, reason, _ = copy_validated_manifest(
+                        base_manifest,
+                        target_file,
+                        expected_depot_id=depot_id,
+                        expected_manifest_id=mid_str,
+                        allow_zip=True,
+                        sanitize=True,
+                    )
+                    if ok:
+                        manifest_path = target_file
+                    else:
+                        logger.warning(
+                            f"[ManifestDump] Ignoring invalid cached manifest {base_manifest}: {reason}"
+                        )
             except Exception as _base_err:
                 logger.debug(f"[ManifestDump] Error checking base manifests: {_base_err}")
 
@@ -245,16 +269,34 @@ def prepare_manifest_dump(
                     depot_id, mid_str, depot_key=depot_key
                 )
                 if raw_bytes:
-                    target_file.write_bytes(raw_bytes)
-                    manifest_path = target_file
-                    # Also persist in base manifests folder
-                    try:
-                        from utils.helpers import get_base_path
-                        base_dir = get_base_path() / "manifests"
-                        base_dir.mkdir(parents=True, exist_ok=True)
-                        (base_dir / f"{depot_id}_{mid_str}.manifest").write_bytes(raw_bytes)
-                    except Exception as _p_err:
-                        logger.debug(f"[ManifestDump] Failed to persist manifest copy: {_p_err}")
+                    ok, reason, _ = write_validated_manifest_bytes(
+                        target_file,
+                        raw_bytes,
+                        expected_depot_id=depot_id,
+                        expected_manifest_id=mid_str,
+                        allow_zip=True,
+                        sanitize=True,
+                    )
+                    if ok:
+                        manifest_path = target_file
+                        # Also persist in base manifests folder
+                        try:
+                            from utils.helpers import get_base_path
+                            base_dir = get_base_path() / "manifests"
+                            write_validated_manifest_bytes(
+                                base_dir / f"{depot_id}_{mid_str}.manifest",
+                                raw_bytes,
+                                expected_depot_id=depot_id,
+                                expected_manifest_id=mid_str,
+                                allow_zip=True,
+                                sanitize=True,
+                            )
+                        except Exception as _p_err:
+                            logger.debug(f"[ManifestDump] Failed to persist manifest copy: {_p_err}")
+                    else:
+                        logger.warning(
+                            f"[ManifestDump] Rejected invalid fetched manifest for {depot_id}_{mid_str}: {reason}"
+                        )
                 else:
                     logger.warning(f"[ManifestDump] On-demand manifest fetch failed for {depot_id}_{mid_str}: {gen_err}")
             except Exception as _fetch_err:

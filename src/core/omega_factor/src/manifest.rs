@@ -70,44 +70,60 @@ impl DepotManifest {
             let magic = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
             pos += 4;
             let kind = match magic {
-                0x1B81_B817 | 0x71F6_17D0 => SectionKind::Payload, // V5 | V4
-                0x1F4D_B10B | 0x1F48_12BE => SectionKind::Metadata, // V5 | V4
-                0x1B81_B813 => SectionKind::Signature,
-                0xD64B_F064 => break, // EndOfManifest
+                0x1B81_B817 if payload.is_none() => SectionKind::Payload, // V5 Payload
+                0x71F6_17D0 => SectionKind::Payload,                      // V4 Payload
+                0x1F4D_B10B | 0x1F48_12BE => SectionKind::Metadata,       // V5 | V4
+                0x1B81_B813 | 0x1B81_B817 => SectionKind::Signature,      // V5 | V4 Signature
+                0xD64B_F064 | 0x32C4_15AB => break,                       // EndOfManifest V5 | V4
                 _ => {
-                    // Unknown section: skip via its length prefix, mirroring
-                    // SteamKit's tolerant reader.
+                    // Unknown section before a Payload is unrecognized/garbage;
+                    // after Payload, skip via its bounds-checked length prefix.
+                    if payload.is_none() {
+                        return Err(ManifestError::Malformed(format!(
+                            "unrecognized manifest section magic 0x{magic:08x}"
+                        )));
+                    }
                     if pos + 4 > data.len() {
-                        break;
+                        return Err(ManifestError::Malformed(
+                            "truncated unknown manifest section header".into(),
+                        ));
                     }
                     let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-                    pos = pos.saturating_add(4).saturating_add(len);
+                    pos += 4;
+                    if len > data.len() - pos {
+                        return Err(ManifestError::Malformed(
+                            "truncated unknown manifest section body".into(),
+                        ));
+                    }
+                    pos += len;
                     continue;
                 }
             };
             if pos + 4 > data.len() {
-                break;
+                return Err(ManifestError::Malformed(
+                    "truncated manifest section header".into(),
+                ));
             }
             let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
             pos += 4;
-            if pos + len > data.len() {
-                break;
+            if len > data.len() - pos {
+                return Err(ManifestError::Malformed(
+                    "truncated manifest section body".into(),
+                ));
             }
             let section = &data[pos..pos + len];
             pos += len;
             match kind {
                 SectionKind::Payload => {
                     if payload.is_none() {
-                        if let Ok(files) = parse_payload(section) {
-                            payload = Some(files);
-                        }
+                        let files = parse_payload(section)?;
+                        payload = Some(files);
                     }
                 }
                 SectionKind::Metadata => {
                     if metadata.is_none() {
-                        if let Ok(m) = parse_metadata(section) {
-                            metadata = Some(m);
-                        }
+                        let m = parse_metadata(section)?;
+                        metadata = Some(m);
                     }
                 }
                 SectionKind::Signature => {}
