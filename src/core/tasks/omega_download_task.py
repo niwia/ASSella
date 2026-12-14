@@ -1000,6 +1000,13 @@ class OmegaDownloadTask(QObject):
                 self._emit_error((RuntimeError, msg, None))
                 return
 
+        if game_data.get("_resume_filelist_missing"):
+            msg = "Omega resume aborted: saved selective filelist is missing or invalid; refusing to download unfiltered."
+            logger.error(f"[OmegaTask] {msg}")
+            self._emit_progress(f"ERROR: {msg}")
+            self._emit_error((RuntimeError, msg, None))
+            return
+
         # Finalization-only retry: the worker already completed every depot
         # and a durable pending-finalization marker survived a crash. No
         # transfer, no proxy decision and not even the binary are needed —

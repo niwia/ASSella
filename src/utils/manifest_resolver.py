@@ -14,6 +14,24 @@ from typing import Optional, Tuple, Dict, Any, List, Union, Callable
 logger = logging.getLogger(__name__)
 
 
+def normalize_filelist_line(raw_line: str) -> Optional[str]:
+    """Normalize one selective ``-filelist`` entry without corrupting ``regex:`` escapes.
+
+    Literal paths normalize Windows backslashes to forward slashes. ``regex:``
+    patterns are preserved verbatim (raises ``ValueError`` if empty after
+    ``regex:``). Blank lines and ``#`` comments return ``None``.
+    """
+    line = (raw_line or "").strip()
+    if not line or line.startswith("#"):
+        return None
+    if line.startswith("regex:"):
+        pattern = line[len("regex:") :]
+        if not pattern:
+            raise ValueError("empty regex: pattern in selective filelist")
+        return line
+    return line.replace("\\", "/")
+
+
 def sanitize_manifest_bytes(manifest_bytes: bytes) -> bytes:
     """
     Sanitize null characters from filenames and linktargets in a DepotManifest.

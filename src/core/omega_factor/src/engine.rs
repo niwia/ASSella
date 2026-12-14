@@ -1482,10 +1482,13 @@ pub async fn run_job(
     // Installation-wide ownership: new depots take request-order overlay
     // precedence, retained across partial updates/resumes. Resolve aliases
     // before scheduling writers to avoid racing for one physical destination.
-    let ownership_filter = filelist_lines
-        .as_deref()
-        .and_then(|lines| FileFilter::from_filelist(lines).ok())
-        .unwrap_or(FileFilter::None);
+    // Validate selective filelist upfront so an invalid regex fails closed
+    // before ownership planning instead of degrading to FileFilter::None.
+    let ownership_filter = match filelist_lines.as_deref() {
+        Some(lines) => FileFilter::from_filelist(lines)
+            .map_err(|e| OmegaError::Config(format!("invalid filelist: {e}")))?,
+        None => FileFilter::None,
+    };
     // A corrupt config is reported by every affected run_depot before any
     // content writes; never save this planning fallback over installed state.
     let installed = DepotConfig::load_in(root.config()).unwrap_or_default();

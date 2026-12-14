@@ -944,16 +944,25 @@ class FileSelectionDialog(QDialog):
         # (and finally-deleted) by the download worker thread from here
         # on — the dialog only deletes it on paths that never launch.
         fl_path = None
+        from utils.manifest_resolver import normalize_filelist_line
+
         try:
+            normalized_lines = []
+            for fp in selected:
+                norm_line = normalize_filelist_line(str(fp))
+                if norm_line is not None:
+                    normalized_lines.append(norm_line)
+            if selected and not normalized_lines:
+                raise ValueError("selective filelist contains no valid entries")
             fd, fl_path = tempfile.mkstemp(
                 prefix=f"direct_filelist_{self.depot_id}_",
                 suffix=".txt",
                 dir=tempfile.gettempdir(),
             )
             with os.fdopen(fd, "w", encoding="utf-8") as fl:
-                for fp in selected:
-                    fl.write(fp.replace("\\", "/") + "\n")
-        except OSError as e:
+                for line in normalized_lines:
+                    fl.write(line + "\n")
+        except (OSError, ValueError) as e:
             if fl_path:
                 try:
                     os.unlink(fl_path)

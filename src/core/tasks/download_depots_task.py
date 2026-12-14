@@ -1377,6 +1377,11 @@ class DownloadDepotsTask(QObject):
         route per-client fails closed to local-cache-only inputs instead
         of being invoked direct.
         """
+        if game_data.get("_resume_filelist_missing"):
+            raise RuntimeError(
+                "Selective resume aborted: persisted filelist is missing or invalid; "
+                "refusing to download unfiltered."
+            )
         if for_omega is None:
             for_omega = not require_dotnet
         _require_proxy = bool(require_proxy and for_omega)
@@ -1912,25 +1917,41 @@ class DownloadDepotsTask(QObject):
             # 5. Selective files list support (-filelist)
             selected_files = game_data.get("selected_files_list")
             filelist_path = None
-            if selected_files:
-                # Per-attempt exclusive filelist; a write failure is FATAL
+            if selected_files is not None:
+                # Per-attempt exclusive filelist; a write or parse failure is FATAL
                 # for this depot — silently continuing would download the
                 # whole depot instead of the user's selective filter.
+                from utils.manifest_resolver import normalize_filelist_line
+
+                raw_entries = list(selected_files)
+                normalized_entries: List[str] = []
+                try:
+                    for raw_entry in raw_entries:
+                        norm_line = normalize_filelist_line(str(raw_entry))
+                        if norm_line is not None:
+                            normalized_entries.append(norm_line)
+                    if raw_entries and not normalized_entries:
+                        raise ValueError("selective filelist contains no valid entries")
+                except ValueError as e:
+                    raise RuntimeError(
+                        f"Invalid selective filelist for depot {depot_id}: {e}; "
+                        "refusing to download unfiltered"
+                    ) from e
+
                 fl_path = None
                 try:
                     fd, fl_path = tempfile.mkstemp(
                         prefix=f"selective_filelist_{depot_id}_", suffix=".txt"
                     )
                     with os.fdopen(fd, "w", encoding="utf-8") as fl:
-                        for file_path in selected_files:
-                            # Normalize paths to use forward slashes for DDM
-                            fl.write(file_path.replace("\\", "/") + "\n")
+                        for line in normalized_entries:
+                            fl.write(line + "\n")
                     self.temp_file_list = fl_path
                     if not hasattr(self, "temp_file_lists") or self.temp_file_lists is None:
                         self.temp_file_lists = []
                     self.temp_file_lists.append(fl_path)
                     filelist_path = fl_path
-                    self.progress.emit(f"Using selective filelist: {len(selected_files)} file(s) checked")
+                    self.progress.emit(f"Using selective filelist: {len(normalized_entries)} file(s) checked")
                 except OSError as e:
                     if fl_path:
                         try:

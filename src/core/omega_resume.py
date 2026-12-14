@@ -122,14 +122,20 @@ def _clean_str_list(value: Any) -> List[str]:
 
 
 def _clean_file_list(value: Any) -> List[str]:
-    # Mirror the Rust planner's relative-path rule: entries that are
-    # absolute, drive-prefixed, empty, or escape via ``..`` can never be
-    # staged (Rust reject would fail the whole launch), so drop them here.
+    # Mirror the Rust planner's relative-path rule for literal paths while
+    # preserving `regex:` entries verbatim (never slash-normalize regex escapes).
     out: List[str] = []
     for path in _clean_str_list(value):
-        path = path.replace("\\", "/")
-        parts = [p for p in path.split("/") if p not in ("", ".")]
-        if not parts or path.startswith("/") or ".." in parts:
+        stripped = path.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("regex:"):
+            if len(stripped) > len("regex:"):
+                out.append(stripped)
+            continue
+        norm = stripped.replace("\\", "/")
+        parts = [p for p in norm.split("/") if p not in ("", ".")]
+        if not parts or norm.startswith("/") or ".." in parts:
             continue
         if len(parts[0]) == 2 and parts[0][1] == ":":
             continue
@@ -1885,20 +1891,22 @@ def build_resume_game_data(job: IncompleteOmegaJob) -> Tuple[Dict[str, Any], Lis
 
     # Forward the original selective file list when it still exists.
     # _prepare_downloads turns `selected_files_list` back into a -filelist
-    # for the worker; lines are parsed exactly as the Rust engine does
-    # (trim, drop blanks/comments) with paths normalized to '/'.
+    # for the worker; literal paths are normalized to '/' while `regex:`
+    # entries are preserved verbatim without corrupting escapes.
     if getattr(job, "filelist_available", False) and getattr(job, "filelist", None):
+        from utils.manifest_resolver import normalize_filelist_line
+
         try:
             lines = []
             for raw_line in Path(job.filelist).read_text(
                 encoding="utf-8", errors="ignore"
             ).splitlines():
-                line = raw_line.strip().replace("\\", "/")
-                if line and not line.startswith("#"):
-                    lines.append(line)
+                norm_line = normalize_filelist_line(raw_line)
+                if norm_line is not None:
+                    lines.append(norm_line)
             if lines:
                 game_data["selected_files_list"] = lines
-        except OSError as err:
+        except (OSError, ValueError) as err:
             logger.debug(f"[OmegaResume] Could not read persisted filelist {job.filelist}: {err}")
     if "selected_files_list" not in game_data and intent and intent.get("selected_files"):
         # The intent snapshot survives temp-file cleanup; prefer it over

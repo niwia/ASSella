@@ -270,20 +270,31 @@ impl InstallIntent {
                 })?;
                 let lines: Vec<String> = text
                     .lines()
-                    .map(|l| l.trim().replace('\\', "/"))
+                    .map(|l| {
+                        let t = l.trim();
+                        if t.starts_with("regex:") {
+                            t.to_owned()
+                        } else {
+                            t.replace('\\', "/")
+                        }
+                    })
                     .filter(|l| !l.is_empty() && !l.starts_with('#'))
                     .collect();
-                if is_plain(&lines) {
-                    let want: HashSet<&str> =
-                        self.selected_files.iter().map(|s| s.as_str()).collect();
-                    let got: HashSet<&str> = lines.iter().map(|s| s.as_str()).collect();
-                    if want != got {
-                        return Err(format!(
-                            "job filelist does not match install intent selected_files (intent {} entries, filter {} entries); refusing to run a different selection",
-                            want.len(),
-                            got.len()
-                        ));
-                    }
+                if !is_plain(&lines) {
+                    return Err(
+                        "job filelist contains regex entries that do not match literal install intent selected_files"
+                            .to_owned(),
+                    );
+                }
+                let want: HashSet<&str> =
+                    self.selected_files.iter().map(|s| s.as_str()).collect();
+                let got: HashSet<&str> = lines.iter().map(|s| s.as_str()).collect();
+                if want != got {
+                    return Err(format!(
+                        "job filelist does not match install intent selected_files (intent {} entries, filter {} entries); refusing to run a different selection",
+                        want.len(),
+                        got.len()
+                    ));
                 }
             }
         }
