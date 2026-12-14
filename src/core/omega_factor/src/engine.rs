@@ -973,11 +973,10 @@ impl LazyFetcher {
                             _ = cancel_w.cancelled() => break,
                             _ = tick.tick() => {
                                 let cur = sf_w.wire_bytes();
-                                if cur > last_sent {
+                                if cur > last_sent && events_w.try_send(OmegaEvent::WireProgress {
+                                    wire_bytes_total: cur,
+                                }).is_ok() {
                                     last_sent = cur;
-                                    let _ = events_w.try_send(OmegaEvent::WireProgress {
-                                        wire_bytes_total: cur,
-                                    });
                                 }
                             }
                         }

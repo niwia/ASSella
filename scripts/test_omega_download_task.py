@@ -2172,6 +2172,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
             self.assertTrue(task._read_events())
         self.assertEqual(seen_during_wire.get("pct_at_wire"), [])
         self.assertIn("ETA:", seen_during_wire.get("msg", ""))
+        self.assertEqual(len(speeds), 2, "stale wire samples must not reset the speed clock")
         self.assertEqual(pcts, [99, 100])
         self.assertEqual(task.actual_download_bytes_for_this_job, 500_000)
 

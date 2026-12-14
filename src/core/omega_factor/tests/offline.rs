@@ -5895,7 +5895,7 @@ async fn slow_in_flight_chunk_emits_wire_progress_before_completion() {
 
     let events = drain.await.unwrap();
     let first_wire_idx = events.iter().position(
-        |e| matches!(e, OmegaEvent::WireProgress { wire_bytes_total } if *wire_bytes_total > 0),
+        |e| matches!(e, OmegaEvent::WireProgress { wire_bytes_total } if (1..=split as u64).contains(wire_bytes_total)),
     );
     let chunk_done_idx = events
         .iter()

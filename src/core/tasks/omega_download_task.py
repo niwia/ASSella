@@ -2827,10 +2827,7 @@ class OmegaDownloadTask(QObject):
                 wb = int(ev.get("wire_bytes_total", 0) or 0)
                 if wb > max_wire_seen:
                     max_wire_seen = wb
-                sample_speed(
-                    max_wire_seen,
-                    sum(verified_by_depot.values()),
-                )
+                    sample_speed(wb, sum(verified_by_depot.values()))
             elif etype == "phase":
                 # Track per-file large local stages so small sibling files finishing
                 # do not wipe out an ongoing large-file hashing/planning status.
