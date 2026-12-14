@@ -6174,3 +6174,203 @@ async fn multi_depot_shares_global_active_file_budget_and_releases_on_error() {
     assert!(rep2.depots[1].ok);
     assert_eq!(rep2.depots[1].files_completed, 24);
 }
+
+#[tokio::test]
+async fn payload_budget_bounds_inflight_chunks_and_completes_oversized_and_contention() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let mut files = Vec::new();
+    let mut wires = std::collections::HashMap::new();
+    for i in 0..12 {
+        let content = vec![0x30u8.wrapping_add(i as u8); 1024];
+        let (cid, wire) = make_wire_chunk(&content);
+        wires.insert(cid.to_string(), wire);
+        files.push(TestFile {
+            name: format!("chunked/f{i:02}.bin"),
+            content: content.clone(),
+            chunks: vec![(cid, SteamAdler32::compute(&content).0, 1024, 0)],
+        });
+    }
+    // Legal oversized chunk whose size (4096) exceeds the entire 2048-byte budget.
+    let big_content = vec![0x7au8; 4096];
+    let (big_cid, big_wire) = make_wire_chunk(&big_content);
+    wires.insert(big_cid.to_string(), big_wire);
+    files.push(TestFile {
+        name: "chunked/oversized.bin".to_owned(),
+        content: big_content.clone(),
+        chunks: vec![(big_cid, SteamAdler32::compute(&big_content).0, 4096, 0)],
+    });
+    let manifest = serialize_manifest(&files);
+    let wires_arc = Arc::new(wires);
+
+    let active_reqs = Arc::new(AtomicUsize::new(0));
+    let max_reqs = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let wires_srv = wires_arc.clone();
+    let active_srv = active_reqs.clone();
+    let max_srv = max_reqs.clone();
+    let srv_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let wires_conn = wires_srv.clone();
+            let active_c = active_srv.clone();
+            let max_c = max_srv.clone();
+            tokio::spawn(async move {
+                struct Guard(Arc<AtomicUsize>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(cur, Ordering::SeqCst);
+                    let _guard = Guard(active_c.clone());
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let path_part = req_str
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let chunk = path_part.rsplit('/').next().unwrap_or("");
+                    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                    if let Some(body) = wires_conn.get(chunk) {
+                        let hdr =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                        if sock.write_all(hdr.as_bytes()).await.is_err()
+                            || sock.write_all(body).await.is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mpath = tmp.path().join("731.manifest");
+    std::fs::write(&mpath, &manifest).unwrap();
+    let out_dir = tmp.path().join("out");
+
+    // 13 concurrent files want to run with network concurrency 16, but the
+    // 2048-byte budget permits at most 2 concurrent 1024-byte chunks (and runs
+    // the 4096-byte oversized chunk cleanly via clamping without starving).
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: 731,
+        manifest_id: 424242,
+        manifest_path: mpath,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![
+        Server::parse_explicit(&format!("http://{addr}")).unwrap()
+    ]);
+    req.payload_budget_bytes_override = Some(2048);
+
+    let (tx, _d) = drain_events();
+    let rep = omega_factor::run_job(req, Control::new(16), tx)
+        .await
+        .unwrap();
+    srv_task.abort();
+    assert!(rep.success());
+    assert_eq!(rep.depots[0].files_completed, 13);
+    assert_eq!(
+        std::fs::read(out_dir.join("chunked/oversized.bin")).unwrap(),
+        big_content
+    );
+    let observed_max = max_reqs.load(Ordering::SeqCst);
+    assert!(
+        observed_max > 1 && observed_max <= 2,
+        "expected <= 2 concurrent chunks under 2048B budget despite concurrency=16, got {observed_max}"
+    );
+}
+
+#[tokio::test]
+async fn payload_budget_releases_on_error_so_sibling_completes() {
+    let build_depot = |depot_id: u32, gid: u64, count: usize, seed: u8| {
+        let mut files = Vec::new();
+        let mut wires = std::collections::HashMap::new();
+        for i in 0..count {
+            let content = vec![seed.wrapping_add(i as u8); 1024];
+            let (cid, wire) = make_wire_chunk(&content);
+            wires.insert(cid.to_string(), wire);
+            files.push(TestFile {
+                name: format!("d{depot_id}/f{i:02}.bin"),
+                content: content.clone(),
+                chunks: vec![(cid, SteamAdler32::compute(&content).0, 1024, 0)],
+            });
+        }
+        (serialize_manifest_for(&files, depot_id, gid), wires)
+    };
+
+    let (m1, _) = build_depot(731, 424242, 16, 1);
+    let (m2, w2) = build_depot(732, 424243, 8, 50);
+
+    let cdn = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/depot/731/chunk/.*$"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&cdn)
+        .await;
+    for (cid, wire) in w2 {
+        Mock::given(method("GET"))
+            .and(path(format!("/depot/732/chunk/{cid}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(wire)
+                    .set_delay(std::time::Duration::from_millis(25)),
+            )
+            .mount(&cdn)
+            .await;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let p1 = tmp.path().join("731.manifest");
+    let p2 = tmp.path().join("732.manifest");
+    std::fs::write(&p1, &m1).unwrap();
+    std::fs::write(&p2, &m2).unwrap();
+
+    let mut req = JobRequest::new(480, tmp.path().join("out"));
+    req.depots = vec![
+        DepotSpec {
+            depot_id: 731,
+            manifest_id: 424242,
+            manifest_path: p1,
+            key_hex: hex(&KEY),
+        },
+        DepotSpec {
+            depot_id: 732,
+            manifest_id: 424243,
+            manifest_path: p2,
+            key_hex: hex(&KEY),
+        },
+    ];
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        cdn.address()
+    ))
+    .unwrap()]);
+    req.payload_budget_bytes_override = Some(2048);
+
+    let (tx, _d) = drain_events();
+    let rep = omega_factor::run_job(req, Control::new(16), tx)
+        .await
+        .unwrap();
+    assert!(!rep.depots[0].ok);
+    assert!(rep.depots[1].ok);
+    assert_eq!(rep.depots[1].files_completed, 8);
+}

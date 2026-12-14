@@ -73,6 +73,12 @@ pub const NON_ATOMIC_REJECTED: &str = "-non-atomic is rejected: direct in-place 
 
 const FILE_WINDOW: usize = 32;
 const CHUNK_WINDOW: usize = 48;
+/// Job-wide transient chunk payload budget (128 MiB): bounds raw downloaded
+/// wire buffers awaiting CPU decode and decoded plaintext buffers awaiting or
+/// inside blocking disk writes across all active files and depots. Leaves
+/// headroom below ~192 MiB for the separately capped 32 MiB dedup LRU cache,
+/// active `cpu_threads` decode scratch overlap, and up to 2 hedge duplicates.
+const CHUNK_PAYLOAD_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 const DEDUP_LRU_CAP: usize = 32;
 const DEDUP_LRU_BYTES: usize = 32 * 1024 * 1024;
 /// Minimum file size for per-file Phase events (hashing/planning). Small
@@ -186,6 +192,8 @@ pub struct JobRequest {
     pub directory_url_override: Option<String>,
     /// Optional free-space override in bytes for staging checks (primarily for tests).
     pub available_space_override: Option<u64>,
+    /// Optional job-wide transient chunk payload budget override in bytes (primarily for tests).
+    pub payload_budget_bytes_override: Option<usize>,
     /// Optional CDN auth-token broker for `401/403` fallback. When `None`,
     /// `ServerSource::Directory` without `-proxy` lazily uses an anonymous CM
     /// session only if a host returns `401/403`.
@@ -291,6 +299,7 @@ impl JobRequest {
             lancache_override: None,
             directory_url_override: None,
             available_space_override: None,
+            payload_budget_bytes_override: None,
             token_broker: None,
             allow_anonymous_session: true,
             persist_keys: false,
@@ -1110,8 +1119,102 @@ impl Drop for LazyFetcher {
 }
 
 // ---------------------------------------------------------------------------
-// Job-global chunk deduplication cache (in-flight coalescing + count-gated LRU)
+// Job-global transient chunk payload memory budget & deduplication cache
 // ---------------------------------------------------------------------------
+
+/// Byte-weighted backpressure budget for transient chunk payloads across a job.
+///
+/// Covers each network-fetched chunk from *before* HTTP allocation/download
+/// (`Control` permit and response buffer) through CPU decrypt/decompress until
+/// its plaintext buffer completes blocking `pwrite_all` (or is dropped on
+/// error/cancellation).
+///
+/// Outside this budget (explicitly bounded elsewhere):
+/// - `ChunkDedupCache::recent_map` (capped separately at `DEDUP_LRU_BYTES` = 32 MiB)
+/// - Up to 2 active end-game hedge duplicate requests (`try_acquire_hedge_slot`)
+/// - Brief `raw` + `decrypted` + `plain` overlap on active `cpu_sem` decode threads
+/// - File probe/hash buffers (`probe_file_sha1`), manifest metadata, and TLS sockets.
+struct PayloadBudget {
+    sem: Arc<Semaphore>,
+    capacity: usize,
+}
+
+struct PayloadPermit {
+    _permit: OwnedSemaphorePermit,
+}
+
+#[derive(Clone)]
+struct TrackedBytes {
+    bytes: Bytes,
+    _permit: Option<Arc<PayloadPermit>>,
+}
+
+impl TrackedBytes {
+    fn unbudgeted(bytes: Bytes) -> Self {
+        Self {
+            bytes,
+            _permit: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl AsRef<[u8]> for TrackedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl PayloadBudget {
+    fn new(capacity_bytes: usize) -> Self {
+        let max_permits = Semaphore::MAX_PERMITS.min(u32::MAX as usize);
+        let capacity = capacity_bytes.clamp(1, max_permits);
+        Self {
+            sem: Arc::new(Semaphore::new(capacity)),
+            capacity,
+        }
+    }
+
+    fn charge_for(chunk: &ManifestChunk) -> usize {
+        usize::try_from(
+            chunk
+                .uncompressed_size
+                .max(chunk.compressed_size.unwrap_or(0)),
+        )
+        .unwrap_or(usize::MAX)
+    }
+
+    async fn acquire(
+        &self,
+        bytes: usize,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<PayloadPermit, &'static str> {
+        // Clamp any legal chunk larger than the job budget to `self.capacity`
+        // so it drains active work and acquires the full budget rather than
+        // waiting forever on an unsatisfiable semaphore count.
+        let units = u32::try_from(bytes.min(self.capacity)).unwrap_or(u32::MAX);
+        let fut = self.sem.clone().acquire_many_owned(units);
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("cancelled"),
+            res = fut => res.map_err(|_| "payload budget closed")?,
+        };
+        Ok(PayloadPermit { _permit: permit })
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[cfg(test)]
+    fn available(&self) -> usize {
+        self.sem.available_permits()
+    }
+}
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 struct ChunkCacheKey {
@@ -1120,7 +1223,7 @@ struct ChunkCacheKey {
     checksum: u32,
 }
 
-type SharedChunkCell = Arc<OnceCell<std::result::Result<Bytes, String>>>;
+type SharedChunkCell = Arc<OnceCell<std::result::Result<TrackedBytes, String>>>;
 
 struct DedupState {
     inflight: HashMap<ChunkCacheKey, (u32, SharedChunkCell)>,
@@ -1131,10 +1234,14 @@ struct DedupState {
 
 struct ChunkDedupCache {
     state: std::sync::Mutex<DedupState>,
+    payload_budget: Arc<PayloadBudget>,
 }
 
 impl ChunkDedupCache {
-    fn new(remaining_uses: HashMap<ChunkCacheKey, u32>) -> Self {
+    fn new(
+        remaining_uses: HashMap<ChunkCacheKey, u32>,
+        payload_budget: Arc<PayloadBudget>,
+    ) -> Self {
         Self {
             state: std::sync::Mutex::new(DedupState {
                 inflight: HashMap::new(),
@@ -1142,6 +1249,7 @@ impl ChunkDedupCache {
                 recent_map: HashMap::new(),
                 remaining_uses,
             }),
+            payload_budget,
         }
     }
 
@@ -1153,11 +1261,19 @@ impl ChunkDedupCache {
         fetcher: &Arc<LazyFetcher>,
         cpu_sem: &Arc<Semaphore>,
         events: &mpsc::Sender<OmegaEvent>,
-    ) -> std::result::Result<Bytes, String> {
+    ) -> std::result::Result<TrackedBytes, String> {
         let unidentified = chunk_meta.id.0 == [0u8; 20];
         if unidentified {
-            return fetch_decrypt_verify(depot_id, depot_key, chunk_meta, fetcher, cpu_sem, events)
-                .await;
+            return fetch_decrypt_verify(
+                depot_id,
+                depot_key,
+                chunk_meta,
+                fetcher,
+                cpu_sem,
+                &self.payload_budget,
+                events,
+            )
+            .await;
         }
 
         let key = ChunkCacheKey {
@@ -1180,7 +1296,7 @@ impl ChunkDedupCache {
                         st.remaining_uses.remove(&key);
                     }
                 }
-                return Ok(cached);
+                return Ok(TrackedBytes::unbudgeted(cached));
             }
             let entry = st
                 .inflight
@@ -1191,8 +1307,16 @@ impl ChunkDedupCache {
 
         let res = cell
             .get_or_init(|| async {
-                fetch_decrypt_verify(depot_id, depot_key, chunk_meta, fetcher, cpu_sem, events)
-                    .await
+                fetch_decrypt_verify(
+                    depot_id,
+                    depot_key,
+                    chunk_meta,
+                    fetcher,
+                    cpu_sem,
+                    &self.payload_budget,
+                    events,
+                )
+                .await
             })
             .await
             .clone();
@@ -1213,14 +1337,14 @@ impl ChunkDedupCache {
                                 st.recent_order.retain(|k| k != &key);
                             }
                         } else if !st.recent_map.contains_key(&key) {
-                            if let Ok(ref bytes) = res {
+                            if let Ok(ref tracked) = res {
                                 while st.recent_map.len() >= DEDUP_LRU_CAP
                                     || st
                                         .recent_map
                                         .values()
                                         .map(Bytes::len)
                                         .sum::<usize>()
-                                        .saturating_add(bytes.len())
+                                        .saturating_add(tracked.bytes.len())
                                         > DEDUP_LRU_BYTES
                                 {
                                     let Some(old) = st.recent_order.pop_front() else {
@@ -1228,9 +1352,9 @@ impl ChunkDedupCache {
                                     };
                                     st.recent_map.remove(&old);
                                 }
-                                if bytes.len() <= DEDUP_LRU_BYTES {
+                                if tracked.bytes.len() <= DEDUP_LRU_BYTES {
                                     st.recent_order.push_back(key);
-                                    st.recent_map.insert(key, bytes.clone());
+                                    st.recent_map.insert(key, tracked.bytes.clone());
                                 }
                             }
                         }
@@ -1242,8 +1366,16 @@ impl ChunkDedupCache {
         // Cross-depot error isolation: if another depot failed (e.g. its own
         // wrong key or 403), retry independently with this depot's key.
         if res.is_err() && leader_depot != depot_id {
-            return fetch_decrypt_verify(depot_id, depot_key, chunk_meta, fetcher, cpu_sem, events)
-                .await;
+            return fetch_decrypt_verify(
+                depot_id,
+                depot_key,
+                chunk_meta,
+                fetcher,
+                cpu_sem,
+                &self.payload_budget,
+                events,
+            )
+            .await;
         }
 
         res
@@ -1260,8 +1392,9 @@ async fn fetch_decrypt_verify(
     chunk_meta: &ManifestChunk,
     fetcher: &Arc<LazyFetcher>,
     cpu_sem: &Arc<Semaphore>,
+    payload_budget: &Arc<PayloadBudget>,
     events: &mpsc::Sender<OmegaEvent>,
-) -> std::result::Result<Bytes, String> {
+) -> std::result::Result<TrackedBytes, String> {
     if chunk_meta.uncompressed_size > chunk::MAX_CHUNK_UNCOMPRESSED_BYTES {
         return Err("manifest chunk exceeds the 64 MiB uncompressed ceiling".to_owned());
     }
@@ -1278,9 +1411,18 @@ async fn fetch_decrypt_verify(
             .saturating_add(1024 * 1024)
             .max(4 * 1024 * 1024)
     });
+    let charge_bytes = PayloadBudget::charge_for(chunk_meta);
+    let cancel = smart.control().cancel_token();
     let mut decode_attempt = 0u8;
     let mut broker_retried = false;
     loop {
+        // Acquire memory budget BEFORE entering `Control::acquire()` or allocating
+        // HTTP receive buffers, so slow disk writes never accumulate unbounded
+        // downloaded chunks or pin network permits while waiting for memory.
+        let payload_permit = payload_budget
+            .acquire(charge_bytes, &cancel)
+            .await
+            .map_err(str::to_owned)?;
         let (raw, used_idx) = match smart
             .fetch_chunk_ex_with_host(did, &chunk_meta.id, max_wire_bytes)
             .await
@@ -1291,11 +1433,11 @@ async fn fetch_decrypt_verify(
             | Err(FetchError::NotFound(m))
             | Err(FetchError::NetConfig(m)) => return Err(m),
             Err(FetchError::BrokerTransient(message)) if !broker_retried => {
+                drop(payload_permit);
                 broker_retried = true;
                 let _ = events
                     .send(OmegaEvent::ChunkFailed { depot_id, message })
                     .await;
-                let cancel = smart.control().cancel_token();
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err("cancelled".to_owned()),
@@ -1340,8 +1482,14 @@ async fn fetch_decrypt_verify(
             .map_err(|e| format!("decrypt task panicked: {e}"))?;
 
         match processed {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => {
+                return Ok(TrackedBytes {
+                    bytes,
+                    _permit: Some(Arc::new(payload_permit)),
+                });
+            }
             Err(msg) => {
+                drop(payload_permit);
                 let _ = events
                     .send(OmegaEvent::ChunkFailed {
                         depot_id,
@@ -1999,7 +2147,11 @@ pub async fn run_job(
     }
 
     let config_lock = Arc::new(Mutex::new(()));
-    let dedup = Arc::new(ChunkDedupCache::new(chunk_counts));
+    let payload_budget = Arc::new(PayloadBudget::new(
+        req.payload_budget_bytes_override
+            .unwrap_or(CHUNK_PAYLOAD_BUDGET_BYTES),
+    ));
+    let dedup = Arc::new(ChunkDedupCache::new(chunk_counts, payload_budget));
     let cpu_threads = std::thread::available_parallelism()
         .map(|n| n.get().saturating_sub(1).max(1))
         .unwrap_or(2);
@@ -3322,7 +3474,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                         .map_err(|_| "cpu pool closed".to_owned())?;
                     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                         let _scope = scope;
-                        crate::planner::pwrite_all(&out_file, &plain, off)?;
+                        crate::planner::pwrite_all(&out_file, plain.as_ref(), off)?;
                         if let Some(ref idx_mtx) = idx_file {
                             if let Ok(mut f) = idx_mtx.lock() {
                                 let _ = f.write_all(&(i as u32).to_le_bytes());
@@ -3558,14 +3710,24 @@ mod tests {
         // Case A: 2 concurrent callers with remaining_uses = 2 -> 1 HTTP fetch, then empty cache.
         let mut counts = HashMap::new();
         counts.insert(cache_key, 2u32);
-        let cache = ChunkDedupCache::new(counts);
+        let budget = Arc::new(PayloadBudget::new(PayloadBudget::charge_for(&chunk_meta)));
+        let cache = ChunkDedupCache::new(counts, budget.clone());
         let (r1, r2) = tokio::join!(
             cache.get_or_fetch(731, &key, &chunk_meta, &fetcher, &cpu_sem, &tx),
             cache.get_or_fetch(731, &key, &chunk_meta, &fetcher, &cpu_sem, &tx),
         );
-        assert_eq!(r1.unwrap().as_ref(), plaintext);
-        assert_eq!(r2.unwrap().as_ref(), plaintext);
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_eq!(r1.as_ref(), plaintext);
+        assert_eq!(r2.as_ref(), plaintext);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+        // Shared in-flight dedup consumes only one chunk permit and keeps it
+        // held until the last consumer drops its payload buffer.
+        assert_eq!(budget.available(), 0);
+        drop(r1);
+        assert_eq!(budget.available(), 0);
+        drop(r2);
+        assert_eq!(budget.available(), budget.capacity());
         {
             let st = cache.state.lock().unwrap();
             assert!(st.recent_map.is_empty());
@@ -3579,14 +3741,22 @@ mod tests {
         hits.store(0, Ordering::Relaxed);
         let mut counts3 = HashMap::new();
         counts3.insert(cache_key, 3u32);
-        let cache3 = ChunkDedupCache::new(counts3);
+        let budget3 = Arc::new(PayloadBudget::new(PayloadBudget::charge_for(&chunk_meta)));
+        let cache3 = ChunkDedupCache::new(counts3, budget3.clone());
         let (b1, b2) = tokio::join!(
             cache3.get_or_fetch(731, &key, &chunk_meta, &fetcher, &cpu_sem, &tx),
             cache3.get_or_fetch(731, &key, &chunk_meta, &fetcher, &cpu_sem, &tx),
         );
-        assert_eq!(b1.unwrap().as_ref(), plaintext);
-        assert_eq!(b2.unwrap().as_ref(), plaintext);
+        let b1 = b1.unwrap();
+        let b2 = b2.unwrap();
+        assert_eq!(b1.as_ref(), plaintext);
+        assert_eq!(b2.as_ref(), plaintext);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(budget3.available(), 0);
+        drop((b1, b2));
+        // Retention in recent_map does not pin transient transfer permits,
+        // so sequential hits proceed cleanly without stalling the budget.
+        assert_eq!(budget3.available(), budget3.capacity());
         {
             let st = cache3.state.lock().unwrap();
             assert_eq!(st.recent_map.len(), 1);
@@ -3598,6 +3768,7 @@ mod tests {
             .unwrap();
         assert_eq!(b3.as_ref(), plaintext);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(budget3.available(), budget3.capacity());
         {
             let st = cache3.state.lock().unwrap();
             assert!(st.recent_map.is_empty());
@@ -3606,6 +3777,67 @@ mod tests {
             assert!(st.inflight.is_empty());
         }
         fetcher.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn payload_budget_enforces_capacity_clamps_oversized_and_releases_on_cancel() {
+        let cancel = CancellationToken::new();
+        let budget = Arc::new(PayloadBudget::new(100));
+        assert_eq!(budget.available(), 100);
+
+        // Normal capacity enforcement.
+        let p1 = budget.acquire(60, &cancel).await.unwrap();
+        assert_eq!(budget.available(), 40);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), budget.acquire(50, &cancel))
+                .await
+                .is_err()
+        );
+
+        // Dropping an unpolled wait does not consume permits.
+        assert_eq!(budget.available(), 40);
+
+        // Cancellation returns cleanly without leaking permits.
+        let child_cancel = CancellationToken::new();
+        let b_clone = budget.clone();
+        let cc = child_cancel.clone();
+        let waiter = tokio::spawn(async move { b_clone.acquire(50, &cc).await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        child_cancel.cancel();
+        assert_eq!(waiter.await.unwrap().err(), Some("cancelled"));
+
+        // Oversized chunk clamps to budget.capacity() and drains once existing holds drop.
+        let b_big = budget.clone();
+        let c_big = cancel.clone();
+        let big_waiter = tokio::spawn(async move { b_big.acquire(250, &c_big).await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!big_waiter.is_finished());
+
+        drop(p1);
+        let p_big = big_waiter.await.unwrap().unwrap();
+        assert_eq!(budget.available(), 0);
+        drop(p_big);
+        assert_eq!(budget.available(), 100);
+
+        // Accounting unit picks max(uncompressed, compressed).
+        let normal = ManifestChunk {
+            id: ChunkId([1u8; 20]),
+            checksum: 0,
+            offset: None,
+            compressed_size: Some(400),
+            uncompressed_size: 1024,
+        };
+        assert_eq!(PayloadBudget::charge_for(&normal), 1024);
+        let larger_wire = ManifestChunk {
+            compressed_size: Some(1100),
+            ..normal.clone()
+        };
+        assert_eq!(PayloadBudget::charge_for(&larger_wire), 1100);
+        let missing_wire = ManifestChunk {
+            compressed_size: None,
+            ..normal
+        };
+        assert_eq!(PayloadBudget::charge_for(&missing_wire), 1024);
     }
 
     #[test]
