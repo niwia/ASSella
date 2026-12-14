@@ -323,6 +323,92 @@ class ShellNavigationTests(unittest.TestCase):
         self.assertTrue(mw.bottom_titlebar.isVisible())
         self.assertFalse(mw.downloads_bar.isVisible())  # idle: no bar noise
 
+    # -- stage 2 shared page registry ---------------------------------------------------
+
+    def test_shell_registry_temp_page_dispatch_sync_and_fallbacks(self):
+        """A patched-in registry page gets a tab, mirrors, dispatch and sync.
+
+        The temporary page must not leak into the real registry
+        (``patch.dict`` restores it) and no production page is added here.
+        """
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from ui.shell_pages import SHELL_PAGES, ShellPage
+
+        calls = []
+
+        def _temp_handler(window):
+            calls.append(window)
+            window._shell_page = "temp"
+
+        # Legacy Health fallback lives in the registry handler: a window
+        # without ``open_health`` deep-links via ``open_settings`` instead.
+        seen = []
+        legacy = SimpleNamespace(
+            open_settings=lambda initial_tab=None: seen.append(
+                ("settings", initial_tab)
+            )
+        )
+        SHELL_PAGES["health"].handler(legacy)
+        modern = SimpleNamespace(
+            open_health=lambda: seen.append("health"),
+            open_settings=lambda initial_tab=None: seen.append(
+                ("settings", initial_tab)
+            ),
+        )
+        SHELL_PAGES["health"].handler(modern)
+        self.assertEqual(seen, [("settings", "Health"), "health"])
+
+        with mock.patch.dict(
+            SHELL_PAGES,
+            {"temp": ShellPage("Temp", _temp_handler, tooltip="Temp tip")},
+        ):
+            mw = self.make_window()
+            bar = mw.bottom_titlebar
+            self.assertIn(
+                "Temp", [btn.text() for btn in bar.shell_tab_buttons]
+            )
+            temp_btn = next(
+                btn for btn in bar.shell_tab_buttons if btn.text() == "Temp"
+            )
+            # Mirrored refs, like the five built-in pages.
+            self.assertIs(bar.shell_temp_button, temp_btn)
+            self.assertIs(mw.shell_temp_button, temp_btn)
+            self.assertEqual(temp_btn.toolTip(), "Temp tip")
+            temp_sheet = temp_btn.styleSheet()
+            self.assertEqual(temp_sheet, mw.shell_home_button.styleSheet())
+            self.assertIn(":checked", temp_sheet)
+
+            temp_btn.click()
+            self.app.processEvents()
+            self.assertEqual(calls, [mw])
+            self.assertEqual(mw._shell_current_page(), "temp")
+            mw._sync_shell_chrome()
+            self.app.processEvents()
+            self.assertTrue(temp_btn.isChecked())
+            self.assertFalse(mw.shell_home_button.isChecked())
+
+            # Unknown pages fall back to Home in validation and sync.
+            mw._shell_page = "nope"
+            self.assertEqual(mw._shell_current_page(), "home")
+            mw._sync_shell_chrome()
+            self.app.processEvents()
+            self.assertTrue(mw.shell_home_button.isChecked())
+            self.assertFalse(temp_btn.isChecked())
+
+            # An open Downloads surface outranks the registry page.
+            mw._shell_page = "temp"
+            mw._downloads_open = True
+            mw._sync_shell_chrome()
+            self.app.processEvents()
+            self.assertTrue(mw.shell_downloads_button.isChecked())
+            self.assertFalse(temp_btn.isChecked())
+            mw._downloads_open = False
+            mw._sync_shell_chrome()
+            self.app.processEvents()
+            self.assertTrue(temp_btn.isChecked())
+
     # -- single top titlebar ---------------------------------------------------------
 
     def test_single_top_titlebar_tabs_no_wordmark_or_duplicate_steam(self):

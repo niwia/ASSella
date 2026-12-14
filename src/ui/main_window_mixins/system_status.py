@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ui.shell_pages import SHELL_PAGES
 from utils.task_runner import TaskRunner
 from utils.version import app_version
 
@@ -161,17 +162,14 @@ class MainWindowSystemStatusMixin:
         # Compat refs for callers/tests that addressed the titlebar tabs
         # through the main window.
         if titlebar is not None:
-            for attr in (
-                "shell_home_button",
-                "shell_health_button",
-                "shell_library_button",
-                "shell_settings_button",
-                "shell_downloads_button",
-                "shell_tab_group",
-            ):
+            for page_id in SHELL_PAGES:
+                attr = f"shell_{page_id}_button"
                 value = getattr(titlebar, attr, None)
                 if value is not None:
                     setattr(self, attr, value)
+            group = getattr(titlebar, "shell_tab_group", None)
+            if group is not None:
+                setattr(self, "shell_tab_group", group)
 
         dashboard = getattr(self, "dashboard_widget", None)
         if dashboard is not None:
@@ -412,17 +410,14 @@ class MainWindowSystemStatusMixin:
         self._apply_shell_chrome_style()
         raw_page = page if page is not None else getattr(self, "_shell_page", "")
         effective = str(raw_page or "home").strip().lower()
-        if effective not in ("home", "library", "settings", "health", "downloads"):
+        if effective not in SHELL_PAGES:
             effective = "home"
         if getattr(self, "_downloads_open", False):
             effective = "downloads"
 
         tabs = {
-            "home": getattr(self, "shell_home_button", None),
-            "health": getattr(self, "shell_health_button", None),
-            "library": getattr(self, "shell_library_button", None),
-            "settings": getattr(self, "shell_settings_button", None),
-            "downloads": getattr(self, "shell_downloads_button", None),
+            page_id: getattr(self, f"shell_{page_id}_button", None)
+            for page_id in SHELL_PAGES
         }
         # An exclusive group refuses to uncheck its last button, so clear
         # under a relaxed group first.
@@ -486,8 +481,9 @@ class MainWindowSystemStatusMixin:
                 muted = _readable_on(_mix(_bg_color, QColor(ink), 0.50), _bg_color, 4.5).name()
         except Exception:
             logger.debug("Could not adjust muted shell contrast", exc_info=True)
-        if getattr(self, "shell_home_button", None) is None and not getattr(
-            self, "_shell_dashboard_restructured", False
+        if not getattr(self, "_shell_dashboard_restructured", False) and all(
+            getattr(self, f"shell_{page_id}_button", None) is None
+            for page_id in SHELL_PAGES
         ):
             return
 
@@ -525,14 +521,8 @@ class MainWindowSystemStatusMixin:
             }}
             QPushButton:disabled {{ color: rgba({overlay}, 0.38); }}
         """
-        for attr_name in (
-            "shell_home_button",
-            "shell_health_button",
-            "shell_library_button",
-            "shell_settings_button",
-            "shell_downloads_button",
-        ):
-            btn = getattr(self, attr_name, None)
+        for page_id in SHELL_PAGES:
+            btn = getattr(self, f"shell_{page_id}_button", None)
             if btn is not None:
                 btn.setStyleSheet(tab_style)
                 # Cache the accent for the painted underline/focus ring.

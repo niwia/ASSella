@@ -24,6 +24,7 @@ from utils.helpers import get_base_path, get_data_file_path
 from utils.settings import get_settings
 from utils.version import app_version
 from utils.paths import Paths
+from .shell_pages import SHELL_PAGES
 from .widgets.starfield import StarField, fleck_color, prefers_reduced_motion
 from .assets import (
     BOOK_SVG,
@@ -348,7 +349,7 @@ class BottomTitleBar(QFrame):
 
         parent = self.parent_window
 
-        def _tab(text, object_name, handler):
+        def _tab(text, object_name, handler, tooltip=""):
             btn = _ShellTabButton(text, widget)
             btn.setObjectName(object_name)
             btn.setAccessibleName(text)
@@ -366,51 +367,31 @@ class BottomTitleBar(QFrame):
             # Guarantee the full label fits: never let the tab column
             # squeeze a tab below its text width.
             btn.setMinimumWidth(btn.fontMetrics().horizontalAdvance(text) + 24)
+            if tooltip:
+                btn.setToolTip(tooltip)
             group.addButton(btn)
             layout.addWidget(btn)
-            btn.clicked.connect(lambda _checked=False: handler())
+            btn.clicked.connect(
+                lambda _checked=False, _h=handler: _h(parent)
+            )
             return btn
 
-        def _open_health():
-            fn = getattr(parent, "open_health", None)
-            if callable(fn):
-                fn()
-            else:
-                parent.open_settings(initial_tab="Health")
-
-        self.shell_home_button = _tab(
-            "Home", "shell_home_tab", lambda: parent.show_home()
-        )
-        self.shell_health_button = _tab(
-            "Health", "shell_health_tab", _open_health
-        )
-        self.shell_health_button.setToolTip("Show health")
-        self.shell_library_button = _tab(
-            "Library", "shell_library_tab", lambda: parent.open_game_library()
-        )
-        self.shell_settings_button = _tab(
-            "Settings", "shell_settings_tab", lambda: parent.open_settings()
-        )
-        self.shell_downloads_button = _tab(
-            "Downloads",
-            "shell_downloads_tab",
-            lambda: parent.toggle_downloads_surface(),
-        )
-        self.shell_downloads_button.setToolTip("Show downloads")
-        self.shell_tab_buttons = [
-            self.shell_home_button,
-            self.shell_health_button,
-            self.shell_library_button,
-            self.shell_settings_button,
-            self.shell_downloads_button,
-        ]
+        self.shell_tab_buttons = []
+        for page_id, page in SHELL_PAGES.items():
+            btn = _tab(
+                page.label,
+                f"shell_{page_id}_tab",
+                page.handler,
+                page.tooltip,
+            )
+            setattr(self, f"shell_{page_id}_button", btn)
+            self.shell_tab_buttons.append(btn)
         # The shell chrome on the parent mirrors these button refs.
         if parent is not None:
-            parent.shell_home_button = self.shell_home_button
-            parent.shell_health_button = self.shell_health_button
-            parent.shell_library_button = self.shell_library_button
-            parent.shell_settings_button = self.shell_settings_button
-            parent.shell_downloads_button = self.shell_downloads_button
+            for page_id in SHELL_PAGES:
+                btn = getattr(self, f"shell_{page_id}_button", None)
+                if btn is not None:
+                    setattr(parent, f"shell_{page_id}_button", btn)
             parent.shell_tab_group = group
         return widget
 
