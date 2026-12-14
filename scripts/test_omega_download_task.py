@@ -2006,6 +2006,119 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertTrue(task._read_events())
         self.assertEqual(pcts, [60, 80, 100])
 
+    def test_aggregate_percentage_handles_multi_depot_staggered_start_and_zero_byte(self):
+        import io
+        from unittest.mock import MagicMock
+
+        # 1. With JobPlan: Depot A completes 100 while Depot B (900) starts later -> 10% -> 55% (never 100%).
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        pcts = []
+        task.progress_percentage.connect(pcts.append)
+        events = [
+            {"type": "job_started", "job_id": "j-stagger", "depots": 2},
+            {"type": "job_plan", "depots": 2, "total_bytes": 1000, "total_compressed_bytes": 500, "total_files": 2},
+            {"type": "depot_started", "depot_id": 1, "manifest_id": 10, "total_bytes": 100, "total_compressed_bytes": 50, "total_files": 1},
+            {"type": "progress", "depot_id": 1, "completed_bytes": 100, "total_bytes": 100, "wire_bytes_total": 50, "planned_wire_bytes": 50, "completed_wire_bytes": 50, "planned_files": 1},
+            {"type": "depot_started", "depot_id": 2, "manifest_id": 20, "total_bytes": 900, "total_compressed_bytes": 450, "total_files": 1},
+            {"type": "progress", "depot_id": 2, "completed_bytes": 450, "total_bytes": 900, "wire_bytes_total": 275, "planned_wire_bytes": 450, "completed_wire_bytes": 225, "planned_files": 1},
+            {"type": "job_finished", "job_id": "j-stagger", "success": True, "wire_bytes": 500, "chunks_fetched": 2, "retries": 0},
+        ]
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in events) + "\n").encode())
+        self.assertTrue(task._read_events())
+        self.assertEqual(pcts, [10, 55])
+
+        # 2. Without JobPlan (older worker): hold determinate % until all requested depots start.
+        task_old = OmegaDownloadTask()
+        task_old.download_dir = self.out_dir
+        pcts_old = []
+        task_old.progress_percentage.connect(pcts_old.append)
+        old_events = [
+            {"type": "job_started", "job_id": "j-old", "depots": 2},
+            {"type": "depot_started", "depot_id": 1, "manifest_id": 10, "total_bytes": 100, "total_compressed_bytes": 50, "total_files": 1},
+            {"type": "progress", "depot_id": 1, "completed_bytes": 100, "total_bytes": 100, "wire_bytes_total": 50},
+            {"type": "depot_started", "depot_id": 2, "manifest_id": 20, "total_bytes": 900, "total_compressed_bytes": 450, "total_files": 1},
+            {"type": "progress", "depot_id": 2, "completed_bytes": 450, "total_bytes": 900, "wire_bytes_total": 275},
+            {"type": "job_finished", "job_id": "j-old", "success": True, "wire_bytes": 500, "chunks_fetched": 2, "retries": 0},
+        ]
+        task_old.process = MagicMock()
+        task_old.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in old_events) + "\n").encode())
+        self.assertTrue(task_old._read_events())
+        self.assertEqual(pcts_old, [55])
+
+        # 3. Zero-byte job never invents 100% from 0/0.
+        task_zero = OmegaDownloadTask()
+        task_zero.download_dir = self.out_dir
+        pcts_zero = []
+        task_zero.progress_percentage.connect(pcts_zero.append)
+        zero_events = [
+            {"type": "job_started", "job_id": "j-z", "depots": 1},
+            {"type": "job_plan", "depots": 1, "total_bytes": 0, "total_compressed_bytes": 0, "total_files": 1},
+            {"type": "depot_started", "depot_id": 1, "manifest_id": 10, "total_bytes": 0, "total_compressed_bytes": 0, "total_files": 1},
+            {"type": "progress", "depot_id": 1, "completed_bytes": 0, "total_bytes": 0, "wire_bytes_total": 0, "planned_files": 1},
+            {"type": "job_finished", "job_id": "j-z", "success": True, "wire_bytes": 0, "chunks_fetched": 0, "retries": 0},
+        ]
+        task_zero.process = MagicMock()
+        task_zero.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in zero_events) + "\n").encode())
+        self.assertTrue(task_zero._read_events())
+        self.assertEqual(pcts_zero, [])
+
+    def test_incremental_eta_uses_remaining_useful_wire_and_waits_for_planning(self):
+        import io
+        from unittest.mock import MagicMock
+
+        # 1. Partial planning (only 1 of 2 files planned): ETA must say Calculating...
+        task_part = OmegaDownloadTask()
+        task_part.download_dir = self.out_dir
+        speeds_part = []
+        task_part.speed_update.connect(speeds_part.append)
+        part_events = [
+            {"type": "job_started", "job_id": "j-p", "depots": 1},
+            {"type": "job_plan", "depots": 1, "total_bytes": 1_000_000_000, "total_compressed_bytes": 1_000_000_000, "total_files": 2},
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1_000_000_000, "total_compressed_bytes": 1_000_000_000, "total_files": 2},
+            {"type": "file_plan", "depot_id": 481, "filename": "a.bin", "fetch_chunks": 1, "fetch_wire_bytes": 50_000_000, "reused_bytes": 450_000_000},
+            {"type": "chunk_completed", "depot_id": 481, "bytes": 20_000_000, "wire_bytes_total": 20_000_000, "useful_wire_bytes": 20_000_000},
+            {"type": "job_finished", "job_id": "j-p", "success": True, "wire_bytes": 20_000_000, "chunks_fetched": 1, "retries": 0},
+        ]
+        t_clock = {"v": 1000.0}
+
+        def step_time():
+            t_clock["v"] += 0.6
+            return t_clock["v"]
+
+        task_part.process = MagicMock()
+        task_part.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in part_events) + "\n").encode())
+        with patch("core.tasks.omega_download_task.time.time", side_effect=step_time):
+            self.assertTrue(task_part._read_events())
+        self.assertTrue(speeds_part)
+        self.assertTrue(all("Calculating..." in s for s in speeds_part), speeds_part)
+
+        # 2. Complete planning with 900M reused, 100M planned download, 40M wire received
+        #    (20M useful + 20M retries/dups) over 1.0s -> rate=40MB/s, remaining=80M -> ETA: 2s.
+        task_inc = OmegaDownloadTask()
+        task_inc.download_dir = self.out_dir
+        speeds_inc = []
+        task_inc.speed_update.connect(speeds_inc.append)
+        inc_events = [
+            {"type": "job_started", "job_id": "j-i", "depots": 1},
+            {"type": "job_plan", "depots": 1, "total_bytes": 1_000_000_000, "total_compressed_bytes": 1_000_000_000, "total_files": 2},
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1_000_000_000, "total_compressed_bytes": 1_000_000_000, "total_files": 2},
+            {"type": "file_skipped", "depot_id": 481, "filename": "unchanged.bin"},
+            {"type": "file_plan", "depot_id": 481, "filename": "delta.bin", "fetch_chunks": 2, "fetch_wire_bytes": 100_000_000, "reused_bytes": 900_000_000},
+            {"type": "progress", "depot_id": 481, "completed_bytes": 920_000_000, "total_bytes": 1_000_000_000, "wire_bytes_total": 40_000_000, "verified_bytes": 500_000_000, "reused_bytes": 900_000_000, "planned_wire_bytes": 100_000_000, "completed_wire_bytes": 20_000_000, "planned_files": 2},
+            {"type": "job_finished", "job_id": "j-i", "success": True, "wire_bytes": 120_000_000, "chunks_fetched": 2, "retries": 1, "verified_bytes": 500_000_000},
+        ]
+        # Deterministic sample_speed dt = 2.0s: 40M wire in 2.0s -> 19.1 MiB/s;
+        # remaining useful 80M (not 960M compressed, not 60M retry-polluted) -> 4s.
+        seq = iter([1000.0] * 11)
+        task_inc.process = MagicMock()
+        task_inc.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in inc_events) + "\n").encode())
+        with patch("core.tasks.omega_download_task.time.time", side_effect=lambda: next(seq, 1002.0)):
+            self.assertTrue(task_inc._read_events())
+        self.assertTrue(any("Speed: 19.1 MB/s | ETA: 4s remaining" in s for s in speeds_inc), speeds_inc)
+        self.assertEqual(task_inc.actual_download_bytes_for_this_job, 120_000_000)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

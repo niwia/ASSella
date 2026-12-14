@@ -128,7 +128,7 @@ for ev in events:
         self.assertIn("requested_route=directory", joined)
         self.assertIn("requested_region=cell_141", joined)
         self.assertIn("reused_bytes=400", joined)
-        self.assertNotIn("verified_bytes", joined)
+        self.assertIn("verified_bytes=100", joined)
         self.assertIn("[OmegaWarning]", joined)
         self.assertIn("pruning deferred", joined)
         self.assertNotIn(secret_key, joined)
@@ -180,7 +180,7 @@ for ev in [
         out_ver = "\n".join(cm_ver.output)
         self.assertIn("wire_bytes=0", out_ver)
         self.assertNotIn("local_verify", out_ver)
-        self.assertNotIn("verified_bytes", out_ver)
+        self.assertIn("verified_bytes=50000", out_ver)
         self.assertIn("requested_route=lancache", out_ver)
         self.assertIn("requested_region=N/A", out_ver)
 

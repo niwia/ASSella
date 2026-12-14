@@ -303,6 +303,9 @@ def format_omega_summary(stats: Dict[str, Any]) -> str:
             logger.debug(f"[OmegaSummary] Ignoring invalid auth_recovery_count telemetry: {rec_err}")
     if reused_bytes is not None:
         parts.append(f"reused_bytes={reused_bytes}")
+    verified_bytes = stats.get("verified_bytes")
+    if verified_bytes is not None:
+        parts.append(f"verified_bytes={int(verified_bytes)}")
     return " ".join(parts)
 
 
@@ -2468,6 +2471,15 @@ class OmegaDownloadTask(QObject):
         engine_planned: dict = {}      # depot_id -> authoritative Progress planned_wire_bytes
         fallback_planned: dict = {}    # depot_id -> summed FilePlan fetch_wire_bytes
         planned_wire: dict = {}        # depot_id -> max(engine_planned, fallback_planned)
+        engine_completed_wire: dict = {}    # depot_id -> useful planned wire completed
+        fallback_completed_wire: dict = {}  # depot_id -> useful chunk wire sum
+        seen_useful_wire = False
+        depot_total_files: dict = {}        # depot_id -> total_files from depot_started
+        engine_planned_files: dict = {}     # depot_id -> exact Progress planned_files
+        depot_planned_file_names: dict = {} # depot_id -> set of filenames (legacy fallback)
+        job_planned_depots: Optional[int] = None
+        job_planned_total_bytes: Optional[int] = None
+        job_planned_files: Optional[int] = None
         active_phases: dict = {}       # (depot_id, filename) -> active large-file phase
         depots_requested: Optional[int] = None
         completed_depots: set = set()
@@ -2482,6 +2494,7 @@ class OmegaDownloadTask(QObject):
         job_wire_bytes: Optional[int] = None
         job_chunks_fetched: Optional[int] = None
         job_retries: Optional[int] = None
+        job_verified_bytes: Optional[int] = None
         requested_route_seen: Optional[str] = None
         requested_region_seen: Optional[str] = None
         effective_route_known = False
@@ -2546,7 +2559,14 @@ class OmegaDownloadTask(QObject):
 
         def emit_pct(fallback_total=0):
             nonlocal last_pct
-            agg_total = sum(totals.values()) or fallback_total
+            if job_planned_total_bytes is not None:
+                agg_total = job_planned_total_bytes
+            else:
+                # Without an upfront JobPlan, do not emit determinate whole-job
+                # percentages until every requested depot has announced its total.
+                if depots_requested is not None and depots_requested > 0 and len(totals) < depots_requested:
+                    return
+                agg_total = sum(totals.values()) or fallback_total
             # 0% would only restate the bar's initial state (TaskManager
             # resets it at job start); emit from the first real byte on.
             if agg_total > 0 and sum(completed_by_depot.values()) > 0:
@@ -2619,6 +2639,45 @@ class OmegaDownloadTask(QObject):
                 # every launch, incl. rotations) is never touched here.
                 self._set_effective_telemetry(changed_bps, changed_cell, changed_na)
 
+        def planning_complete() -> bool:
+            if job_planned_total_bytes is not None:
+                if (job_planned_files or 0) == 0:
+                    return len(totals) >= (job_planned_depots or 0)
+                done_files = 0
+                for d in set(engine_planned_files) | set(depot_planned_file_names) | set(totals):
+                    if d in engine_planned_files:
+                        done_files += engine_planned_files[d]
+                    else:
+                        done_files += len(depot_planned_file_names.get(d, ()))
+                return done_files >= (job_planned_files or 0)
+            if depots_requested is not None and depots_requested > 0 and len(totals) < depots_requested:
+                return False
+            if not depot_total_files:
+                return False
+            for d, exp_files in depot_total_files.items():
+                done_d = (
+                    engine_planned_files[d]
+                    if d in engine_planned_files
+                    else len(depot_planned_file_names.get(d, ()))
+                )
+                if done_d < exp_files:
+                    return False
+            return True
+
+        def estimate_remaining_wire(wire: int) -> Optional[int]:
+            if not planning_complete():
+                return None
+            total_planned_wire = sum(planned_wire.values())
+            if seen_useful_wire:
+                done_wire = 0
+                for d in set(engine_completed_wire) | set(fallback_completed_wire) | set(planned_wire):
+                    dw = max(engine_completed_wire.get(d, 0), fallback_completed_wire.get(d, 0))
+                    if d in planned_wire:
+                        dw = min(dw, planned_wire[d])
+                    done_wire += dw
+                return max(total_planned_wire - done_wire, 0)
+            return max(total_planned_wire - wire, 0)
+
         def sample_speed(wire, verified):
             # Speed from wire bytes only; verify work reported separately.
             nonlocal wire_prev, wire_time, wire_ema, verified_prev, last_speed_emit
@@ -2639,12 +2698,9 @@ class OmegaDownloadTask(QObject):
             # eligibility (uncapped/paused/fresh) is decided inside.
             if wire_ema > 0:
                 self._note_passive_observation(wire_ema, wire)
-            denom = max(
-                sum(compressed_totals.values()),
-                sum(planned_wire.values()),
-            )
-            if wire_ema > 1024 and denom > 0:
-                eta = _fmt_eta(max(denom - wire, 0) / wire_ema)
+            rem_wire = estimate_remaining_wire(wire)
+            if wire_ema > 1024:
+                eta = _fmt_eta(rem_wire / wire_ema) if rem_wire is not None else "Calculating..."
                 self._emit_speed(
                     _format_speed_label(
                         _fmt_speed(wire_ema),
@@ -2704,6 +2760,11 @@ class OmegaDownloadTask(QObject):
                 "auth_needed": auth_needed_seen,
                 "auth_recovery_count": auth_recovery_count_seen,
                 "reused_bytes": sum(reused_by_depot.values()) if reused_by_depot else None,
+                "verified_bytes": (
+                    job_verified_bytes
+                    if job_verified_bytes is not None
+                    else (sum(verified_by_depot.values()) if verified_by_depot else None)
+                ),
             }
 
         for raw in proc.stdout:
@@ -2724,11 +2785,20 @@ class OmegaDownloadTask(QObject):
             self._last_event_at = time.time()
             note_worker_launch_fields(ev)
 
-            if etype == "depot_started":
+            if etype == "job_plan":
+                if ev.get("depots") is not None:
+                    job_planned_depots = int(ev.get("depots") or 0)
+                if ev.get("total_bytes") is not None:
+                    job_planned_total_bytes = max(0, int(ev.get("total_bytes") or 0))
+                if ev.get("total_files") is not None:
+                    job_planned_files = max(0, int(ev.get("total_files") or 0))
+            elif etype == "depot_started":
                 did = ev.get("depot_id")
                 totals[did] = ev.get("total_bytes", 0) or 0
                 completed_by_depot.setdefault(did, 0)
                 compressed_totals[did] = ev.get("total_compressed_bytes", 0) or 0
+                if ev.get("total_files") is not None:
+                    depot_total_files[did] = max(0, int(ev.get("total_files") or 0))
                 refresh_phase_detail(f"downloading depot {did}")
                 self._emit_progress(
                     f"--- Starting download for depot {did} "
@@ -2746,13 +2816,26 @@ class OmegaDownloadTask(QObject):
                         totals[did] = total
                     engine_completed[did] = max(engine_completed.get(did, 0), completed)
                     sync_depot_completed(did)
-                    verified_by_depot[did] = ev.get("verified_bytes", 0) or 0
+                    if "verified_bytes" in ev:
+                        verified_by_depot[did] = max(
+                            verified_by_depot.get(did, 0),
+                            int(ev.get("verified_bytes", 0) or 0),
+                        )
                     if "reused_bytes" in ev:
                         reused_by_depot[did] = ev.get("reused_bytes", 0) or 0
                     ev_planned = ev.get("planned_wire_bytes", 0) or 0
                     if ev_planned:
                         engine_planned[did] = max(engine_planned.get(did, 0), ev_planned)
                         planned_wire[did] = max(engine_planned[did], fallback_planned.get(did, 0))
+                    if "completed_wire_bytes" in ev:
+                        seen_useful_wire = True
+                        cw_useful = int(ev.get("completed_wire_bytes", 0) or 0)
+                        engine_completed_wire[did] = max(engine_completed_wire.get(did, 0), cw_useful)
+                    if "planned_files" in ev:
+                        engine_planned_files[did] = max(
+                            engine_planned_files.get(did, 0),
+                            int(ev.get("planned_files", 0) or 0),
+                        )
                 emit_pct(fallback_total=total)
                 sample_speed(
                     ev_wire,
@@ -2771,6 +2854,8 @@ class OmegaDownloadTask(QObject):
                 fname = str(ev.get("filename", "") or "")
                 active_phases.pop((did, fname), None)
                 if did is not None:
+                    if fname:
+                        depot_planned_file_names.setdefault(did, set()).add(fname)
                     reused = ev.get("reused_bytes", 0) or 0
                     fallback_completed[did] = fallback_completed.get(did, 0) + reused
                     sync_depot_completed(did)
@@ -2793,6 +2878,11 @@ class OmegaDownloadTask(QObject):
                         ev.get("bytes", 0) or 0
                     )
                     sync_depot_completed(did)
+                    if "useful_wire_bytes" in ev:
+                        seen_useful_wire = True
+                        fallback_completed_wire[did] = fallback_completed_wire.get(did, 0) + int(
+                            ev.get("useful_wire_bytes", 0) or 0
+                        )
                 emit_pct()
                 sample_speed(
                     cw or self.actual_download_bytes_for_this_job,
@@ -2802,6 +2892,8 @@ class OmegaDownloadTask(QObject):
                 seen_files_completed += 1
                 did = ev.get("depot_id")
                 fname = str(ev.get("filename", "") or "")
+                if did is not None and fname:
+                    depot_planned_file_names.setdefault(did, set()).add(fname)
                 active_phases.pop((did, fname), None)
                 refresh_phase_detail(f"downloading depot {did}" if did is not None else None)
                 flush_skipped()
@@ -2810,6 +2902,8 @@ class OmegaDownloadTask(QObject):
                 seen_files_skipped += 1
                 did = ev.get("depot_id")
                 fname = str(ev.get("filename", "") or "")
+                if did is not None and fname:
+                    depot_planned_file_names.setdefault(did, set()).add(fname)
                 active_phases.pop((did, fname), None)
                 refresh_phase_detail(f"downloading depot {did}" if did is not None else None)
                 skipped_count += 1
@@ -2876,6 +2970,8 @@ class OmegaDownloadTask(QObject):
                 job_retries = int(ev.get("retries", 0) or 0)
                 job_chunks_fetched = int(ev.get("chunks_fetched", 0) or 0)
                 job_wire_bytes = int(ev.get("wire_bytes", 0) or 0)
+                if "verified_bytes" in ev and ev.get("verified_bytes") is not None:
+                    job_verified_bytes = max(0, int(ev.get("verified_bytes") or 0))
                 if "requested_route" in ev and ev.get("requested_route"):
                     requested_route_seen = str(ev["requested_route"]).strip().lower()
                 if "effective_route" in ev:
