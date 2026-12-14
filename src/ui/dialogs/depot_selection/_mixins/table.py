@@ -315,7 +315,28 @@ class DepotTableMixin:
                         if is_dlc_depot(did, desc=desc, base_appid=str(self.app_id), depot_meta=d_data) and not is_base_game_main_depot(did, desc, str(self.app_id)):
                             pre_selected_set.add(str(did))
                 else:
-                    pre_selected_set = set(get_smart_default_depots(self.depots, target_platform="linux"))
+                    # Smart defaults for this game's platforms: reuse the
+                    # resolved default platform when the failure came later
+                    # than its resolution, else re-resolve it (which already
+                    # falls back to Windows when there is no Linux depot).
+                    _target = getattr(self, "_default_platform", "")
+                    if _target not in ("linux", "windows"):
+                        try:
+                            from utils.edition_helpers import get_default_platform
+
+                            _target = get_default_platform(
+                                self.depots, self.app_id, allow_network=False
+                            )
+                        except (KeyboardInterrupt, SystemExit):
+                            raise
+                        except BaseException as _platform_err:
+                            logger.debug(
+                                f"[DepotSelection] default platform re-resolution failed: {_platform_err!r}"
+                            )
+                            _target = "linux" if self._has_native_linux_depots() else "windows"
+                    pre_selected_set = set(
+                        get_smart_default_depots(self.depots, target_platform=_target)
+                    )
 
         # The classic view keeps hidden depots behind its expander, and only
         # when the show-hidden setting asks for them. The modern content view
@@ -1046,6 +1067,10 @@ class DepotTableMixin:
             # before this UI is built); AT0-M registration keeps its label.
             operation = str(getattr(self, "_operation_label", "") or "Download").strip() or "Download"
             prefix = "Register to AT0-M" if getattr(self, "_is_atom_mode", False) else operation
+            # Button text only: '&&' renders one literal '&' (a single '&'
+            # would become a mnemonic and show as '_'). Titles/headings that
+            # reuse _operation_label keep the single '&'.
+            prefix = prefix.replace("&", "&&")
             if total_count > 0:
                 self.download_btn.setText(f"{prefix} ({sel_count}/{total_count})")
             else:

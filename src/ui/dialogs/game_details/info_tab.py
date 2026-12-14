@@ -474,7 +474,7 @@ def _build_uninstall_tile(dialog, is_vapor_mode: bool) -> MaterialTile:
 
 
 def init_info_tab(dialog) -> None:
-    """Info tab: main column (Updates / Online grouped rows) beside a rounded
+    """Info tab: main column (toggle rows + Online grouped rows) beside a rounded
     metadata/action aside; wide screens side-by-side, compact stacked."""
     inner = QWidget()
     inner.setStyleSheet("background: transparent;")
@@ -503,7 +503,9 @@ def init_info_tab(dialog) -> None:
     main_layout = QVBoxLayout(main_wrap)
     main_layout.setContentsMargins(0, 0, 0, 0)
     main_layout.setSpacing(8)
-    columns_layout.addWidget(main_wrap, 3)
+    # Top-packed at its natural height: the aside drives the scroll height,
+    # the main column must not stretch to match it (huge gaps between rows).
+    columns_layout.addWidget(main_wrap, 3, Qt.AlignmentFlag.AlignTop)
 
     aside = QFrame()
     aside.setObjectName("gameDetailsAside")
@@ -577,10 +579,12 @@ def init_info_tab(dialog) -> None:
     _dl_row("Managed by", _mode_value)
 
     # Explicit status check (existing check path, tier gating unchanged:
-    # disabled for AT0-M, where Steam checks updates itself).
+    # disabled for AT0-M, where Steam checks updates itself). It sits in the
+    # title row immediately left of Verify (added below, once the title
+    # actions layout exists), sized to match it: 36px high, same min-width.
     dialog.check_updates_btn = QPushButton("Check for Updates", dialog)
     dialog.check_updates_btn.setFixedHeight(36)
-    dialog.check_updates_btn.setMinimumWidth(0)
+    dialog.check_updates_btn.setMinimumWidth(150)
     dialog.check_updates_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
     dialog.check_updates_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     dialog.check_updates_btn.setStyleSheet(
@@ -594,7 +598,6 @@ def init_info_tab(dialog) -> None:
     if _is_vapor_mode(dialog):
         dialog.check_updates_btn.setEnabled(False)
         dialog.check_updates_btn.setToolTip("AT0-M games are updated natively by the Steam client.")
-    aside_layout.addWidget(dialog.check_updates_btn)
 
     def _detail_value_lbl(attr):
         lbl = QLabel("—")
@@ -724,6 +727,7 @@ def init_info_tab(dialog) -> None:
     else:
         dialog.validate_btn.setEnabled(True)
         dialog.validate_btn.setStyleSheet("font-weight: bold; background: rgba(255, 255, 255, 0.047); color: rgba(255, 255, 255, 0.294); border: none;")
+    _add_title_action(dialog.check_updates_btn)
     _add_title_action(dialog.validate_btn)
 
     if is_vapor_mode or is_steam_owned:
@@ -750,7 +754,7 @@ def init_info_tab(dialog) -> None:
         main_layout.addWidget(note)
         main_layout.addSpacing(6)
 
-    # ── Tiles: Open folder (aside, below branch) · Updates rows · Uninstall (aside) ───
+    # ── Tiles: Open folder (aside, below branch) · toggle rows · Uninstall (aside) ───
     # The status and DLC-mode tiles still exist (their logic and settings are
     # unchanged) but are not shown: status lives in the hero status line,
     # DLC mode is chosen elsewhere now.
@@ -794,10 +798,6 @@ def init_info_tab(dialog) -> None:
     dialog.dlc_tile.update_state(is_dlc, dialog.accent_color)
     dialog.dlc_tile.clicked.connect(lambda: on_dlc_only_toggled(dialog, dialog.dlc_tile.isChecked()))
     hidden_layout.addWidget(dialog.dlc_tile)
-
-    _updates_lbl = QLabel("Updates")
-    _updates_lbl.setObjectName("infoSectionTitle")
-    main_layout.addWidget(_updates_lbl)
 
     dialog.pin_tile = MaterialTile("Keep custom build", "Inactive", dialog, is_toggle=True, row_mode=True)
     if is_vapor_mode:
@@ -858,7 +858,7 @@ def init_info_tab(dialog) -> None:
 
     # ── Online: SLSonline · Id · Netsock · EOS Proxy · EOS Experimental ───
     # Grouped full-width rows: label + state text left, switch right.
-    main_layout.addSpacing(14)
+    main_layout.addSpacing(8)
     online_lbl = QLabel("Online")
     online_lbl.setObjectName("infoSectionTitle")
     main_layout.addWidget(online_lbl)
@@ -1045,7 +1045,6 @@ def init_info_tab(dialog) -> None:
     aside_layout.addWidget(dialog.uninstall_tile)
     aside_layout.addStretch(1)
 
-    lay.addStretch(1)
     dialog._info_inner = inner
     dialog._info_responsive_filter = _InfoResponsiveFilter(dialog, lay, columns_layout, aside)
     dialog.installEventFilter(dialog._info_responsive_filter)

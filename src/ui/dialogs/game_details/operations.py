@@ -78,7 +78,8 @@ def validate_operation_label(
         label = f"Install {branch or 'public'}"
         if branch_bid:
             label += f" ({branch_bid})"
-        return label
+        # Button text only: escape '&' (e.g. in a branch name) for display.
+        return label.replace("&", "&&")
     if op is ValidateOperation.VERIFY_PINNED:
         return "Verify Pinned Build"
     if op is ValidateOperation.DOWNLOAD_UPDATE:
@@ -86,7 +87,10 @@ def validate_operation_label(
         return f"Download Update ({bid})" if bid else "Download Update"
     if op is ValidateOperation.REFRESH_MANIFESTS:
         return "Refresh Manifests"
-    return "Verify & Repair"
+    # Button display text: Qt reads a single '&' as a mnemonic, which used to
+    # render as "Verify_Repair". "&&" shows one literal ampersand. (Dialog
+    # titles never show this string, so window titles are unaffected.)
+    return "Verify && Repair"
 
 
 def busy_operation_label(operation) -> str:

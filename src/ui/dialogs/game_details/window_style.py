@@ -24,9 +24,9 @@ from utils.color_utils import (
 )
 import re
 
-from PyQt6.QtCore import QRect
+from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtWidgets import QHBoxLayout, QWidget
 
 from ui.dialog_titlebar import DialogTitleBar as _BaseDialogTitleBar
 
@@ -142,6 +142,101 @@ def position_titlebar_overlay(dialog) -> None:
     if bar.geometry() != rect:
         bar.setGeometry(rect)
     bar.raise_()
+    # The rating-badge overlay rides the same hooks (resize, theme rebuild,
+    # tab switch), so it repositions wherever the window controls go.
+    position_badge_overlay(dialog)
+
+
+BADGE_OVERLAY_NAME = "gameDetailsBadgeOverlay"
+_BADGE_OVERLAY_GAP = 8
+_BADGE_OVERLAY_SPACING = 8
+
+
+def _badge_widgets(dialog) -> list:
+    badges = []
+    for attr in ("_denuvo_badge_lbl", "_proton_badge_lbl"):
+        widget = getattr(dialog, attr, None)
+        if widget is not None and not _overlay_is_deleted(widget):
+            badges.append(widget)
+    return badges
+
+
+def _adopt_into_layout(layout, widget) -> None:
+    parent = widget.parentWidget()
+    if parent is not None and parent.layout() is not None:
+        old = parent.layout()
+        if old.indexOf(widget) >= 0:
+            old.removeWidget(widget)
+    if layout.indexOf(widget) < 0:
+        layout.addWidget(widget)
+
+
+def position_badge_overlay(dialog) -> None:
+    """Place the rating badges immediately left of the overlay window controls.
+
+    Hidden until at least one badge shows itself. The overlay is a child of
+    the dialog (never of the hero), so the badges stay fully visible and
+    clickable while the cover collapses on scroll.
+    """
+    overlay = getattr(dialog, "_badge_overlay", None)
+    if overlay is None or _overlay_is_deleted(overlay) or dialog.width() <= 0:
+        return
+    shown = [b for b in _badge_widgets(dialog) if not b.isHidden()]
+    if not shown:
+        if overlay.isVisible():
+            overlay.hide()
+        return
+    bar = getattr(dialog, "title_bar", None)
+    if bar is not None and not _overlay_is_deleted(bar) and bar.width() > 0:
+        bar_x, bar_y, bar_h = bar.x(), bar.y(), bar.height() or 32
+    else:
+        bar_w = 70
+        if bar is not None and not _overlay_is_deleted(bar):
+            bar_layout = bar.layout()
+            if bar_layout is not None and bar_layout.sizeHint().width() > 0:
+                bar_w = bar_layout.sizeHint().width()
+        bar_x, bar_y, bar_h = max(0, dialog.width() - bar_w - _OVERLAY_MARGIN), _OVERLAY_TOP, 32
+    width = 0
+    for badge in shown:
+        badge.ensurePolished()
+        width += badge.sizeHint().width()
+    width += _BADGE_OVERLAY_SPACING * (len(shown) - 1)
+    if width <= 0:
+        return
+    rect = QRect(max(0, bar_x - _BADGE_OVERLAY_GAP - width), bar_y, width, bar_h)
+    if overlay.geometry() != rect:
+        overlay.setGeometry(rect)
+    if not overlay.isVisible():
+        overlay.show()
+    overlay.raise_()
+
+
+def mount_badge_overlay(dialog):
+    """Mount the rating badges on a transparent dialog-level overlay row.
+
+    Idempotent: adopts the Denuvo/ProtonDB badges (in that order) into the
+    overlay layout on first call and keeps them there across hero/theme
+    rebuilds. Returns the overlay widget.
+    """
+    overlay = getattr(dialog, "_badge_overlay", None)
+    if overlay is not None and _overlay_is_deleted(overlay):
+        overlay = None
+    if overlay is None:
+        overlay = QWidget(dialog)
+        overlay.setObjectName(BADGE_OVERLAY_NAME)
+        overlay.setStyleSheet("background: transparent; border: none;")
+        layout = QHBoxLayout(overlay)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(_BADGE_OVERLAY_SPACING)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        dialog._badge_overlay = overlay
+        dialog._badge_overlay_layout = layout
+    layout = overlay.layout()
+    for badge in _badge_widgets(dialog):
+        _adopt_into_layout(layout, badge)
+    overlay.hide()
+    position_badge_overlay(dialog)
+    return overlay
 
 
 def apply_titlebar_overlay(dialog) -> None:

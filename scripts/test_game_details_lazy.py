@@ -186,9 +186,9 @@ def check_validate_operations():
 
     op = decide_validate_operation(is_installed=True, has_cache=True, has_keys=True)
     check(op is ValidateOperation.VERIFY_REPAIR
-          and validate_operation_label(op) == "Verify & Repair"
+          and validate_operation_label(op) == "Verify && Repair"
           and is_verify_operation(op),
-          "operation: complete cache -> Verify & Repair (verify)")
+          "operation: complete cache -> Verify && Repair (verify)")
 
     op = decide_validate_operation(
         is_installed=True, pinned=True, has_cache=True, has_keys=True)
@@ -901,7 +901,7 @@ def main():
     dlg.sls_tile.setEnabled(_sls_was_enabled)
     app.processEvents()
     _headings = {w.text() for w in dlg.findChildren(QLabel) if w.text() in ("Updates", "Online")}
-    check(_headings == {"Updates", "Online"}, "flat Updates / Online section headings present")
+    check(_headings == {"Online"}, "only the flat Online section heading remains (Updates header removed)")
     check(sum(1 for b in dlg.findChildren(QPushButton) if b.text() and b.text() == dlg.validate_btn.text()) == 1
           and sum(1 for b in dlg.findChildren(QPushButton) if b.text() == "SteamDB") == 1,
           "title/aside actions are the existing widgets, not duplicates")
@@ -931,8 +931,15 @@ def main():
     check(widget_visibly_sized(dlg.check_updates_btn)
           and dlg.check_updates_btn.text() == "Check for Updates"
           and dlg.check_updates_btn.isEnabled()
-          and _anc_is(dlg.check_updates_btn, dlg._info_aside),
-          "explicit Check for Updates button in the aside, enabled for managed tier")
+          and _anc_is(dlg.check_updates_btn, dlg._title_bar_widget)
+          and not _anc_is(dlg.check_updates_btn, dlg._info_aside)
+          and dlg._title_actions_layout.indexOf(dlg.check_updates_btn)
+          == dlg._title_actions_layout.indexOf(dlg.validate_btn) - 1
+          and _pos(dlg.check_updates_btn)[0] < _pos(dlg.validate_btn)[0]
+          and dlg.check_updates_btn.height() == dlg.validate_btn.height() == 36
+          and dlg.check_updates_btn.minimumWidth() == dlg.validate_btn.minimumWidth(),
+          "Check for Updates sits immediately left of Verify in the title row "
+          "(matched height/min-width), no longer in the aside")
     check(dlg._install_status_lbl.text() == "Up to date"
           and dlg._installed_build_lbl.text() == "999999999"
           and dlg._installed_branch_lbl.text() == "public"
@@ -998,6 +1005,14 @@ def main():
         check(_dp.y() == _bp.y() == bar.y()
               and 0 <= _gap <= 16,
               f"Denuvo directly left of ProtonDB, tops aligned with overlay (gap={_gap})")
+        _bo = getattr(dlg, "_badge_overlay", None)
+        check(_bo is not None and _bo.parentWidget() is dlg
+              and _anc_is(dlg._proton_badge_lbl, _bo)
+              and _anc_is(dlg._denuvo_badge_lbl, _bo)
+              and not _anc_is(dlg._proton_badge_lbl, dlg.hero)
+              and _bo.isVisible()
+              and _bo.x() + _bo.width() <= bar.x(),
+              "badges live on a dialog-level overlay left of the window controls, not in the hero")
         capture_details_screenshot(dlg, "info_badges")
     finally:
         ratings_mod.get_protondb_tier = lambda appid: None
@@ -1015,6 +1030,16 @@ def main():
           and "update_accent_color" not in bar.__dict__
           and bar.parentWidget() is dlg and bar.isVisible(),
           "overlay panel styling survives titlebar theme rebuild (subclass, no wrappers)")
+    from ui.dialogs.game_details.window_style import position_badge_overlay
+
+    dlg._proton_badge_lbl.hide()
+    dlg._denuvo_badge_lbl.hide()
+    position_badge_overlay(dlg)
+    app.processEvents()
+    check(not dlg._badge_overlay.isVisible(),
+          "badge overlay hides when no badge shows")
+    hero_mod.update_title(dlg)
+    app.processEvents()
     hero_mod.apply_classic_header(dlg)
     pump_for(app, 0.2)
     check(bar.parentWidget() is dlg and bar.isVisible()
@@ -1269,7 +1294,7 @@ def main():
           f"fixture operation is Refresh Manifests (got text={dlg.validate_btn.text()!r} "
           f"op={getattr(dlg, '_validate_operation', None)!r})")
     _fetch_n = len(parent.fetch_calls)
-    dlg.validate_btn.setText("Verify & Repair")  # misleading wording on purpose
+    dlg.validate_btn.setText("Verify && Repair")  # misleading wording on purpose
     dlg.validate_btn.click()
     pump_for(app, 0.2)
     _args, _kwargs = parent.fetch_calls[-1] if len(parent.fetch_calls) > _fetch_n else ((), {})

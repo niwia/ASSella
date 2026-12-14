@@ -20,6 +20,33 @@ logger = logging.getLogger("ACCELA.edition_helpers")
 # In-memory cache for store packages: {appid_str: [{"packageid": int, "name": str, "apps": list}]}
 _STORE_PACKAGES_CACHE: Dict[str, List[Dict[str, Any]]] = {}
 
+# Timeout-derived exceptions from the PICS worker: gevent's Timeout derives
+# from BaseException (not Exception), so a plain `except Exception` around a
+# PICS call lets it escape into dialog code. Built conditionally so the
+# tuple is always a valid except-clause operand without gevent installed.
+try:
+    from gevent.timeout import Timeout as _GeventTimeout
+except Exception:
+    _GeventTimeout = None
+
+_PICS_TIMEOUT_TYPES = (TimeoutError,) + ((_GeventTimeout,) if _GeventTimeout is not None else ())
+
+# Set after the first PICS-timeout log line; cleared by the next successful
+# PICS batch, so a poisoned worker logs the timeout once, not per call.
+_pics_timeout_logged = False
+
+
+def _degrade_on_pics_timeout(err: BaseException, pids) -> None:
+    """Log a PICS timeout once (until the next success); callers return partial/{}."""
+    global _pics_timeout_logged
+    if _pics_timeout_logged:
+        return
+    _pics_timeout_logged = True
+    logger.debug(
+        f"[EditionHelpers] PICS query timed out for packages {pids} ({err!r}); "
+        "returning cached/empty package contents"
+    )
+
 
 def clean_package_name(raw_text: str) -> str:
     """Strip HTML tags and currency/pricing from package option text."""
@@ -198,7 +225,13 @@ _PACKAGE_CONTENTS_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
 def fetch_package_contents_batch(package_ids: List[int], timeout: float = 6.0) -> Dict[str, Dict[str, Any]]:
-    """Query Steam PICS for package details (appids and depotids) for a list of package IDs."""
+    """Query Steam PICS for package details (appids and depotids) for a list of package IDs.
+
+    Best-effort: a PICS timeout (including gevent's BaseException-derived
+    Timeout) degrades to whatever is already cached instead of raising, so
+    edition resolution can fall back to its offline answers.
+    """
+    global _pics_timeout_logged
     if not package_ids:
         return {}
 
@@ -208,6 +241,7 @@ def fetch_package_contents_batch(package_ids: List[int], timeout: float = 6.0) -
             from core.steam_api import _execute_pics_product_info, get_steam_worker
             worker = get_steam_worker()
             res = _execute_pics_product_info(worker, packages=missing_pids, timeout=timeout)
+            _pics_timeout_logged = False
             if res and isinstance(res, dict):
                 pkgs_data = res.get("packages", {})
                 for pid_key, pdata in pkgs_data.items():
@@ -234,8 +268,16 @@ def fetch_package_contents_batch(package_ids: List[int], timeout: float = 6.0) -
                         "appids": appids_set,
                         "depotids": depotids_set,
                     }
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except _PICS_TIMEOUT_TYPES as e:
+            _degrade_on_pics_timeout(e, missing_pids)
         except Exception as e:
             logger.debug(f"[EditionHelpers] Failed to query PICS for package contents {missing_pids}: {e}")
+        except BaseException as e:
+            # Other BaseException-derived timeouts (gevent variants that are
+            # not Exception subclasses): same degrade-to-partial path.
+            _degrade_on_pics_timeout(e, missing_pids)
 
     result = {}
     for p in package_ids:
@@ -633,14 +675,27 @@ def resolve_multi_platform_editions(
         depots, app_id, allow_network=allow_network, timeout=timeout
     )
     result = {}
-    for plat in platforms:
-        result[plat] = resolve_edition_depots(
-            app_id,
-            depots,
-            target_platform=plat,
-            language=language,
-            include_store=include_store,
-        )
+    try:
+        for plat in platforms:
+            result[plat] = resolve_edition_depots(
+                app_id,
+                depots,
+                target_platform=plat,
+                language=language,
+                include_store=include_store,
+            )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except _PICS_TIMEOUT_TYPES as e:
+        # A timeout anywhere in a fetcher degrades the whole lookup to {}
+        # (offline depot-derived editions are resolved by the caller).
+        _degrade_on_pics_timeout(e, [app_id])
+        return {}
+    except Exception:
+        raise
+    except BaseException as e:
+        _degrade_on_pics_timeout(e, [app_id])
+        return {}
     logger.debug(
         "[Editions] editions for %s: %.2f s, platforms=%s, store=%s",
         app_id,

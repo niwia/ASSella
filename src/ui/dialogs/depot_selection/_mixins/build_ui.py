@@ -623,6 +623,8 @@ class BuildUIMixin:
         text_hex = get_best_foreground_color(self.accent_color, dark_color="#111318", light_color="#FFFFFF")
 
         btn_text = "Register to AT0-M" if is_atom else getattr(self, "_operation_label", "Download")
+        # Button display text only: escape '&' so it renders literally.
+        btn_text = btn_text.replace("&", "&&")
         self.download_btn = QPushButton(btn_text)
         self.download_btn.setObjectName("ok_button")
         self.download_btn.setFixedHeight(btn_h)
@@ -794,5 +796,12 @@ class BuildUIMixin:
                 btn.setStyleSheet(btn_style)
             if hasattr(self, "_custom_storage_btn") and self._custom_storage_btn:
                 self._custom_storage_btn.setStyleSheet(btn_style)
+
+        # Headless overlay: keep the controls-only titlebar panel (and its
+        # stacking over the hero) intact across accent/theme rebuilds.
+        if getattr(self, "title_bar", None) is not None:
+            from ui.dialogs.depot_selection.dialog import apply_titlebar_overlay
+
+            apply_titlebar_overlay(self)
 
         self.update()

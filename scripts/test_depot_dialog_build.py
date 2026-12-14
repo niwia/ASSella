@@ -280,6 +280,10 @@ def main() -> int:
     check(dlg.title_bar is not None and getattr(dlg.title_bar, "close_btn", None) is not None, "Titlebar close button present")
 
     check(dlg.title_bar is not None, "titlebar created")
+    check(dlg.title_bar.parentWidget() is dlg, "titlebar is a dialog-parented overlay, not a layout strip")
+    check(dlg.title_bar.title_label.isHidden(), "titlebar carries no visible title text (controls only)")
+    check("Select Depots" not in dlg.windowTitle(),
+          f"native window title is not the old strip text ({dlg.windowTitle()!r})")
     check(dlg.anchor_row == -1, "anchor_row initialised")
 
     # state that the builders depend on
@@ -329,6 +333,29 @@ def main() -> int:
           and dlg2.ok_btn.objectName() == "ok_button",
           "primary button present on the single-depot dialog with the default 'Download' label")
     dlg2.close()
+
+    # A '&' operation label is escaped on the button only, never in titles.
+    dlg2v = SingleDepotSelectionDialog(
+        "730", "Verify Game", make_depots(1),
+        show_storage=True, operation="verify",
+    )
+    check(dlg2v.ok_btn.text() == "Verify && Repair",
+          f"single-depot OK button escapes '&' ({dlg2v.ok_btn.text()!r})")
+    check("Verify & Repair" in dlg2v.windowTitle()
+          and "Verify && Repair" not in dlg2v.windowTitle(),
+          f"single-depot window title keeps single '&' ({dlg2v.windowTitle()!r})")
+    dlg2v.close()
+
+    # The multi-depot CTA escapes '&' from the first paint on.
+    dlgv = DepotSelectionDialog(
+        "2185060", "Verify Museum", make_depots(3),
+        show_storage=False, is_single_depot=False,
+        branch="public", branches={"public": {}}, operation="verify",
+    )
+    check((getattr(dlgv, "download_btn", None) is not None
+           and dlgv.download_btn.text().startswith("Verify && Repair")),
+          f"multi-depot CTA escapes '&' ({getattr(dlgv.download_btn, 'text', lambda: '?')()!r})")
+    dlgv.close()
 
     # a missing Hubcap depot must keep the full dialog even for one depot
     dlg2b = DepotSelectionDialog(
@@ -542,6 +569,35 @@ def main() -> int:
     check(272 <= cd._aside.width() <= 340, f"aside width in band at 800x560 ({cd._aside.width()})")
     check(cd._group_list.width() >= 240, f"content list keeps a usable width ({cd._group_list.width()})")
     check(cd.height() >= 520, f"compact layout keeps its height ({cd.height()})")
+
+    # headless hero + overlay: wide banner on top, controls over its
+    # top-right, title block and pills below it, no visible title strip.
+    from PyQt6.QtCore import QPoint as _QPoint
+
+    def _cd_pos(w):
+        return w.mapTo(cd, _QPoint(0, 0))
+
+    _hero = cd.header_label
+    _hero_bottom = _cd_pos(_hero).y() + _hero.height()
+    check(120 <= _hero.height() <= 150, f"hero banner height in band ({_hero.height()})")
+    check(_hero.width() >= int(cd.width() * 0.9),
+          f"hero spans the dialog width ({_hero.width()} vs {cd.width()})")
+    _bar = cd.title_bar
+    check(_cd_pos(_bar).y() >= 0 and _cd_pos(_bar).y() + _bar.height() <= _hero_bottom,
+          "overlay controls sit over the hero")
+    check(_cd_pos(_bar).x() + _bar.width() >= cd.width() - 12,
+          f"overlay controls hug the top-right ({_cd_pos(_bar).x()}+{_bar.width()} vs {cd.width()})")
+    check(not _bar.title_label.isVisible() and _bar.close_btn.isVisible(),
+          "overlay shows controls only, no title text")
+    check(not any("Select Depots" in w.text() for w in cd.findChildren(QLabel) if w.isVisible()),
+          "no visible 'Select Depots to ...' text anywhere")
+    check(_cd_pos(cd._game_name_label).y() >= _hero_bottom - 1
+          and "Two Point Museum" in cd._game_name_label.text(),
+          "game name sits in the title block below the hero")
+    check(_cd_pos(cd.builds_btn).y() >= _hero_bottom - 1,
+          "build pill sits below the hero")
+    check(_cd_pos(next(iter(cd._platform_buttons.values()))).y() >= _hero_bottom - 1,
+          "platform pills sit below the hero")
 
     # light and dark canvases both resolve readable ink
     for bg in ("#111318", "#f3f4f8"):
@@ -802,7 +858,11 @@ def main() -> int:
     check(_dlg_pos(_win_btn).y() + _win_btn.height() <= _dlg_pos(cd3._group_list).y() + 1,
           "platform buttons sit above the Base game list")
     check(_dlg_pos(_win_btn).y() >= _dlg_pos(cd3.header_label).y() + cd3.header_label.height() - 1,
-          "platform buttons sit below the header art")
+          "platform buttons sit below the hero banner")
+    check(_dlg_pos(cd3.title_bar).y() + cd3.title_bar.height()
+          <= _dlg_pos(cd3.header_label).y() + cd3.header_label.height()
+          and _dlg_pos(cd3.title_bar).x() + cd3.title_bar.width() >= cd3.width() - 12,
+          "overlay controls sit over the hero top-right")
     check(_dlg_pos(cd3.builds_btn).y() + cd3.builds_btn.height() <= _dlg_pos(_win_btn).y() + 1,
           "build/edition pills stay in the header, above the platform buttons")
     check(not cd3._content_stack.isAncestorOf(cd3._advanced_btn),
@@ -1069,6 +1129,13 @@ def main() -> int:
     check(cd_mac.download_btn.text().startswith("Register to AT0-M"),
           "AT0-M registration keeps its label over the operation label")
     cd_mac._is_atom_mode = False
+    cd_mac._operation_label = "Verify & Repair"
+    cd_mac._update_table_headers()
+    check(cd_mac.download_btn.text().startswith("Verify && Repair"),
+          f"CTA escapes '&' for display ({cd_mac.download_btn.text()!r})")
+    cd_mac._update_summary()
+    check(cd_mac._summary_heading.text() == "Your verify & Repair",
+          f"summary heading keeps single '&' ({cd_mac._summary_heading.text()!r})")
     cd_mac._refresh_timer.stop()
     cd_mac.close()
 

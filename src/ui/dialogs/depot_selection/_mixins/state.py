@@ -43,7 +43,13 @@ class DepotStateMixin:
         # Contextual operation resolved before any UI is built (default Download).
         self._operation = operation if operation is not None else kwargs.get("operation")
         self._operation_label = operation_label(self._operation)
-        self.setWindowTitle(f"Select Depots to {self._operation_label}")
+        # Headless dialog: no native "Select Depots to ..." title text. The
+        # frameless window title (taskbar/accessibility only) carries the
+        # game name, mirroring the Game Details overlay pattern.
+        _title_name = str(game_name or "").strip()
+        if app_id and f"({app_id})" in _title_name:
+            _title_name = _title_name.replace(f"({app_id})", "").strip()
+        self.setWindowTitle(_title_name or "Depot selection")
         self.app_id = app_id
         # Immutable job policy (bool only): established before any builder runs.
         self._require_proxy = bool(require_proxy or kwargs.get("require_proxy", False))

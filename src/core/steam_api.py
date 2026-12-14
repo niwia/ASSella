@@ -80,6 +80,11 @@ try:
 except Exception:
     GeventTimeout = ()
 
+# Timeout types that poison a PICS job on the shared client, and the worker
+# entrypoints whose timeout marks that client for a rebuild before reuse.
+_TIMEOUT_TYPES = (TimeoutError,) + ((GeventTimeout,) if isinstance(GeventTimeout, type) else ())
+_RECONNECT_TIMEOUT_FUNCS = frozenset({"_assella_raw_pics", "get_product_info"})
+
 # Exponential backoff config for batched requests
 BACKOFF_BASE = 1.0
 BACKOFF_MAX = 30.0
@@ -159,6 +164,7 @@ class _SteamClientWorker(threading.Thread):
         self.q = queue.Queue()
         self.client = None
         self._started_evt = threading.Event()
+        self._needs_reconnect = False
 
     def _is_alive(self) -> bool:
         """Checks whether the client is connected and the underlying socket has not been closed remotely."""
@@ -240,7 +246,14 @@ class _SteamClientWorker(threading.Thread):
                 break
             func_name, args, kwargs, reply_q = item
             try:
-                if not self._is_alive():
+                if getattr(self, "_needs_reconnect", False):
+                    # Deferred reconnect: a timed-out PICS job can poison the old client, so rebuild it before the next dispatch instead of mid-reply.
+                    self._needs_reconnect = False
+                    logger.info("SteamClientWorker: reconnecting before next query after PICS timeout...")
+                    if not self._connect_and_login(max_retries=2, timeout=8):
+                        reply_q.put((False, ConnectionError("SteamClient reconnect failed; skipping query")))
+                        continue
+                elif not self._is_alive():
                     logger.info("SteamClientWorker: connection closed or idle, reconnecting...")
                     if not self._connect_and_login(max_retries=2, timeout=8):
                         reply_q.put((False, ConnectionError("SteamClient reconnect failed; skipping query")))
@@ -250,6 +263,8 @@ class _SteamClientWorker(threading.Thread):
                 try:
                     res = getattr(self.client, func_name)(*args, **kwargs)
                 except (Exception, GeventTimeout) as call_err:
+                    if func_name in _RECONNECT_TIMEOUT_FUNCS and isinstance(call_err, _TIMEOUT_TYPES):
+                        self._needs_reconnect = True
                     if not self._is_alive():
                         logger.warning(
                             f"SteamClientWorker disconnected during {func_name} ({call_err}), reconnecting to retry..."
@@ -257,6 +272,7 @@ class _SteamClientWorker(threading.Thread):
                         if self._connect_and_login(max_retries=2, timeout=8):
                             logger.info(f"SteamClientWorker reconnected, retrying {func_name}...")
                             res = getattr(self.client, func_name)(*args, **kwargs)
+                            self._needs_reconnect = False
                         else:
                             raise call_err
                     else:
@@ -264,6 +280,8 @@ class _SteamClientWorker(threading.Thread):
 
                 reply_q.put((True, res))
             except (Exception, GeventTimeout) as e:
+                if func_name in _RECONNECT_TIMEOUT_FUNCS and isinstance(e, _TIMEOUT_TYPES):
+                    self._needs_reconnect = True
                 logger.error(f"SteamClientWorker task error ({func_name}): {e}")
                 reply_q.put((False, e))
             finally:

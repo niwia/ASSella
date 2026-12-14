@@ -34,6 +34,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from ui.dialogs.depot_selection._mixins.titlebar_overlay import DialogTitleBar, TitlebarOverlayMixin, apply_titlebar_overlay, position_titlebar_overlay
 from ui.dialogs.themed_message_box import ThemedMessageBox
 
 from utils.image_fetcher import ImageFetcher
@@ -120,6 +121,7 @@ class DepotSelectionDialog(
     FileCustomisationMixin,
     BranchBuildMixin,
     MigrationMixin,
+    TitlebarOverlayMixin,
     QDialog,
 ):
     """Thin composer; behaviours live in the ``_mixins`` package."""
@@ -216,16 +218,15 @@ class DepotSelectionDialog(
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        from ui.dialog_titlebar import DialogTitleBar
-        bar_title = "Select DLC Depots (AT0-M)" if (self._is_atom_mode and self._dlc_only_mode) else ("Configure AT0-M Depots" if self._is_atom_mode else f"Select Depots to {getattr(self, '_operation_label', 'Download')}")
+        # Headless: controls-only overlay over the hero top-right, no title strip.
         self.title_bar = DialogTitleBar(
             self,
-            title=bar_title,
+            title="",
             can_minimize=True,
             can_maximize=True,
             use_power_close=True,
         )
-        root_layout.addWidget(self.title_bar)
+        apply_titlebar_overlay(self)
 
         content_container = QWidget()
         layout = QVBoxLayout(content_container)
@@ -546,6 +547,7 @@ class DepotSelectionDialog(
     def changeEvent(self, a0):
         super().changeEvent(a0)
         if a0 and a0.type() == QEvent.Type.WindowStateChange:
+            self._reposition_titlebar_overlay()
             if not self.isMinimized():
                 self.raise_()
                 self.activateWindow()
@@ -590,5 +592,6 @@ class DepotSelectionDialog(
 
     def showEvent(self, a0):
         super().showEvent(a0)
+        self._apply_titlebar_overlay()
         self.raise_()
         self.activateWindow()

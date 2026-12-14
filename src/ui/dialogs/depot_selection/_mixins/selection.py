@@ -47,8 +47,12 @@ class _EditionResolveThread(QThread):
                 include_store=True,
                 allow_network=True,
             )
-        except Exception as exc:
-            logger.debug(f"[DepotSelection] store editions could not be resolved: {exc}")
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
+            # PICS timeouts are gevent BaseExceptions: emit {} instead of
+            # dying here, where the unhandled error would surface on the UI thread.
+            logger.debug(f"[DepotSelection] store editions could not be resolved: {exc!r}")
             editions = {}
         self.resolved.emit(editions or {})
 

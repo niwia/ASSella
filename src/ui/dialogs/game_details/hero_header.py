@@ -371,6 +371,12 @@ def _cover_layout(dialog, logo_pixmap=None) -> None:
         if _badge is not None:
             _badge.setFixedHeight(_badge_h)
 
+    # Badges live on a dialog-level overlay (see window_style) so they stay
+    # fully visible while the cover collapses; the hero only reserves room.
+    from ui.dialogs.game_details.window_style import mount_badge_overlay
+
+    mount_badge_overlay(dialog)
+
     _collapsed_rebuild = _target_h < COVER_HEIGHT * 0.65
     banner_layout = QVBoxLayout(dialog.hero)
     # Top margin matches the overlay window controls' top, so the badges sit
@@ -382,14 +388,17 @@ def _cover_layout(dialog, logo_pixmap=None) -> None:
     top_row.setContentsMargins(0, 0, 0, 0)
     top_row.setSpacing(8)
     top_row.addStretch(1)
-    # Denuvo directly left of ProtonDB (one right-aligned cluster, no stretch
-    # between them), top-aligned like the overlay buttons.
-    top_row.addWidget(dialog._denuvo_badge_lbl, 0, Qt.AlignmentFlag.AlignTop)
-    top_row.addWidget(dialog._proton_badge_lbl, 0, Qt.AlignmentFlag.AlignTop)
     if not _aside_owns_chrome(dialog):
         top_row.addWidget(dialog._steamdb_btn, 0, Qt.AlignmentFlag.AlignTop)
-    # Keep badges clear of the overlay maximize/close panel at the top-right.
-    top_row.addSpacing(TITLEBAR_OVERLAY_RESERVE_W)
+    # Reserve room at the top-right for the badge overlay cluster plus the
+    # overlay maximize/close panel, so hero chrome never slides under them.
+    _badge_w = sum(
+        b.sizeHint().width()
+        for b in (getattr(dialog, "_denuvo_badge_lbl", None),
+                  getattr(dialog, "_proton_badge_lbl", None))
+        if b is not None and b.text()
+    )
+    top_row.addSpacing(TITLEBAR_OVERLAY_RESERVE_W + (_badge_w + 8 if _badge_w else 0))
     banner_layout.addLayout(top_row)
 
     banner_layout.addStretch(1)
@@ -917,6 +926,13 @@ def update_title(dialog) -> None:
             dialog._proton_badge_lbl.show()
         else:
             dialog._proton_badge_lbl.hide()
+
+    # Sync the dialog-level badge overlay (visibility + position from the
+    # badges' own show/hide state). The legacy hero has no overlay.
+    if getattr(dialog, "_badge_overlay", None) is not None:
+        from ui.dialogs.game_details.window_style import position_badge_overlay
+
+        position_badge_overlay(dialog)
 
 
 def thin_line() -> QFrame:

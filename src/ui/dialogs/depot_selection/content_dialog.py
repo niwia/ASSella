@@ -1,12 +1,11 @@
 """
 Content-grouped depot selector (preview, opt-in for normal installs).
 
-    ┌ thumb  Game name (appid)          [Edition ▾] [branch ▾] [Build ▾] ┐
-    │ Content            │ Base game                    3 of 5 depots    │
-    │ ☑ Base game  48 GB │ ☑ 1942281  [win] Content            46.1 GB  │
-    │ ☑ Expansion  ready │ ☐ 1942284  [lin] Linux bin  hidden    0.1 GB │
-    │ ☐ Season 2  unrel. │ ...                                          │
-    └ [Drive ▾] [Browse files]                                [Download]
+    ┌── wide cover-art hero ──────────────────────── [– ▢ ✕]┐
+    │ Game name · AppID · Choose what to download           │
+    │ [Build ▾] [Edition ▾]                                 │
+    │ [Windows][Linux] │ Content            │ Your download │
+    └ [Advanced] [Browse files]              [Drive][Download]
 
 All behaviour stays in ``DepotSelectionDialog``. Its depot table is kept
 (hidden) as the single source of truth: ticks here go through the table's own
@@ -24,8 +23,8 @@ import os
 import re
 from typing import Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QCoreApplication, QEvent, QSize, Qt, QTimer
-from PyQt6.QtGui import QColor, QIcon, QPainter
+from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, QSize, Qt, QTimer
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -284,8 +283,9 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
 
         cover = getattr(self, "header_label", None)
         if cover is not None:
+            # Full-bleed hero banner: square corners where it meets the top edge.
             cover.setStyleSheet(
-                f"background: {t['tint']}; border-radius: 12px; color: {t['muted']}; font-size: 8.5pt;"
+                f"background: {t['tint']}; border-radius: 0px; color: {t['muted']}; font-size: 8.5pt;"
             )
 
         pill = self._pill_style(t)
@@ -319,6 +319,10 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
                                   " background: transparent;")
 
         self._cs_style_cta(t)
+
+        # Keep the controls-only overlay panel raised over the hero.
+        if getattr(self, "title_bar", None) is not None:
+            self._apply_titlebar_overlay()
 
     def _cs_style_cta(self, tokens: Optional[Dict[str, str]] = None) -> None:
         btn = getattr(self, "download_btn", None)
@@ -354,20 +358,29 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
     # ------------------------------------------------------------ building
     def _cs_build_shell(self) -> None:
         root = self.layout()
-        old_container = root.itemAt(root.count() - 1).widget() if root.count() > 1 else None
+        old_container = root.itemAt(root.count() - 1).widget() if root.count() >= 1 else None
 
         shell = QWidget()
         shell.setObjectName("csShell")
         self._shell = shell
         lay = QVBoxLayout(shell)
-        lay.setContentsMargins(16, 10, 16, 12)
+        # Zero side/top margins: the hero banner runs edge-to-edge across the
+        # top (the titlebar overlay panel floats over its top-right corner).
+        lay.setContentsMargins(0, 0, 0, 12)
         lay.setSpacing(12)
 
-        lay.addLayout(self._cs_build_top_bar())
+        lay.addWidget(self._cs_build_header())
+
+        # Body keeps the page side margins the hero no longer has.
+        body_wrap = QWidget()
+        bw = QVBoxLayout(body_wrap)
+        bw.setContentsMargins(16, 0, 16, 0)
+        bw.setSpacing(0)
         # No global footer row: Advanced/Browse live in the body's left
         # column (see _cs_build_body), so the summary panel beside them
         # extends to the same bottom edge instead of ending above it.
-        lay.addWidget(self._cs_build_body(), 1)
+        bw.addWidget(self._cs_build_body(), 1)
+        lay.addWidget(body_wrap, 1)
 
         if old_container is not None:
             old_container.setVisible(False)  # its controls now live in the shell
@@ -375,6 +388,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         self._cs_apply_theme()
         self.setMinimumSize(700, 520)
         self.resize(800, 560)
+        self._apply_titlebar_overlay()
 
     def _cs_game_title(self) -> str:
         if getattr(self, "title_label", None) is not None and self.title_label.text().strip():
@@ -384,24 +398,44 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             name = name.replace(f"({self.app_id})", "").strip()
         return name or "Game"
 
-    def _cs_build_top_bar(self) -> QHBoxLayout:
-        bar = QHBoxLayout()
-        bar.setSpacing(14)
-        bar.setContentsMargins(0, 0, 0, 0)
+    def _cs_build_header(self) -> QWidget:
+        """Hero banner (reused header art) with the title block below it.
+
+        The existing ``header_label`` becomes a wide, fixed-height banner
+        cropped to cover (see ``_apply_header_pixmap``); the min/max/close
+        overlay panel floats over its top-right. Below the hero: game name,
+        "AppID · Choose what to download", and the build/edition pills.
+        """
+        header = QWidget()
+        header.setObjectName("csHeader")
+        self._header_widget = header
+        v = QVBoxLayout(header)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
 
         thumb = getattr(self, "header_label", None)
         if thumb is not None:
-            thumb.setFixedSize(220, 84)
-            thumb.setScaledContents(True)
-            thumb.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            thumb.setObjectName("csHero")
+            thumb.setFixedHeight(self.HERO_H)
+            thumb.setMinimumWidth(0)
+            # The classic header used setFixedSize(120, 56), which leaves a
+            # 120px maximum-width cap that no size policy can expand past.
+            thumb.setMaximumWidth(16777215)
+            thumb.setScaledContents(False)
+            thumb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            bar.addWidget(thumb, 0, Qt.AlignmentFlag.AlignTop)
+            self._hero = thumb
+            v.addWidget(thumb)
 
-        title_col = QVBoxLayout()
+        title_block = QWidget()
+        self._title_block = title_block
+        title_col = QVBoxLayout(title_block)
+        title_col.setContentsMargins(16, 12, 16, 0)
         title_col.setSpacing(3)
         name = _ElideLabel(self._cs_game_title(), Qt.TextElideMode.ElideRight)
         name.setObjectName("csH1")
         name.setAccessibleName(self._cs_game_title())
+        self._game_name_label = name
         title_col.addWidget(name)
 
         sub = QHBoxLayout()
@@ -416,6 +450,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             sub.addWidget(appid_btn)
         tail = QLabel("·  Choose what to download")
         tail.setObjectName("csSub")
+        self._header_sub_label = tail
         sub.addWidget(tail)
         sub.addStretch(1)
         title_col.addLayout(sub)
@@ -443,9 +478,56 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
 
         pills.addStretch(1)
         title_col.addLayout(pills)
-        title_col.addStretch(1)
-        bar.addLayout(title_col, 1)
-        return bar
+        v.addWidget(title_block)
+        return header
+
+    # Back-compat alias (the header used to be a top-bar layout).
+    _cs_build_top_bar = _cs_build_header
+
+    def _apply_header_pixmap(self, pixmap: QPixmap) -> None:
+        """Cover-crop the fetched art into the hero banner; keep the accent tail."""
+        if pixmap is None or pixmap.isNull():
+            self._show_no_image()
+            return
+        self._hero_source_pixmap = QPixmap(pixmap)
+        self._hero_applied_size = None
+        self._cs_refresh_hero_pixmap()
+        from utils.color_utils import extract_dominant_color
+
+        app_id = getattr(self, "app_id", None) or getattr(self, "_current_app_id", None)
+        dom_col = extract_dominant_color(pixmap, app_id=str(app_id) if app_id else None)
+        if dom_col and dom_col.isValid():
+            self._apply_dynamic_theme(dom_col)
+
+    def _cs_refresh_hero_pixmap(self) -> None:
+        """Scale the source art to cover the hero's current size (no-op if unchanged)."""
+        src = getattr(self, "_hero_source_pixmap", None)
+        hero = getattr(self, "header_label", None)
+        if src is None or hero is None or src.isNull():
+            return
+        w = hero.width() or self.width() or 800
+        h = hero.height() or self.HERO_H
+        if getattr(self, "_hero_applied_size", None) == (w, h):
+            return
+        scaled = src.scaled(
+            w, h,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        hero.setScaledContents(False)
+        hero.setPixmap(scaled)
+        self._hero_applied_size = (w, h)
+
+    def _show_no_image(self):
+        super()._show_no_image()
+        self._hero_source_pixmap = None
+        self._hero_applied_size = None
+        cover = getattr(self, "header_label", None)
+        if cover is not None:
+            cover.setPixmap(QPixmap())
+            sheet = cover.styleSheet()
+            if "border-radius: 6px" in sheet:
+                cover.setStyleSheet(sheet.replace("border-radius: 6px", "border-radius: 0px"))
 
     def _fit_edition_button(self, btn: QPushButton) -> None:
         """Size the edition button to its text, up to EDITION_MAX_W; past that the
@@ -468,6 +550,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         btn.setText(btn.text())
 
     EDITION_MAX_W = 220
+    HERO_H = 132  # wide cover-art banner height (120-150px band)
 
     _PLATFORM_ORDER = ("windows", "linux", "macos", "android")
     _PLATFORM_LABELS = {"windows": "Windows", "linux": "Linux", "macos": "macOS", "android": "Android"}
@@ -1337,13 +1420,58 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             self._fitting = False
 
     def resizeEvent(self, event):
-        super().resizeEvent(event)
+        super().resizeEvent(event)  # also repositions the titlebar overlay
         # The summary panel keeps its readable width while the depot content flexes.
         if hasattr(self, "_aside"):
             self._aside.setFixedWidth(max(272, min(340, int(self.width() * 0.34))))
+        if getattr(self, "_hero_source_pixmap", None) is not None:
+            QTimer.singleShot(0, self._cs_refresh_hero_pixmap)
         if (getattr(self, "_shown_once", False) and not getattr(self, "_fitting", False)
                 and event.oldSize().height() > 0 and event.size().height() != event.oldSize().height()):
             self._user_resized = True
+
+    # Hero + title block are the frameless drag surface (the title strip is
+    # gone); child buttons/labels that accept the press keep their clicks.
+    def _cs_drag_hit(self, pos) -> bool:
+        for w in (getattr(self, "header_label", None), getattr(self, "_title_block", None)):
+            if w is None or w.isHidden():
+                continue
+            top_left = w.mapTo(self, QPoint(0, 0))
+            if top_left.x() <= pos.x() < top_left.x() + w.width() and top_left.y() <= pos.y() < top_left.y() + w.height():
+                return True
+        return False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._cs_drag_hit(event.position().toPoint()):
+            self._drag_start_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            handle = self.windowHandle()
+            if handle is not None:
+                try:
+                    handle.startSystemMove()
+                except RuntimeError as err:
+                    # Offscreen/no system move: mouseMoveEvent's manual move covers it.
+                    logger.debug(f"[DepotSelection] startSystemMove unavailable, manual drag fallback: {err}")
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.MouseButton.LeftButton and hasattr(self, "_drag_start_pos"):
+            if not self.isMaximized():
+                self.move(event.globalPosition().toPoint() - self._drag_start_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._cs_drag_hit(event.position().toPoint()):
+            if self.isMaximized():
+                self.showNormal()
+            else:
+                self.showMaximized()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def showEvent(self, event):
         super().showEvent(event)

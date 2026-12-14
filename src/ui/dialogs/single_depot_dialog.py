@@ -526,10 +526,13 @@ class SingleDepotSelectionDialog(QDialog):
         from utils.color_utils import get_best_foreground_color
         btn_text_color = get_best_foreground_color(self.accent_color, dark_color="#111318", light_color="#FFFFFF")
 
-        self.ok_btn = QPushButton(self._operation_label)
+        # Button display text only: escape '&' so it renders literally
+        # (window/title-bar text above keeps the single '&').
+        _ok_text = self._operation_label.replace("&", "&&")
+        self.ok_btn = QPushButton(_ok_text)
         self.ok_btn.setObjectName("ok_button")
         self.ok_btn.setFixedHeight(30)
-        self.ok_btn.setMinimumWidth(max(80, self.ok_btn.fontMetrics().horizontalAdvance(self._operation_label) + 32))
+        self.ok_btn.setMinimumWidth(max(80, self.ok_btn.fontMetrics().horizontalAdvance(_ok_text) + 32))
         self.ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.ok_btn.clicked.connect(self._on_ok_clicked)
         self.ok_btn.setStyleSheet(f"""
