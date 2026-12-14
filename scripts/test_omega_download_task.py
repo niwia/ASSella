@@ -951,7 +951,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
         task.process = MagicMock()
         task.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in lines) + "\n").encode())
         self.assertTrue(task._read_events())
-        self.assertEqual(pcts, [25, 50, 75, 100])
+        self.assertEqual(pcts, [25, 50, 75, 99, 100])
         self.assertEqual(task.actual_download_bytes_for_this_job, 500)
 
     def test_file_skipped_is_batched_into_summary(self):
@@ -2004,7 +2004,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
 
         task.process.stdout = io.BytesIO(("\n".join(json.dumps(x) for x in attempt2) + "\n").encode())
         self.assertTrue(task._read_events())
-        self.assertEqual(pcts, [60, 80, 100])
+        self.assertEqual(pcts, [60, 80, 99, 100])
 
     def test_aggregate_percentage_handles_multi_depot_staggered_start_and_zero_byte(self):
         import io
@@ -2047,6 +2047,13 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertTrue(task_old._read_events())
         self.assertEqual(pcts_old, [55])
 
+        # All bytes assembled, but verification/commit failed.
+        events[-2]["completed_bytes"] = 900
+        events[-1]["success"] = False
+        task.process.stdout = io.BytesIO("\n".join(map(json.dumps, events)).encode())
+        self.assertFalse(task._read_events())
+        self.assertEqual(pcts[-1], 99)
+
         # 3. Zero-byte job never invents 100% from 0/0.
         task_zero = OmegaDownloadTask()
         task_zero.download_dir = self.out_dir
@@ -2077,6 +2084,7 @@ class TestOmegaDownloadTask(unittest.TestCase):
             {"type": "job_started", "job_id": "j-p", "depots": 1},
             {"type": "job_plan", "depots": 1, "total_bytes": 1_000_000_000, "total_compressed_bytes": 1_000_000_000, "total_files": 2},
             {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 1_000_000_000, "total_compressed_bytes": 1_000_000_000, "total_files": 2},
+            {"type": "file_skipped", "depot_id": 481, "filename": "excluded_by_filter.bin"},
             {"type": "file_plan", "depot_id": 481, "filename": "a.bin", "fetch_chunks": 1, "fetch_wire_bytes": 50_000_000, "reused_bytes": 450_000_000},
             {"type": "chunk_completed", "depot_id": 481, "bytes": 20_000_000, "wire_bytes_total": 20_000_000, "useful_wire_bytes": 20_000_000},
             {"type": "job_finished", "job_id": "j-p", "success": True, "wire_bytes": 20_000_000, "chunks_fetched": 1, "retries": 0},

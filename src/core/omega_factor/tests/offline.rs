@@ -5782,8 +5782,8 @@ async fn job_plan_cross_depot_ownership_and_accurate_verify_bytes() {
             depots: 2,
             total_bytes,
             total_files: 2,
-            ..
-        } if *total_bytes == expected_total
+            total_compressed_bytes,
+        } if *total_bytes == expected_total && *total_compressed_bytes == expected_total
     )));
     assert!(ev1.iter().any(|e| matches!(
         e,

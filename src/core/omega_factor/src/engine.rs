@@ -1899,8 +1899,6 @@ pub async fn run_job(
     let mut job_total_compressed_bytes = 0u64;
     let mut job_total_files = 0u64;
     for prep in &prepared {
-        job_total_compressed_bytes = job_total_compressed_bytes
-            .saturating_add(prep.manifest.total_compressed_size.unwrap_or(0));
         for f in &prep.manifest.files {
             if !ownership_filter.matches(&f.filename) {
                 continue;
@@ -1913,6 +1911,8 @@ pub async fn run_job(
             job_total_bytes = job_total_bytes.saturating_add(f.size);
             job_total_files = job_total_files.saturating_add(1);
             for c in &f.chunks {
+                job_total_compressed_bytes = job_total_compressed_bytes
+                    .saturating_add(u64::from(c.compressed_size.unwrap_or(c.uncompressed_size)));
                 if c.id.0 == [0u8; 20] {
                     continue;
                 }
@@ -2478,6 +2478,7 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                     fatal_err = Some(format!("mkdir {}: {e}", rel.display()));
                     break;
                 }
+                planned_files.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let content_path = match ctx.root.content(&rel, true) {
