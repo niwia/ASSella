@@ -5995,3 +5995,182 @@ async fn verify_low_space_passes_intact_and_preserves_existing_when_repair_excee
     assert!(retry.depots[0].message.contains("insufficient disk space"));
     assert_eq!(std::fs::read(part).unwrap(), b"partial");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_depot_shares_global_active_file_budget_and_releases_on_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let build_depot = |depot_id: u32, gid: u64, count: usize, seed: u8| {
+        let mut files = Vec::new();
+        let mut wires = std::collections::HashMap::new();
+        for i in 0..count {
+            let content = vec![seed.wrapping_add(i as u8); 128];
+            let (cid, wire) = make_wire_chunk(&content);
+            wires.insert(cid.to_string(), wire);
+            files.push(TestFile {
+                name: format!("d{depot_id}/f{i:02}.bin"),
+                content: content.clone(),
+                chunks: vec![(cid, SteamAdler32::compute(&content).0, 128, 0)],
+            });
+        }
+        (serialize_manifest_for(&files, depot_id, gid), wires)
+    };
+
+    let (m1, w1) = build_depot(731, 424242, 24, 10);
+    let (m2, w2) = build_depot(732, 424243, 24, 90);
+    let mut all_wires = w1;
+    all_wires.extend(w2);
+    let wires_arc = Arc::new(all_wires);
+
+    let active_reqs = Arc::new(AtomicUsize::new(0));
+    let max_reqs = Arc::new(AtomicUsize::new(0));
+    let mut srv_tasks = Vec::new();
+    let mut servers = Vec::new();
+    for _ in 0..4 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        servers.push(Server::parse_explicit(&format!("http://{addr}")).unwrap());
+        let wires_srv = wires_arc.clone();
+        let active_srv = active_reqs.clone();
+        let max_srv = max_reqs.clone();
+        srv_tasks.push(tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let wires_conn = wires_srv.clone();
+                let active_c = active_srv.clone();
+                let max_c = max_srv.clone();
+                tokio::spawn(async move {
+                    struct Guard(Arc<AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_c.fetch_max(cur, Ordering::SeqCst);
+                        let _guard = Guard(active_c.clone());
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let path_part = req_str
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let chunk = path_part.rsplit('/').next().unwrap_or("");
+                        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                        if let Some(body) = wires_conn.get(chunk) {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            if sock.write_all(hdr.as_bytes()).await.is_err()
+                                || sock.write_all(body).await.is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        }));
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let p1 = tmp.path().join("731.manifest");
+    let p2 = tmp.path().join("732.manifest");
+    std::fs::write(&p1, &m1).unwrap();
+    std::fs::write(&p2, &m2).unwrap();
+
+    // 1. 48 files across 2 depots with network concurrency 64 must still be capped
+    //    at the shared job-wide active-file limit of 32 while staying concurrent.
+    let mut req = JobRequest::new(480, tmp.path().join("out1"));
+    req.depots = vec![
+        DepotSpec {
+            depot_id: 731,
+            manifest_id: 424242,
+            manifest_path: p1.clone(),
+            key_hex: hex(&KEY),
+        },
+        DepotSpec {
+            depot_id: 732,
+            manifest_id: 424243,
+            manifest_path: p2.clone(),
+            key_hex: hex(&KEY),
+        },
+    ];
+    req.servers = ServerSource::Explicit(servers);
+    let (tx, _d) = drain_events();
+    let rep = omega_factor::run_job(req, Control::new(64), tx)
+        .await
+        .unwrap();
+    for h in srv_tasks {
+        h.abort();
+    }
+    assert!(rep.success());
+    let observed_max = max_reqs.load(Ordering::SeqCst);
+    assert!(
+        observed_max > 1 && observed_max <= 32,
+        "expected concurrent <= 32 active file transfers across both depots, got {observed_max}"
+    );
+
+    // 2. Failing depot cancels/errors 32 files and releases permits so sibling completes cleanly.
+    let fail_cdn = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/depot/731/chunk/.*$"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&fail_cdn)
+        .await;
+    for (cid, wire) in build_depot(732, 424243, 24, 90).1 {
+        Mock::given(method("GET"))
+            .and(path(format!("/depot/732/chunk/{cid}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(wire)
+                    .set_delay(std::time::Duration::from_millis(30)),
+            )
+            .mount(&fail_cdn)
+            .await;
+    }
+    let (m_big_err, _) = build_depot(731, 424242, 40, 10);
+    std::fs::write(&p1, &m_big_err).unwrap();
+
+    let mut req2 = JobRequest::new(480, tmp.path().join("out2"));
+    req2.depots = vec![
+        DepotSpec {
+            depot_id: 731,
+            manifest_id: 424242,
+            manifest_path: p1,
+            key_hex: hex(&KEY),
+        },
+        DepotSpec {
+            depot_id: 732,
+            manifest_id: 424243,
+            manifest_path: p2,
+            key_hex: hex(&KEY),
+        },
+    ];
+    req2.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        fail_cdn.address()
+    ))
+    .unwrap()]);
+    let (tx2, _d2) = drain_events();
+    let rep2 = omega_factor::run_job(req2, Control::new(64), tx2)
+        .await
+        .unwrap();
+    assert!(!rep2.depots[0].ok);
+    assert!(rep2.depots[1].ok);
+    assert_eq!(rep2.depots[1].files_completed, 24);
+}

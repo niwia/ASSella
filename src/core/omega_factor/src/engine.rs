@@ -32,7 +32,7 @@ use crate::depot_config::DepotConfig;
 use crate::filter::FileFilter;
 use crate::manifest::{DepotManifest, ManifestChunk, ManifestFile};
 use crate::types::{ChunkId, DepotFileFlags, DepotId, DepotKey, ManifestId};
-use tokio::sync::{mpsc, Mutex, OnceCell, Semaphore};
+use tokio::sync::{mpsc, Mutex, OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -2004,6 +2004,7 @@ pub async fn run_job(
         .map(|n| n.get().saturating_sub(1).max(1))
         .unwrap_or(2);
     let cpu_sem = Arc::new(Semaphore::new(cpu_threads));
+    let file_sem = Arc::new(Semaphore::new(FILE_WINDOW));
     let prior_records = Arc::new(prior_records);
 
     let job_verified_bytes = Arc::new(AtomicU64::new(0));
@@ -2025,6 +2026,7 @@ pub async fn run_job(
             config_lock: config_lock.clone(),
             dedup: dedup.clone(),
             cpu_sem: cpu_sem.clone(),
+            file_sem: file_sem.clone(),
             prior_records: prior_records.clone(),
             filelist_lines: filelist_lines.clone(),
             path_owners: path_owners.clone(),
@@ -2273,6 +2275,7 @@ struct DepotCtx {
     config_lock: Arc<Mutex<()>>,
     dedup: Arc<ChunkDedupCache>,
     cpu_sem: Arc<Semaphore>,
+    file_sem: Arc<Semaphore>,
     prior_records: Arc<Vec<Record>>,
     filelist_lines: Option<Vec<String>>,
     path_owners: Arc<HashMap<PathBuf, u32>>,
@@ -2494,127 +2497,65 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
     let key = Arc::new(key);
     let staging_dir = Arc::new(staging_dir);
     let depot_cancel = ctx.control.cancel_token().child_token();
+    let mut pending_file: Option<(usize, &ManifestFile, PathBuf, String)> = None;
 
-    while (file_iter.peek().is_some() && fatal_err.is_none() && !depot_cancel.is_cancelled())
-        || !active.is_empty()
-    {
-        while active.len() < FILE_WINDOW && fatal_err.is_none() && !depot_cancel.is_cancelled() {
-            let Some((file_idx, file)) = file_iter.next() else {
-                break;
-            };
-            let norm_name = file.normalized_path();
-            if !filter.matches(&file.filename) {
-                files_skipped += 1;
-                let _ = ctx
-                    .events
-                    .send(OmegaEvent::FileSkipped {
+    macro_rules! spawn_with_permit {
+        ($file_idx:expr, $file:expr, $rel:expr, $norm_name:expr, $permit:expr) => {{
+            let _permit: OwnedSemaphorePermit = $permit;
+            match ctx.root.content(&$rel, true) {
+                Ok(content_path) => {
+                    let dest_path = content_path.path().to_path_buf();
+                    let scope = Arc::new(FileScope {
+                        _root: ctx.root.clone(),
+                        content: content_path,
+                        staging: staging_dir.clone(),
+                        _file_permit: _permit,
+                    });
+                    let task = FileTask {
                         depot_id: ctx.spec.depot_id,
-                        filename: norm_name,
-                    })
-                    .await;
-                continue;
-            }
-
-            let rel = match sanitize_rel_path(&file.filename) {
-                Ok(r) => r,
+                        file_idx: $file_idx,
+                        file: $file.clone(),
+                        norm_name: $norm_name,
+                        rel_path: $rel,
+                        scope,
+                        dest_path,
+                        output_dir: ctx.output_dir.clone(),
+                        key: key.clone(),
+                        cas: cas.clone(),
+                        fetcher: ctx.fetcher.clone(),
+                        depot_cancel: depot_cancel.clone(),
+                        dedup: ctx.dedup.clone(),
+                        cpu_sem: ctx.cpu_sem.clone(),
+                        events: ctx.events.clone(),
+                        completed_bytes: completed_bytes.clone(),
+                        progress_last_ms: progress_last_ms.clone(),
+                        verified_bytes: verified_bytes.clone(),
+                        job_verified_bytes: ctx.job_verified_bytes.clone(),
+                        reused_bytes_total: reused_bytes_total.clone(),
+                        planned_wire_bytes: planned_wire_bytes.clone(),
+                        completed_wire_bytes: completed_wire_bytes.clone(),
+                        planned_files: planned_files.clone(),
+                        total_bytes,
+                        journal_skip_files: journal_skip_files.clone(),
+                        stat_hints: stat_hints.clone(),
+                        verify: ctx.verify,
+                        non_atomic: ctx.non_atomic,
+                        available_space_override: ctx.available_space_override,
+                    };
+                    active.spawn(async move { process_one_file(task).await });
+                }
                 Err(e) => {
-                    fatal_err = Some(e.to_string());
-                    break;
+                    drop(_permit);
+                    fatal_err = Some(format!("resolve {}: {e}", $rel.display()));
+                    depot_cancel.cancel();
                 }
-            };
-            if ctx.path_owners.get(&rel) != Some(&ctx.spec.depot_id) {
-                files_skipped += 1;
-                continue;
             }
-            let flags = DepotFileFlags::from_bits_retain(file.flags);
-            if flags.is_directory() {
-                if let Err(e) = ctx.root.content_directory(&rel, true) {
-                    fatal_err = Some(format!("mkdir {}: {e}", rel.display()));
-                    break;
-                }
-                planned_files.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let content_path = match ctx.root.content(&rel, true) {
-                Ok(path) => path,
-                Err(e) => {
-                    fatal_err = Some(format!("resolve {}: {e}", rel.display()));
-                    break;
-                }
-            };
-            let dest_path = content_path.path().to_path_buf();
+        }};
+    }
 
-            let file = file.clone();
-            let output_dir = ctx.output_dir.clone();
-            let staging_dir = staging_dir.clone();
-            let key = key.clone();
-            let cas = cas.clone();
-            let fetcher = ctx.fetcher.clone();
-            let dedup = ctx.dedup.clone();
-            let cpu_sem = ctx.cpu_sem.clone();
-            let events = ctx.events.clone();
-            let journal_skip_files = journal_skip_files.clone();
-            let stat_hints = stat_hints.clone();
-            let completed_bytes_c = completed_bytes.clone();
-            let progress_last_c = progress_last_ms.clone();
-            let verified_c = verified_bytes.clone();
-            let job_verified_c = ctx.job_verified_bytes.clone();
-            let reused_c = reused_bytes_total.clone();
-            let planned_c = planned_wire_bytes.clone();
-            let completed_wire_c = completed_wire_bytes.clone();
-            let planned_files_c = planned_files.clone();
-            let depot_cancel_c = depot_cancel.clone();
-            let depot_id_u32 = ctx.spec.depot_id;
-            let verify = ctx.verify;
-            let non_atomic = ctx.non_atomic;
-            let avail_override = ctx.available_space_override;
-
-            let scope = Arc::new(FileScope {
-                _root: ctx.root.clone(),
-                content: content_path,
-                staging: staging_dir,
-            });
-            active.spawn(async move {
-                process_one_file(FileTask {
-                    depot_id: depot_id_u32,
-                    file_idx,
-                    file,
-                    norm_name,
-                    rel_path: rel,
-                    scope,
-                    dest_path,
-                    output_dir,
-                    key,
-                    cas,
-                    fetcher,
-                    depot_cancel: depot_cancel_c,
-                    dedup,
-                    cpu_sem,
-                    events,
-                    completed_bytes: completed_bytes_c,
-                    progress_last_ms: progress_last_c,
-                    verified_bytes: verified_c,
-                    job_verified_bytes: job_verified_c,
-                    reused_bytes_total: reused_c,
-                    planned_wire_bytes: planned_c,
-                    completed_wire_bytes: completed_wire_c,
-                    planned_files: planned_files_c,
-                    total_bytes,
-                    journal_skip_files,
-                    stat_hints,
-                    verify,
-                    non_atomic,
-                    available_space_override: avail_override,
-                })
-                .await
-            });
-        }
-
-        if fatal_err.is_some() {
-            depot_cancel.cancel();
-        }
-        if let Some(joined) = active.join_next().await {
-            match joined {
+    macro_rules! handle_joined_file {
+        ($joined:expr) => {{
+            match $joined {
                 Ok(Ok(FileOutcome::Completed {
                     name,
                     bytes,
@@ -2705,6 +2646,94 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                     })
                     .await;
             }
+        }};
+    }
+
+    while (pending_file.is_some()
+        || (file_iter.peek().is_some() && fatal_err.is_none() && !depot_cancel.is_cancelled()))
+        || !active.is_empty()
+    {
+        if fatal_err.is_some() || depot_cancel.is_cancelled() {
+            pending_file = None;
+        }
+        while active.len() < FILE_WINDOW && fatal_err.is_none() && !depot_cancel.is_cancelled() {
+            if pending_file.is_none() {
+                let Some((file_idx, file)) = file_iter.next() else {
+                    break;
+                };
+                let norm_name = file.normalized_path();
+                if !filter.matches(&file.filename) {
+                    files_skipped += 1;
+                    let _ = ctx
+                        .events
+                        .send(OmegaEvent::FileSkipped {
+                            depot_id: ctx.spec.depot_id,
+                            filename: norm_name,
+                        })
+                        .await;
+                    continue;
+                }
+                let rel = match sanitize_rel_path(&file.filename) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        fatal_err = Some(e.to_string());
+                        break;
+                    }
+                };
+                if ctx.path_owners.get(&rel) != Some(&ctx.spec.depot_id) {
+                    files_skipped += 1;
+                    continue;
+                }
+                let flags = DepotFileFlags::from_bits_retain(file.flags);
+                if flags.is_directory() {
+                    if let Err(e) = ctx.root.content_directory(&rel, true) {
+                        fatal_err = Some(format!("mkdir {}: {e}", rel.display()));
+                        break;
+                    }
+                    planned_files.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                pending_file = Some((file_idx, file, rel, norm_name));
+            }
+
+            if let Ok(permit) = ctx.file_sem.clone().try_acquire_owned() {
+                let (file_idx, file, rel, norm_name) = pending_file.take().expect("just populated");
+                spawn_with_permit!(file_idx, file, rel, norm_name, permit);
+            } else {
+                break;
+            }
+        }
+
+        if fatal_err.is_some() {
+            depot_cancel.cancel();
+            pending_file = None;
+        }
+
+        if let Some((file_idx, file, rel, norm_name)) = pending_file.take() {
+            if active.len() < FILE_WINDOW && !depot_cancel.is_cancelled() && fatal_err.is_none() {
+                tokio::select! {
+                    biased;
+                    _ = depot_cancel.cancelled() => {}
+                    Some(joined) = active.join_next(), if !active.is_empty() => {
+                        pending_file = Some((file_idx, file, rel, norm_name));
+                        handle_joined_file!(joined);
+                    }
+                    res = ctx.file_sem.clone().acquire_owned() => match res {
+                        Ok(permit) => {
+                            spawn_with_permit!(file_idx, file, rel, norm_name, permit);
+                        }
+                        Err(_) => {
+                            fatal_err.get_or_insert_with(|| "file semaphore closed".to_owned());
+                            depot_cancel.cancel();
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        if let Some(joined) = active.join_next().await {
+            handle_joined_file!(joined);
         }
     }
 
@@ -2798,6 +2827,7 @@ struct FileScope {
     _root: Arc<InstallRoot>,
     content: ContentPath,
     staging: Arc<Directory>,
+    _file_permit: OwnedSemaphorePermit,
 }
 
 struct FileTask {
