@@ -2176,6 +2176,53 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertEqual(pcts, [99, 100])
         self.assertEqual(task.actual_download_bytes_for_this_job, 500_000)
 
+    def test_verify_bypasses_full_install_space_precheck_while_fresh_keeps_it(self):
+        import types
+
+        fake_usage = types.SimpleNamespace(total=200_000_000, used=195_000_000, free=5_000_000)
+
+        def make_prep(validate_flag: bool):
+            def _prep(*_args, **_kwargs):
+                return PreparedDownload(
+                    depots=(
+                        PreparedDepot(
+                            depot_id="481",
+                            manifest_id="999",
+                            manifest_file_path=self.manifest_file,
+                            depot_keys_path=self.keys_file,
+                            download_dir=self.out_dir,
+                            size=100_000_000,
+                            validate=validate_flag,
+                            max_downloads=8,
+                        ),
+                    ),
+                    app_id="480",
+                    download_dir=self.out_dir,
+                )
+
+            return _prep
+
+        argv_file = Path(self.fake_dir, "argv.json")
+        # 1. Fresh install (validate=False) rejects inadequate space before spawning worker.
+        task_fresh = self._start("success")
+        argv_file.unlink(missing_ok=True)
+        with patch.object(DownloadDepotsTask, "_prepare_downloads", make_prep(False)), \
+             patch("core.tasks.omega_download_task.shutil.disk_usage", return_value=fake_usage):
+            task_fresh.run(self.game_data, ["481"], self.tmp)
+        self.assertEqual(self.events["completed"], 0)
+        self.assertEqual(len(self.events["error"]), 1)
+        self.assertIn("Not enough disk space", str(self.events["error"][0][1]))
+        self.assertFalse(argv_file.exists())
+
+        # 2. Verify (validate=True) skips full-install precheck and runs worker with -validate.
+        task_verify = self._start("success")
+        with patch.object(DownloadDepotsTask, "_prepare_downloads", make_prep(True)), \
+             patch("core.tasks.omega_download_task.shutil.disk_usage", return_value=fake_usage):
+            task_verify.run(self.game_data, ["481"], self.tmp)
+        self.assertEqual(self.events["error"], [])
+        self.assertEqual(self.events["completed"], 1)
+        self.assertIn("-validate", json.loads(argv_file.read_text(encoding="utf-8")))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

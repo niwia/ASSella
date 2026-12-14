@@ -5905,3 +5905,83 @@ async fn slow_in_flight_chunk_emits_wire_progress_before_completion() {
         "expected WireProgress before ChunkCompleted: wire={first_wire_idx:?} chunk={chunk_done_idx:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_low_space_passes_intact_and_preserves_existing_when_repair_exceeds_free() {
+    let (manifest_bytes, wires, expected) = build_fixture();
+    let cdn = MockServer::start().await;
+    mount_chunks(&cdn, &wires).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mp = tmp.path().join("731.manifest");
+    std::fs::write(&mp, &manifest_bytes).unwrap();
+    let out = tmp.path().join("out");
+
+    let mk_req = |verify: bool, avail: Option<u64>| {
+        let mut req = JobRequest::new(480, out.clone());
+        req.depots = vec![DepotSpec {
+            depot_id: DEPOT_ID,
+            manifest_id: MANIFEST_GID,
+            manifest_path: mp.clone(),
+            key_hex: hex(&KEY),
+        }];
+        req.verify = verify;
+        req.available_space_override = avail;
+        req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+            "http://{}",
+            cdn.address()
+        ))
+        .unwrap()]);
+        req
+    };
+
+    // 1. Fresh install succeeds cleanly.
+    let (tx0, _d0) = drain_events();
+    assert!(
+        omega_factor::run_job(mk_req(false, None), Control::new(2), tx0)
+            .await
+            .unwrap()
+            .success()
+    );
+
+    // 2. Intact verify succeeds even with very low free space (100 B).
+    let (tx1, _d1) = drain_events();
+    let rep_ok = omega_factor::run_job(mk_req(true, Some(100)), Control::new(2), tx1)
+        .await
+        .unwrap();
+    assert!(rep_ok.success());
+    assert_eq!(rep_ok.wire_bytes, 0);
+
+    // 3. Corrupt hello.txt (70 KiB) with only 100 B free and an untouched CDN:
+    //    fails before chunk fetches with clear space error, preserving existing files.
+    let no_cdn = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&no_cdn)
+        .await;
+    let damaged = vec![0xAAu8; expected[0].1.len()];
+    std::fs::write(out.join("hello.txt"), &damaged).unwrap();
+
+    let mut repair_req = mk_req(true, Some(100));
+    repair_req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        no_cdn.address()
+    ))
+    .unwrap()]);
+    let (tx2, _d2) = drain_events();
+    let rep_fail = omega_factor::run_job(repair_req, Control::new(2), tx2)
+        .await
+        .unwrap();
+    assert!(!rep_fail.depots[0].ok);
+    assert!(
+        rep_fail.depots[0]
+            .message
+            .contains("insufficient disk space"),
+        "expected space diagnostic, got: {}",
+        rep_fail.depots[0].message
+    );
+    assert_eq!(std::fs::read(out.join("hello.txt")).unwrap(), damaged);
+    assert_eq!(std::fs::read(out.join("data.bin")).unwrap(), expected[1].1);
+    assert!(!out.join(".omega/staging/731/hello.txt.part").exists());
+}

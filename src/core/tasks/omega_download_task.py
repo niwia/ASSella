@@ -343,6 +343,7 @@ def _should_rotate_stealth(detail: str, stderr_tail: deque) -> bool:
             "no depot key",
             "fingerprint",
             "enospc",
+            "insufficient disk space",
             "permission denied",
             "no space left",
         )
@@ -1464,12 +1465,16 @@ class OmegaDownloadTask(QObject):
                     self._emit_error((RuntimeError, conflict_unsafe_msg, None))
                     return
 
-                # Disk-space pre-check (same policy as DownloadDepotsTask.run).
+                # Disk-space pre-check (same policy as DownloadDepotsTask.run)
+                # applies to fresh/non-verify downloads; verification jobs
+                # inspect existing files on disk first and check per-file
+                # staging space only if damaged/missing files need repair.
                 total_size = sum(depot_sizes)
                 self.total_download_size_for_this_job = total_size
                 self.actual_download_bytes_for_this_job = 0
                 self.actual_uncompressed_bytes_for_this_job = 0
-                if total_size > 0:
+                is_verify = bool(prepared.depots) and any(d.validate for d in prepared.depots)
+                if total_size > 0 and not is_verify:
                     try:
                         needed = int(total_size * 1.2)
                         free = shutil.disk_usage(self.download_dir).free

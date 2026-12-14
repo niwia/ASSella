@@ -184,6 +184,8 @@ pub struct JobRequest {
     pub lancache_override: Option<Option<Server>>,
     /// Optional custom public directory base URL override (primarily for tests).
     pub directory_url_override: Option<String>,
+    /// Optional free-space override in bytes for staging checks (primarily for tests).
+    pub available_space_override: Option<u64>,
     /// Optional CDN auth-token broker for `401/403` fallback. When `None`,
     /// `ServerSource::Directory` without `-proxy` lazily uses an anonymous CM
     /// session only if a host returns `401/403`.
@@ -288,6 +290,7 @@ impl JobRequest {
             dir_cache_path: default_dir_cache_path(),
             lancache_override: None,
             directory_url_override: None,
+            available_space_override: None,
             token_broker: None,
             allow_anonymous_session: true,
             persist_keys: false,
@@ -2026,6 +2029,7 @@ pub async fn run_job(
             filelist_lines: filelist_lines.clone(),
             path_owners: path_owners.clone(),
             job_verified_bytes: job_verified_bytes.clone(),
+            available_space_override: req.available_space_override,
             verify: req.verify,
             non_atomic: req.non_atomic,
         };
@@ -2273,6 +2277,7 @@ struct DepotCtx {
     filelist_lines: Option<Vec<String>>,
     path_owners: Arc<HashMap<PathBuf, u32>>,
     job_verified_bytes: Arc<AtomicU64>,
+    available_space_override: Option<u64>,
     verify: bool,
     non_atomic: bool,
 }
@@ -2562,6 +2567,7 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             let depot_id_u32 = ctx.spec.depot_id;
             let verify = ctx.verify;
             let non_atomic = ctx.non_atomic;
+            let avail_override = ctx.available_space_override;
 
             let scope = Arc::new(FileScope {
                 _root: ctx.root.clone(),
@@ -2598,6 +2604,7 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                     stat_hints,
                     verify,
                     non_atomic,
+                    available_space_override: avail_override,
                 })
                 .await
             });
@@ -2822,6 +2829,23 @@ struct FileTask {
     stat_hints: Arc<HashMap<String, (u64, u128)>>,
     verify: bool,
     non_atomic: bool,
+    available_space_override: Option<u64>,
+}
+
+#[cfg(unix)]
+fn available_space_bytes(f: &std::fs::File) -> Option<u64> {
+    let st = rustix::fs::fstatvfs(f).ok()?;
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize
+    } else {
+        st.f_bsize
+    };
+    Some(st.f_bavail.saturating_mul(unit))
+}
+
+#[cfg(not(unix))]
+fn available_space_bytes(_f: &std::fs::File) -> Option<u64> {
+    None
 }
 
 async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, String> {
@@ -3066,6 +3090,8 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         let offsets_c = offsets.clone();
         let dest_pos = dest_positional;
         let non_atomic = task.non_atomic;
+        let avail_override = task.available_space_override;
+        let norm_name_space = task.norm_name.clone();
         let scope = task.scope.clone();
 
         tokio::task::spawn_blocking(move || -> std::result::Result<PreparedFilePlan, String> {
@@ -3084,10 +3110,37 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                     .truncate(false),
             )
             .map_err(|e| format!("open {}: {e}", out_p.display()))?;
-            let orig_len = f
+            let out_meta = f
                 .metadata()
-                .map_err(|e| format!("stat {}: {e}", out_p.display()))?
-                .len();
+                .map_err(|e| format!("stat {}: {e}", out_p.display()))?;
+            let orig_len = out_meta.len();
+            if expected_size > 0 {
+                #[cfg(unix)]
+                let already_allocated = {
+                    use std::os::unix::fs::MetadataExt;
+                    out_meta.blocks().saturating_mul(512).min(expected_size)
+                };
+                #[cfg(not(unix))]
+                let already_allocated = if part_existed {
+                    orig_len.min(expected_size)
+                } else {
+                    0
+                };
+                let needed_space = expected_size.saturating_sub(already_allocated);
+                if needed_space > 0 {
+                    if let Some(avail) = avail_override.or_else(|| available_space_bytes(&f)) {
+                        if avail < needed_space {
+                            drop(f);
+                            if !part_existed {
+                                let _ = std::fs::remove_file(&out_p);
+                            }
+                            return Err(format!(
+                                "insufficient disk space to stage '{norm_name_space}' ({needed_space} bytes needed, {avail} bytes free)"
+                            ));
+                        }
+                    }
+                }
+            }
             f.set_len(expected_size)
                 .map_err(|e| format!("set_len {}: {e}", out_p.display()))?;
 
