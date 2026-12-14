@@ -73,11 +73,7 @@ pub const NON_ATOMIC_REJECTED: &str = "-non-atomic is rejected: direct in-place 
 
 const FILE_WINDOW: usize = 32;
 const CHUNK_WINDOW: usize = 48;
-/// Job-wide transient chunk payload budget (128 MiB): bounds raw downloaded
-/// wire buffers awaiting CPU decode and decoded plaintext buffers awaiting or
-/// inside blocking disk writes across all active files and depots. Leaves
-/// headroom below ~192 MiB for the separately capped 32 MiB dedup LRU cache,
-/// active `cpu_threads` decode scratch overlap, and up to 2 hedge duplicates.
+/// Job-wide declared payload budget, not a bound on RSS or actual HTTP body sizes.
 const CHUNK_PAYLOAD_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 const DEDUP_LRU_CAP: usize = 32;
 const DEDUP_LRU_BYTES: usize = 32 * 1024 * 1024;
@@ -1139,24 +1135,13 @@ struct PayloadBudget {
     capacity: usize,
 }
 
-struct PayloadPermit {
-    _permit: OwnedSemaphorePermit,
-}
-
 #[derive(Clone)]
 struct TrackedBytes {
     bytes: Bytes,
-    _permit: Option<Arc<PayloadPermit>>,
+    _permit: Arc<OwnedSemaphorePermit>,
 }
 
 impl TrackedBytes {
-    fn unbudgeted(bytes: Bytes) -> Self {
-        Self {
-            bytes,
-            _permit: None,
-        }
-    }
-
     fn len(&self) -> usize {
         self.bytes.len()
     }
@@ -1191,7 +1176,7 @@ impl PayloadBudget {
         &self,
         bytes: usize,
         cancel: &CancellationToken,
-    ) -> std::result::Result<PayloadPermit, &'static str> {
+    ) -> std::result::Result<OwnedSemaphorePermit, &'static str> {
         // Clamp any legal chunk larger than the job budget to `self.capacity`
         // so it drains active work and acquires the full budget rather than
         // waiting forever on an unsatisfiable semaphore count.
@@ -1202,7 +1187,7 @@ impl PayloadBudget {
             _ = cancel.cancelled() => return Err("cancelled"),
             res = fut => res.map_err(|_| "payload budget closed")?,
         };
-        Ok(PayloadPermit { _permit: permit })
+        Ok(permit)
     }
 
     #[cfg(test)]
@@ -1228,12 +1213,13 @@ type SharedChunkCell = Arc<OnceCell<std::result::Result<TrackedBytes, String>>>;
 struct DedupState {
     inflight: HashMap<ChunkCacheKey, (u32, SharedChunkCell)>,
     recent_order: VecDeque<ChunkCacheKey>,
-    recent_map: HashMap<ChunkCacheKey, Bytes>,
+    recent_map: HashMap<ChunkCacheKey, TrackedBytes>,
     remaining_uses: HashMap<ChunkCacheKey, u32>,
 }
 
 struct ChunkDedupCache {
     state: std::sync::Mutex<DedupState>,
+    cache_bytes: Arc<Semaphore>,
     payload_budget: Arc<PayloadBudget>,
 }
 
@@ -1249,6 +1235,7 @@ impl ChunkDedupCache {
                 recent_map: HashMap::new(),
                 remaining_uses,
             }),
+            cache_bytes: Arc::new(Semaphore::new(DEDUP_LRU_BYTES)),
             payload_budget,
         }
     }
@@ -1296,7 +1283,7 @@ impl ChunkDedupCache {
                         st.remaining_uses.remove(&key);
                     }
                 }
-                return Ok(TrackedBytes::unbudgeted(cached));
+                return Ok(cached);
             }
             let entry = st
                 .inflight
@@ -1338,23 +1325,29 @@ impl ChunkDedupCache {
                             }
                         } else if !st.recent_map.contains_key(&key) {
                             if let Ok(ref tracked) = res {
-                                while st.recent_map.len() >= DEDUP_LRU_CAP
-                                    || st
-                                        .recent_map
-                                        .values()
-                                        .map(Bytes::len)
-                                        .sum::<usize>()
-                                        .saturating_add(tracked.bytes.len())
-                                        > DEDUP_LRU_BYTES
+                                // Cache hits retain their charge through the last write, even after eviction.
+                                while tracked.len() <= DEDUP_LRU_BYTES
+                                    && (st.recent_map.len() >= DEDUP_LRU_CAP
+                                        || self.cache_bytes.available_permits() < tracked.len())
                                 {
                                     let Some(old) = st.recent_order.pop_front() else {
                                         break;
                                     };
                                     st.recent_map.remove(&old);
                                 }
-                                if tracked.bytes.len() <= DEDUP_LRU_BYTES {
+                                if let Ok(permit) = self
+                                    .cache_bytes
+                                    .clone()
+                                    .try_acquire_many_owned(tracked.len() as u32)
+                                {
                                     st.recent_order.push_back(key);
-                                    st.recent_map.insert(key, tracked.bytes.clone());
+                                    st.recent_map.insert(
+                                        key,
+                                        TrackedBytes {
+                                            bytes: tracked.bytes.clone(),
+                                            _permit: Arc::new(permit),
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -1456,8 +1449,9 @@ async fn fetch_decrypt_verify(
             }
         };
 
-        let _cpu_permit = cpu_sem
-            .acquire()
+        let cpu_permit = cpu_sem
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| "cpu pool closed".to_owned())?;
         let key_clone = depot_key.clone();
@@ -1466,7 +1460,9 @@ async fn fetch_decrypt_verify(
         let expected_id = chunk_meta.id;
 
         let processed =
-            tokio::task::spawn_blocking(move || -> std::result::Result<Bytes, String> {
+            tokio::task::spawn_blocking(move || -> std::result::Result<TrackedBytes, String> {
+                // Dropping the async waiter cannot interrupt a running decoder.
+                let _cpu = cpu_permit;
                 let plain =
                     chunk::process_chunk(&raw, &key_clone, expected_size, expected_checksum)
                         .map_err(|e| e.to_string())?;
@@ -1476,20 +1472,17 @@ async fn fetch_decrypt_verify(
                         return Err(format!("chunk SHA-1 mismatch for {expected_id}"));
                     }
                 }
-                Ok(Bytes::from(plain))
+                Ok(TrackedBytes {
+                    bytes: Bytes::from(plain),
+                    _permit: Arc::new(payload_permit),
+                })
             })
             .await
             .map_err(|e| format!("decrypt task panicked: {e}"))?;
 
         match processed {
-            Ok(bytes) => {
-                return Ok(TrackedBytes {
-                    bytes,
-                    _permit: Some(Arc::new(payload_permit)),
-                });
-            }
+            Ok(bytes) => return Ok(bytes),
             Err(msg) => {
-                drop(payload_permit);
                 let _ = events
                     .send(OmegaEvent::ChunkFailed {
                         depot_id,
@@ -3776,6 +3769,12 @@ mod tests {
             assert!(st.remaining_uses.is_empty());
             assert!(st.inflight.is_empty());
         }
+        assert_eq!(
+            cache3.cache_bytes.available_permits(),
+            DEDUP_LRU_BYTES - b3.len()
+        );
+        drop(b3);
+        assert_eq!(cache3.cache_bytes.available_permits(), DEDUP_LRU_BYTES);
         fetcher.shutdown().await;
     }
 
