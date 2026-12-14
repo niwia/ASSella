@@ -633,6 +633,7 @@ async fn cmd_download(cli: Cli) -> ExitCode {
     req.non_atomic = cli.non_atomic;
     req.filelist = cli.filelist.clone();
     req.servers = servers;
+    req.fallback_cell_id = cli.cell_id;
     req.proxy = cli.proxy.clone();
     // Explicit per-attempt consent (prep-fallback under a sticky intent):
     // the saved requirement stays sticky in the spec; consent only lets
@@ -1056,6 +1057,14 @@ async fn cmd_resume(cli: Cli) -> ExitCode {
                     "error: {NON_ATOMIC_REJECTED} (the saved job spec requested it); start a new job without -non-atomic to retry atomically - the saved destination was not touched"
                 );
                 return ExitCode::from(1);
+            }
+            if matches!(req.servers, ServerSource::Lancache) && req.proxy.is_some() {
+                eprintln!(
+                    "warning: -use-lancache ignored because -proxy is set (prevents local DNS leak)"
+                );
+                req.servers = ServerSource::Directory {
+                    cell_id: req.fallback_cell_id,
+                };
             }
             // Explicit servers can be overridden on resume (e.g. the LAN
             // cache from the interrupted run is gone).

@@ -265,3 +265,284 @@ async fn transient_broker_failure_preserves_cdn_retry_after_cooldown() {
         "second fetch must consult the broker again"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn initial_mint_sets_auth_needed_and_succeeds() {
+    let server = token_gated_server().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    struct OkBroker(Arc<AtomicUsize>);
+    impl TokenBroker for OkBroker {
+        fn get_token(&self, _app_id: u32, _depot_id: u32, _host: &str) -> TokenFuture<'_> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(Some("?__token__=minted123".to_owned())) })
+        }
+    }
+    let fetcher = fetcher_for(&server, Arc::new(OkBroker(calls.clone())));
+    assert!(!fetcher.auth_needed());
+    let bytes = fetcher
+        .fetch_chunk_ex(DepotId(DEPOT_ID), &ChunkId([1u8; 20]))
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], BODY);
+    assert!(fetcher.auth_needed());
+    assert_eq!(fetcher.auth_recovery_count(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn early_rejected_cached_token_calls_refresh_and_recovers() {
+    use std::sync::Mutex;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("/depot/{DEPOT_ID}/chunk/.*")))
+        .and(query_param("__token__", "tokenB"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(BODY))
+        .mount(&server)
+        .await;
+    // Both missing-token and stale tokenA return 403.
+    Mock::given(method("GET"))
+        .and(path_regex(format!("/depot/{DEPOT_ID}/chunk/.*")))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(10)
+        .mount(&server)
+        .await;
+
+    struct RotatingBroker {
+        refreshed: AtomicUsize,
+        rejected_seen: Mutex<Vec<String>>,
+    }
+    impl TokenBroker for RotatingBroker {
+        fn get_token(&self, _app_id: u32, _depot_id: u32, _host: &str) -> TokenFuture<'_> {
+            Box::pin(async move { Ok(Some("?__token__=tokenA".to_owned())) })
+        }
+        fn refresh_token(
+            &self,
+            _app_id: u32,
+            _depot_id: u32,
+            _host: &str,
+            rejected_suffix: &str,
+        ) -> TokenFuture<'_> {
+            self.rejected_seen
+                .lock()
+                .unwrap()
+                .push(rejected_suffix.to_owned());
+            self.refreshed.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(Some("?__token__=tokenB".to_owned())) })
+        }
+    }
+
+    let broker = Arc::new(RotatingBroker {
+        refreshed: AtomicUsize::new(0),
+        rejected_seen: Mutex::new(Vec::new()),
+    });
+    let fetcher = fetcher_for(&server, broker.clone());
+    let bytes = fetcher
+        .fetch_chunk_ex(DepotId(DEPOT_ID), &ChunkId([2u8; 20]))
+        .await
+        .expect("refresh should recover from rejected tokenA");
+    assert_eq!(&bytes[..], BODY);
+    assert!(fetcher.auth_needed());
+    assert!(fetcher.auth_recovery_count() >= 1);
+    assert_eq!(broker.refreshed.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        broker.rejected_seen.lock().unwrap().as_slice(),
+        &["?__token__=tokenA"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_rejections_converge_without_refresh_storm() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("/depot/{DEPOT_ID}/chunk/.*")))
+        .and(query_param("__token__", "tokenB"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(BODY))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("/depot/{DEPOT_ID}/chunk/.*")))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(10)
+        .mount(&server)
+        .await;
+
+    struct SharedBroker {
+        current: std::sync::Mutex<&'static str>,
+        mint_calls: AtomicUsize,
+        refresh_calls: AtomicUsize,
+    }
+    impl TokenBroker for SharedBroker {
+        fn get_token(&self, _app_id: u32, _depot_id: u32, _host: &str) -> TokenFuture<'_> {
+            self.mint_calls.fetch_add(1, Ordering::SeqCst);
+            let cur = *self.current.lock().unwrap();
+            Box::pin(async move { Ok(Some(cur.to_owned())) })
+        }
+        fn refresh_token(
+            &self,
+            _app_id: u32,
+            _depot_id: u32,
+            _host: &str,
+            rejected_suffix: &str,
+        ) -> TokenFuture<'_> {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            let mut cur = self.current.lock().unwrap();
+            if *cur == rejected_suffix {
+                *cur = "?__token__=tokenB";
+            }
+            let out = *cur;
+            Box::pin(async move { Ok(Some(out.to_owned())) })
+        }
+    }
+
+    let broker = Arc::new(SharedBroker {
+        current: std::sync::Mutex::new("?__token__=tokenA"),
+        mint_calls: AtomicUsize::new(0),
+        refresh_calls: AtomicUsize::new(0),
+    });
+    let srv = Server::parse_explicit(&format!("http://{}", server.address())).unwrap();
+    let fetcher = Arc::new(SmartFetcher::new_configured(
+        build_client(None).unwrap(),
+        vec![srv],
+        APP_ID,
+        Control::new(8),
+        HashMap::new(),
+        Some(broker.clone()),
+        false,
+    ));
+
+    let mut handles = Vec::new();
+    for i in 0..8u8 {
+        let f = fetcher.clone();
+        handles.push(tokio::spawn(async move {
+            f.fetch_chunk_ex(DepotId(DEPOT_ID), &ChunkId([i; 20])).await
+        }));
+    }
+    for h in handles {
+        let bytes = h.await.unwrap().unwrap();
+        assert_eq!(&bytes[..], BODY);
+    }
+    assert!(
+        broker.refresh_calls.load(Ordering::SeqCst) <= 8,
+        "refresh storm shouldn't grow unboundedly"
+    );
+    assert_eq!(*broker.current.lock().unwrap(), "?__token__=tokenB");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persistent_token_rejection_is_bounded_and_fails_auth_required() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("/depot/{DEPOT_ID}/chunk/.*")))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+
+    struct AlwaysBadBroker(AtomicUsize);
+    impl TokenBroker for AlwaysBadBroker {
+        fn get_token(&self, _app_id: u32, _depot_id: u32, _host: &str) -> TokenFuture<'_> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(Some(format!("?__token__=bad{n}"))) })
+        }
+        fn refresh_token(
+            &self,
+            _app_id: u32,
+            _depot_id: u32,
+            _host: &str,
+            _rejected: &str,
+        ) -> TokenFuture<'_> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(Some(format!("?__token__=bad{n}"))) })
+        }
+    }
+
+    let broker = Arc::new(AlwaysBadBroker(AtomicUsize::new(0)));
+    let fetcher = fetcher_for(&server, broker.clone());
+    let err = fetcher
+        .fetch_chunk_ex(DepotId(DEPOT_ID), &ChunkId([3u8; 20]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FetchError::AuthRequired(_)),
+        "expected AuthRequired, got {err:?}"
+    );
+    assert!(
+        broker.0.load(Ordering::SeqCst) <= 4,
+        "refresh attempts must be strictly bounded, got {}",
+        broker.0.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broker_config_error_fails_fast_as_net_config_without_secret_leak() {
+    let server = token_gated_server().await;
+    struct ConfigErrBroker(AtomicUsize);
+    impl TokenBroker for ConfigErrBroker {
+        fn get_token(&self, _app_id: u32, _depot_id: u32, _host: &str) -> TokenFuture<'_> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Err(format!(
+                    "{}https:// proxies are not supported for Steam CM connections",
+                    omega_factor::session::CONFIG_ERROR_PREFIX
+                ))
+            })
+        }
+    }
+    let broker = Arc::new(ConfigErrBroker(AtomicUsize::new(0)));
+    let fetcher = fetcher_for(&server, broker.clone());
+    let err = fetcher
+        .fetch_chunk_ex(DepotId(DEPOT_ID), &ChunkId([4u8; 20]))
+        .await
+        .unwrap_err();
+    match &err {
+        FetchError::NetConfig(msg) => {
+            assert!(msg.contains("https:// proxies are not supported"), "{msg}");
+        }
+        other => panic!("expected FetchError::NetConfig, got {other:?}"),
+    }
+    assert_eq!(broker.0.load(Ordering::SeqCst), 1, "must fail immediately");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_token_wait_returns_cancelled_promptly() {
+    let server = token_gated_server().await;
+    struct SlowBroker;
+    impl TokenBroker for SlowBroker {
+        fn get_token(&self, _app_id: u32, _depot_id: u32, _host: &str) -> TokenFuture<'_> {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok(Some("?__token__=late".to_owned()))
+            })
+        }
+    }
+    let srv = Server::parse_explicit(&format!("http://{}", server.address())).unwrap();
+    let ctrl = Control::new(2);
+    let fetcher = SmartFetcher::new_configured(
+        build_client(None).unwrap(),
+        vec![srv],
+        APP_ID,
+        ctrl.clone(),
+        HashMap::new(),
+        Some(Arc::new(SlowBroker)),
+        false,
+    );
+
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        ctrl.cancel();
+    });
+
+    let t0 = std::time::Instant::now();
+    let err = fetcher
+        .fetch_chunk_ex(DepotId(DEPOT_ID), &ChunkId([5u8; 20]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FetchError::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(3),
+        "cancel wait took too long: {:?}",
+        t0.elapsed()
+    );
+}

@@ -493,6 +493,10 @@ pub struct PersistedRequest {
     pub non_atomic: bool,
     pub filelist: Option<PathBuf>,
     pub servers: ServerSource,
+    /// Download region cell ID retained for `Lancache` fallback; defaults
+    /// to 0 when loading older specs that predate this field.
+    #[serde(default)]
+    pub fallback_cell_id: u32,
     pub proxy_present: bool,
     /// Sticky "this job must not go direct" requirement: set when a proxy
     /// was used, the install intent requires one, or a prior spec recorded
@@ -589,6 +593,7 @@ impl JobSpecFile {
                 non_atomic: req.non_atomic,
                 filelist: req.filelist.clone(),
                 servers: req.servers.clone(),
+                fallback_cell_id: req.fallback_cell_id,
                 proxy_present: req.proxy.is_some(),
                 proxy_required: req.proxy_required
                     || req.proxy.is_some()
@@ -681,6 +686,7 @@ impl JobSpecFile {
         req.non_atomic = self.request.non_atomic;
         req.filelist = self.request.filelist.clone();
         req.servers = self.request.servers.clone();
+        req.fallback_cell_id = self.request.fallback_cell_id;
         req.persist_keys = self.request.depots.iter().any(|d| !d.key_hex.is_empty());
         req.proxy = proxy;
         req.proxy_required = proxy_required;
@@ -1570,5 +1576,36 @@ mod tests {
         assert_eq!(open.len(), 1, "only prep-failed depot remains: {open:?}");
         assert_eq!(open[0].depot_id, 482);
         assert_eq!(open[0].manifest_id, 200);
+    }
+
+    #[test]
+    fn loads_legacy_lancache_spec_without_fallback_cell_id_and_roundtrips_nonzero() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = sample_req(dir.path());
+        req.proxy = None;
+        req.proxy_required = false;
+        req.servers = ServerSource::Lancache;
+        req.fallback_cell_id = 141;
+        save_job_spec(dir.path(), &req, "running", Some("lan-141".into())).unwrap();
+
+        let path = spec_path(dir.path());
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["request"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fallback_cell_id");
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let loaded = load_job_spec(dir.path()).unwrap();
+        assert!(matches!(loaded.request.servers, ServerSource::Lancache));
+        assert_eq!(loaded.request.fallback_cell_id, 0);
+
+        save_job_spec(dir.path(), &req, "running", Some("lan-141".into())).unwrap();
+        let loaded2 = load_job_spec(dir.path()).unwrap();
+        let mut keys = HashMap::new();
+        keys.insert(481, "ab".repeat(32));
+        let restored = loaded2.into_request(&keys, None).unwrap();
+        assert_eq!(restored.fallback_cell_id, 141);
     }
 }

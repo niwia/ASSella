@@ -280,7 +280,7 @@ async fn downloads_fresh_depot_end_to_end() {
     assert!(report.success(), "report: {report:?}");
     assert_eq!(report.depots.len(), 1);
     assert_eq!(report.depots[0].files_completed, 2);
-    assert!(report.wire_bytes > 0);
+    assert!(report.wire_bytes > 0, "report={report:?} events={events:?}");
     assert_eq!(report.chunks_fetched, 3);
     assert!(events
         .iter()
@@ -4999,4 +4999,667 @@ async fn worker_regex_intent_rejects_broadened_filter_and_accepts_exact_match() 
     );
     let saved_fl = std::fs::read_to_string(out_dir.join(".omega/filelist.txt")).unwrap();
     assert_eq!(saved_fl, "regex:^wanted\\.txt$\n");
+}
+
+async fn mock_directory_server(cdn_addr: std::net::SocketAddr) -> MockServer {
+    let dir_srv = MockServer::start().await;
+    let body = serde_json::json!({
+        "response": {
+            "servers": [{
+                "type": "CDN",
+                "host": cdn_addr.to_string(),
+                "vhost": cdn_addr.to_string(),
+                "https_support": "optional",
+                "weighted_load": 1.0
+            }]
+        }
+    });
+    Mock::given(method("GET"))
+        .and(path("/dir"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&dir_srv)
+        .await;
+    dir_srv
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lancache_no_cache_preserves_cell_and_routes_through_directory() {
+    use wiremock::matchers::query_param;
+    let (manifest_bytes, wires, expected) = build_fixture();
+    let cdn = MockServer::start().await;
+    mount_chunks(&cdn, &wires).await;
+
+    let dir_srv = MockServer::start().await;
+    let body = serde_json::json!({
+        "response": {
+            "servers": [{
+                "type": "CDN",
+                "host": cdn.address().to_string(),
+                "vhost": cdn.address().to_string(),
+                "https_support": "optional",
+                "weighted_load": 1.0
+            }]
+        }
+    });
+    Mock::given(method("GET"))
+        .and(path("/dir"))
+        .and(query_param("cell_id", "141"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&dir_srv)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest_path = tmp.path().join("731.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out = tmp.path().join("out");
+
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Lancache;
+    req.fallback_cell_id = 141;
+    req.dir_cache_path = Some(tmp.path().join("dir_cache.json"));
+    req.lancache_override = Some(None);
+    req.directory_url_override = Some(format!("http://{}/dir", dir_srv.address()));
+
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .unwrap();
+    let events = drain.await.unwrap();
+    assert!(report.wire_bytes > 0, "report={report:?} events={events:?}");
+    for (name, bytes) in expected {
+        assert_eq!(std::fs::read(out.join(name)).unwrap(), bytes);
+    }
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        OmegaEvent::RouteResolved {
+            requested_route: "lancache",
+            effective_route: "directory",
+            requested_cell_id: 141,
+            lancache_detected: Some(false),
+            fallback_occurred: true,
+            fallback_reason: Some("no_cache"),
+            auth_needed: false,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        OmegaEvent::JobFinished {
+            requested_route: "lancache",
+            effective_route: Some("directory"),
+            requested_cell_id: 141,
+            lancache_detected: Some(false),
+            fallback_occurred: true,
+            fallback_reason: Some("no_cache"),
+            auth_needed: false,
+            ..
+        }
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lancache_no_cache_with_token_gated_public_cdn_mints_and_tracks_auth() {
+    use wiremock::matchers::query_param;
+    let (manifest_bytes, wires, expected) = build_fixture();
+    let cdn = MockServer::start().await;
+    for (id, wire) in &wires {
+        let hex_id = id.to_string();
+        Mock::given(method("GET"))
+            .and(path(format!("/depot/{DEPOT_ID}/chunk/{hex_id}")))
+            .and(query_param("__token__", "tok-lan-fallback"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(wire.clone()))
+            .mount(&cdn)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path_regex(format!("/depot/{DEPOT_ID}/chunk/.*")))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(10)
+        .mount(&cdn)
+        .await;
+
+    let dir_srv = mock_directory_server(*cdn.address()).await;
+    struct FixedBroker;
+    impl omega_factor::TokenBroker for FixedBroker {
+        fn get_token(
+            &self,
+            _app_id: u32,
+            _depot_id: u32,
+            _host: &str,
+        ) -> omega_factor::session::TokenFuture<'_> {
+            Box::pin(async move { Ok(Some("?__token__=tok-lan-fallback".to_owned())) })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest_path = tmp.path().join("731.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out = tmp.path().join("out");
+
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Lancache;
+    req.fallback_cell_id = 141;
+    req.dir_cache_path = Some(tmp.path().join("dir_cache.json"));
+    req.lancache_override = Some(None);
+    req.directory_url_override = Some(format!("http://{}/dir", dir_srv.address()));
+    req.token_broker = Some(std::sync::Arc::new(FixedBroker));
+
+    let (tx, drain) = drain_events();
+    let _report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .unwrap();
+    let events = drain.await.unwrap();
+    for (name, bytes) in expected {
+        assert_eq!(std::fs::read(out.join(name)).unwrap(), bytes);
+    }
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        OmegaEvent::JobFinished {
+            effective_route: Some("directory"),
+            auth_needed: true,
+            fallback_occurred: true,
+            ..
+        }
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lancache_healthy_cache_uses_cache_without_public_directory() {
+    let (manifest_bytes, wires, expected) = build_fixture();
+    let cache = MockServer::start().await;
+    mount_chunks(&cache, &wires).await;
+
+    let dir_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&dir_srv)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest_path = tmp.path().join("731.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out = tmp.path().join("out");
+
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Lancache;
+    req.fallback_cell_id = 141;
+    req.dir_cache_path = Some(tmp.path().join("dir_cache.json"));
+    req.lancache_override = Some(Some(
+        Server::parse_explicit(&format!("http://{}", cache.address())).unwrap(),
+    ));
+    req.directory_url_override = Some(format!("http://{}/dir", dir_srv.address()));
+
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .unwrap();
+    let events = drain.await.unwrap();
+    assert!(report.wire_bytes > 0, "report={report:?} events={events:?}");
+    for (name, bytes) in expected {
+        assert_eq!(std::fs::read(out.join(name)).unwrap(), bytes);
+    }
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        OmegaEvent::JobFinished {
+            requested_route: "lancache",
+            effective_route: Some("lancache"),
+            lancache_detected: Some(true),
+            fallback_occurred: false,
+            fallback_reason: None,
+            auth_needed: false,
+            ..
+        }
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lancache_broken_cache_falls_back_once_preserves_speed_limit_and_wire_bytes() {
+    use wiremock::matchers::query_param;
+    // 8 separate chunks downloaded concurrently against a broken 503 cache:
+    // fallback must resolve directory at most once and preserve the cell + speed cap.
+    let mut files = Vec::new();
+    let mut wires = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..8u8 {
+        let content = pattern(10 + i, 40_000);
+        let (id, wire) = make_wire_chunk(&content);
+        let adler = SteamAdler32::compute(&content).0;
+        let name = format!("part_{i}.bin");
+        expected.push((name.clone(), content.clone()));
+        wires.push((id, wire));
+        files.push(TestFile {
+            name,
+            content,
+            chunks: vec![(id, adler, 40_000, 0)],
+        });
+    }
+    let manifest_bytes = serialize_manifest(&files);
+
+    let broken_cache = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&broken_cache)
+        .await;
+
+    let public_cdn = MockServer::start().await;
+    mount_chunks(&public_cdn, &wires).await;
+
+    let dir_srv = MockServer::start().await;
+    let body = serde_json::json!({
+        "response": {
+            "servers": [{
+                "type": "CDN",
+                "host": public_cdn.address().to_string(),
+                "vhost": public_cdn.address().to_string(),
+                "https_support": "optional",
+                "weighted_load": 1.0
+            }]
+        }
+    });
+    Mock::given(method("GET"))
+        .and(path("/dir"))
+        .and(query_param("cell_id", "141"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&dir_srv)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest_path = tmp.path().join("731.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out = tmp.path().join("out");
+
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Lancache;
+    req.fallback_cell_id = 141;
+    req.speed_limit_bps = Some(1_048_576);
+    req.max_concurrency = 8;
+    req.dir_cache_path = Some(tmp.path().join("dir_cache.json"));
+    req.lancache_override = Some(Some(
+        Server::parse_explicit(&format!("http://{}", broken_cache.address())).unwrap(),
+    ));
+    req.directory_url_override = Some(format!("http://{}/dir", dir_srv.address()));
+
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(8), tx)
+        .await
+        .unwrap();
+    let events = drain.await.unwrap();
+    assert!(report.wire_bytes > 0, "report={report:?} events={events:?}");
+    for (name, bytes) in expected {
+        assert_eq!(std::fs::read(out.join(name)).unwrap(), bytes);
+    }
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        OmegaEvent::JobFinished {
+            requested_route: "lancache",
+            effective_route: Some("directory"),
+            requested_cell_id: 141,
+            lancache_detected: Some(true),
+            fallback_occurred: true,
+            fallback_reason: Some("http_unavailable"),
+            ..
+        }
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lancache_wrong_key_against_healthy_cache_does_not_fallback() {
+    let (manifest_bytes, wires, _) = build_fixture();
+    let cache = MockServer::start().await;
+    mount_chunks(&cache, &wires).await;
+
+    let dir_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&dir_srv)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest_path = tmp.path().join("731.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out = tmp.path().join("out");
+
+    let mut req = JobRequest::new(480, out);
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: "11".repeat(32),
+    }];
+    req.servers = ServerSource::Lancache;
+    req.lancache_override = Some(Some(
+        Server::parse_explicit(&format!("http://{}", cache.address())).unwrap(),
+    ));
+    req.directory_url_override = Some(format!("http://{}/dir", dir_srv.address()));
+
+    let (tx, _drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .unwrap();
+    assert!(!report.depots[0].ok, "wrong key must fail depot");
+    let msg = report.depots[0].message.to_lowercase();
+    assert!(
+        msg.contains("decrypt") || msg.contains("chunk") || msg.contains("padding"),
+        "expected decrypt failure without directory fallback, got {msg}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_broken_server_never_falls_back_to_directory() {
+    let (manifest_bytes, _, _) = build_fixture();
+    let broken = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&broken)
+        .await;
+
+    let dir_srv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&dir_srv)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest_path = tmp.path().join("731.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out = tmp.path().join("out");
+
+    let mut req = JobRequest::new(480, out);
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        broken.address()
+    ))
+    .unwrap()]);
+    req.directory_url_override = Some(format!("http://{}/dir", dir_srv.address()));
+
+    let (tx, _drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .unwrap();
+    assert!(
+        !report.depots[0].ok,
+        "explicit broken server must fail without directory fallback: {report:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_only_verify_with_lancache_makes_zero_network_calls_and_reports_no_effective_route() {
+    let (manifest_bytes, wires, _) = build_fixture();
+    let cache = MockServer::start().await;
+    mount_chunks(&cache, &wires).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest_path = tmp.path().join("731.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out = tmp.path().join("out");
+
+    let mut initial = JobRequest::new(480, out.clone());
+    initial.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path: manifest_path.clone(),
+        key_hex: hex(&KEY),
+    }];
+    initial.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        cache.address()
+    ))
+    .unwrap()]);
+    let (tx0, _d0) = drain_events();
+    omega_factor::run_job(initial, Control::new(2), tx0)
+        .await
+        .unwrap();
+
+    // Now verify with Lancache configured against servers that expect 0 hits.
+    let unused_cache = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(0)
+        .mount(&unused_cache)
+        .await;
+    let unused_dir = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&unused_dir)
+        .await;
+
+    let mut verify_req = JobRequest::new(480, out);
+    verify_req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    verify_req.verify = true;
+    verify_req.servers = ServerSource::Lancache;
+    verify_req.dir_cache_path = Some(tmp.path().join("dir_cache.json"));
+    verify_req.lancache_override = Some(Some(
+        Server::parse_explicit(&format!("http://{}", unused_cache.address())).unwrap(),
+    ));
+    verify_req.directory_url_override = Some(format!("http://{}/dir", unused_dir.address()));
+
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(verify_req, Control::new(2), tx)
+        .await
+        .unwrap();
+    let events = drain.await.unwrap();
+    assert_eq!(report.wire_bytes, 0);
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, OmegaEvent::RouteResolved { .. })),
+        "local-only verify must not emit RouteResolved"
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        OmegaEvent::JobFinished {
+            requested_route: "lancache",
+            effective_route: None,
+            lancache_detected: None,
+            fallback_occurred: false,
+            fallback_reason: None,
+            auth_needed: false,
+            ..
+        }
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_job_recovers_from_transient_broker_error_within_same_job() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use wiremock::matchers::query_param;
+
+    let (manifest_bytes, wires, expected) = build_fixture();
+    let cdn = MockServer::start().await;
+    for (id, wire) in &wires {
+        let hex_id = id.to_string();
+        Mock::given(method("GET"))
+            .and(path(format!("/depot/{DEPOT_ID}/chunk/{hex_id}")))
+            .and(query_param("__token__", "recovered-tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(wire.clone()))
+            .mount(&cdn)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path_regex(format!("/depot/{DEPOT_ID}/chunk/.*")))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(10)
+        .mount(&cdn)
+        .await;
+
+    struct FailFirstBroker(AtomicUsize);
+    impl omega_factor::TokenBroker for FailFirstBroker {
+        fn get_token(
+            &self,
+            _app_id: u32,
+            _depot_id: u32,
+            _host: &str,
+        ) -> omega_factor::session::TokenFuture<'_> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 0 {
+                    Err("Busy".to_owned())
+                } else {
+                    Ok(Some("?__token__=recovered-tok".to_owned()))
+                }
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest_path = tmp.path().join("731.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out = tmp.path().join("out");
+
+    let dir_srv = mock_directory_server(*cdn.address()).await;
+    let broker = Arc::new(FailFirstBroker(AtomicUsize::new(0)));
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Directory { cell_id: 1 };
+    req.dir_cache_path = Some(tmp.path().join("dir_cache.json"));
+    req.directory_url_override = Some(format!("http://{}/dir", dir_srv.address()));
+    req.token_broker = Some(broker.clone());
+
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .unwrap();
+    let events = drain.await.unwrap();
+    assert!(report.wire_bytes > 0, "report={report:?} events={events:?}");
+    for (name, bytes) in expected {
+        assert_eq!(std::fs::read(out.join(name)).unwrap(), bytes);
+    }
+    assert!(broker.0.load(Ordering::SeqCst) >= 2);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        OmegaEvent::JobFinished {
+            auth_needed: true,
+            ..
+        }
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_resume_lancache_under_proxy_converts_to_directory_with_saved_cell() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (manifest_bytes, _, _) = build_fixture();
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest_path = tmp.path().join("731.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out = tmp.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+
+    let mut seed = JobRequest::new(480, out.clone());
+    seed.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    seed.servers = ServerSource::Lancache;
+    seed.fallback_cell_id = 141;
+    omega_factor::save_job_spec(&out, &seed, "running", Some("lan-proxy-1".into())).unwrap();
+
+    // Minimal proxy trap: records first CONNECT/HTTP request line so we prove
+    // it targets api.steampowered.com over the proxy (never local DNS/lancache),
+    // then closes cleanly with 502 so the job exits quickly without live network.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let saw_steam_dir = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_flag = saw_steam_dir.clone();
+    let accept_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let f = saw_flag.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("api.steampowered.com") {
+                        f.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    let out_str = out.to_str().unwrap().to_owned();
+    let key_str = hex(&KEY);
+    let proxy_url = format!("http://{proxy_addr}");
+    let res = tokio::task::spawn_blocking(move || {
+        run_worker_args(&[
+            "resume".into(),
+            "--machine".into(),
+            "-dir".into(),
+            out_str,
+            "-depotkey".into(),
+            key_str,
+            "-proxy".into(),
+            proxy_url,
+            "--ignore-stdin-eof".into(),
+        ])
+    })
+    .await
+    .unwrap();
+    accept_task.abort();
+
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        stderr.contains("-use-lancache ignored because -proxy is set"),
+        "expected warning in stderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("\"server_source\":\"directory\"")
+            && stdout.contains("\"requested_cell_id\":141"),
+        "resumed JobStarted must convert Lancache->Directory preserving cell 141: {stdout}"
+    );
+    assert!(
+        saw_steam_dir.load(std::sync::atomic::Ordering::SeqCst),
+        "expected proxied directory traffic to hit proxy trap"
+    );
 }

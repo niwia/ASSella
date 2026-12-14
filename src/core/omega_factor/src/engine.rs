@@ -14,11 +14,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -35,10 +37,14 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::cdn::{
-    default_dir_cache_path, fetch_directory_cached, save_host_hints, HostHint, Server,
+    default_dir_cache_path, fetch_directory_cached_from, save_host_hints, HostHint, Server,
+    DIRECTORY_URL,
 };
 use crate::error::{OmegaError, Result};
-use crate::fetcher::{build_client, spawn_aimd_controller, Control, FetchError, SmartFetcher};
+use crate::fetcher::{
+    build_client, spawn_aimd_controller, Control, FetchError, LancacheFallback,
+    LancacheFallbackResult, SmartFetcher,
+};
 use crate::install_root::{ContentPath, Directory, InstallRoot};
 use crate::jobspec::{
     job_segment, save_job_spec_in, save_job_spec_in_with_filelist, InstallIntent,
@@ -165,9 +171,17 @@ pub struct JobRequest {
     /// Optional filelist path (`regex:` prefixes supported by the filter).
     pub filelist: Option<PathBuf>,
     pub servers: ServerSource,
+    /// Download region cell ID used when `servers` is `ServerSource::Lancache`
+    /// and no cache is found or a broken cache falls back to the public directory.
+    pub fallback_cell_id: u32,
     pub proxy: Option<String>,
     /// Optional path for the directory + EWMA hint cache (None disables caching).
     pub dir_cache_path: Option<PathBuf>,
+    /// Optional custom LAN-cache resolution override (`Some(Some(srv))` forces
+    /// detected cache, `Some(None)` simulates no cache, `None` uses system DNS).
+    pub lancache_override: Option<Option<Server>>,
+    /// Optional custom public directory base URL override (primarily for tests).
+    pub directory_url_override: Option<String>,
     /// Optional CDN auth-token broker for `401/403` fallback. When `None`,
     /// `ServerSource::Directory` without `-proxy` lazily uses an anonymous CM
     /// session only if a host returns `401/403`.
@@ -238,6 +252,7 @@ impl std::fmt::Debug for JobRequest {
             .field("verify", &self.verify)
             .field("non_atomic", &self.non_atomic)
             .field("servers", &self.servers)
+            .field("fallback_cell_id", &self.fallback_cell_id)
             .field("proxy", &self.proxy)
             .field(
                 "install_intent_id",
@@ -266,8 +281,11 @@ impl JobRequest {
             non_atomic: false,
             filelist: None,
             servers: ServerSource::Directory { cell_id: 0 },
+            fallback_cell_id: 0,
             proxy: None,
             dir_cache_path: default_dir_cache_path(),
+            lancache_override: None,
+            directory_url_override: None,
             token_broker: None,
             allow_anonymous_session: true,
             persist_keys: false,
@@ -402,6 +420,31 @@ pub enum OmegaEvent {
         wire_bytes: u64,
         chunks_fetched: u64,
         retries: u64,
+        requested_route: &'static str,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_route: Option<&'static str>,
+        requested_cell_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lancache_detected: Option<bool>,
+        fallback_occurred: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_reason: Option<&'static str>,
+        auth_needed: bool,
+        auth_recovery_count: u64,
+    },
+    /// Emitted when network server selection completes (or transitions on
+    /// cache fallback). Never emitted for entirely local/no-wire jobs.
+    RouteResolved {
+        requested_route: &'static str,
+        effective_route: &'static str,
+        requested_cell_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lancache_detected: Option<bool>,
+        fallback_occurred: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_reason: Option<&'static str>,
+        auth_needed: bool,
+        auth_recovery_count: u64,
     },
 }
 
@@ -520,54 +563,143 @@ pub struct FileInfo {
     pub link_target: Option<String>,
 }
 
-async fn resolve_servers(
-    client: &reqwest::Client,
-    source: &ServerSource,
+#[derive(Clone, Debug, Default)]
+struct RouteState {
+    requested_route: &'static str,
+    effective_route: Option<&'static str>,
+    requested_cell_id: u32,
+    effective_cell_id: u32,
+    lancache_detected: Option<bool>,
+    fallback_occurred: bool,
+    fallback_reason: Option<&'static str>,
+}
+
+fn route_kind(source: &ServerSource) -> &'static str {
+    match source {
+        ServerSource::Directory { .. } => "directory",
+        ServerSource::Explicit(_) => "explicit",
+        ServerSource::Lancache => "lancache",
+    }
+}
+
+fn requested_cell_for(req: &JobRequest) -> u32 {
+    match &req.servers {
+        ServerSource::Directory { cell_id } => *cell_id,
+        ServerSource::Lancache => req.fallback_cell_id,
+        ServerSource::Explicit(_) => 0,
+    }
+}
+
+struct InitialServers {
+    servers: Vec<Server>,
+    hints: HashMap<String, HostHint>,
+    effective_route: &'static str,
+    effective_cell_id: u32,
+    lancache_detected: Option<bool>,
+    fallback_occurred: bool,
+    fallback_reason: Option<&'static str>,
+    attach_fallback_hook: bool,
+}
+
+struct ResolveCtx<'a> {
+    client: &'a reqwest::Client,
+    fallback_cell_id: u32,
+    lancache_override: &'a Option<Option<Server>>,
+    dir_base_url: &'a str,
     app_id: u32,
-    proxy: Option<&str>,
-    dir_cache_path: Option<&std::path::Path>,
-) -> Result<(Vec<Server>, HashMap<String, HostHint>)> {
-    let (servers, hints) = match source {
-        ServerSource::Explicit(list) => (list.clone(), HashMap::new()),
+    proxy: Option<&'a str>,
+    dir_cache_path: Option<&'a std::path::Path>,
+}
+
+async fn resolve_servers(ctx: &ResolveCtx<'_>, source: &ServerSource) -> Result<InitialServers> {
+    let resolved = match source {
+        ServerSource::Explicit(list) => InitialServers {
+            servers: list.clone(),
+            hints: HashMap::new(),
+            effective_route: "explicit",
+            effective_cell_id: 0,
+            lancache_detected: None,
+            fallback_occurred: false,
+            fallback_reason: None,
+            attach_fallback_hook: false,
+        },
         ServerSource::Lancache => {
-            if proxy.is_some() {
+            if ctx.proxy.is_some() {
                 return Err(OmegaError::Config(
                     "cannot use -use-lancache together with -proxy (local DNS probe would bypass proxy)"
                         .to_owned(),
                 ));
             }
-            // Opportunistic, matching DepotDownloaderMod: -use-lancache is
-            // enabled by default in ASSella, so a machine without a LAN
-            // cache must fall back to the public directory instead of
-            // failing every download at resolve time.
-            match crate::cdn::lancache_detect() {
-                Some(ip) => (
-                    vec![Server {
-                        host: ip.to_string(),
-                        vhost: "lancache.steamcontent.com".to_owned(),
-                        port: 80,
-                        https: false,
-                        weighted_load: 0.0,
-                        allowed_app_ids: Vec::new(),
-                        kind: "lancache".to_owned(),
-                    }],
-                    HashMap::new(),
-                ),
-                None => fetch_directory_cached(client, 0, proxy, dir_cache_path).await?,
+            let detected = match ctx.lancache_override {
+                Some(over) => over.clone(),
+                None => crate::cdn::lancache_detect().map(crate::cdn::lancache_server),
+            };
+            match detected {
+                Some(cache_srv) => InitialServers {
+                    servers: vec![cache_srv],
+                    hints: HashMap::new(),
+                    effective_route: "lancache",
+                    effective_cell_id: 0,
+                    lancache_detected: Some(true),
+                    fallback_occurred: false,
+                    fallback_reason: None,
+                    attach_fallback_hook: true,
+                },
+                None => {
+                    let (servers, hints) = fetch_directory_cached_from(
+                        ctx.client,
+                        ctx.dir_base_url,
+                        ctx.fallback_cell_id,
+                        ctx.proxy,
+                        ctx.dir_cache_path,
+                    )
+                    .await?;
+                    InitialServers {
+                        servers,
+                        hints,
+                        effective_route: "directory",
+                        effective_cell_id: ctx.fallback_cell_id,
+                        lancache_detected: Some(false),
+                        fallback_occurred: true,
+                        fallback_reason: Some("no_cache"),
+                        attach_fallback_hook: false,
+                    }
+                }
             }
         }
         ServerSource::Directory { cell_id } => {
-            fetch_directory_cached(client, *cell_id, proxy, dir_cache_path).await?
+            let (servers, hints) = fetch_directory_cached_from(
+                ctx.client,
+                ctx.dir_base_url,
+                *cell_id,
+                ctx.proxy,
+                ctx.dir_cache_path,
+            )
+            .await?;
+            InitialServers {
+                servers,
+                hints,
+                effective_route: "directory",
+                effective_cell_id: *cell_id,
+                lancache_detected: None,
+                fallback_occurred: false,
+                fallback_reason: None,
+                attach_fallback_hook: false,
+            }
         }
     };
-    let servers: Vec<Server> = servers
+    let servers: Vec<Server> = resolved
+        .servers
         .into_iter()
-        .filter(|s| s.serves_app(app_id))
+        .filter(|s| s.serves_app(ctx.app_id))
         .collect();
     if servers.is_empty() {
         return Err(OmegaError::NoServers);
     }
-    Ok((servers, hints))
+    Ok(InitialServers {
+        servers,
+        ..resolved
+    })
 }
 
 fn validate_server_source(source: &ServerSource, has_proxy: bool) -> Result<()> {
@@ -580,31 +712,138 @@ fn validate_server_source(source: &ServerSource, has_proxy: bool) -> Result<()> 
     Ok(())
 }
 
+struct EngineLancacheFallback {
+    client: reqwest::Client,
+    dir_base_url: String,
+    cell_id: u32,
+    app_id: u32,
+    proxy: Option<String>,
+    dir_cache_path: Option<PathBuf>,
+    token_broker: Option<Arc<dyn TokenBroker>>,
+    allow_anonymous_session: bool,
+    control: Arc<Control>,
+    events: mpsc::Sender<OmegaEvent>,
+    route_state: Arc<std::sync::Mutex<RouteState>>,
+    anon_broker: Arc<std::sync::Mutex<Option<Arc<AnonymousTokenBroker>>>>,
+}
+
+impl LancacheFallback for EngineLancacheFallback {
+    fn resolve_directory(
+        &self,
+        reason_category: &'static str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = std::result::Result<LancacheFallbackResult, FetchError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let (servers, hints) = fetch_directory_cached_from(
+                &self.client,
+                &self.dir_base_url,
+                self.cell_id,
+                self.proxy.as_deref(),
+                self.dir_cache_path.as_deref(),
+            )
+            .await
+            .map_err(|e| FetchError::Transient(e.to_string()))?;
+            let servers: Vec<Server> = servers
+                .into_iter()
+                .filter(|s| s.serves_app(self.app_id))
+                .collect();
+            if servers.is_empty() {
+                return Err(FetchError::Transient(OmegaError::NoServers.to_string()));
+            }
+            let broker: Option<Arc<dyn TokenBroker>> = if let Some(ref b) = self.token_broker {
+                Some(b.clone())
+            } else if self.allow_anonymous_session {
+                let anon = Arc::new(
+                    AnonymousTokenBroker::new(self.cell_id, None)
+                        .with_proxy(self.proxy.clone())
+                        .with_cancel(self.control.cancel_token()),
+                );
+                if let Ok(mut slot) = self.anon_broker.lock() {
+                    *slot = Some(anon.clone());
+                }
+                Some(anon)
+            } else {
+                None
+            };
+            let ev = {
+                let mut st = self.route_state.lock().unwrap_or_else(|p| p.into_inner());
+                st.effective_route = Some("directory");
+                st.effective_cell_id = self.cell_id;
+                st.fallback_occurred = true;
+                st.fallback_reason = Some(reason_category);
+                OmegaEvent::RouteResolved {
+                    requested_route: st.requested_route,
+                    effective_route: "directory",
+                    requested_cell_id: st.effective_cell_id,
+                    lancache_detected: st.lancache_detected,
+                    fallback_occurred: true,
+                    fallback_reason: Some(reason_category),
+                    auth_needed: false,
+                    auth_recovery_count: 0,
+                }
+            };
+            let _ = self.events.send(ev).await;
+            Ok(LancacheFallbackResult {
+                servers,
+                hints,
+                token_broker: broker,
+            })
+        })
+    }
+}
+
 struct LazyFetcher {
     app_id: u32,
     source: ServerSource,
+    fallback_cell_id: u32,
+    lancache_override: Option<Option<Server>>,
+    directory_url_override: Option<String>,
     proxy: Option<String>,
     dir_cache_path: Option<PathBuf>,
     token_broker: Option<Arc<dyn TokenBroker>>,
     allow_anonymous_session: bool,
     control: Arc<Control>,
     auto_concurrency: Option<(usize, usize)>,
+    events: mpsc::Sender<OmegaEvent>,
+    route_state: Arc<std::sync::Mutex<RouteState>>,
+    anon_broker: Arc<std::sync::Mutex<Option<Arc<AnonymousTokenBroker>>>>,
     inner: OnceCell<Arc<SmartFetcher>>,
     aimd_stop: CancellationToken,
     aimd_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl LazyFetcher {
-    fn new(req: &JobRequest, control: Arc<Control>) -> Self {
+    fn new(req: &JobRequest, control: Arc<Control>, events: mpsc::Sender<OmegaEvent>) -> Self {
+        let requested_route = route_kind(&req.servers);
+        let req_cell = requested_cell_for(req);
         Self {
             app_id: req.app_id,
             source: req.servers.clone(),
+            fallback_cell_id: req.fallback_cell_id,
+            lancache_override: req.lancache_override.clone(),
+            directory_url_override: req.directory_url_override.clone(),
             proxy: req.proxy.clone(),
             dir_cache_path: req.dir_cache_path.clone(),
             token_broker: req.token_broker.clone(),
             allow_anonymous_session: req.allow_anonymous_session,
             control,
             auto_concurrency: req.auto_concurrency,
+            events,
+            route_state: Arc::new(std::sync::Mutex::new(RouteState {
+                requested_route,
+                effective_route: None,
+                requested_cell_id: req_cell,
+                effective_cell_id: req_cell,
+                lancache_detected: None,
+                fallback_occurred: false,
+                fallback_reason: None,
+            })),
+            anon_broker: Arc::new(std::sync::Mutex::new(None)),
             inner: OnceCell::new(),
             aimd_stop: CancellationToken::new(),
             aimd_handle: std::sync::Mutex::new(None),
@@ -614,43 +853,69 @@ impl LazyFetcher {
     async fn get(&self) -> std::result::Result<&Arc<SmartFetcher>, FetchError> {
         let initialize = self.inner.get_or_try_init(|| async {
             let http = build_client(self.proxy.as_deref())
-                .map_err(|e| FetchError::Transient(e.to_string()))?;
-            let (servers, hints) = resolve_servers(
-                &http,
+                .map_err(|e| FetchError::NetConfig(e.to_string()))?;
+            let dir_base = self
+                .directory_url_override
+                .as_deref()
+                .unwrap_or(DIRECTORY_URL);
+            let resolved = resolve_servers(
+                &ResolveCtx {
+                    client: &http,
+                    fallback_cell_id: self.fallback_cell_id,
+                    lancache_override: &self.lancache_override,
+                    dir_base_url: dir_base,
+                    app_id: self.app_id,
+                    proxy: self.proxy.as_deref(),
+                    dir_cache_path: self.dir_cache_path.as_deref(),
+                },
                 &self.source,
-                self.app_id,
-                self.proxy.as_deref(),
-                self.dir_cache_path.as_deref(),
             )
             .await
             .map_err(|e| FetchError::Transient(e.to_string()))?;
 
             let broker: Option<Arc<dyn TokenBroker>> = if let Some(ref b) = self.token_broker {
                 Some(b.clone())
-            } else if self.allow_anonymous_session {
-                if let ServerSource::Directory { cell_id } = self.source {
-                    // CM session goes through the same proxy as CDN
-                    // traffic when one is configured (socks5/http).
-                    Some(Arc::new(
-                        AnonymousTokenBroker::new(cell_id, None).with_proxy(self.proxy.clone()),
-                    ))
-                } else {
-                    None
+            } else if self.allow_anonymous_session && resolved.effective_route == "directory" {
+                let anon = Arc::new(
+                    AnonymousTokenBroker::new(resolved.effective_cell_id, None)
+                        .with_proxy(self.proxy.clone())
+                        .with_cancel(self.control.cancel_token()),
+                );
+                if let Ok(mut slot) = self.anon_broker.lock() {
+                    *slot = Some(anon.clone());
                 }
+                Some(anon)
             } else {
                 None
             };
 
             let allow_hedging = self.proxy.is_none();
-            let sf = Arc::new(SmartFetcher::new_configured(
-                http,
-                servers,
+            let mut sf_val = SmartFetcher::new_configured(
+                http.clone(),
+                resolved.servers,
                 self.app_id,
                 self.control.clone(),
-                hints,
+                resolved.hints,
                 broker,
                 allow_hedging,
-            ));
+            );
+            if resolved.attach_fallback_hook {
+                sf_val = sf_val.with_lancache_fallback(Arc::new(EngineLancacheFallback {
+                    client: http,
+                    dir_base_url: dir_base.to_owned(),
+                    cell_id: self.fallback_cell_id,
+                    app_id: self.app_id,
+                    proxy: self.proxy.clone(),
+                    dir_cache_path: self.dir_cache_path.clone(),
+                    token_broker: self.token_broker.clone(),
+                    allow_anonymous_session: self.allow_anonymous_session,
+                    control: self.control.clone(),
+                    events: self.events.clone(),
+                    route_state: self.route_state.clone(),
+                    anon_broker: self.anon_broker.clone(),
+                }));
+            }
+            let sf = Arc::new(sf_val);
             if let Some((min_n, max_n)) = self.auto_concurrency {
                 let h = spawn_aimd_controller(
                     sf.clone(),
@@ -663,6 +928,33 @@ impl LazyFetcher {
                     *slot = Some(h);
                 }
             }
+
+            {
+                let mut st = self.route_state.lock().unwrap_or_else(|p| p.into_inner());
+                st.effective_route = Some(resolved.effective_route);
+                st.effective_cell_id = resolved.effective_cell_id;
+                st.lancache_detected = resolved.lancache_detected;
+                st.fallback_occurred = resolved.fallback_occurred;
+                st.fallback_reason = resolved.fallback_reason;
+            }
+            let _ = self
+                .events
+                .send(OmegaEvent::RouteResolved {
+                    requested_route: route_kind(&self.source),
+                    effective_route: resolved.effective_route,
+                    requested_cell_id: if resolved.effective_route == "directory" {
+                        resolved.effective_cell_id
+                    } else {
+                        0
+                    },
+                    lancache_detected: resolved.lancache_detected,
+                    fallback_occurred: resolved.fallback_occurred,
+                    fallback_reason: resolved.fallback_reason,
+                    auth_needed: false,
+                    auth_recovery_count: 0,
+                })
+                .await;
+
             Ok(sf)
         });
         let cancel = self.control.cancel_token();
@@ -671,6 +963,33 @@ impl LazyFetcher {
             _ = cancel.cancelled() => Err(FetchError::Cancelled),
             result = initialize => result,
         }
+    }
+
+    fn route_snapshot(&self) -> (RouteState, bool, u64) {
+        let st = self
+            .route_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let sf_auth = self.inner.get().map(|sf| sf.auth_needed()).unwrap_or(false);
+        let anon_auth = self
+            .anon_broker
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|b| b.auth_needed()))
+            .unwrap_or(false);
+        let sf_rec = self
+            .inner
+            .get()
+            .map(|sf| sf.auth_recovery_count())
+            .unwrap_or(0);
+        let anon_rec = self
+            .anon_broker
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|b| b.recovery_count()))
+            .unwrap_or(0);
+        (st, sf_auth || anon_auth, sf_rec.max(anon_rec))
     }
 
     fn wire_bytes(&self) -> u64 {
@@ -703,11 +1022,15 @@ impl LazyFetcher {
         if let Some(h) = h {
             let _ = h.await;
         }
-        if let (Some(sf), ServerSource::Directory { cell_id }) = (self.inner.get(), &self.source) {
+        let (eff_route, eff_cell) = {
+            let st = self.route_state.lock().unwrap_or_else(|p| p.into_inner());
+            (st.effective_route, st.effective_cell_id)
+        };
+        if let (Some(sf), Some("directory")) = (self.inner.get(), eff_route) {
             let hints = sf.export_hints().await;
             save_host_hints(
                 self.dir_cache_path.as_deref(),
-                *cell_id,
+                eff_cell,
                 self.proxy.as_deref(),
                 hints,
             );
@@ -884,15 +1207,35 @@ async fn fetch_decrypt_verify(
             .saturating_add(1024 * 1024)
             .max(4 * 1024 * 1024)
     });
-    for attempt in 0..2 {
+    let mut decode_attempt = 0u8;
+    let mut broker_retried = false;
+    loop {
         let (raw, used_idx) = match smart
             .fetch_chunk_ex_with_host(did, &chunk_meta.id, max_wire_bytes)
             .await
         {
             Ok(pair) => pair,
             Err(FetchError::Cancelled) => return Err("cancelled".to_owned()),
-            Err(FetchError::AuthRequired(m)) | Err(FetchError::NotFound(m)) => return Err(m),
+            Err(FetchError::AuthRequired(m))
+            | Err(FetchError::NotFound(m))
+            | Err(FetchError::NetConfig(m)) => return Err(m),
             Err(FetchError::Transient(m)) => {
+                if !broker_retried && smart.take_transient_broker_for(depot_id) {
+                    broker_retried = true;
+                    let _ = events
+                        .send(OmegaEvent::ChunkFailed {
+                            depot_id,
+                            message: m.clone(),
+                        })
+                        .await;
+                    let cancel = smart.control().cancel_token();
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err("cancelled".to_owned()),
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    }
+                    continue;
+                }
                 let _ = events
                     .send(OmegaEvent::ChunkFailed {
                         depot_id,
@@ -931,13 +1274,6 @@ async fn fetch_decrypt_verify(
         match processed {
             Ok(bytes) => return Ok(bytes),
             Err(msg) => {
-                // Any decode/verify failure (bad padding, checksum, size,
-                // truncated body, undecodable frame) may be one bad edge
-                // serving a garbage 200 — penalize that host and refetch
-                // once elsewhere before failing the depot. Previously only
-                // Crypto/Checksum/Size errors retried (and nothing was
-                // reported to the pool), so a single garbage response from
-                // one edge killed the whole depot.
                 let _ = events
                     .send(OmegaEvent::ChunkFailed {
                         depot_id,
@@ -945,15 +1281,15 @@ async fn fetch_decrypt_verify(
                     })
                     .await;
                 smart.report_host_failure(used_idx).await;
-                if attempt == 1 {
+                if decode_attempt >= 1 {
                     return Err(format!(
                         "chunk decryption/verification failed (wrong depot key or corrupt chunk): {msg}"
                     ));
                 }
+                decode_attempt += 1;
             }
         }
     }
-    Err("chunk decryption/verification exhausted".to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -1302,7 +1638,7 @@ pub async fn run_job(
         intent.worker_job_id = Some(job_id.clone());
     }
 
-    let fetcher = Arc::new(LazyFetcher::new(&req, control.clone()));
+    let fetcher = Arc::new(LazyFetcher::new(&req, control.clone(), events.clone()));
 
     let journal = Arc::new(Mutex::new(
         JournalWriter::create(&journal_path).map_err(OmegaError::Io)?,
@@ -1348,15 +1684,8 @@ pub async fn run_job(
                 .map(|intent| intent.intent_id.clone()),
             speed_limit_bps: started_speed_limit_bps,
             current_concurrency: control.limit(),
-            requested_cell_id: match &req.servers {
-                ServerSource::Directory { cell_id } => *cell_id,
-                ServerSource::Explicit(_) | ServerSource::Lancache => 0,
-            },
-            server_source: match &req.servers {
-                ServerSource::Directory { .. } => "directory",
-                ServerSource::Explicit(_) => "explicit",
-                ServerSource::Lancache => "lancache",
-            },
+            requested_cell_id: requested_cell_for(&req),
+            server_source: route_kind(&req.servers),
         })
         .await;
 
@@ -1821,6 +2150,7 @@ pub async fn run_job(
     for warning in &housekeeping_warnings {
         eprintln!("omega_factor: warning: {warning}");
     }
+    let (route_st, auth_needed, auth_recovery_count) = fetcher.route_snapshot();
     let _ = events
         .send(OmegaEvent::JobFinished {
             job_id,
@@ -1828,6 +2158,14 @@ pub async fn run_job(
             wire_bytes: report.wire_bytes,
             chunks_fetched: report.chunks_fetched,
             retries: report.retries,
+            requested_route: route_st.requested_route,
+            effective_route: route_st.effective_route,
+            requested_cell_id: route_st.requested_cell_id,
+            lancache_detected: route_st.lancache_detected,
+            fallback_occurred: route_st.fallback_occurred,
+            fallback_reason: route_st.fallback_reason,
+            auth_needed,
+            auth_recovery_count,
         })
         .await;
     Ok(report)
@@ -3005,9 +3343,9 @@ mod tests {
         let mut req = JobRequest::new(730, PathBuf::from("."));
         req.servers = ServerSource::Explicit(vec![explicit_server]);
         req.allow_anonymous_session = false;
-        let fetcher = Arc::new(LazyFetcher::new(&req, Control::new(4)));
-        let cpu_sem = Arc::new(Semaphore::new(2));
         let (tx, _rx) = mpsc::channel(16);
+        let fetcher = Arc::new(LazyFetcher::new(&req, Control::new(4), tx.clone()));
+        let cpu_sem = Arc::new(Semaphore::new(2));
 
         let cache_key = ChunkCacheKey {
             sha1: chunk_meta.id.0,

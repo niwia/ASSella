@@ -34,7 +34,20 @@ pub fn lancache_detect() -> Option<std::net::IpAddr> {
     None
 }
 
-const DIRECTORY_URL: &str =
+/// Build the LAN-cache [`Server`] target for a resolved private/loopback IP.
+pub fn lancache_server(ip: std::net::IpAddr) -> Server {
+    Server {
+        host: ip.to_string(),
+        vhost: "lancache.steamcontent.com".to_owned(),
+        port: 80,
+        https: false,
+        weighted_load: 0.0,
+        allowed_app_ids: Vec::new(),
+        kind: "lancache".to_owned(),
+    }
+}
+
+pub const DIRECTORY_URL: &str =
     "https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/";
 const DIR_CACHE_TTL_SECS: u64 = 600;
 const DIR_STALE_FALLBACK_SECS: u64 = 86_400;
@@ -66,36 +79,56 @@ impl Server {
     /// minted by a session layer (empty in tokenless mode).
     pub fn chunk_url(&self, depot_id: u32, chunk_hex: &str, token_suffix: &str) -> String {
         let scheme = if self.https { "https" } else { "http" };
+        let host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
         format!(
-            "{scheme}://{}:{}/depot/{depot_id}/chunk/{chunk_hex}{token_suffix}",
-            self.host, self.port
+            "{scheme}://{host}:{}/depot/{depot_id}/chunk/{chunk_hex}{token_suffix}",
+            self.port
         )
     }
 
     /// Parse an explicit server address: `http://host[:port]`,
     /// `https://host[:port]`, or bare `host[:port]` (http).
     pub fn parse_explicit(address: &str) -> Result<Self> {
-        let (https, rest) = if let Some(r) = address.strip_prefix("https://") {
-            (true, r)
-        } else if let Some(r) = address.strip_prefix("http://") {
-            (false, r)
-        } else {
-            (false, address)
-        };
-        let rest = rest.trim_end_matches('/');
-        let default_port = if https { 443 } else { 80 };
-        let (host, port) = match rest.rsplit_once(':') {
-            Some((h, p)) if !h.contains(':') => {
-                let port: u16 = p.parse().map_err(|_| {
-                    OmegaError::Config(format!("invalid port in CDN address '{address}'"))
-                })?;
-                (h.to_owned(), port)
-            }
-            _ => (rest.to_owned(), default_port),
-        };
-        if host.is_empty() {
+        let trimmed = address.trim();
+        let (candidate, https) = if let Some(rest) = trimmed.strip_prefix("https://") {
+            let _ = rest;
+            (trimmed.to_owned(), true)
+        } else if let Some(rest) = trimmed.strip_prefix("http://") {
+            let _ = rest;
+            (trimmed.to_owned(), false)
+        } else if trimmed.contains("://") {
             return Err(OmegaError::Config(format!(
                 "invalid CDN address '{address}'"
+            )));
+        } else {
+            (format!("http://{trimmed}"), false)
+        };
+        let parsed = reqwest::Url::parse(&candidate)
+            .map_err(|_| OmegaError::Config(format!("invalid CDN address '{address}'")))?;
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !matches!(parsed.path(), "" | "/")
+        {
+            return Err(OmegaError::Config(format!(
+                "invalid CDN address '{address}'"
+            )));
+        }
+        let host = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| OmegaError::Config(format!("invalid CDN address '{address}'")))?
+            .to_owned();
+        let default_port = if https { 443 } else { 80 };
+        let port = parsed.port().unwrap_or(default_port);
+        if port == 0 {
+            return Err(OmegaError::Config(format!(
+                "invalid port in CDN address '{address}'"
             )));
         }
         Ok(Self {
@@ -230,6 +263,18 @@ pub async fn fetch_directory_cached(
     proxy: Option<&str>,
     cache_path: Option<&Path>,
 ) -> Result<(Vec<Server>, HashMap<String, HostHint>)> {
+    fetch_directory_cached_from(client, DIRECTORY_URL, cell_id, proxy, cache_path).await
+}
+
+/// Same as [`fetch_directory_cached`], querying `base_url` (used by tests to
+/// point at a mock directory without touching live `api.steampowered.com`).
+pub async fn fetch_directory_cached_from(
+    client: &reqwest::Client,
+    base_url: &str,
+    cell_id: u32,
+    proxy: Option<&str>,
+    cache_path: Option<&Path>,
+) -> Result<(Vec<Server>, HashMap<String, HostHint>)> {
     let key = cache_key(cell_id, proxy);
     let now = now_secs();
     let existing_entry = cache_path.and_then(|p| load_cache_file(p).entries.remove(&key));
@@ -240,7 +285,7 @@ pub async fn fetch_directory_cached(
         }
     }
 
-    match fetch_directory(client, cell_id).await {
+    match fetch_directory_from(client, base_url, cell_id).await {
         Ok(servers) => {
             let hints = existing_entry
                 .as_ref()
@@ -296,7 +341,17 @@ pub fn save_host_hints(
 /// (0 = let Steam pick by caller geolocation), sorted by weighted load.
 /// Retries up to 3 times on transient network / 5xx errors.
 pub async fn fetch_directory(client: &reqwest::Client, cell_id: u32) -> Result<Vec<Server>> {
-    let url = format!("{DIRECTORY_URL}?cell_id={cell_id}");
+    fetch_directory_from(client, DIRECTORY_URL, cell_id).await
+}
+
+/// Same as [`fetch_directory`], targeting an explicit directory endpoint URL.
+pub async fn fetch_directory_from(
+    client: &reqwest::Client,
+    base_url: &str,
+    cell_id: u32,
+) -> Result<Vec<Server>> {
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    let url = format!("{base_url}{sep}cell_id={cell_id}");
     let mut last_err = None;
     for attempt in 0..3 {
         if attempt > 0 {
@@ -402,10 +457,27 @@ fn server_from_json(v: &serde_json::Value) -> Option<Server> {
                 .collect()
         })
         .unwrap_or_default();
+    let (parsed_host, parsed_port) = if let Some((h, p)) = host.rsplit_once(':') {
+        if !h.contains(':') || h.starts_with('[') {
+            if let Ok(port) = p.parse::<u16>() {
+                if port != 0 {
+                    (h.trim_matches(['[', ']']).to_owned(), port)
+                } else {
+                    return None;
+                }
+            } else {
+                (host.to_owned(), if https { 443 } else { 80 })
+            }
+        } else {
+            (host.to_owned(), if https { 443 } else { 80 })
+        }
+    } else {
+        (host.to_owned(), if https { 443 } else { 80 })
+    };
     Some(Server {
-        host: host.to_owned(),
+        host: parsed_host,
         vhost,
-        port: if https { 443 } else { 80 },
+        port: parsed_port,
         https,
         weighted_load,
         allowed_app_ids,

@@ -31,6 +31,9 @@ pub enum OmegaError {
     #[error("no usable CDN servers")]
     NoServers,
 
+    #[error("network/proxy config: {0}")]
+    NetConfig(String),
+
     #[error("job cancelled")]
     Cancelled,
 

@@ -7,31 +7,61 @@
 //! connection itself is tunneled through it (SOCKS5 / HTTP CONNECT, then
 //! TLS + WebSocket inside the tunnel — modern Steam CM is WebSocket-only).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use steamroom::client::{LoggedIn, SteamClient};
+use steamroom::connection::{CmServer, CmServerAddr, Protocol};
 use steamroom::depot::{AppId, DepotId};
 use steamroom::enums::EResultError;
 use steamroom::error::{ConnectionError, Error as SteamError};
+use steamroom::transport::tcp::TcpTransport;
+use steamroom::transport::websocket::WebSocketTransport;
 use steamroom::transport::Transport;
-use steamroom_client::login::{LoginBuilder, PreparedLoginBuilder};
+use steamroom_client::login::PreparedLoginBuilder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_util::sync::CancellationToken;
 
 pub type TokenFuture<'a> =
     Pin<Box<dyn Future<Output = std::result::Result<Option<String>, String>> + Send + 'a>>;
 
+/// Prefix on [`TokenBroker`] error strings indicating a permanent proxy/CM
+/// configuration limitation (never retry as transient auth/network).
+pub const CONFIG_ERROR_PREFIX: &str = "config_error: ";
+
+/// True when a broker error represents an unrecoverable configuration or
+/// unsupported proxy capability rather than a transient outage or denial.
+pub fn is_config_broker_error(msg: &str) -> bool {
+    msg.starts_with(CONFIG_ERROR_PREFIX)
+        || msg.contains("https:// proxies are not supported")
+        || msg.contains("unsupported proxy scheme")
+}
+
 /// Pluggable CDN auth-token provider.
 pub trait TokenBroker: Send + Sync {
     fn get_token(&self, app_id: u32, depot_id: u32, host: &str) -> TokenFuture<'_>;
+
+    /// Notify the broker that `rejected_suffix` was rejected (HTTP 401/403)
+    /// before its advertised expiry and request a replacement token.
+    /// Default delegates to `get_token` for compatibility with external mocks.
+    fn refresh_token(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+        host: &str,
+        _rejected_suffix: &str,
+    ) -> TokenFuture<'_> {
+        self.get_token(app_id, depot_id, host)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -115,13 +145,14 @@ pub fn normalize_token_suffix(raw: &str) -> String {
 // Transport wrapping the tunneled TcpStream.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-struct ProxyAddr {
-    socks: bool,
-    host: String,
-    port: u16,
-    user: Option<String>,
-    pass: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProxyAddr {
+    pub(crate) scheme: String,
+    pub(crate) socks: bool,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) user: Option<String>,
+    pub(crate) pass: Option<String>,
 }
 
 fn percent_decode(s: &str) -> String {
@@ -143,58 +174,81 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn parse_proxy_url(url: &str) -> Result<ProxyAddr, String> {
-    let (scheme, rest) = url
-        .split_once("://")
-        // Never echo the URL: it may embed credentials.
-        .ok_or_else(|| "proxy URL missing scheme".to_owned())?;
-    let (socks, default_port) = match scheme {
+/// Canonical proxy URL validator/parser shared across CDN HTTP and CM tunnel
+/// callers (`reqwest::Url`). Never echoes the URL or embedded credentials in
+/// error strings. Does not silently downgrade `https://` proxies to `http://`.
+pub(crate) fn validate_proxy_url(raw: &str, for_cm: bool) -> Result<ProxyAddr, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("{CONFIG_ERROR_PREFIX}invalid proxy URL"));
+    }
+    if !trimmed.contains("://") {
+        return Err(format!("{CONFIG_ERROR_PREFIX}proxy URL missing scheme"));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| format!("{CONFIG_ERROR_PREFIX}invalid proxy URL"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let (socks, default_port) = match scheme.as_str() {
         "socks5" | "socks5h" => (true, 1080u16),
         "http" => (false, 8080u16),
-        "https" => return Err("https:// proxies are not supported for CM tunneling".into()),
-        other => return Err(format!("unsupported proxy scheme '{other}'")),
-    };
-    let (userinfo, hostport) = match rest.rsplit_once('@') {
-        Some((u, h)) => (Some(u), h),
-        None => (None, rest),
-    };
-    let (user, pass) = match userinfo {
-        Some(u) => match u.split_once(':') {
-            Some((usr, pwd)) => (Some(percent_decode(usr)), Some(percent_decode(pwd))),
-            None => (Some(percent_decode(u)), None),
-        },
-        None => (None, None),
-    };
-    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
-        // IPv6 literal [::1]:1080
-        let (h, p) = stripped
-            .split_once("]:")
-            .ok_or_else(|| format!("bad proxy host: {hostport}"))?;
-        (
-            h.to_owned(),
-            p.parse::<u16>()
-                .map_err(|_| format!("bad proxy port: {hostport}"))?,
-        )
-    } else {
-        match hostport.rsplit_once(':') {
-            Some((h, p)) => (
-                h.to_owned(),
-                p.parse::<u16>()
-                    .map_err(|_| format!("bad proxy port: {hostport}"))?,
-            ),
-            None => (hostport.to_owned(), default_port),
+        "https" => {
+            if for_cm {
+                return Err(format!(
+                    "{CONFIG_ERROR_PREFIX}https:// proxies are not supported for CM tunneling (use socks5h:// or http://)"
+                ));
+            }
+            (false, 8443u16)
+        }
+        other => {
+            return Err(format!(
+                "{CONFIG_ERROR_PREFIX}unsupported proxy scheme '{other}'"
+            ))
         }
     };
-    if host.is_empty() {
-        return Err("empty proxy host".into());
+    if !matches!(parsed.path(), "" | "/") || parsed.query().is_some() || parsed.fragment().is_some()
+    {
+        return Err(format!(
+            "{CONFIG_ERROR_PREFIX}proxy URL must not include a path, query, or fragment"
+        ));
+    }
+    if parsed.port() == Some(0) {
+        return Err(format!("{CONFIG_ERROR_PREFIX}invalid proxy port 0"));
+    }
+    let port = parsed.port().unwrap_or(default_port);
+    let host = match parsed.host_str() {
+        Some(h) if !h.is_empty() => h
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(h)
+            .to_owned(),
+        _ => return Err(format!("{CONFIG_ERROR_PREFIX}empty proxy host")),
+    };
+    let (user, pass) = if parsed.username().is_empty() && parsed.password().is_none() {
+        (None, None)
+    } else {
+        (
+            Some(percent_decode(parsed.username())),
+            parsed.password().map(percent_decode),
+        )
+    };
+    if user.as_ref().is_some_and(|u| u.len() > 255) || pass.as_ref().is_some_and(|p| p.len() > 255)
+    {
+        return Err(format!(
+            "{CONFIG_ERROR_PREFIX}proxy credentials exceed 255 bytes"
+        ));
     }
     Ok(ProxyAddr {
+        scheme,
         socks,
         host,
         port,
         user,
         pass,
     })
+}
+
+fn parse_proxy_url(url: &str) -> Result<ProxyAddr, String> {
+    validate_proxy_url(url, true)
 }
 
 /// Open a TCP tunnel through `proxy_url` to `target_host:target_port`.
@@ -453,6 +507,11 @@ impl Transport for TunneledWebSocketTransport {
     }
 }
 
+const MAX_CM_ENDPOINT_ATTEMPTS: usize = 5;
+const CM_CONNECT_BUDGET: Duration = Duration::from_secs(30);
+const CM_ENDPOINT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_BROKER_RPC_ATTEMPTS: usize = 3;
+
 /// Lazy, single-flight anonymous CM token broker backed by `steamroom`.
 ///
 /// Serializes CM RPC calls under a single `Mutex` because `steamroom`'s
@@ -461,11 +520,16 @@ impl Transport for TunneledWebSocketTransport {
 pub struct AnonymousTokenBroker {
     cell_id: u32,
     login_id: Option<u32>,
-    /// Optional proxy URL (socks5/http) for the CM connection itself.
-    /// `https://` proxies are unsupported (direct CM tunnel only).
+    /// Optional proxy URL (`socks5://`, `socks5h://`, `http://`) for the CM
+    /// connection itself. `https://` proxies fail clearly as config errors.
     proxy: Option<String>,
+    /// Optional CM directory base URL override (primarily for tests).
+    cm_directory_url: Option<String>,
+    cancel: CancellationToken,
     client: Mutex<Option<SteamClient<LoggedIn>>>,
     cache: Mutex<HashMap<(u32, String), CachedToken>>,
+    auth_needed: AtomicBool,
+    recovery_count: AtomicU64,
 }
 
 impl AnonymousTokenBroker {
@@ -474,8 +538,12 @@ impl AnonymousTokenBroker {
             cell_id,
             login_id,
             proxy: None,
+            cm_directory_url: None,
+            cancel: CancellationToken::new(),
             client: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
+            auth_needed: AtomicBool::new(false),
+            recovery_count: AtomicU64::new(0),
         }
     }
 
@@ -484,49 +552,74 @@ impl AnonymousTokenBroker {
         self
     }
 
-    async fn connect_anonymous(&self) -> std::result::Result<SteamClient<LoggedIn>, String> {
-        // Bounded: callers hold the single-flight client lock across this
-        // call, so an unbounded login stall would wedge every token waiter.
-        tokio::time::timeout(Duration::from_secs(30), self.connect_inner())
-            .await
-            .map_err(|_| "anonymous CM login timed out".to_owned())?
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
     }
 
-    async fn connect_inner(&self) -> std::result::Result<SteamClient<LoggedIn>, String> {
+    pub fn with_cm_directory_url(mut self, url: Option<String>) -> Self {
+        self.cm_directory_url = url;
+        self
+    }
+
+    pub fn auth_needed(&self) -> bool {
+        self.auth_needed.load(Ordering::Relaxed)
+    }
+
+    pub fn recovery_count(&self) -> u64 {
+        self.recovery_count.load(Ordering::Relaxed)
+    }
+
+    async fn connect_anonymous(&self) -> std::result::Result<SteamClient<LoggedIn>, String> {
+        if self.cancel.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        // Validate proxy upfront so unsupported `https://` or malformed URLs
+        // fail immediately without touching CM discovery or retries.
         if let Some(proxy_url) = &self.proxy {
-            // BYO-client path: fetch the CM directory over the proxy too
-            // (so no DNS/HTTPS request leaks outside the tunnel), tunnel to
-            // a WebSocket CM server, then TLS + WS handshake inside the tunnel
-            // (modern Steam CM is WebSocket-only) -> connect_ws -> prepare -> login.
-            let (host, port) = fetch_ws_cm_server_via_proxy(proxy_url, self.cell_id).await?;
-            let stream = tunnel_connect(proxy_url, &host, port).await?;
-            let transport = TunneledWebSocketTransport::connect(stream, &host, port).await?;
-            let (client, _rx) = SteamClient::connect_ws(transport)
-                .await
-                .map_err(|e| format!("CM connect_ws (tunneled) failed: {e}"))?;
-            let client = client
-                .prepare()
-                .await
-                .map_err(|e| format!("CM prepare failed: {e}"))?;
-            let mut builder = PreparedLoginBuilder::new(client).cell_id(self.cell_id);
-            if let Some(lid) = self.login_id {
-                builder = builder.login_id(lid);
+            validate_proxy_url(proxy_url, true)?;
+        }
+        let budget_deadline = Instant::now() + CM_CONNECT_BUDGET;
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err("cancelled".to_owned()),
+            res = tokio::time::timeout(CM_CONNECT_BUDGET, self.connect_inner(budget_deadline)) => {
+                res.unwrap_or_else(|_| Err("anonymous CM login timed out".to_owned()))
             }
-            return builder
-                .anonymous()
-                .login()
-                .await
-                .map_err(|e| format!("anonymous CM login (tunneled) failed: {e}"));
         }
-        let mut builder = LoginBuilder::new().cell_id(self.cell_id);
-        if let Some(lid) = self.login_id {
-            builder = builder.login_id(lid);
+    }
+
+    async fn connect_inner(
+        &self,
+        budget_deadline: Instant,
+    ) -> std::result::Result<SteamClient<LoggedIn>, String> {
+        if let Some(proxy_url) = &self.proxy {
+            let candidates = fetch_ws_cm_list_from_proxy(
+                proxy_url,
+                self.cell_id,
+                self.cm_directory_url.as_deref(),
+            )
+            .await?;
+            return connect_proxied_candidates(
+                proxy_url,
+                &candidates,
+                self.cell_id,
+                self.login_id,
+                budget_deadline,
+                &self.cancel,
+            )
+            .await;
         }
-        builder
-            .anonymous()
-            .login()
-            .await
-            .map_err(|e| format!("anonymous CM login failed: {e}"))
+        let candidates =
+            fetch_cm_servers_direct(self.cell_id, self.cm_directory_url.as_deref()).await;
+        connect_direct_candidates(
+            &candidates,
+            self.cell_id,
+            self.login_id,
+            budget_deadline,
+            &self.cancel,
+        )
+        .await
     }
 
     /// Cache a negative answer (`None`) briefly: Steam answered cleanly but
@@ -540,6 +633,176 @@ impl AnonymousTokenBroker {
                 expires_at: Some(SystemTime::now() + Duration::from_secs(180)),
             },
         );
+    }
+
+    async fn cancellable_backoff(&self, delay: Duration) -> std::result::Result<(), String> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err("cancelled".to_owned()),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        }
+    }
+
+    async fn get_or_refresh_token(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+        host: &str,
+        rejected_suffix: Option<&str>,
+    ) -> std::result::Result<Option<String>, String> {
+        self.auth_needed.store(true, Ordering::Relaxed);
+        if self.cancel.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        let host_owned = host.to_owned();
+        let cache_key = (depot_id, host_owned.clone());
+
+        {
+            let cache = self.cache.lock().await;
+            if let Some(entry) = cache.get(&cache_key) {
+                let stale_rejected =
+                    rejected_suffix.is_some_and(|rej| entry.token_suffix.as_deref() == Some(rej));
+                if entry.is_valid() && !stale_rejected {
+                    return Ok(entry.token_suffix.clone());
+                }
+            }
+        }
+
+        let mut client_guard = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err("cancelled".to_owned()),
+            g = self.client.lock() => g,
+        };
+
+        // Re-check cache after acquiring the single-flight lock: concurrent
+        // rejections of token A must reuse replacement token B instead of
+        // invalidating B or causing a refresh storm.
+        {
+            let mut cache = self.cache.lock().await;
+            if let Some(entry) = cache.get(&cache_key) {
+                let stale_rejected =
+                    rejected_suffix.is_some_and(|rej| entry.token_suffix.as_deref() == Some(rej));
+                if entry.is_valid() && !stale_rejected {
+                    return Ok(entry.token_suffix.clone());
+                }
+                if stale_rejected {
+                    cache.remove(&cache_key);
+                }
+            }
+        }
+
+        // Validate proxy configuration before any recovery/reconnect attempts.
+        if let Some(proxy_url) = &self.proxy {
+            validate_proxy_url(proxy_url, true)?;
+        }
+
+        let overall_deadline = Instant::now() + Duration::from_secs(45);
+        let mut last_err: Option<String> = None;
+        let mut recovered_this_call = rejected_suffix.is_some();
+
+        for attempt in 0..MAX_BROKER_RPC_ATTEMPTS {
+            if self.cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            if Instant::now() >= overall_deadline {
+                break;
+            }
+            if attempt > 0 {
+                recovered_this_call = true;
+                let backoff = Duration::from_millis(250 * (1u64 << (attempt - 1)));
+                self.cancellable_backoff(backoff).await?;
+            }
+
+            if client_guard.is_none() {
+                match self.connect_anonymous().await {
+                    Ok(c) => *client_guard = Some(c),
+                    Err(e) => {
+                        if e == "cancelled" || is_config_broker_error(&e) {
+                            return Err(e);
+                        }
+                        last_err = Some(e);
+                        continue;
+                    }
+                }
+            }
+
+            let rpc_timeout = overall_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(15));
+            if rpc_timeout.is_zero() {
+                break;
+            }
+            let c = client_guard.as_ref().expect("just connected");
+            let res = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err("cancelled".to_owned()),
+                r = tokio::time::timeout(
+                    rpc_timeout,
+                    c.get_cdn_auth_token(AppId(app_id), DepotId(depot_id), &host_owned),
+                ) => r,
+            };
+
+            let auth = match res {
+                Ok(Ok(tok)) => tok,
+                Ok(Err(SteamError::Connection(ConnectionError::ServiceMethodFailed(code)))) => {
+                    match classify_service_failure(code) {
+                        ServiceFailureClass::DefinitiveNegative => {
+                            self.remember_negative(cache_key).await;
+                            return Ok(None);
+                        }
+                        ServiceFailureClass::InvalidSession => {
+                            *client_guard = None;
+                            last_err = Some(format!(
+                                "CM session invalid (service result {code}); reconnecting"
+                            ));
+                            continue;
+                        }
+                        ServiceFailureClass::Transient => {
+                            last_err = Some(format!(
+                                "CM get_cdn_auth_token failed: service method failed: {code}"
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    *client_guard = None;
+                    last_err = Some(format!("CM get_cdn_auth_token failed: {e}"));
+                    continue;
+                }
+                Err(_) => {
+                    *client_guard = None;
+                    last_err = Some("CM get_cdn_auth_token timed out".to_owned());
+                    continue;
+                }
+            };
+
+            let raw_tok = auth.token.unwrap_or_default();
+            let suffix = normalize_token_suffix(&raw_tok);
+            let expires_at = auth
+                .expiration_time
+                .map(|ts| SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64))
+                .or_else(|| Some(SystemTime::now() + Duration::from_secs(300)));
+
+            if suffix.is_empty() {
+                self.remember_negative(cache_key).await;
+                return Ok(None);
+            }
+
+            self.cache.lock().await.insert(
+                cache_key,
+                CachedToken {
+                    token_suffix: Some(suffix.clone()),
+                    expires_at,
+                },
+            );
+            if recovered_this_call {
+                self.recovery_count.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(Some(suffix));
+        }
+
+        Err(last_err.unwrap_or_else(|| "CM token minting failed after bounded retries".to_owned()))
     }
 }
 
@@ -561,31 +824,105 @@ struct CmServerEntry {
     r#type: String,
 }
 
-fn parse_ws_cm_list(body: &str) -> std::result::Result<(String, u16), String> {
+fn parse_endpoint_host_port(entry: &str) -> Option<(String, u16)> {
+    let trimmed = entry.trim();
+    if let Some(stripped) = trimmed.strip_prefix('[') {
+        let (h, p) = stripped.split_once("]:")?;
+        let port: u16 = p.parse().ok()?;
+        if h.is_empty() || port == 0 {
+            return None;
+        }
+        return Some((h.to_owned(), port));
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host.to_owned(), port))
+}
+
+fn parse_ws_cm_list_all(body: &str) -> std::result::Result<Vec<(String, u16)>, String> {
     let parsed: CmListResponse =
         serde_json::from_str(body).map_err(|e| format!("CM directory parse failed: {e}"))?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for entry in parsed.response.serverlist {
         if entry.r#type == "websockets" {
-            if let Some((host, port_str)) = entry.endpoint.rsplit_once(':') {
-                if let Ok(port) = port_str.parse::<u16>() {
-                    return Ok((host.to_owned(), port));
+            if let Some(hp) = parse_endpoint_host_port(&entry.endpoint) {
+                if seen.insert(hp.clone()) {
+                    out.push(hp);
                 }
             }
         }
     }
-    Err("no WebSocket CM servers listed".to_owned())
+    if out.is_empty() {
+        return Err("no WebSocket CM servers listed".to_owned());
+    }
+    Ok(out)
 }
 
-async fn fetch_ws_cm_server_via_proxy(
+#[cfg(test)]
+fn parse_ws_cm_list(body: &str) -> std::result::Result<(String, u16), String> {
+    parse_ws_cm_list_all(body).map(|mut v| v.remove(0))
+}
+
+fn parse_cm_servers_all(body: &str) -> Vec<CmServer> {
+    let Ok(parsed) = serde_json::from_str::<CmListResponse>(body) else {
+        return Vec::new();
+    };
+    let mut tcp = Vec::new();
+    let mut ws = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in parsed.response.serverlist {
+        let proto = match entry.r#type.as_str() {
+            "netfilter" => Protocol::Tcp,
+            "websockets" => Protocol::WebSocket,
+            _ => continue,
+        };
+        if let Some((host, port)) = parse_endpoint_host_port(&entry.endpoint) {
+            if seen.insert((host.clone(), port, matches!(proto, Protocol::WebSocket))) {
+                let addr = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                    CmServerAddr::Resolved(std::net::SocketAddr::new(ip, port))
+                } else {
+                    CmServerAddr::Dns { host, port }
+                };
+                let srv = CmServer {
+                    addr,
+                    protocol: proto,
+                };
+                match proto {
+                    Protocol::Tcp => tcp.push(srv),
+                    Protocol::WebSocket => ws.push(srv),
+                }
+            }
+        }
+    }
+    tcp.extend(ws);
+    tcp
+}
+
+const DEFAULT_CM_DIRECTORY_URL: &str =
+    "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/";
+
+fn cm_directory_url(override_base: Option<&str>, cell_id: u32) -> String {
+    let base = override_base.unwrap_or(DEFAULT_CM_DIRECTORY_URL);
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}cellid={cell_id}")
+}
+
+async fn fetch_ws_cm_list_from_proxy(
     proxy_url: &str,
     cell_id: u32,
-) -> std::result::Result<(String, u16), String> {
+    override_base: Option<&str>,
+) -> std::result::Result<Vec<(String, u16)>, String> {
     let client = crate::fetcher::build_client(Some(proxy_url))
-        .map_err(|e| format!("proxied CM directory client failed: {e}"))?;
-    let url = format!(
-        "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cellid={cell_id}"
-    );
-    let resp = tokio::time::timeout(Duration::from_secs(15), client.get(&url).send())
+        .map_err(|e| format!("{CONFIG_ERROR_PREFIX}proxied CM directory client failed: {e}"))?;
+    let url = cm_directory_url(override_base, cell_id);
+    let resp = tokio::time::timeout(Duration::from_secs(10), client.get(&url).send())
         .await
         .map_err(|_| "CM server list timed out".to_owned())?
         .map_err(|e| format!("CM server list failed: {}", e.without_url()))?;
@@ -596,134 +933,180 @@ async fn fetch_ws_cm_server_via_proxy(
         .await
         .map_err(|_| "CM server list body timed out".to_owned())?
         .map_err(|e| format!("CM server list read failed: {}", e.without_url()))?;
-    parse_ws_cm_list(&body)
+    parse_ws_cm_list_all(&body)
+}
+
+async fn fetch_cm_servers_direct(cell_id: u32, override_base: Option<&str>) -> Vec<CmServer> {
+    let Ok(client) = crate::fetcher::build_client(None) else {
+        return CmServer::defaults();
+    };
+    let url = cm_directory_url(override_base, cell_id);
+    if let Ok(Ok(resp)) =
+        tokio::time::timeout(Duration::from_secs(8), client.get(&url).send()).await
+    {
+        if resp.status().is_success() {
+            if let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(8), resp.text()).await {
+                let list = parse_cm_servers_all(&body);
+                if !list.is_empty() {
+                    return list;
+                }
+            }
+        }
+    }
+    CmServer::defaults()
+}
+
+async fn finish_anonymous_login(
+    client: steamroom::client::SteamClient<steamroom::client::Ready>,
+    cell_id: u32,
+    login_id: Option<u32>,
+) -> std::result::Result<SteamClient<LoggedIn>, String> {
+    let mut builder = PreparedLoginBuilder::new(client).cell_id(cell_id);
+    if let Some(lid) = login_id {
+        builder = builder.login_id(lid);
+    }
+    builder
+        .anonymous()
+        .login()
+        .await
+        .map_err(|e| format!("anonymous CM login failed: {e}"))
+}
+
+async fn connect_proxied_candidates(
+    proxy_url: &str,
+    candidates: &[(String, u16)],
+    cell_id: u32,
+    login_id: Option<u32>,
+    budget_deadline: Instant,
+    cancel: &CancellationToken,
+) -> std::result::Result<SteamClient<LoggedIn>, String> {
+    let mut last_err = None;
+    for (host, port) in candidates.iter().take(MAX_CM_ENDPOINT_ATTEMPTS) {
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        let rem = budget_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let per_attempt = rem.min(CM_ENDPOINT_TIMEOUT);
+        let attempt = async {
+            let stream = tunnel_connect(proxy_url, host, *port).await?;
+            let transport = TunneledWebSocketTransport::connect(stream, host, *port).await?;
+            let (client, _rx) = SteamClient::connect_ws(transport)
+                .await
+                .map_err(|e| format!("CM connect_ws (tunneled) failed: {e}"))?;
+            let ready = client
+                .prepare()
+                .await
+                .map_err(|e| format!("CM prepare failed: {e}"))?;
+            finish_anonymous_login(ready, cell_id, login_id).await
+        };
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("cancelled".to_owned()),
+            r = tokio::time::timeout(per_attempt, attempt) => {
+                r.unwrap_or_else(|_| Err(format!("CM endpoint {host}:{port} timed out")))
+            }
+        };
+        match res {
+            Ok(logged_in) => return Ok(logged_in),
+            Err(e) => {
+                if is_config_broker_error(&e) {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "all proxied CM endpoints failed".to_owned()))
+}
+
+async fn connect_direct_candidates(
+    candidates: &[CmServer],
+    cell_id: u32,
+    login_id: Option<u32>,
+    budget_deadline: Instant,
+    cancel: &CancellationToken,
+) -> std::result::Result<SteamClient<LoggedIn>, String> {
+    let mut last_err = None;
+    for server in candidates.iter().take(MAX_CM_ENDPOINT_ATTEMPTS) {
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        let rem = budget_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let per_attempt = rem.min(CM_ENDPOINT_TIMEOUT);
+        let attempt = async {
+            let ready = match server.protocol {
+                Protocol::Tcp => {
+                    let transport = TcpTransport::connect(server)
+                        .await
+                        .map_err(|e| format!("CM TCP connect failed: {e}"))?;
+                    let (client, _rx) = SteamClient::connect(transport)
+                        .await
+                        .map_err(|e| format!("CM connect failed: {e}"))?;
+                    let enc = client
+                        .encrypt()
+                        .await
+                        .map_err(|e| format!("CM encrypt failed: {e}"))?;
+                    enc.prepare()
+                        .await
+                        .map_err(|e| format!("CM prepare failed: {e}"))?
+                }
+                Protocol::WebSocket => {
+                    let transport = WebSocketTransport::connect(server)
+                        .await
+                        .map_err(|e| format!("CM WebSocket connect failed: {e}"))?;
+                    let (client, _rx) = SteamClient::connect_ws(transport)
+                        .await
+                        .map_err(|e| format!("CM connect_ws failed: {e}"))?;
+                    client
+                        .prepare()
+                        .await
+                        .map_err(|e| format!("CM prepare failed: {e}"))?
+                }
+            };
+            finish_anonymous_login(ready, cell_id, login_id).await
+        };
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("cancelled".to_owned()),
+            r = tokio::time::timeout(per_attempt, attempt) => {
+                r.unwrap_or_else(|_| Err("CM endpoint connect timed out".to_owned()))
+            }
+        };
+        match res {
+            Ok(logged_in) => return Ok(logged_in),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "all CM endpoints failed".to_owned()))
 }
 
 impl TokenBroker for AnonymousTokenBroker {
     fn get_token(&self, app_id: u32, depot_id: u32, host: &str) -> TokenFuture<'_> {
         let host_owned = host.to_owned();
         Box::pin(async move {
-            let cache_key = (depot_id, host_owned.clone());
-            {
-                let cache = self.cache.lock().await;
-                if let Some(entry) = cache.get(&cache_key) {
-                    if entry.is_valid() {
-                        return Ok(entry.token_suffix.clone());
-                    }
-                }
-            }
-
-            let mut client_guard = self.client.lock().await;
-            // Re-check cache after acquiring the single-flight lock.
-            {
-                let cache = self.cache.lock().await;
-                if let Some(entry) = cache.get(&cache_key) {
-                    if entry.is_valid() {
-                        return Ok(entry.token_suffix.clone());
-                    }
-                }
-            }
-
-            if client_guard.is_none() {
-                *client_guard = Some(self.connect_anonymous().await?);
-            }
-
-            let res = {
-                let c = client_guard.as_ref().expect("just connected");
-                tokio::time::timeout(
-                    Duration::from_secs(15),
-                    c.get_cdn_auth_token(AppId(app_id), DepotId(depot_id), &host_owned),
-                )
+            self.get_or_refresh_token(app_id, depot_id, &host_owned, None)
                 .await
-            };
+        })
+    }
 
-            let auth = match res {
-                Ok(Ok(tok)) => tok,
-                Ok(Err(SteamError::Connection(ConnectionError::ServiceMethodFailed(code)))) => {
-                    // Steam answered cleanly over a healthy socket, but not
-                    // every failure is a clean negative: only definitive
-                    // codes (e.g. SteamCache hosts or unowned depots don't
-                    // issue tokens) cache negative. Transient codes keep
-                    // their diagnostic as `Err`; invalid-session codes drop
-                    // the client so the next request reconnects.
-                    match classify_service_failure(code) {
-                        ServiceFailureClass::DefinitiveNegative => {
-                            self.remember_negative(cache_key).await;
-                            return Ok(None);
-                        }
-                        ServiceFailureClass::InvalidSession => {
-                            *client_guard = None;
-                            return Err(format!(
-                                "CM session invalid (service result {code}); will reconnect on next token request"
-                            ));
-                        }
-                        ServiceFailureClass::Transient => {
-                            return Err(format!(
-                                "CM get_cdn_auth_token failed: service method failed: {code}"
-                            ));
-                        }
-                    }
-                }
-                Ok(Err(_)) | Err(_) => {
-                    // Drop potentially dead socket and try one fresh reconnect.
-                    *client_guard = Some(self.connect_anonymous().await?);
-                    let c = client_guard.as_ref().expect("reconnected");
-                    match tokio::time::timeout(
-                        Duration::from_secs(15),
-                        c.get_cdn_auth_token(AppId(app_id), DepotId(depot_id), &host_owned),
-                    )
-                    .await
-                    {
-                        Ok(Ok(tok)) => tok,
-                        Ok(Err(SteamError::Connection(ConnectionError::ServiceMethodFailed(
-                            code,
-                        )))) => match classify_service_failure(code) {
-                            ServiceFailureClass::DefinitiveNegative => {
-                                self.remember_negative(cache_key).await;
-                                return Ok(None);
-                            }
-                            ServiceFailureClass::InvalidSession => {
-                                *client_guard = None;
-                                return Err(format!(
-                                        "CM session invalid (service result {code}); will reconnect on next token request"
-                                    ));
-                            }
-                            ServiceFailureClass::Transient => {
-                                return Err(format!(
-                                    "CM get_cdn_auth_token failed: service method failed: {code}"
-                                ));
-                            }
-                        },
-                        Ok(Err(e)) => return Err(format!("CM get_cdn_auth_token failed: {e}")),
-                        Err(_) => return Err("CM get_cdn_auth_token timed out".to_owned()),
-                    }
-                }
-            };
-
-            let raw_tok = auth.token.unwrap_or_default();
-            let suffix = normalize_token_suffix(&raw_tok);
-            // Real responses carry an expiry; if one is ever omitted, fall
-            // back to a bounded TTL instead of caching the token forever
-            // (a stale token self-heals via one 403 + remint, but bounded
-            // is strictly better).
-            let expires_at = auth
-                .expiration_time
-                .map(|ts| SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64))
-                .or_else(|| Some(SystemTime::now() + Duration::from_secs(300)));
-
-            if suffix.is_empty() {
-                self.remember_negative(cache_key).await;
-                return Ok(None);
-            }
-
-            self.cache.lock().await.insert(
-                cache_key,
-                CachedToken {
-                    token_suffix: Some(suffix.clone()),
-                    expires_at,
-                },
-            );
-            Ok(Some(suffix))
+    fn refresh_token(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+        host: &str,
+        rejected_suffix: &str,
+    ) -> TokenFuture<'_> {
+        let host_owned = host.to_owned();
+        let rejected = rejected_suffix.to_owned();
+        Box::pin(async move {
+            self.get_or_refresh_token(app_id, depot_id, &host_owned, Some(&rejected))
+                .await
         })
     }
 }
@@ -800,8 +1183,42 @@ mod tests {
         assert!(!p.socks);
         assert_eq!(p.port, 8080);
 
-        assert!(parse_proxy_url("https://proxy.local:8443").is_err());
-        assert!(parse_proxy_url("ftp://x:21").is_err());
+        // Trailing slash parity with reqwest::Proxy::all.
+        let p = parse_proxy_url("http://127.0.0.1:8080/").unwrap();
+        assert!(!p.socks);
+        assert_eq!(p.host, "127.0.0.1");
+        assert_eq!(p.port, 8080);
+
+        // socks5h with bracketed IPv6 and trailing slash + percent-encoded creds.
+        let p = parse_proxy_url("socks5h://al%3Aice:p%40ss@[::1]:1080/").unwrap();
+        assert!(p.socks);
+        assert_eq!(p.host, "::1");
+        assert_eq!(p.port, 1080);
+        assert_eq!(p.user.as_deref(), Some("al:ice"));
+        assert_eq!(p.pass.as_deref(), Some("p@ss"));
+
+        // HTTPS proxy allowed at URL layer for CDN, explicitly rejected for CM.
+        assert!(validate_proxy_url("https://proxy.local:8443/", false).is_ok());
+        let cm_https_err = parse_proxy_url("https://alice:secret@proxy.local:8443/").unwrap_err();
+        assert!(is_config_broker_error(&cm_https_err), "{cm_https_err}");
+        assert!(!cm_https_err.contains("secret"));
+
+        for bad in [
+            "",
+            "127.0.0.1:8080",
+            "ftp://user:secret@x:21",
+            "http://127.0.0.1:0/",
+            "http://127.0.0.1:99999/",
+            "http://127.0.0.1:abc/",
+            "http://127.0.0.1:8080/extra",
+            "http://[::1:8080",
+        ] {
+            let err = validate_proxy_url(bad, false).unwrap_err();
+            assert!(
+                !err.contains("secret"),
+                "credential leaked for {bad}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -811,14 +1228,135 @@ mod tests {
                 "serverlist": [
                     {"endpoint": "1.2.3.4:27017", "type": "netfilter"},
                     {"endpoint": "ext1-iad1.steamserver.net:27019", "type": "websockets"},
-                    {"endpoint": "ext2-iad1.steamserver.net:443", "type": "websockets"}
+                    {"endpoint": "ext2-iad1.steamserver.net:443", "type": "websockets"},
+                    {"endpoint": "ext1-iad1.steamserver.net:27019", "type": "websockets"}
                 ]
             }
         }"#;
         let parsed = parse_ws_cm_list(body).unwrap();
         assert_eq!(parsed.0, "ext1-iad1.steamserver.net");
         assert_eq!(parsed.1, 27019);
+        let all_ws = parse_ws_cm_list_all(body).unwrap();
+        assert_eq!(
+            all_ws,
+            vec![
+                ("ext1-iad1.steamserver.net".to_owned(), 27019),
+                ("ext2-iad1.steamserver.net".to_owned(), 443),
+            ]
+        );
+        let all = parse_cm_servers_all(body);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].protocol, Protocol::Tcp);
+        assert_eq!(all[1].protocol, Protocol::WebSocket);
         assert!(parse_ws_cm_list(r#"{"response":{"serverlist":[]}}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn proxied_cm_falls_back_to_second_endpoint_through_proxy() {
+        // Fake HTTP CONNECT proxy records every target authority requested.
+        // First CM endpoint rejects CONNECT with 502; second accepts 200 (then
+        // closes on TLS). We prove endpoint #1 and endpoint #2 were BOTH
+        // attempted strictly through the proxy (zero direct connections).
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_c = seen.clone();
+
+        let proxy_task = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = proxy_listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !buf.ends_with(b"\r\n\r\n") {
+                    sock.read_exact(&mut byte).await.unwrap();
+                    buf.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&buf);
+                let first = text.lines().next().unwrap_or("").to_owned();
+                seen_c.lock().unwrap().push(first);
+                if idx == 0 {
+                    sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .unwrap();
+                    // Close immediately so TLS finishes fast without network.
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}/");
+        let candidates = vec![
+            ("cm-dead.invalid".to_owned(), 27019),
+            ("cm-second.invalid".to_owned(), 27020),
+        ];
+        let cancel = CancellationToken::new();
+        let err = connect_proxied_candidates(
+            &proxy_url,
+            &candidates,
+            141,
+            None,
+            Instant::now() + Duration::from_secs(10),
+            &cancel,
+        )
+        .await
+        .err()
+        .expect("CONNECT 502 then closed TLS must fail");
+        proxy_task.await.unwrap();
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2, "must try both endpoints via proxy");
+        assert!(
+            recorded[0].contains("cm-dead.invalid:27019"),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded[1].contains("cm-second.invalid:27020"),
+            "{recorded:?}"
+        );
+        // Last diagnostic comes from the second endpoint (post-CONNECT TLS), not the first 502.
+        assert!(err.contains("cm-second.invalid"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn proxied_cm_connect_respects_cancellation() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = connect_proxied_candidates(
+            "http://127.0.0.1:9999/",
+            &[("cm1.invalid".to_owned(), 27019)],
+            0,
+            None,
+            Instant::now() + Duration::from_secs(10),
+            &cancel,
+        )
+        .await
+        .err()
+        .expect("CONNECT 502 then closed TLS must fail");
+        assert_eq!(err, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn cas_invalidation_only_evicts_rejected_token() {
+        let broker = AnonymousTokenBroker::new(0, None);
+        let key = (731u32, "cache.example".to_owned());
+        broker.cache.lock().await.insert(
+            key.clone(),
+            CachedToken {
+                token_suffix: Some("?__token__=tokenB".to_owned()),
+                expires_at: Some(SystemTime::now() + Duration::from_secs(300)),
+            },
+        );
+        // Concurrent waiter rejecting older tokenA must reuse tokenB without evicting or calling CM.
+        let tok = broker
+            .get_or_refresh_token(480, 731, "cache.example", Some("?__token__=tokenA"))
+            .await
+            .unwrap();
+        assert_eq!(tok.as_deref(), Some("?__token__=tokenB"));
+        assert!(broker.cache.lock().await.contains_key(&key));
     }
 
     #[tokio::test]
