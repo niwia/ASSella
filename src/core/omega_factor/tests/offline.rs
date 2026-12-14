@@ -5952,18 +5952,18 @@ async fn verify_low_space_passes_intact_and_preserves_existing_when_repair_excee
     assert!(rep_ok.success());
     assert_eq!(rep_ok.wire_bytes, 0);
 
-    // 3. Corrupt hello.txt (70 KiB) with only 100 B free and an untouched CDN:
-    //    fails before chunk fetches with clear space error, preserving existing files.
+    // Enough space for the damaged 30,001-byte chunk, but not the 70,001-byte replacement.
     let no_cdn = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200))
         .expect(0)
         .mount(&no_cdn)
         .await;
-    let damaged = vec![0xAAu8; expected[0].1.len()];
+    let mut damaged = expected[0].1.clone();
+    damaged[40_000] ^= 1;
     std::fs::write(out.join("hello.txt"), &damaged).unwrap();
 
-    let mut repair_req = mk_req(true, Some(100));
+    let mut repair_req = mk_req(true, Some(40_000));
     repair_req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
         "http://{}",
         no_cdn.address()
@@ -5983,5 +5983,15 @@ async fn verify_low_space_passes_intact_and_preserves_existing_when_repair_excee
     );
     assert_eq!(std::fs::read(out.join("hello.txt")).unwrap(), damaged);
     assert_eq!(std::fs::read(out.join("data.bin")).unwrap(), expected[1].1);
-    assert!(!out.join(".omega/staging/731/hello.txt.part").exists());
+    let part = out.join(format!(".omega/staging/{DEPOT_ID}/0.part"));
+    assert!(!part.exists());
+
+    // A failed retry must not discard an existing partial download.
+    std::fs::write(&part, b"partial").unwrap();
+    let (tx, _drain) = drain_events();
+    let retry = omega_factor::run_job(mk_req(true, Some(100)), Control::new(2), tx)
+        .await
+        .unwrap();
+    assert!(retry.depots[0].message.contains("insufficient disk space"));
+    assert_eq!(std::fs::read(part).unwrap(), b"partial");
 }
