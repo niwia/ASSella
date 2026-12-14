@@ -2698,6 +2698,7 @@ class LibraryActionsMixin:
         local_path_override: str = None, branch: str = None, is_verify: bool = False
     ) -> None:
         """Trigger background manifest download and show progress."""
+        logger.debug(f"_fetch_game_manifest entry: appid={(game_data or {}).get('appid')} branch={branch} is_verify={is_verify}")
         def _reset_btn():
             target_dlg = dialog or getattr(self, "_details_dialog", None)
             if target_dlg and hasattr(target_dlg, "validate_btn"):

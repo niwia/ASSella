@@ -107,12 +107,10 @@ class ProgressButton(QPushButton):
             from PyQt6.QtGui import QPen
 
             is_compact = (not self.text()) or (self.width() <= 48)
-            spinner_size = min(16, min(self.width(), self.height()) - 10) if is_compact else 14
-            
-            if is_compact:
-                x = (self.width() - spinner_size) / 2.0
-            else:
-                x = 12.0
+            if not is_compact:
+                return  # labeled buttons show clean text only, no spinner arc
+            spinner_size = min(16, min(self.width(), self.height()) - 10)
+            x = (self.width() - spinner_size) / 2.0
             y = (self.height() - spinner_size) / 2.0
             
             # Use self._loading_offset to animate the rotation angle

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 from PyQt6 import sip
-from PyQt6.QtCore import QEvent, QObject, Qt
+from PyQt6.QtCore import QEvent, QObject, QTimer, Qt
 from PyQt6.QtGui import QColor, QIcon, QIntValidator, QPalette
 from PyQt6.QtWidgets import (
     QWidget,
@@ -71,6 +71,117 @@ def _adopt(layout, widget, stretch=0, alignment=0):
         layout.addWidget(widget, stretch, alignment)
     else:
         layout.addWidget(widget, stretch)
+
+
+def _style_header_button(btn, *, background, color, border="none", font_weight="600",
+                         hover_background=None, hover_border=None, pressed_background=None,
+                         focus_border=None, disabled_background=None, disabled_color=None,
+                         disabled_border=None):
+    """One shape for the title-row buttons: 36px high, min-width 150, 8px radius
+    in every state. Callers keep only their fill (accent vs neutral)."""
+    btn.setFixedHeight(36)
+    btn.setMinimumWidth(150)
+    hover = "border-radius: 8px;"
+    if hover_background:
+        hover += f" background-color: {hover_background};"
+    if hover_border:
+        hover += f" border-color: {hover_border};"
+    pressed = ""
+    if pressed_background:
+        pressed = f"QPushButton:pressed {{ background-color: {pressed_background}; border-radius: 8px; }}"
+    focus = ""
+    if focus_border:
+        focus = f"QPushButton:focus {{ border: 2px solid {focus_border}; border-radius: 8px; }}"
+    disabled = "border-radius: 8px;"
+    disabled += f" background-color: {disabled_background or background}; color: {disabled_color or color};"
+    if disabled_border:
+        disabled += f" border: {disabled_border};"
+    btn.setStyleSheet(
+        f"QPushButton {{ background-color: {background}; border: {border}; border-radius: 8px;"
+        f" color: {color}; font-weight: {font_weight}; font-size: 9.5pt; }}"
+        f"QPushButton:hover {{ {hover} }}"
+        f"{pressed}{focus}"
+        f"QPushButton:disabled {{ {disabled} }}"
+    )
+    return btn
+
+
+_STUCK_FAILSAFE_MS = 20000
+
+
+def _task_manager_processing(dialog, appid) -> bool:
+    parent = getattr(dialog, "parent_window", None)
+    owners = [parent, getattr(parent, "main_window", None) if parent else None]
+    for owner in owners:
+        tm = getattr(owner, "task_manager", None) if owner else None
+        if tm is None:
+            continue
+        processing = getattr(tm, "is_processing", None)
+        if processing is not None:
+            try:
+                if bool(processing() if callable(processing) else processing):
+                    return True
+            except Exception:
+                pass
+            continue
+        job = getattr(tm, "game_data", None)
+        if isinstance(job, dict) and appid and str(job.get("appid")) == appid:
+            return True
+    return False
+
+
+def _reset_stuck_header_buttons_if_idle(dialog) -> bool:
+    """Failsafe for buttons left busy/disabled after a click that never started
+    real work. Never touches a button while a fetch/job for this game runs."""
+    appid = str(getattr(dialog, "appid", "") or "")
+    parent = getattr(dialog, "parent_window", None)
+    active = getattr(parent, "_active_fetches", None) if parent else None
+    try:
+        has_fetch = bool(active and (appid in active or getattr(dialog, "appid", None) in active))
+    except Exception:
+        has_fetch = False
+    if has_fetch or _task_manager_processing(dialog, appid):
+        return False
+    reset = False
+    validate_btn = getattr(dialog, "validate_btn", None)
+    if (getattr(dialog, "_validate_click_pending", False) and validate_btn is not None
+            and getattr(validate_btn, "_is_loading", False)):
+        logger.warning(f"Stuck-button failsafe: resetting validate button for AppID {appid} (no fetch/job started)")
+        validate_btn.set_loading(False)
+        dialog._validate_click_pending = False
+        try:
+            update_validate_button(dialog)
+        except Exception as e:
+            logger.debug(f"Could not refresh validate button after failsafe reset: {e}")
+        reset = True
+    check_btn = getattr(dialog, "check_updates_btn", None)
+    if (getattr(dialog, "_check_click_pending", False) and check_btn is not None
+            and not check_btn.isEnabled()):
+        try:
+            vapor = _is_vapor_mode(dialog)
+        except Exception:
+            vapor = False
+        if not vapor:
+            logger.warning(f"Stuck-button failsafe: re-enabling Check for Updates for AppID {appid} (no fetch/job started)")
+            check_btn.setEnabled(True)
+            dialog._check_click_pending = False
+            reset = True
+    return reset
+
+
+def _arm_stuck_header_failsafe(dialog):
+    """Arm (or coalesce-restart) the one dialog-owned single-shot failsafe."""
+    timer = getattr(dialog, "_stuck_header_failsafe_timer", None)
+    if timer is None:
+        try:
+            timer = QTimer(dialog)
+        except Exception:
+            timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda: _reset_stuck_header_buttons_if_idle(dialog))
+        dialog._stuck_header_failsafe_timer = timer
+    timer.start(_STUCK_FAILSAFE_MS)
+    return timer
 
 
 class _InfoResponsiveFilter(QObject):
@@ -583,15 +694,13 @@ def init_info_tab(dialog) -> None:
     # title row immediately left of Verify (added below, once the title
     # actions layout exists), sized to match it: 36px high, same min-width.
     dialog.check_updates_btn = QPushButton("Check for Updates", dialog)
-    dialog.check_updates_btn.setFixedHeight(36)
-    dialog.check_updates_btn.setMinimumWidth(150)
     dialog.check_updates_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
     dialog.check_updates_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-    dialog.check_updates_btn.setStyleSheet(
-        f"QPushButton {{ background: {_at['tint']}; border: 1px solid {_at['border']};"
-        f" border-radius: 8px; color: {_at['ink']}; font-weight: 600; font-size: 9.5pt; }}"
-        f"QPushButton:hover {{ background: {_at['tint_hover']}; border-color: {_at['border_hover']}; }}"
-        f"QPushButton:disabled {{ background: {_at['tint_disabled']}; color: {_at['ink_disabled']}; }}"
+    _style_header_button(
+        dialog.check_updates_btn,
+        background=_at["tint"], color=_at["ink"], border=f"1px solid {_at['border']}",
+        hover_background=_at["tint_hover"], hover_border=_at["border_hover"],
+        disabled_background=_at["tint_disabled"], disabled_color=_at["ink_disabled"],
     )
     dialog.check_updates_btn.setToolTip("Check Steam for a newer build of this game")
     dialog.check_updates_btn.clicked.connect(lambda: on_status_btn_clicked(dialog))
@@ -705,8 +814,6 @@ def init_info_tab(dialog) -> None:
     dialog._validate_operation = (
         ValidateOperation.VERIFY_BUILD if is_vapor_mode else ValidateOperation.VERIFY_REPAIR
     )
-    dialog.validate_btn.setFixedHeight(36)
-    dialog.validate_btn.setMinimumWidth(150)
     if is_vapor_mode or is_steam_owned:
         dialog.validate_btn.setEnabled(False)
         if tier == TIER_DLC_ONLY:
@@ -715,18 +822,20 @@ def init_info_tab(dialog) -> None:
             dialog.validate_btn.setToolTip("Build verification is not available for AT0-M games.")
         else:
             dialog.validate_btn.setToolTip("Steam manages this installation; ASSella cannot install or verify it.")
-        dialog.validate_btn.setStyleSheet("""
-            QPushButton, QPushButton:disabled {
-                background-color: rgba(255, 255, 255, 0.04);
-                color: rgba(255, 255, 255, 0.3);
-                font-weight: bold;
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 8px;
-            }
-        """)
+        _style_header_button(
+            dialog.validate_btn,
+            background="rgba(255, 255, 255, 0.04)", color="rgba(255, 255, 255, 0.3)",
+            border="1px solid rgba(255, 255, 255, 0.08)", font_weight="bold",
+            disabled_background="rgba(255, 255, 255, 0.04)", disabled_color="rgba(255, 255, 255, 0.3)",
+            disabled_border="1px solid rgba(255, 255, 255, 0.08)",
+        )
     else:
         dialog.validate_btn.setEnabled(True)
-        dialog.validate_btn.setStyleSheet("font-weight: bold; background: rgba(255, 255, 255, 0.047); color: rgba(255, 255, 255, 0.294); border: none;")
+        _style_header_button(
+            dialog.validate_btn,
+            background="rgba(255, 255, 255, 0.047)", color="rgba(255, 255, 255, 0.294)",
+            font_weight="bold",
+        )
     _add_title_action(dialog.check_updates_btn)
     _add_title_action(dialog.validate_btn)
 
@@ -1312,15 +1421,13 @@ def update_validate_button(dialog) -> None:
         dialog.validate_btn.setEnabled(False)
         dialog.validate_btn.setText(validate_operation_label(ValidateOperation.VERIFY_BUILD))
         dialog.validate_btn.setToolTip("Build verification is not available for AT0-M games.")
-        dialog.validate_btn.setStyleSheet("""
-            QPushButton, QPushButton:disabled {
-                background-color: rgba(255, 255, 255, 0.04);
-                color: rgba(255, 255, 255, 0.3);
-                font-weight: bold;
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 18px;
-            }
-        """)
+        _style_header_button(
+            dialog.validate_btn,
+            background="rgba(255, 255, 255, 0.04)", color="rgba(255, 255, 255, 0.3)",
+            border="1px solid rgba(255, 255, 255, 0.08)", font_weight="bold",
+            disabled_background="rgba(255, 255, 255, 0.04)", disabled_color="rgba(255, 255, 255, 0.3)",
+            disabled_border="1px solid rgba(255, 255, 255, 0.08)",
+        )
         return
 
     if getattr(dialog, "_is_fetching_branches", False):
@@ -1395,22 +1502,13 @@ def update_validate_button(dialog) -> None:
         from utils.color_utils import get_dark_container_color
         disabled_bg = get_dark_container_color(base_hex)
 
-        dialog.validate_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {base_hex};
-                color: {text_hex};
-                font-weight: bold;
-                border: none;
-                border-radius: 18px;
-            }}
-            QPushButton:hover {{ background-color: {hover_qcolor.name()}; }}
-            QPushButton:pressed {{ background-color: {pressed_qcolor.name()}; }}
-            QPushButton:focus {{ border: 2px solid {text_hex}; }}
-            QPushButton:disabled {{
-                background-color: {disabled_bg};
-                color: rgba(255, 255, 255, 0.4);
-            }}
-        """)
+        _style_header_button(
+            dialog.validate_btn,
+            background=base_hex, color=text_hex, font_weight="bold",
+            hover_background=hover_qcolor.name(), pressed_background=pressed_qcolor.name(),
+            focus_border=text_hex, disabled_background=disabled_bg,
+            disabled_color="rgba(255, 255, 255, 0.4)",
+        )
         palette = dialog.validate_btn.palette()
         palette.setColor(QPalette.ColorRole.Highlight, base_qcolor)
         dialog.validate_btn.setPalette(palette)
@@ -1475,6 +1573,8 @@ def on_validate_btn_clicked(dialog) -> None:
     dialog.validate_btn.setEnabled(False)
     dialog.validate_btn.setToolTip("Task in progress...")
     dialog.validate_btn.setText(busy_operation_label(operation))
+    dialog._validate_click_pending = True
+    _arm_stuck_header_failsafe(dialog)
 
     is_verify_action = is_verify_operation(operation)
     try:
@@ -1502,6 +1602,7 @@ def on_validate_btn_clicked(dialog) -> None:
             )
     except Exception as e:
         logger.error(f"Failed to start manifest fetch/action for AppID {dialog.appid}: {e}", exc_info=True)
+        dialog._validate_click_pending = False
         dialog.validate_btn.set_loading(False)
         dialog.validate_btn.setEnabled(True)
         dialog.validate_btn.setText(operation_label)
@@ -2430,6 +2531,8 @@ def on_status_btn_clicked(dialog) -> None:
         update_status_ui(dialog, "checking")
         load_branches_async(dialog, force_refresh=True)
         dialog.parent_window.game_manager.check_single_game_update(dialog.appid)
+        dialog._check_click_pending = True
+        _arm_stuck_header_failsafe(dialog)
 
 
 def update_status_ui(dialog, status) -> None:

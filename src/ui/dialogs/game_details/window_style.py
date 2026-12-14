@@ -197,13 +197,18 @@ def position_badge_overlay(dialog) -> None:
                 bar_w = bar_layout.sizeHint().width()
         bar_x, bar_y, bar_h = max(0, dialog.width() - bar_w - _OVERLAY_MARGIN), _OVERLAY_TOP, 32
     width = 0
+    overlay_h = 0
     for badge in shown:
         badge.ensurePolished()
         width += badge.sizeHint().width()
+        overlay_h = max(overlay_h, badge.height() or badge.sizeHint().height())
     width += _BADGE_OVERLAY_SPACING * (len(shown) - 1)
     if width <= 0:
         return
-    rect = QRect(max(0, bar_x - _BADGE_OVERLAY_GAP - width), bar_y, width, bar_h)
+    if overlay_h <= 0:
+        overlay_h = bar_h
+    y = bar_y + max(0, (bar_h - overlay_h) // 2)
+    rect = QRect(max(0, bar_x - _BADGE_OVERLAY_GAP - width), y, width, overlay_h)
     if overlay.geometry() != rect:
         overlay.setGeometry(rect)
     if not overlay.isVisible():
@@ -228,7 +233,7 @@ def mount_badge_overlay(dialog):
         layout = QHBoxLayout(overlay)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(_BADGE_OVERLAY_SPACING)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         dialog._badge_overlay = overlay
         dialog._badge_overlay_layout = layout
     layout = overlay.layout()

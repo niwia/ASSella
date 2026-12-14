@@ -1002,9 +1002,11 @@ def main():
               and _full_badge_h == hero_mod._protondb_badge_size().height(),
               "Denuvo/ProtonDB badges share one constant full height at full cover")
         _gap = _bp.x() - (_dp.x() + dlg._denuvo_badge_lbl.width())
-        check(_dp.y() == _bp.y() == bar.y()
+        check(_dp.y() == _bp.y()
+              and abs((_dp.y() + dlg._denuvo_badge_lbl.height() / 2)
+                      - (bar.y() + bar.height() / 2)) <= 1
               and 0 <= _gap <= 16,
-              f"Denuvo directly left of ProtonDB, tops aligned with overlay (gap={_gap})")
+              f"Denuvo directly left of ProtonDB, row centred on overlay bar (gap={_gap})")
         _bo = getattr(dlg, "_badge_overlay", None)
         check(_bo is not None and _bo.parentWidget() is dlg
               and _anc_is(dlg._proton_badge_lbl, _bo)
@@ -1164,7 +1166,10 @@ def main():
     check(dlg.hero.height() <= 44 and dlg._has_title_logo
           and dlg._denuvo_badge_lbl.height() == _full_badge_h
           and dlg._proton_badge_lbl.height() == _full_badge_h
-          and _dp2.y() == _pp2.y() == bar.y() and 0 <= _gap2 <= 16
+          and _dp2.y() == _pp2.y()
+          and abs((_dp2.y() + dlg._denuvo_badge_lbl.height() / 2)
+                  - (bar.y() + bar.height() / 2)) <= 1
+          and 0 <= _gap2 <= 16
           and "font-size: 16pt" in dlg.name_lbl.styleSheet()
           and not dlg.name_lbl.wordWrap() and dlg.name_lbl.text().endswith("…")
           and dlg.name_lbl.toolTip() == _long_title and dlg.name_lbl.height() < 48,
@@ -1308,6 +1313,113 @@ def main():
     pump_for(app, 0.1)
     check(dlg.validate_btn.text() == "Refresh Manifests",
           "validate button label restored from the operation after the click")
+
+    # ------------------------------------------------------------------
+    print("=== header button shape, spinner gating, stuck-button failsafe ===")
+    import re as _re_hdr
+    import types as _types_hdr
+
+    def _hdr_radii(sheet):
+        return _re_hdr.findall(r"border-radius:\s*(\d+)px", sheet or "")
+
+    def _hdr_disabled_radius_8(sheet):
+        m = _re_hdr.search(r"QPushButton:disabled\s*\{([^}]*)\}", sheet or "")
+        return bool(m and "border-radius: 8px" in m.group(1))
+
+    check(dlg.check_updates_btn.height() == dlg.validate_btn.height() == 36
+          and dlg.check_updates_btn.minimumWidth() == dlg.validate_btn.minimumWidth() == 150
+          and len(_hdr_radii(dlg.check_updates_btn.styleSheet())) >= 3
+          and len(_hdr_radii(dlg.validate_btn.styleSheet())) >= 3
+          and set(_hdr_radii(dlg.check_updates_btn.styleSheet())) == {"8"}
+          and set(_hdr_radii(dlg.validate_btn.styleSheet())) == {"8"}
+          and _hdr_disabled_radius_8(dlg.check_updates_btn.styleSheet())
+          and _hdr_disabled_radius_8(dlg.validate_btn.styleSheet()),
+          "title-row buttons share 36px/min-width 150 and 8px radius (normal/hover/disabled)")
+    check(str(dlg.accent_color).lower() in dlg.validate_btn.styleSheet().lower()
+          and str(dlg.accent_color).lower() not in dlg.check_updates_btn.styleSheet().lower(),
+          "validate keeps accent fill while Check for Updates keeps neutral fill")
+
+    def _white_px(img, x0, x1, y0, y1):
+        return sum(1 for yy in range(max(0, y0), min(img.height(), y1))
+                   for xx in range(max(0, x0), min(img.width(), x1))
+                   if img.pixelColor(xx, yy).name().lower() == "#ffffff")
+
+    dlg.validate_btn.set_loading(True)
+    app.processEvents()
+    _lbl_img = dlg.validate_btn.grab().toImage()
+    _cy = _lbl_img.height() // 2
+    check(_white_px(_lbl_img, 8, 32, _cy - 9, _cy + 10) == 0,
+          "labeled loading button draws no spinner arc (clean text only)")
+    dlg.validate_btn.set_loading(False)
+    dlg._update_validate_button()
+    from ui.progress_button import ProgressButton as _ProgressButton
+
+    _compact_btn = _ProgressButton("", dlg)
+    _compact_btn.setFixedSize(40, 36)
+    _compact_btn.setStyleSheet("QPushButton { background-color: #111318; border: none; }")
+    _compact_btn.show()
+    _compact_btn.set_loading(True)
+    app.processEvents()
+    _cmp_img = _compact_btn.grab().toImage()
+    _ccx, _ccy = _cmp_img.width() // 2, _cmp_img.height() // 2
+    check(_cmp_img.width() > 0 and _white_px(_cmp_img, _ccx - 10, _ccx + 11, _ccy - 10, _ccy + 11) > 0,
+          "compact/icon-only loading button keeps centred spinner")
+    _compact_btn.set_loading(False)
+    _compact_btn.close()
+    _compact_btn.deleteLater()
+    app.processEvents()
+
+    parent._active_fetches = set()
+    dlg.validate_btn.click()
+    pump_for(app, 0.1)
+    _failsafe_timer = getattr(dlg, "_stuck_header_failsafe_timer", None)
+    check(getattr(dlg.validate_btn, "_is_loading", False) and not dlg.validate_btn.isEnabled()
+          and _failsafe_timer is not None and _failsafe_timer.isSingleShot()
+          and _failsafe_timer.interval() == 20000,
+          "validate click arms one dialog-owned 20s single-shot failsafe")
+    _failsafe_timer.timeout.emit()
+    pump_for(app, 0.1)
+    check(not getattr(dlg.validate_btn, "_is_loading", False) and dlg.validate_btn.isEnabled()
+          and dlg.validate_btn.text() == "Refresh Manifests",
+          "failsafe resets validate button when no fetch/job started (idle-stuck)")
+
+    dlg.validate_btn.click()
+    pump_for(app, 0.1)
+    parent._active_fetches = {str(dlg.appid)}
+    _failsafe_timer.timeout.emit()
+    pump_for(app, 0.1)
+    check(getattr(dlg.validate_btn, "_is_loading", False) and not dlg.validate_btn.isEnabled(),
+          "failsafe does not reset validate while an active fetch for this AppID runs")
+    parent._active_fetches = set()
+    parent.task_manager = _types_hdr.SimpleNamespace(is_processing=True)
+    _failsafe_timer.timeout.emit()
+    pump_for(app, 0.1)
+    check(getattr(dlg.validate_btn, "_is_loading", False) and not dlg.validate_btn.isEnabled(),
+          "failsafe does not reset validate while task_manager is processing")
+    del parent.task_manager
+    _failsafe_timer.timeout.emit()
+    pump_for(app, 0.1)
+    check(not getattr(dlg.validate_btn, "_is_loading", False) and dlg.validate_btn.isEnabled(),
+          "failsafe resets validate once fetch and processing have cleared")
+
+    parent.game_manager = _types_hdr.SimpleNamespace(check_single_game_update=lambda aid: None)
+    try:
+        dlg.check_updates_btn.click()
+        pump_for(app, 0.15)
+        check(not dlg.check_updates_btn.isEnabled()
+              and getattr(dlg, "_check_click_pending", False),
+              "check click disables Check for Updates while checking (failsafe armed)")
+        _failsafe_timer.timeout.emit()
+        pump_for(app, 0.1)
+        check(dlg.check_updates_btn.isEnabled()
+              and not getattr(dlg, "_check_click_pending", False),
+              "failsafe re-enables Check for Updates when idle-stuck (not vapor)")
+    finally:
+        try:
+            del parent.game_manager
+        except Exception:
+            pass
+        pump_for(app, 0.2)
 
     # ------------------------------------------------------------------
     print("=== restricted tier: Steam-managed presentation, actions stay gated ===")

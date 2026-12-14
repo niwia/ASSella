@@ -16,7 +16,8 @@ import sys
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtWidgets import QApplication, QLabel, QWidget
+from PyQt6.QtCore import QPoint
+from PyQt6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -153,6 +154,40 @@ def main() -> int:
               f"{background}: the popup is painted with the window's own background")
         check("#1b1b1f" not in css, f"{background}: the old hardcoded popup colour is gone")
         check("#E0E0E0" not in css, f"{background}: the old hardcoded item ink is gone")
+
+    # ---------------------------------------- badge overlay centred on the bar
+    print("=== badge overlay is vertically centred on the bar ===")
+    badge_dlg = QWidget()
+    badge_dlg.resize(800, 400)
+    badge_dlg.show()
+    badge_bar = QWidget(badge_dlg)
+    badge_bar.setGeometry(700, 6, 70, 32)
+    badge_bar.show()
+    badge_a = QPushButton("P", badge_dlg)
+    badge_a.setFixedSize(50, 20)
+    badge_a.show()
+    badge_b = QPushButton("D", badge_dlg)
+    badge_b.setFixedSize(60, 20)
+    badge_b.show()
+    badge_dlg.title_bar = badge_bar
+    badge_dlg._proton_badge_lbl = badge_a
+    badge_dlg._denuvo_badge_lbl = badge_b
+    badge_overlay = style.mount_badge_overlay(badge_dlg)
+    style.position_badge_overlay(badge_dlg)
+    app.processEvents()
+    _bar_centre = badge_bar.y() + badge_bar.height() / 2
+    _overlay_centre = badge_overlay.y() + badge_overlay.height() / 2
+    _badge_centre = badge_a.mapTo(badge_dlg, QPoint(0, 0)).y() + badge_a.height() / 2
+    check(abs(_overlay_centre - _bar_centre) <= 1 and abs(_badge_centre - _bar_centre) <= 1,
+          f"badge row centred on bar (overlay={_overlay_centre}, badge={_badge_centre}, bar={_bar_centre})")
+    check(badge_overlay.isVisible() and badge_overlay.x() + badge_overlay.width() <= badge_bar.x(),
+          "badge overlay reserves its width immediately left of the window controls")
+    badge_a.hide()
+    badge_b.hide()
+    style.position_badge_overlay(badge_dlg)
+    app.processEvents()
+    check(not badge_overlay.isVisible(), "badge overlay hides when no badge shows")
+    badge_dlg.close()
 
     print(f"\n{'=' * 60}")
     del app
