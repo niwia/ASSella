@@ -191,7 +191,8 @@ _AUTH_HEADER_RE = re.compile(
     r"(?i)((?:proxy-)?authorization\s*:\s*(?:[a-z][a-z0-9_-]*\s+)?)([^\s,;\"'\r\n]+)"
 )
 _SECRET_KV_RE = re.compile(
-    r"(?i)(\b(?:__token__|access_token|refresh_token|id_token|api_key|apikey|depot_key|depotkey|password|passwd|secret|token|auth_token|cookie|session_id|set-cookie|x-api-key)\s*[=:]\s*)([^\s&;\"'\r\n]+)"
+    r"(?i)(\b(?:__token__|access_token|refresh_token|id_token|api_key|apikey|depot_key|depotkey|password|passwd|secret|token|auth_token|cookie|session_id|set-cookie|x-api-key)[\"']?\s*[=:]\s*)"
+    r'''(?:"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s&;"'\r\n]+)'''
 )
 
 

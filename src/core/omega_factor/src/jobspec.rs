@@ -220,8 +220,13 @@ impl InstallIntent {
             return Err("install intent selected_files is too large".to_owned());
         }
         for file in &self.selected_files {
-            crate::planner::sanitize_rel_path(file)
-                .map_err(|e| format!("install intent selected_files entry '{file}': {e}"))?;
+            if file.trim().starts_with("regex:") {
+                crate::filter::FileFilter::from_filelist(&[file.trim().to_owned()])
+                    .map_err(|e| format!("invalid install intent regex: {e}"))?;
+            } else {
+                crate::planner::sanitize_rel_path(file)
+                    .map_err(|e| format!("install intent selected_files entry '{file}': {e}"))?;
+            }
         }
         Ok(())
     }
@@ -1509,6 +1514,12 @@ mod tests {
 
         // Regex and mixed selections are verified strictly for normalized
         // equality (unfiltered, broadened regex, and mismatched regexes fail).
+        intent.selected_files = vec!["regex:^bin/../game$".to_owned()];
+        intent.validate().unwrap();
+        intent.selected_files = vec!["regex:[".to_owned()];
+        assert!(intent.validate().is_err());
+        intent.selected_files = vec!["bin/../game".to_owned()];
+        assert!(intent.validate().is_err());
         let fl_path = fl.clone();
         intent.selected_files = vec!["regex:^bin/.*".to_owned(), "data\\a.txt".to_owned()];
         req.filelist = None;

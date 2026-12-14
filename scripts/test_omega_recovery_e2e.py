@@ -203,11 +203,7 @@ def _serialize_manifest(files, depot_id: int, gid: int) -> bytes:
     _varint_field(metadata, 5, total)
     _varint_field(metadata, 6, total)
     out = bytearray()
-    # V4 section magics: payload/metadata as in real Steam manifests, an
-    # (empty) signature section with the magic the python steam parser
-    # expects (the Rust parser treats it as a second payload section and
-    # keeps the first), and the python parser's end-of-manifest magic
-    # (Rust skips it as an unknown trailing section).
+    # V4 payload, metadata and empty signature; the end marker has no length word.
     for magic, section in [
         (0x71F617D0, bytes(payload)),
         (0x1F4812BE, bytes(metadata)),
@@ -217,7 +213,6 @@ def _serialize_manifest(files, depot_id: int, gid: int) -> bytes:
         out.extend(struct.pack("<I", len(section)))
         out.extend(section)
     out.extend(struct.pack("<I", 0x32C415AB))
-    out.extend(struct.pack("<I", 0))
     return bytes(out)
 
 
@@ -342,6 +337,14 @@ class TestOmegaRecoveryE2E(unittest.TestCase):
         cls.db_manager_cls._instance = None
 
     def setUp(self):
+        from unittest.mock import patch
+
+        # Fixture rejection must not fall back to external manifest providers.
+        for name in ("generate_single_manifest", "download_manifest"):
+            guard = patch(f"core.morrenus_api.{name}", side_effect=AssertionError(f"unexpected {name}"))
+            provider = guard.start()
+            self.addCleanup(guard.stop)
+            self.addCleanup(provider.assert_not_called)
         self.server = None
         self.server_thread = None
         self._tmpdir = tempfile.TemporaryDirectory(

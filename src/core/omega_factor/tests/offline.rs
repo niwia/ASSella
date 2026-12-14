@@ -1307,6 +1307,49 @@ fn hedge_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (manifest, wire, payload)
 }
 
+#[tokio::test]
+async fn terminal_save_keeps_the_filter_used_for_transfer() {
+    for success in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let filter = dir.path().join("selection.txt");
+        std::fs::write(&filter, "tail.bin\n").unwrap();
+        let (manifest, wire, _) = hedge_fixture();
+        let manifest_path = dir.path().join("input.manifest");
+        std::fs::write(&manifest_path, manifest).unwrap();
+        let server = MockServer::start().await;
+        let mut req = JobRequest::new(480, out.clone());
+        req.filelist = Some(filter.clone());
+        req.depots.push(DepotSpec {
+            depot_id: DEPOT_ID,
+            manifest_id: MANIFEST_GID,
+            manifest_path,
+            key_hex: hex(&KEY),
+        });
+        req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&server.uri()).unwrap()]);
+        Mock::given(method("GET"))
+            .respond_with(move |_: &wiremock::Request| {
+                if success {
+                    std::fs::remove_file(&filter).unwrap();
+                    ResponseTemplate::new(200).set_body_bytes(wire.clone())
+                } else {
+                    std::fs::write(&filter, "regex:.*\n").unwrap();
+                    ResponseTemplate::new(404)
+                }
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(run_offline(req).await.unwrap().success(), success);
+        let spec = omega_factor::load_job_spec(&out).unwrap();
+        assert_eq!(spec.status, if success { "completed" } else { "failed" });
+        assert_eq!(
+            std::fs::read_to_string(spec.request.filelist.unwrap()).unwrap(),
+            "tail.bin\n"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn hedge_loser_completing_does_not_block_primary() {
     use std::time::Duration;

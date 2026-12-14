@@ -1331,6 +1331,10 @@ pub async fn run_job(
         filelist_snapshot.as_ref().map(|s| s.bytes.as_slice()),
     )
     .map_err(OmegaError::Io)?;
+    // Terminal saves must keep the durable snapshot, not reopen the caller's temporary file.
+    if req.filelist.is_some() {
+        req.filelist = Some(req.output_dir.join(".omega/filelist.txt"));
+    }
     // JobStarted follows durable journal start + running spec (including
     // the bound intent): consumers never see a started job whose durable
     // state does not yet exist.

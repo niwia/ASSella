@@ -3,6 +3,7 @@
 
 import atexit
 import json
+import logging
 import os
 import shutil
 import stat
@@ -65,6 +66,15 @@ class TestOmegaDiagnostics(unittest.TestCase):
         os.chdir(self.tmp)
         self.addCleanup(lambda: os.chdir(orig_cwd))
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+
+    def test_quoted_secrets_are_removed_from_warnings_and_summaries(self):
+        from core.tasks.omega_download_task import emit_nonfatal_omega_warnings, format_omega_summary
+
+        for field in ('token="syntheticSecret"', "password='a syntheticSecret'", '{"access_token":"syntheticSecret"}'):
+            with self.assertLogs("omega.test", level="WARNING") as logs:
+                emit_nonfatal_omega_warnings([f"warning: {field}"], logging.getLogger("omega.test"))
+            self.assertNotIn("syntheticSecret", logs.output[0])
+            self.assertNotIn("syntheticSecret", format_omega_summary({"requested_route": field}))
 
     def test_success_summary_and_nonfatal_warning_redaction(self):
         from core.tasks.omega_download_task import OmegaDownloadTask
