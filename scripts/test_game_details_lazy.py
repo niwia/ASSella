@@ -87,6 +87,51 @@ def check(cond, label):
     return bool(cond)
 
 
+def check_details_tabs(dialog_cls):
+    """details_tabs(): all 8 flag combos, stable order, no page building.
+
+    Class-only lookups (no instantiation), so this builds no pages.
+    """
+    from dataclasses import FrozenInstanceError
+    from itertools import product
+
+    from ui.dialogs.game_details.tabs import details_tabs
+
+    lazy = {"builds", "achievements", "workshop", "luafix"}
+    for has_depots, has_cheevos, has_luafix in product((False, True), repeat=3):
+        expected = [("info", "Info")]
+        if has_depots:
+            expected.append(("depots", "Depots"))
+        expected += [("builds", "Builds"), ("tools", "Tools")]
+        if has_cheevos:
+            expected.append(("achievements", "Achievements"))
+        expected += [("workshop", "Workshop"), ("tickets", "Tickets")]
+        if has_luafix:
+            expected.append(("luafix", "LuaFix"))
+        specs = details_tabs(has_depots=has_depots, has_cheevos=has_cheevos,
+                             has_luafix=has_luafix)
+        tag = f"depots={has_depots} cheevos={has_cheevos} luafix={has_luafix}"
+        check(isinstance(specs, tuple)
+              and [(s.key, s.label) for s in specs] == expected,
+              f"details_tabs[{tag}]: stable order")
+        check(all(s.build == f"_init_{s.key}_tab"
+                  and callable(getattr(dialog_cls, s.build, None))
+                  for s in specs),
+              f"details_tabs[{tag}]: builders exist on GameDetailsDialogV2")
+        check(all(s.on_select == (f"_ensure_{s.key}_loaded" if s.key in lazy else None)
+                  and (s.on_select is None
+                       or callable(getattr(dialog_cls, s.on_select, None)))
+                  for s in specs),
+              f"details_tabs[{tag}]: loaders match lazy keys only")
+    spec = details_tabs(has_depots=False, has_cheevos=False, has_luafix=False)[0]
+    try:
+        spec.key = "mutated"
+        frozen = spec.key == "info"
+    except FrozenInstanceError:
+        frozen = True
+    check(frozen, "details_tabs records are frozen")
+
+
 def pump_until(app, cond, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -379,6 +424,11 @@ def main():
     lib = seed_steam_fixture()
     install_offline_guards()
     g2 = install_fakes()
+    print("=== details_tabs: 8 flag combos, no pages built ===")
+    check_details_tabs(g2.GameDetailsDialogV2)
+    check(all(counters[k] == 0 for k in ("build_builds", "build_tools", "build_workshop",
+                                         "build_tickets", "build_luafix", "build_achievements")),
+          "declaration checks built no pages")
     from ui.theme import apply_palette
     apply_palette(app, "#a1c9fd", "#111318")
 

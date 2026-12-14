@@ -500,6 +500,10 @@ class TestDLCOnlyUX(unittest.TestCase):
                 assert dlg._game_tier == expected, (
                     f"tier for {expected} resolved to {dlg._game_tier}"
                 )
+                dlg.branches_loaded.emit({"public": {"buildid": "111"}})
+                assert dlg.branch_combo.isHidden(), "Single branch must stay hidden"
+                dlg.branches_loaded.emit({"public": {"buildid": "111"}, "beta": {"buildid": "222"}})
+                assert dlg.branch_combo.count() == 2
                 if expected == "managed":
                     assert not dlg.validate_btn.isHidden(), "Verify must stay visible"
                     assert not dlg.branch_combo.isHidden(), "Branch must stay visible"
