@@ -132,6 +132,93 @@ def is_blacklisted(game_name: str) -> bool:
     return bool(_BLACKLIST_NAME_RE.search((game_name or "").lower()))
 
 
+def _explicit_type_values(game: Dict[str, Any]) -> List[str]:
+    """Normalized explicit type/app_type values from a result dict."""
+    values = []
+    if isinstance(game, dict):
+        for key in ("type", "app_type"):
+            value = game.get(key)
+            if isinstance(value, str) and value.strip():
+                values.append(value.strip().lower())
+    return values
+
+
+_EXPLICIT_BLACKLIST_TYPE_RE = re.compile(
+    r"\b(?:dlcs?|demos?|music|soundtracks?|videos?|tools?|servers?|sdks?)\b"
+)
+
+
+def classify_content_type(game: Dict[str, Any], name: Optional[str] = None) -> Optional[str]:
+    """Classify a result as DLC/Demo/Soundtrack/Tool/Mod, else None.
+
+    Explicit ``type``/``app_type`` and flags win; an explicit base-game
+    type suppresses title markers. Title markers are only a fallback
+    when no explicit type/flag decides (pass ``name=""`` to skip them).
+    """
+    explicit = _explicit_type_values(game)
+    joined = " ".join(explicit)
+    if re.search(r"\bdlcs?\b", joined):
+        return "DLC"
+    if re.search(r"\bdemos?\b", joined):
+        return "Demo"
+    if re.search(r"\b(?:music|soundtracks?)\b", joined):
+        return "Soundtrack"
+    if re.search(r"\b(?:tools?|servers?|sdks?)\b", joined):
+        return "Tool"
+    if re.search(r"\bmods?\b", joined):
+        return "Mod"
+    if isinstance(game, dict):
+        if game.get("is_dlc"):
+            return "DLC"
+        if game.get("is_demo"):
+            return "Demo"
+        if game.get("is_soundtrack"):
+            return "Soundtrack"
+        if game.get("is_tool") or game.get("is_server"):
+            return "Tool"
+    if "game" in explicit:
+        return None
+
+    if name is None:
+        name = extract_game_name(game) if isinstance(game, dict) else ""
+    title = (name or "").lower()
+    if re.search(r"\bsoundtracks?\b|\bost\b", title):
+        return "Soundtrack"
+    if re.search(r"\bdlcs?\b", title):
+        return "DLC"
+    if re.search(r"\bdemos?\b", title):
+        return "Demo"
+    if re.search(r"\bmods?\b", title):
+        return "Mod"
+    if re.search(r"\b(?:tools?|sdks?)\b|\bdedicated server\b", title):
+        return "Tool"
+    return None
+
+
+def build_search_item_meta(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Build the lightweight badge meta dict forwarded to search widgets."""
+    if not isinstance(item, dict):
+        return {}
+    meta: Dict[str, Any] = {}
+    type_value = item.get("type") or item.get("app_type")
+    if type_value:
+        meta["type"] = item.get("type") or type_value
+        meta["app_type"] = item.get("app_type") or type_value
+    platforms = item.get("platforms")
+    if platforms:
+        meta["platforms"] = dict(platforms) if isinstance(platforms, dict) else platforms
+    if item.get("controller_support"):
+        meta["controller_support"] = item.get("controller_support")
+    if item.get("header_image"):
+        meta["header_image"] = item.get("header_image")
+    if item.get("tiny_image"):
+        meta["tiny_image"] = item.get("tiny_image")
+    label = classify_content_type(item, name="")
+    meta["is_dlc"] = bool(item.get("is_dlc")) or label == "DLC"
+    meta["is_demo"] = bool(item.get("is_demo")) or label == "Demo"
+    return meta
+
+
 def is_blacklisted_result(game: Dict[str, Any]) -> bool:
     """Checks if a game result dictionary represents a blacklisted item (DLC, soundtrack, demo, etc.)."""
     if not isinstance(game, dict):
@@ -140,6 +227,15 @@ def is_blacklisted_result(game: Dict[str, Any]) -> bool:
     for flag_key in _RESULT_FLAG_KEYS:
         if bool(game.get(flag_key)):
             return True
+
+    # An explicit type/app_type is authoritative for DLC/demo/music/etc.;
+    # a base game type is not reclassified by title markers.
+    explicit = _explicit_type_values(game)
+    if explicit:
+        if _EXPLICIT_BLACKLIST_TYPE_RE.search(" ".join(explicit)):
+            return True
+        if "game" in explicit:
+            return False
 
     meta_parts = []
     for key in _RESULT_META_KEYS:

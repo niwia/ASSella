@@ -1187,6 +1187,31 @@ def get_manifest_status(
         return {"status": "unknown"}
 
 
+def _normalize_store_search_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize one storesearch item, preserving badge metadata when present."""
+    result: Dict[str, Any] = {
+        "game_id": str(item.get("id")),
+        "game_name": item.get("name") or "Unknown",
+        "manifest_available": True,
+    }
+    type_value = item.get("type") or item.get("app_type")
+    if type_value:
+        result["type"] = item.get("type") or type_value
+        result["app_type"] = item.get("app_type") or type_value
+    if item.get("platforms"):
+        result["platforms"] = item.get("platforms")
+    if item.get("controller_support"):
+        result["controller_support"] = item.get("controller_support")
+    if item.get("tiny_image"):
+        result["tiny_image"] = item.get("tiny_image")
+    if item.get("header_image"):
+        result["header_image"] = item.get("header_image")
+    capsule = item.get("capsule") or item.get("capsule_image") or item.get("small_capsule")
+    if capsule:
+        result["capsule"] = capsule
+    return result
+
+
 def _search_steam_store(query: str, limit: int = 100) -> Dict[str, Any]:
     """Search fallback when no provider exposes a search endpoint (e.g. Hubcap off)."""
     try:
@@ -1202,22 +1227,17 @@ def _search_steam_store(query: str, limit: int = 100) -> Dict[str, Any]:
         return {"error": f"Search failed: {e}"}
 
     results = [
-        {
-            "game_id": str(item.get("id")),
-            "game_name": item.get("name") or "Unknown",
-            "manifest_available": True,
-        }
+        _normalize_store_search_item(item)
         for item in items
-        if item.get("id")
+        if isinstance(item, dict) and item.get("id")
     ]
     return {"results": results[:limit], "total_count": len(results)}
 
 
-# Community SearchApps is best-effort autocomplete in front of the Store
-# search fallback. When the host stops answering, every live-search
-# generation would otherwise burn a full connect timeout before the
-# fallback runs, so a failure pauses the community endpoint briefly and
-# searches go straight to the Store (same breaker pattern as SteamCMD).
+# Community SearchApps is a best-effort fallback behind the Store search.
+# When the host stops answering, a failure pauses the community endpoint
+# briefly so searches stay on the Store-only path (same breaker pattern
+# as SteamCMD).
 _COMMUNITY_SEARCH_LOCK = threading.Lock()
 _COMMUNITY_DOWN_UNTIL = 0.0
 COMMUNITY_SEARCH_PAUSE_SECONDS = 120
@@ -1247,17 +1267,23 @@ def _community_note_success() -> None:
 
 
 def _search_steam_community(query: str, limit: int = 100) -> Dict[str, Any]:
-    """Search Steam Community SearchApps endpoint for instant catalog search.
+    """Search Steam Store first, then the Community SearchApps endpoint.
 
-    Falls back to Store search when the community endpoint errors, times
-    out, is paused by the breaker above, or simply has no matches (its
-    index and the Store index do not always agree).
+    The Store search is queried first (it carries type/platform/image
+    metadata); Community SearchApps is only a fallback when the Store
+    returns no matches or fails. When the community endpoint is paused
+    by the breaker above, searches stay Store-only; a community failure
+    still pauses it briefly, and a list answer still notes success.
     """
     import urllib.parse
     import requests
 
     if _community_search_paused():
         return _search_steam_store(query, limit)
+
+    store_out = _search_steam_store(query, limit)
+    if isinstance(store_out, dict) and store_out.get("results"):
+        return store_out
 
     try:
         encoded = urllib.parse.quote(query.strip())
@@ -1277,14 +1303,14 @@ def _search_steam_community(query: str, limit: int = 100) -> Dict[str, Any]:
                         "manifest_available": True,
                     }
                     for item in data
-                    if item.get("appid")
+                    if isinstance(item, dict) and item.get("appid")
                 ]
                 if results:
                     return {"results": results[:limit], "total_count": len(results)}
     except Exception as e:
         logger.debug(f"[SteamSearch] Community search failed: {e}")
         _community_note_failure(e)
-    return _search_steam_store(query, limit)
+    return store_out
 
 
 _ryuu_catalog_cache: Dict[str, Any] = {"mtime": 0.0, "entries": None}

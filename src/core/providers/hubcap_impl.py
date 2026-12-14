@@ -200,6 +200,33 @@ def _make_json_request(
         return {"error": error_msg}
 
 
+def _forward_search_item(item: Any) -> Any:
+    """Forward one Hubcap search item, canonicalizing badge fields already present.
+
+    Only fields the existing /search and /library payloads already return
+    are forwarded (header image, upload date, type); nothing is fetched
+    or fabricated to fill gaps.
+    """
+    if not isinstance(item, dict):
+        return item
+    out = dict(item)
+    if not out.get("header_image"):
+        for key in ("header_img", "header", "image_url", "image", "capsule_image"):
+            if out.get(key):
+                out["header_image"] = out[key]
+                break
+    if not out.get("uploaded_date"):
+        for key in ("uploaded_at", "upload_date", "date_uploaded"):
+            if out.get(key):
+                out["uploaded_date"] = out[key]
+                break
+    type_value = out.get("type") or out.get("app_type")
+    if type_value:
+        out["type"] = out.get("type") or type_value
+        out["app_type"] = out.get("app_type") or type_value
+    return out
+
+
 def search_games(
     query: str, limit: int = DEFAULT_SEARCH_LIMIT
 ) -> dict | dict[str, list] | dict[str, list[Any]]:
@@ -227,7 +254,7 @@ def search_games(
             params={"q": query.strip(), "appid": "true", "limit": normalized_limit},
         )
         if isinstance(data, dict) and "error" not in data:
-            results = data.get("results") or []
+            results = [_forward_search_item(item) for item in (data.get("results") or [])]
             total = data.get("total_matches", len(results))
             if results:
                 logger.info(f"[search_games] Exact AppID match for '{query}': {len(results)} result(s)")
@@ -241,7 +268,7 @@ def search_games(
         params={"q": query.strip(), "limit": normalized_limit},
     )
     if isinstance(data, dict) and "error" not in data:
-        results = data.get("results") or []
+        results = [_forward_search_item(item) for item in (data.get("results") or [])]
         total = data.get("total_matches", len(results))
         logger.info(f"[search_games] Name search for '{query}': {len(results)} result(s) (total_matches={total})")
         return {"results": results, "total_count": total}
@@ -292,7 +319,10 @@ def search_games(
         if len(page_games) < normalized_limit:
             break
 
-    return {"results": all_games, "total_count": total_count or len(all_games)}
+    return {
+        "results": [_forward_search_item(item) for item in all_games],
+        "total_count": total_count or len(all_games),
+    }
 
 
 _last_user_stats_fetch: float = 0.0

@@ -85,6 +85,7 @@ from utils.search_ranking import (
     relevance_sort_key,
     dedupe_results_by_name,
     filter_and_rank_results,
+    build_search_item_meta,
     _BLACKLIST_NAME_RE,
     _BLACKLIST_META_TOKENS,
     _RESULT_NAME_KEYS,
@@ -1172,16 +1173,17 @@ class FetchManifestDialog(QDialog):
 
         mode = getattr(self, "_view_mode", "detailed")
         item = QListWidgetItem()
+        meta = build_search_item_meta(game)
 
         if mode == "tiles":
             item.setSizeHint(QSize(236, 175))
-            widget = SearchTileWidget(name, app_id, in_library, is_cached=is_cached, parent=self)
+            widget = SearchTileWidget(name, app_id, in_library, is_cached=is_cached, parent=self, meta=meta)
         elif mode == "text":
             item.setSizeHint(QSize(0, 36))
-            widget = SearchCompactWidget(name, app_id, in_library, is_cached=is_cached, parent=self)
+            widget = SearchCompactWidget(name, app_id, in_library, is_cached=is_cached, parent=self, meta=meta)
         else:
             item.setSizeHint(QSize(0, 98))
-            widget = SearchItemWidget(name, app_id, in_library, is_cached=is_cached, parent=self)
+            widget = SearchItemWidget(name, app_id, in_library, is_cached=is_cached, parent=self, meta=meta)
 
         item.setData(Qt.ItemDataRole.UserRole, app_id)
         self.results_list.addItem(item)
@@ -1216,17 +1218,21 @@ class FetchManifestDialog(QDialog):
     # Image Fetching
     # --------------------------
 
-    def _fetch_item_image(self, widget, app_id: str, gen: int = 0):
-        url = ImageFetcher.get_header_image_url(app_id)
-        fetcher = ImageFetcher(url, ephemeral=True, parent=self)
+    def _fetch_item_image(self, widget, app_id: str, gen: int = 0, image_url=None):
+        # Prefer the result's own artwork URL; only derive the canonical
+        # header URL when the result carries none.
+        if not image_url:
+            meta = getattr(widget, "meta", None) or {}
+            image_url = meta.get("header_image") or meta.get("tiny_image") or ImageFetcher.get_header_image_url(app_id)
+        fetcher = ImageFetcher(image_url, ephemeral=True, parent=self)
 
         self._active_image_fetchers[app_id] = fetcher
 
         # Connect signals directly with widget, generation check, and fetcher reference
-        fetcher.finished.connect(lambda data, w=widget, a=app_id, g=gen, f=fetcher: self._on_image_ready(data, w, a, g, f))
+        fetcher.finished.connect(lambda data, w=widget, a=app_id, g=gen, f=fetcher, u=image_url: self._on_image_ready(data, w, a, g, f, image_url=u))
         fetcher.start()
 
-    def _on_image_ready(self, image_data, widget, app_id: str, gen: int = 0, fetcher: Optional[ImageFetcher] = None):
+    def _on_image_ready(self, image_data, widget, app_id: str, gen: int = 0, fetcher: Optional[ImageFetcher] = None, image_url=None):
         # Cleanup fetcher reference safely
         self._active_image_fetchers.pop(app_id, None)
         if fetcher:
@@ -1245,11 +1251,13 @@ class FetchManifestDialog(QDialog):
         except Exception:
             pass
 
+        applied = False
         if image_data:
             try:
                 pixmap = QPixmap()
                 pixmap.loadFromData(image_data)
                 if not pixmap.isNull():
+                    applied = True
                     if getattr(self, "_view_mode", "detailed") == "tiles":
                         scaled_tile = pixmap.scaled(
                             QSize(236, 110),
@@ -1286,6 +1294,12 @@ class FetchManifestDialog(QDialog):
                         widget.set_image(cropped_faded)
             except Exception as e:
                 logger.debug(f"Failed to process image for AppID {app_id}: {e}")
+
+        if not applied and image_url:
+            # Result artwork failed/absent: retry once with canonical URL.
+            fallback_url = ImageFetcher.get_header_image_url(app_id)
+            if image_url != fallback_url:
+                self._fetch_item_image(widget, app_id, gen, image_url=fallback_url)
 
     # --------------------------
     # Download Logic

@@ -248,7 +248,7 @@ class TopBarSearch:
         self.results.setFixedHeight(36)
 
     def _add_result(self, game, generation, index):
-        from utils.search_ranking import extract_app_id, extract_game_name
+        from utils.search_ranking import extract_app_id, extract_game_name, build_search_item_meta
         from utils.image_fetcher import ImageFetcher
         from ui.widgets.search_item_widget import SearchItemWidget
 
@@ -269,6 +269,7 @@ class TopBarSearch:
             is_cached=ImageFetcher.get_cache_path(app_id).exists(),
             parent=self.panel,
             compact=True,
+            meta=build_search_item_meta(game),
         )
         widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.results.setItemWidget(item, widget)
@@ -290,28 +291,40 @@ class TopBarSearch:
         if generation == self.generation:
             self._fetch_image(widget, app_id, generation)
 
-    def _fetch_image(self, widget, app_id, generation):
+    def _fetch_image(self, widget, app_id, generation, image_url=None):
         from utils.image_fetcher import ImageFetcher
 
-        url = ImageFetcher.get_header_image_url(app_id)
-        fetcher = ImageFetcher(url, ephemeral=True, parent=self.panel)
+        if not image_url:
+            meta = getattr(widget, "meta", None) or {}
+            image_url = meta.get("header_image") or meta.get("tiny_image") or ImageFetcher.get_header_image_url(app_id)
+        fetcher = ImageFetcher(image_url, ephemeral=True, parent=self.panel)
         self.active_fetchers[app_id] = fetcher
         fetcher.finished.connect(
-            lambda data, w=widget, aid=app_id, gen=generation, f=fetcher:
-                self._on_image_ready(data, w, aid, gen, f)
+            lambda data, w=widget, aid=app_id, gen=generation, f=fetcher, u=image_url:
+                self._on_image_ready(data, w, aid, gen, f, image_url=u)
         )
         fetcher.start()
 
-    def _on_image_ready(self, data, widget, app_id, generation, fetcher):
+    def _on_image_ready(self, data, widget, app_id, generation, fetcher, image_url=None):
         self.active_fetchers.pop(app_id, None)
         fetcher.deleteLater()
-        if generation != self.generation or not data:
+        if generation != self.generation:
             return
-        from PyQt6.QtGui import QPixmap
-        pixmap = QPixmap()
-        pixmap.loadFromData(data)
-        if not pixmap.isNull():
-            widget.img_lbl.setPixmap(pixmap)
+        from utils.image_fetcher import ImageFetcher
+
+        applied = False
+        if data:
+            from PyQt6.QtGui import QPixmap
+            pixmap = QPixmap()
+            pixmap.loadFromData(data)
+            if not pixmap.isNull():
+                widget.img_lbl.setPixmap(pixmap)
+                applied = True
+        if not applied and image_url:
+            # Result artwork failed/absent: retry once with canonical URL.
+            fallback_url = ImageFetcher.get_header_image_url(app_id)
+            if image_url != fallback_url:
+                self._fetch_image(widget, app_id, generation, image_url=fallback_url)
 
     def _stop_image_fetchers(self):
         for timer in self.pending_image_timers:
