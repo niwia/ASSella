@@ -1596,7 +1596,7 @@ class DownloadDepotsTask(QObject):
             # Fallback 1: check if the manifest exists locally in depotcache,
             # the game's .DepotDownloader folder, or ACCELA's manifests cache.
             if not os.path.exists(manifest_file_path) or os.path.getsize(manifest_file_path) == 0:
-                from utils.manifest_resolver import is_valid_manifest, sanitize_manifest_file
+                from utils.manifest_resolver import is_valid_manifest, manifest_gid_of, sanitize_manifest_file
 
                 local_candidates = [
                     os.path.join(dest_path, "depotcache", f"{depot_id}_{manifest_id}.manifest"),
@@ -1620,6 +1620,23 @@ class DownloadDepotsTask(QObject):
                                     os.remove(manifest_file_path)
                                 except OSError as rm_err:
                                     logger.debug(f"[DownloadDepotsTask] Could not remove invalid cached manifest {manifest_file_path}: {rm_err}")
+                                continue
+                            # Filename GID can lie: a stale cache copy may hold a
+                            # different manifest internally. Reject only the copy.
+                            internal_gid = manifest_gid_of(manifest_file_path)
+                            try:
+                                requested_gid = int(str(manifest_id).strip())
+                            except (TypeError, ValueError):
+                                requested_gid = None
+                            if internal_gid is not None and requested_gid is not None and internal_gid != requested_gid:
+                                logger.warning(
+                                    f"[DownloadDepotsTask] Cached manifest GID mismatch for depot {depot_id}: "
+                                    f"requested {requested_gid}, internal {internal_gid}; discarding copy {manifest_file_path}"
+                                )
+                                try:
+                                    os.remove(manifest_file_path)
+                                except OSError as rm_err:
+                                    logger.debug(f"[DownloadDepotsTask] Could not remove GID-mismatched cached manifest {manifest_file_path}: {rm_err}")
                                 continue
                             self.progress.emit(
                                 f"Recovered manifest from local cache: {depot_id}_{manifest_id}.manifest"

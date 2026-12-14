@@ -37,6 +37,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from core.download_status import (  # noqa: E402
     COMPLETED,
+    FAILED,
     IDLE,
     PAUSED,
     RUNNING,
@@ -242,11 +243,9 @@ class DownloadsSurfaceTests(unittest.TestCase):
         return state
 
     def _bar_text(self):
+        # Visible pill text only: name + percent (speed is tooltip-only).
         mw = self.window
-        return (
-            f"{mw.downloads_bar_name.text()} {mw.downloads_bar_percent.text()} "
-            f"{mw.downloads_bar_detail.text()}"
-        )
+        return f"{mw.downloads_bar_name.text()} {mw.downloads_bar_percent.text()}"
 
     # -- bottom bar idle / lazy ---------------------------------------------------
 
@@ -321,8 +320,10 @@ class DownloadsSurfaceTests(unittest.TestCase):
         # Queue-only: the bar appears showing just the name; the queued
         # count lives in the tooltip/accessible description, tab plain.
         self.assertTrue(mw.downloads_bar.isVisible())
-        self.assertEqual(mw.downloads_bar_detail.text(), "")
+        self.assertIsNone(mw.downloads_bar_detail)
+        self.assertIsNone(mw.downloads_bar_progress)
         self.assertEqual(mw.downloads_bar_percent.text(), "")
+        self.assertEqual(mw._downloads_bar_fill_percent, 0)
         self.assertIn("2 queued", mw.downloads_bar.toolTip())
         self.assertIn("2 queued", mw.downloads_bar.accessibleDescription())
         self.assertIn("Next One", mw.downloads_bar_name.text())
@@ -352,15 +353,17 @@ class DownloadsSurfaceTests(unittest.TestCase):
             self.assertGreaterEqual(control.width(), 24, word)
             self.assertGreaterEqual(control.height(), 24, word)
 
-        # Raised footer: name left, percentage right of the centred
-        # track, compact speed centred below it. Phase/queue tooltip-only.
+        # Pill footer: name left, % immediately left of Pause, and the
+        # whole pill fills to 42%. Speed/phase/queue are tooltip-only.
         self.assertEqual(mw.downloads_bar_name.text(), "Game Alpha")
         self.assertEqual(mw.downloads_bar_percent.text(), "42%")
-        self.assertEqual(mw.downloads_bar_detail.text(), "3.5 MB/s")
+        self.assertIn("3.5 MB/s", mw.downloads_bar.toolTip())
+        self.assertNotIn("3.5 MB/s", self._bar_text())
         self.assertIn("2 queued", mw.downloads_bar.toolTip())
         self.assertIn("2 queued", mw.downloads_bar.accessibleDescription())
         self.assertTrue(mw.downloads_bar.isVisible())
-        self.assertEqual(mw.downloads_bar_progress.value(), 42)
+        self.assertEqual(mw._downloads_bar_fill_percent, 42)
+        self.assertIn("stop:0.42", mw.downloads_bar.styleSheet())
         # Rendering alone must not build the lazy surface.
         self.assertIsNone(mw.downloads_surface)
         # Inline controls are the hit target at their centres and act
@@ -371,10 +374,11 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(mw.task_manager.toggle_calls, 1)
         self.assertFalse(mw._downloads_open)
-        # Paused: detail drops the speed; word/tooltip carry the state and
+        # Paused: fill/percent freeze; word/tooltip carry the state and
         # the pause glyph becomes the Resume (play) affordance.
         self.assertEqual(mw.downloads_bar_percent.text(), "42%")
-        self.assertEqual(mw.downloads_bar_detail.text(), "")
+        self.assertEqual(mw._downloads_bar_fill_percent, 42)
+        self.assertNotIn("MB/s", mw.downloads_bar.toolTip())
         self.assertIn("Paused", mw.downloads_bar.toolTip())
         self.assertEqual(mw.media_pause_button.toolTip(), "Resume")
         self.assertEqual(mw.media_pause_button.accessibleName(), "Resume")
@@ -466,7 +470,7 @@ class DownloadsSurfaceTests(unittest.TestCase):
             # Fake toggle flips the session state; preview follows.
             self.assertEqual(preview.pause_button.text(), "Resume")
             self.assertIn("Paused", mw.downloads_bar.toolTip())
-            self.assertNotIn("MB/s", mw.downloads_bar_detail.text())
+            self.assertNotIn("MB/s", mw.downloads_bar.toolTip())
             before_cancel = mw.task_manager.cancel_calls
             preview.cancel_button.click()
             self.app.processEvents()
@@ -535,10 +539,10 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertEqual(preview.percent_label.text(), "100%")
         self.assertEqual(preview.phase_label.text(), "Completed")
         self.assertFalse(preview.pause_button.isVisible())
-        # Bar detail stays minimal (just the percentage, right of the
-        # track); the phase word is tooltip/accessible-only.
+        # Pill stays minimal (fill complete at 100%); the phase word is
+        # tooltip/accessible-only.
         self.assertEqual(mw.downloads_bar_percent.text(), "100%")
-        self.assertEqual(mw.downloads_bar_detail.text(), "")
+        self.assertEqual(mw._downloads_bar_fill_percent, 100)
         self.assertIn("Completed", mw.downloads_bar.toolTip())
 
         mw.ui_state.render_download_status(DownloadStatusState())
@@ -546,11 +550,10 @@ class DownloadsSurfaceTests(unittest.TestCase):
         # Idle with a queued job left: queue-only bar, no live status,
         # and the stale 100% progress line is cleared.
         self.assertTrue(mw.downloads_bar.isVisible())
-        self.assertEqual(mw.downloads_bar_detail.text(), "")
         self.assertEqual(mw.downloads_bar_percent.text(), "")
         self.assertNotIn("Completed", mw.downloads_bar.toolTip())
         self.assertIn("1 queued", mw.downloads_bar.toolTip())
-        self.assertEqual(mw.downloads_bar_progress.value(), 0)
+        self.assertEqual(mw._downloads_bar_fill_percent, 0)
         self.assertTrue(preview.empty_label.isVisible())
 
         mw.close_downloads_surface()
@@ -564,14 +567,14 @@ class DownloadsSurfaceTests(unittest.TestCase):
         mw = self.window
         mw.ui_state.render_download_status(self._paused_state())
         self.app.processEvents()
-        # Minimal detail: frozen percentage only (right of the track),
-        # no speed below; "Paused" and the Resume affordance live in
-        # tooltip/accessible + play glyph.
+        # Minimal pill: frozen percentage/fill only, no speed on screen;
+        # "Paused" and the Resume affordance live in tooltip/accessible
+        # + play glyph.
         self.assertEqual(mw.downloads_bar_percent.text(), "42%")
-        self.assertEqual(mw.downloads_bar_detail.text(), "")
+        self.assertEqual(mw._downloads_bar_fill_percent, 42)
         self.assertIn("Paused", mw.downloads_bar.toolTip())
         self.assertIn("Game Alpha", mw.downloads_bar_name.text())
-        self.assertNotIn("MB/s", mw.downloads_bar_detail.text())
+        self.assertNotIn("MB/s", self._bar_text())
         self.assertNotIn("MB/s", mw.downloads_bar.toolTip())
         self.assertEqual(mw.media_pause_button.text(), "")
         self.assertEqual(mw.media_pause_button.toolTip(), "Resume")
@@ -626,10 +629,11 @@ class DownloadsSurfaceTests(unittest.TestCase):
             [name for name, _a, _i in mw.downloads_surface._queue_rows],
             ["Bravo", "Charlie"],
         )
-        # Queued count is off-screen detail now (tooltip + tab tooltip),
-        # while the running percentage/speed stay visible.
+        # Queued count and speed are tooltip-only now; the running
+        # percentage stays visible on the pill.
         self.assertEqual(mw.downloads_bar_percent.text(), "42%")
-        self.assertEqual(mw.downloads_bar_detail.text(), "3.5 MB/s")
+        self.assertIn("3.5 MB/s", mw.downloads_bar.toolTip())
+        self.assertNotIn("3.5 MB/s", self._bar_text())
         self.assertIn("2 queued", mw.downloads_bar.toolTip())
         self.assertEqual(mw.shell_downloads_button.text(), "Downloads")
 
@@ -752,6 +756,9 @@ class DownloadsSurfaceTests(unittest.TestCase):
 
     def test_active_footer_is_tinted_with_accent_tray_icon(self):
         from PyQt6.QtCore import Qt
+        from PyQt6.QtGui import QColor
+
+        from utils.color_utils import get_contrast_ratio
 
         mw = self.window
         self._render_running()
@@ -761,64 +768,125 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertTrue(icon.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
         # No cached artwork for the fake AppID: the tray glyph is the
         # fallback, and the wrapper stays transparent so the central
-        # widget's cascading QSS cannot cover the footer tint.
+        # widget's cascading QSS cannot cover the pill fill.
         self.assertEqual(mw._downloads_artwork_shown, None)
         self.assertEqual(icon.accessibleName(), "Download")
         self.assertIn("transparent", mw.downloads_bar_wrapper.styleSheet().lower())
-        self.assertIn("border-radius: 10px", mw.downloads_bar.styleSheet().lower())
+        # Fully rounded pill (height 56 -> radius 28) whose whole
+        # background is the progress gradient on the accent fallback.
+        self.assertIn("border-radius: 28px", mw.downloads_bar.styleSheet().lower())
+        self.assertIn("qlineargradient", mw.downloads_bar.styleSheet().lower())
+        self.assertIn(mw._downloads_bar_fill_hex.lower(), mw.downloads_bar.styleSheet().lower())
+        self.assertIn(mw._downloads_bar_track_hex.lower(), mw.downloads_bar.styleSheet().lower())
         self.assertIn("rgba(", mw.downloads_bar.styleSheet().lower())
-        self.assertIn("#a1c9fd", mw.downloads_bar_progress.styleSheet().lower())
+        # Accent fallback: fill is the contrast-adjusted accent, ink
+        # reaches at least 3:1 on both fill and track.
+        self.assertNotEqual(mw._downloads_bar_fill_hex, mw._downloads_bar_track_hex)
+        self.assertGreaterEqual(
+            get_contrast_ratio(mw._downloads_bar_fill_hex, mw._downloads_bar_ink_hex), 2.99
+        )
+        self.assertGreaterEqual(
+            get_contrast_ratio(mw._downloads_bar_track_hex, mw._downloads_bar_ink_hex), 2.99
+        )
         self.assertIn("transparent", mw.downloads_bar_icon.styleSheet().lower())
         self.assertIn("transparent", mw.downloads_bar_percent.styleSheet().lower())
+        # Square 40px thumbnail slot.
+        self.assertEqual(icon.width(), 40)
+        self.assertEqual(icon.height(), 40)
+
+    def test_pill_fill_updates_with_percent_and_failed_clears(self):
+        mw = self.window
+        self._render_running()
+        self.assertEqual(mw.downloads_bar_percent.text(), "42%")
+        self.assertIn("stop:0.42", mw.downloads_bar.styleSheet())
+        sheet_at_42 = mw.downloads_bar.styleSheet()
+        # Re-rendering the same integer percent leaves the fill untouched.
+        self._render_running()
+        self.app.processEvents()
+        self.assertEqual(mw.downloads_bar.styleSheet(), sheet_at_42)
+
+        mw.ui_state.render_download_status(running_state(progress=77))
+        self.app.processEvents()
+        self.assertEqual(mw.downloads_bar_percent.text(), "77%")
+        self.assertEqual(mw._downloads_bar_fill_percent, 77)
+        self.assertIn("stop:0.77", mw.downloads_bar.styleSheet())
+        self.assertNotIn("stop:0.42", mw.downloads_bar.styleSheet())
+
+        # Failed: percent cleared, fill back to the plain track, the
+        # phase word survives in the tooltip.
+        mw.ui_state.render_download_status(
+            running_state(phase=FAILED, progress=77, speed_text="")
+        )
+        self.app.processEvents()
+        self.assertEqual(mw.downloads_bar_percent.text(), "")
+        self.assertEqual(mw._downloads_bar_fill_percent, 0)
+        self.assertIn("Failed", mw.downloads_bar.toolTip())
+        self.assertNotIn("qlineargradient", mw.downloads_bar.styleSheet().lower())
+
+        # The whole pill is still the click target for the surface.
+        mw.ui_state.render_download_status(running_state())
+        self.app.processEvents()
+        mw.downloads_bar.click()
+        self.app.processEvents()
+        self.assertTrue(mw._downloads_open)
+        self.assertTrue(mw.downloads_surface.isVisible())
+        mw.close_downloads_surface()
+        self.app.processEvents()
 
     def test_footer_geometry_at_800x410(self):
+        from PyQt6.QtCore import QPoint
+        from PyQt6.QtWidgets import QProgressBar, QWidget
+
         mw = self.window
         mw.resize(800, 410)
         self._render_running()
+        mw.update_media_buttons_style()
         self.app.processEvents()
         bar = mw.downloads_bar
         self.assertTrue(bar.isVisible())
-        # Raised card: ~54-60px tall with breathing room on every side
-        # the spec calls out (sides >=20px, bottom >=10px).
-        self.assertGreaterEqual(bar.height(), 54)
-        self.assertLessEqual(bar.height(), 60)
+        # Fully rounded pill: ~56px tall with wrapper breathing room
+        # (sides >=20px, bottom >=10px) and height/2 radius.
+        self.assertEqual(bar.height(), 56)
+        self.assertIn("border-radius: 28px", bar.styleSheet().lower())
         self.assertGreaterEqual(bar.x(), 20)
         self.assertGreaterEqual(mw.width() - (bar.x() + bar.width()), 20)
         self.assertGreaterEqual(mw.height() - (bar.y() + bar.height()), 10)
-        # Centred ~300px track with % immediately right, detail below.
-        progress = mw.downloads_bar_progress
+        # No separate progress track or detail label anywhere in the pill.
+        self.assertEqual(bar.findChildren(QProgressBar), [])
+        names = [w.objectName() for w in bar.findChildren(QWidget)]
+        self.assertNotIn("downloadsBarDetail", names)
+        self.assertNotIn("downloadsBarProgress", names)
+        self.assertIsNone(mw.downloads_bar_detail)
+        self.assertIsNone(mw.downloads_bar_progress)
+        # Thumbnail + name on the left.
+        self.assertLess(mw.downloads_bar_icon.x(), mw.downloads_bar_name.x())
+        self.assertEqual(mw.downloads_bar_icon.width(), 40)
+        self.assertEqual(mw.downloads_bar_icon.height(), 40)
+        # "%" immediately left of Pause (small gap, same row).
         percent = mw.downloads_bar_percent
-        detail = mw.downloads_bar_detail
-        self.assertGreaterEqual(progress.width(), 290)
-        self.assertLessEqual(progress.width(), 310)
-        self.assertGreaterEqual(percent.x(), progress.x() + progress.width())
-        self.assertLessEqual(
-            percent.x() - (progress.x() + progress.width()), 10
+        percent_global = percent.mapTo(mw, QPoint(0, 0))
+        pause_global = mw.media_pause_button.mapTo(mw, QPoint(0, 0))
+        self.assertGreater(pause_global.x(), percent_global.x())
+        gap = pause_global.x() - (percent_global.x() + percent.width())
+        self.assertGreaterEqual(gap, 0)
+        self.assertLessEqual(gap, 12)
+        self.assertLess(
+            abs(percent.height() - mw.media_pause_button.height()), 40
         )
-        self.assertGreater(detail.y(), progress.y() + progress.height())
-        # The track itself (not track+%) is centred on the window at
-        # x=400: the 44px spacer left of it mirrors the % slot right of
-        # it.  Detail stays centred on the window too.
-        from PyQt6.QtCore import QPoint
-
-        window_center = mw.width() / 2
-        track_center = (
-            progress.mapTo(mw, QPoint(0, 0)).x() + progress.width() / 2
-        )
-        self.assertLessEqual(abs(track_center - window_center), 3)
-        detail_center = detail.mapTo(mw, QPoint(0, 0)).x() + detail.width() / 2
-        self.assertLessEqual(abs(detail_center - window_center), 3)
-        # Thumbnail + name on the left, controls inset on the right.
-        self.assertLess(mw.downloads_bar_icon.x(), progress.x())
-        self.assertLess(mw.downloads_bar_name.x(), progress.x())
-        self.assertGreater(mw.media_pause_button.x(), percent.x())
-        self.assertLess(mw.media_pause_button.x(), bar.x() + bar.width())
+        # Pause/Stop are circular 36px buttons (radius = half size).
+        for control in (mw.media_pause_button, mw.media_cancel_button):
+            self.assertEqual(control.width(), control.height())
+            self.assertGreaterEqual(control.width(), 34)
+            self.assertLessEqual(control.width(), 36)
+            self.assertIn("border-radius: 18px", control.styleSheet().lower())
+            self.assertTrue(bar.isAncestorOf(control))
+        # Controls inset on the right edge of the pill.
         self.assertGreaterEqual(
             bar.x() + bar.width() - (mw.media_cancel_button.x() + mw.media_cancel_button.width()),
             8,
         )
 
-    def test_realistic_speed_compacts_detail_keeps_full_tooltip(self):
+    def test_realistic_speed_kept_in_full_tooltip_not_on_pill(self):
         mw = self.window
         mw.task_manager.is_processing = True
         mw.ui_state.render_download_status(
@@ -828,9 +896,9 @@ class DownloadsSurfaceTests(unittest.TestCase):
         )
         self.app.processEvents()
         self.assertEqual(mw.downloads_bar_percent.text(), "42%")
-        self.assertEqual(
-            mw.downloads_bar_detail.text(), "10.6 MB/s · 15s remaining"
-        )
+        # Nothing but name + percent is painted on the pill.
+        self.assertNotIn("10.6 MB/s", self._bar_text())
+        self.assertIsNone(mw.downloads_bar_detail)
         # The full raw line (prefixes, region) survives in tooltips.
         self.assertIn(
             "Speed: 10.6 MB/s | ETA: 15s remaining | Auto",
@@ -840,14 +908,7 @@ class DownloadsSurfaceTests(unittest.TestCase):
             "Speed: 10.6 MB/s | ETA: 15s remaining | Auto",
             mw.downloads_bar.accessibleDescription(),
         )
-        # Detail is mouse-transparent and ElidedLabel clears its own
-        # tooltip on resize, so the full line lives on the bar tooltip
-        # (above) and this accessible description — not its toolTip().
-        self.assertIn(
-            "Speed: 10.6 MB/s | ETA: 15s remaining | Auto",
-            mw.downloads_bar_detail.accessibleDescription(),
-        )
-        # Cap segment: dropped from the compact line, kept in full.
+        # Cap segment: kept in the full tooltip line, never on the pill.
         mw.ui_state.render_download_status(
             running_state(
                 speed_text=(
@@ -857,13 +918,10 @@ class DownloadsSurfaceTests(unittest.TestCase):
             )
         )
         self.app.processEvents()
-        self.assertEqual(
-            mw.downloads_bar_detail.text(), "10.6 MB/s · 1m 30s remaining"
-        )
         self.assertIn("(cap: 5.00 MB/s)", mw.downloads_bar.toolTip())
         self.assertIn("maa2", mw.downloads_bar.toolTip())
-        self.assertNotIn("cap:", mw.downloads_bar_detail.text())
-        self.assertNotIn("maa2", mw.downloads_bar_detail.text())
+        self.assertNotIn("cap:", self._bar_text())
+        self.assertNotIn("maa2", self._bar_text())
 
     def test_header_footer_only_real_metrics_activity_under_bar(self):
         mw = self.window
@@ -900,7 +958,9 @@ class DownloadsSurfaceTests(unittest.TestCase):
             mw.task_manager.is_processing = True
             mw.ui_state.render_download_status(running_state(speed_text=raw))
             self.app.processEvents()
-            self.assertEqual(mw.downloads_bar_detail.text(), header, raw)
+            if header:
+                self.assertNotIn(header, self._bar_text(), raw)
+            self.assertEqual(mw.downloads_bar_percent.text(), "42%", raw)
             self.assertEqual(preview.speed_label.full_text, header, raw)
             self.assertEqual(preview.speed_label.isVisible(), bool(header), raw)
             self.assertEqual(preview.speed_arrow_label.isVisible(), bool(header), raw)
@@ -935,31 +995,33 @@ class DownloadsSurfaceTests(unittest.TestCase):
             self.app.processEvents()
 
         # Global toggle on + a bare proxy URL on the job: not proxied.
+        # The pill never paints the speed; the marker is tooltip-only.
         mw.settings.setValue("enable_stealth_proxy", True)
         mw.task_manager.download_task = SimpleNamespace(
             proxy_url="socks5h://127.0.0.1:1080"
         )
         render()
-        self.assertEqual(mw.downloads_bar_detail.text(), compact)
         self.assertEqual(preview.speed_label.full_text, compact)
+        self.assertNotIn("[Stealth]", mw.downloads_bar.toolTip())
+        self.assertNotIn("10.6 MB/s", self._bar_text())
 
         # Live task holding the acquired proxy manager: proxied.
         mw.task_manager.download_task = SimpleNamespace(_kuroko_manager=object())
         render()
-        self.assertEqual(mw.downloads_bar_detail.text(), f"[Stealth] {compact}")
         self.assertEqual(preview.speed_label.full_text, f"[Stealth] {compact}")
+        self.assertIn(f"[Stealth] {raw}", mw.downloads_bar.toolTip())
 
         # Resetting the live job drops the prefix (no stale stealth).
         mw.task_manager.download_task = None
         render()
-        self.assertEqual(mw.downloads_bar_detail.text(), compact)
         self.assertEqual(preview.speed_label.full_text, compact)
+        self.assertNotIn("[Stealth]", mw.downloads_bar.toolTip())
 
         # Job metadata/intent alone is not evidence of an actual proxy.
         mw.task_manager.game_data["_require_proxy"] = True
         render()
-        self.assertEqual(mw.downloads_bar_detail.text(), compact)
         self.assertEqual(preview.speed_label.full_text, compact)
+        self.assertNotIn("[Stealth]", mw.downloads_bar.toolTip())
         del mw.task_manager.game_data["_require_proxy"]
 
         # Omega: the live task's helper holds the acquired proxy fields.
@@ -969,20 +1031,21 @@ class DownloadsSurfaceTests(unittest.TestCase):
             )
         )
         render()
-        self.assertEqual(mw.downloads_bar_detail.text(), f"[Stealth] {compact}")
         self.assertEqual(preview.speed_label.full_text, f"[Stealth] {compact}")
+        self.assertIn("[Stealth]", mw.downloads_bar.toolTip())
 
         # Workshop: same real fields on the workshop task itself.
         mw.task_manager.download_task = None
         mw.task_manager.workshop_task = SimpleNamespace(_kuroko_manager=object())
         render()
-        self.assertEqual(mw.downloads_bar_detail.text(), f"[Stealth] {compact}")
+        self.assertEqual(preview.speed_label.full_text, f"[Stealth] {compact}")
+        self.assertIn("[Stealth]", mw.downloads_bar.toolTip())
 
         # Clearing the live tasks drops the prefix again.
         mw.task_manager.workshop_task = None
         render()
-        self.assertEqual(mw.downloads_bar_detail.text(), compact)
         self.assertEqual(preview.speed_label.full_text, compact)
+        self.assertNotIn("[Stealth]", mw.downloads_bar.toolTip())
 
     def test_paused_completed_idle_clear_stale_metrics(self):
         mw = self.window
@@ -1011,7 +1074,8 @@ class DownloadsSurfaceTests(unittest.TestCase):
         )
         self.app.processEvents()
         self.assertFalse(preview.speed_label.isVisible())
-        self.assertEqual(mw.downloads_bar_detail.text(), "")
+        self.assertEqual(mw.downloads_bar_percent.text(), "42%")
+        self.assertNotIn("MB/s", mw.downloads_bar.toolTip())
         self.assertEqual(preview.pause_button.text(), "Resume")
         self.assertTrue(preview.pause_button.isVisible())
         self.assertIn("Paused", mw.downloads_bar.toolTip())
@@ -1030,8 +1094,8 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertFalse(preview.speed_label.isVisible())
         self.assertEqual(preview.speed_label.full_text, "")
         self.assertEqual(preview.detail_label.text(), "")
-        self.assertEqual(mw.downloads_bar_detail.text(), "")
         self.assertEqual(mw.downloads_bar_percent.text(), "100%")
+        self.assertNotIn("MB/s", mw.downloads_bar.toolTip())
 
         # Idle reset: bar/card hidden, no stale activity can resurface.
         mw.ui_state.render_download_status(DownloadStatusState())
@@ -1044,7 +1108,8 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(preview.speed_label.full_text, "3.5 MB/s")
         self.assertEqual(preview.detail_label.text(), "")
-        self.assertEqual(mw.downloads_bar_detail.text(), "3.5 MB/s")
+        self.assertIn("3.5 MB/s", mw.downloads_bar.toolTip())
+        self.assertNotIn("3.5 MB/s", self._bar_text())
 
     def test_cached_thumbnail_no_stale_artwork_and_idle_reset(self):
         from pathlib import Path as _Path
@@ -1131,6 +1196,24 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertGreater(pixel.red(), 150)
         self.assertLess(pixel.green(), 100)
         self.assertLess(pixel.blue(), 100)
+        # Contain-fit, alpha-rounded thumbnail: the wide 48x24 source is
+        # letterboxed whole (top-centre transparent -- a centre-crop
+        # would be opaque there) and the corner is cut away.
+        thumb = mw.downloads_bar_icon.pixmap().toImage()
+        self.assertEqual(thumb.width(), thumb.height())
+        self.assertEqual(thumb.pixelColor(thumb.width() // 2, 0).alpha(), 0)
+        self.assertEqual(thumb.pixelColor(0, 0).alpha(), 0)
+        self.assertGreater(
+            thumb.pixelColor(thumb.width() // 2, thumb.height() // 2).alpha(), 200
+        )
+        # Pill theme follows the shown art's dominant colour (red fill).
+        red_fill = QColor(mw._downloads_bar_fill_hex)
+        self.assertGreater(red_fill.red(), red_fill.green())
+        self.assertGreater(red_fill.red(), red_fill.blue())
+        self.assertIn(
+            mw._downloads_bar_fill_hex.lower(),
+            mw.downloads_bar.styleSheet().lower(),
+        )
 
         # Switch games mid-flight: B must never paint over C, and C's
         # thumbnail only appears once C's own decode lands.
@@ -1147,6 +1230,11 @@ class DownloadsSurfaceTests(unittest.TestCase):
         pixel = center_pixel()
         self.assertGreater(pixel.green(), 130)
         self.assertLess(pixel.red(), 120)
+        # Game change refreshes the pill theme to the new dominant.
+        green_fill = QColor(mw._downloads_bar_fill_hex)
+        self.assertNotEqual(green_fill.name(), red_fill.name())
+        self.assertGreater(green_fill.green(), green_fill.red())
+        self.assertGreater(green_fill.green(), green_fill.blue())
 
         # Idle reset clears the thumbnail and hides the footer.
         mw.ui_state.render_download_status(DownloadStatusState())
@@ -1177,7 +1265,8 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertEqual(new_preview.percent_label.text(), "42%")
         self.assertEqual(new_preview.title_label.text(), "Game Alpha")
         self.assertEqual(len(new_preview.queue_row_widgets), 1)
-        self.assertIn("#ff8800", mw.downloads_bar_progress.styleSheet().lower())
+        self.assertIn(mw._downloads_bar_fill_hex.lower(), mw.downloads_bar.styleSheet().lower())
+        self.assertIn("border-radius: 28px", mw.downloads_bar.styleSheet().lower())
 
         before = mw.task_manager.toggle_calls
         new_preview.pause_button.click()
@@ -1244,9 +1333,8 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertGreaterEqual(mw.width() - (bar.x() + bar.width()), 20)
         self.assertGreaterEqual(mw.height() - (bar.y() + bar.height()), 10)
         self.assertEqual(mw.downloads_bar_percent.text(), "42%")
-        self.assertEqual(
-            mw.downloads_bar_detail.text(), "10.6 MB/s · 15s remaining"
-        )
+        self.assertIn("10.6 MB/s", mw.downloads_bar.toolTip())
+        self.assertNotIn("10.6 MB/s", self._bar_text())
         pixmap = mw.grab()
         self.assertFalse(pixmap.isNull())
         path = out / "active-footer-800x410.png"

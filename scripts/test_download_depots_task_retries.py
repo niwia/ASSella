@@ -673,6 +673,42 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         self.assertEqual(unpack_and_process_manifest(container), member_bytes)
         print("  [PASS] ZIP container rejected as manifest, member extraction unaffected")
 
+    def test_15_manifest_gid_of_round_trip_and_mismatch(self):
+        """Internal GID must round-trip so stale filename-GID cache copies can be rejected."""
+        try:
+            from steam.core.manifest import DepotManifest
+        except ImportError:
+            self.skipTest("steam-py unavailable")
+
+        from utils.manifest_resolver import is_valid_manifest, manifest_gid_of
+
+        known_gid = 8208615362065820089
+        dm = DepotManifest()
+        dm.metadata.depot_id = 3302471
+        dm.metadata.gid_manifest = known_gid
+        data = dm.serialize(compress=False)
+
+        self.assertTrue(is_valid_manifest(data))
+        self.assertEqual(manifest_gid_of(data), known_gid)
+        # Zip-wrapped (compressed) serializations parse too, not bypass.
+        self.assertEqual(manifest_gid_of(dm.serialize(compress=True)), known_gid)
+        # Helper-level mismatch: internal GID differs from a requested GID.
+        self.assertNotEqual(manifest_gid_of(data), 7035917902856693658)
+
+        with tempfile.NamedTemporaryFile(suffix=".manifest", delete=False) as tf:
+            tf.write(data)
+            tf_path = tf.name
+        try:
+            self.assertEqual(manifest_gid_of(tf_path), known_gid)
+            self.assertEqual(manifest_gid_of(Path(tf_path)), known_gid)
+        finally:
+            os.remove(tf_path)
+
+        # Unavailable/bad input yields None, never raises (accept-as-before).
+        self.assertIsNone(manifest_gid_of(b"not a manifest"))
+        self.assertIsNone(manifest_gid_of(b""))
+        self.assertIsNone(manifest_gid_of("/nonexistent/3302471_8208615362065820089.manifest"))
+
 
 if __name__ == "__main__":
     unittest.main()

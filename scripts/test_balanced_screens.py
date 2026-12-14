@@ -439,13 +439,41 @@ class BalancedScreensTests(unittest.TestCase):
         self.assertEqual(shown(), pager._IDLE_MSG)
 
     def test_main_window_download_bar_and_media_ink_on_light(self):
+        from PyQt6.QtGui import QColor
+
+        from utils.color_utils import get_contrast_ratio
+
         mw = self.make_window(background=LIGHT_BG)
         mw._update_downloads_footer_style()
         self.assertNotIn("#FFFFFF", mw.downloads_bar.styleSheet())
         self.assertIn(":focus", mw.downloads_bar.styleSheet())
         self.assertNotIn("#FFFFFF", mw.downloads_bar_name.styleSheet())
-        self.assertNotIn("#FFFFFF", mw.downloads_bar_detail.styleSheet())
-        self.assertIn(DARK_ACCENT, mw.downloads_bar_progress.styleSheet())
+        # Pill redesign: the old detail/progress widgets are gone; the
+        # remaining text labels (name + %) carry the pill ink, and the
+        # accent-derived fill/track tokens must contrast with it.
+        self.assertIsNone(mw.downloads_bar_detail)
+        self.assertIsNone(mw.downloads_bar_progress)
+        self.assertNotIn("#FFFFFF", mw.downloads_bar_percent.styleSheet())
+        ink = _hex_color(mw.downloads_bar_name.styleSheet())
+        self.assertIsNotNone(ink)
+        self.assertEqual(_hex_color(mw.downloads_bar_percent.styleSheet()), ink)
+        self.assertGreaterEqual(
+            get_contrast_ratio(ink, mw._downloads_bar_track_hex), 2.99
+        )
+        self.assertGreaterEqual(
+            get_contrast_ratio(ink, mw._downloads_bar_fill_hex), 2.99
+        )
+        # Idle pill paints the track; the fill keeps the accent hue and
+        # the focus/checked border stays on the exact accent colour.
+        self.assertIn(
+            mw._downloads_bar_track_hex.lower(),
+            mw.downloads_bar.styleSheet().lower(),
+        )
+        fill_hue = QColor(mw._downloads_bar_fill_hex).hue()
+        accent_hue = QColor(DARK_ACCENT).hue()
+        hue_gap = abs(fill_hue - accent_hue)
+        self.assertLessEqual(min(hue_gap, 360 - hue_gap), 15)
+        self.assertIn(DARK_ACCENT, mw.downloads_bar.styleSheet())
         self.assertFalse(mw.downloads_bar.isVisible())  # idle: no bar noise
 
         mw.update_media_buttons_style()

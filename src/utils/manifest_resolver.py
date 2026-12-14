@@ -130,6 +130,52 @@ def is_valid_manifest(data: Union[bytes, str, Path]) -> bool:
     return ok
 
 
+def manifest_gid_of(data: Union[bytes, str, Path]) -> Optional[int]:
+    """Return the internal manifest GID of a DepotManifest, or None.
+
+    steam-py exposes it as ``DepotManifest.gid`` (backed by
+    ``metadata.gid_manifest``, not the payload); probe the payload too for
+    other builds. Same magic/import guards as validate_manifest_reason.
+    Never raises: any missing/unparseable input yields None.
+    """
+    try:
+        if isinstance(data, (str, Path)):
+            p = Path(data)
+            if not p.is_file():
+                return None
+            raw = p.read_bytes()
+        else:
+            raw = data
+        # DepotManifest also unwraps zip/compressed serializations (PK..).
+        if not raw or len(raw) < 16 or raw[:4] not in (b"\xd0\x17\xf6\x71", b"PK\x03\x04"):
+            return None
+        try:
+            from steam.core.manifest import DepotManifest
+        except Exception as e:
+            logger.debug(f"[ManifestResolver] steam.core.manifest unavailable for GID probe: {e}")
+            return None
+        dm = DepotManifest(raw)
+
+        def _pick(obj, *names):
+            for name in names:
+                value = getattr(obj, name, None) if obj is not None else None
+                if value:
+                    return value
+            return None
+
+        gid = (
+            _pick(dm, "gid")
+            or _pick(getattr(dm, "metadata", None), "gid_manifest", "gid")
+            or _pick(getattr(dm, "payload", None), "gid_manifest", "gid")
+        )
+        if not gid:
+            return None
+        return int(gid)
+    except Exception as e:
+        logger.debug(f"[ManifestResolver] Could not read manifest GID: {e}")
+        return None
+
+
 def restore_depot_symlinks(manifest_source: Union[str, Path, bytes], install_dir: Union[str, Path]) -> List[Tuple[str, str]]:
     """
     Scans a Steam DepotManifest for symlink entries (flag 512 or linktarget specified)

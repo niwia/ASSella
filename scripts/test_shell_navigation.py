@@ -1785,14 +1785,16 @@ class ShellNavigationTests(unittest.TestCase):
         self.assertEqual(
             terminal.active_game_card.sub_lbl.text(), "Downloading game files..."
         )
-        # The unified bar carries the live job and the long speed line (where
-        # exactly the text sits inside the bar is the footer's layout; it
-        # must reach the user somewhere).
+        # The pill carries the live job; the long speed line is
+        # tooltip/accessible-only now (no visible detail label), with
+        # the % painted on the pill itself. It must reach the user somewhere.
         self.assertTrue(mw.downloads_bar.isVisible())
         self.assertIn("Game Alpha", mw.downloads_bar_name.text())
+        self.assertIsNone(mw.downloads_bar_detail)
+        self.assertTrue(mw.downloads_bar_percent.text().endswith("%"))
         bar_text = " ".join(
             (
-                mw.downloads_bar_detail.text(),
+                mw.downloads_bar_percent.text(),
                 mw.downloads_bar.toolTip(),
                 mw.downloads_bar.accessibleDescription(),
             )
@@ -2089,7 +2091,10 @@ class ShellNavigationTests(unittest.TestCase):
             )
             self.app.processEvents()
             self.assertTrue(mw.downloads_bar.isVisible())
-            self.assertEqual(mw.downloads_bar_progress.value(), 55)
+            # Whole-pill progress: % label + gradient fill at 55%.
+            self.assertEqual(mw.downloads_bar_percent.text(), "55%")
+            self.assertEqual(mw._downloads_bar_fill_percent, 55)
+            self.assertIn("stop:0.55", mw.downloads_bar.styleSheet())
             self.assertTrue(mw.dashboard_widget.isVisible())
             self.assertTrue(terminal.refresh_updates_btn.isVisible())
             grab(mw, "shell_home_active.png")

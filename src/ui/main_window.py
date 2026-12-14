@@ -119,6 +119,11 @@ class MainWindow(
         self.downloads_bar_percent = None
         self.downloads_bar_progress = None
         self.downloads_bar_icon = None
+        self._downloads_bar_fill_percent = 0
+        self._downloads_bar_fill_hex = None
+        self._downloads_bar_track_hex = None
+        self._downloads_bar_ink_hex = None
+        self._downloads_bar_styling = False
         self.downloads_surface = None
         self._downloads_open = False
         self._downloads_saved_visibility = None
@@ -1636,22 +1641,23 @@ class MainWindow(
         self.ui_state.queue_widget.setVisible(False)
 
     def _create_downloads_bar(self) -> None:
-        """Compact raised bottom footer, visible only while work is active.
+        """Single-row compact pill footer, visible only while work is active.
 
-        A floating tinted card (20px side / 12px bottom breathing room in
-        its wrapper): small cached game thumbnail + elided name on the
-        left, a window-centred ~300px progress track with the percentage
-        immediately right and one centred eliding detail line below it,
-        and the icon-only Pause/Resume + Stop controls inset on the
-        right.  Phase words, the raw speed line and the queued count
-        live in the tooltip/accessible description, not on screen.
-        Only layouts (no intermediate widgets) sit inside the button and
-        every child carries a transparent background, so nothing covers
-        the footer's tint when the central widget's cascading QSS paints
-        its opaque background.  Children are mouse-transparent so the
-        whole bar is the click target on every page.  Hidden at idle
-        (no idle noise); the titlebar Downloads tab remains the
-        always-available entry.
+        A floating fully-rounded pill (20px side / 12px bottom breathing
+        room in its wrapper, margins unchanged): cached game thumbnail
+        (contain-fit, alpha-rounded) + elided name on the left, the
+        ``%`` label immediately left of the circular Pause/Resume +
+        Stop controls on the right.  The whole pill is the progress
+        bar -- its background gradient fill spans the progress
+        percentage.  Phase words, the raw speed line and the queued
+        count live in the tooltip/accessible description, not on
+        screen.  Only layouts (no intermediate widgets) sit inside the
+        button and every child carries a transparent background, so
+        nothing covers the pill's fill when the central widget's
+        cascading QSS paints its opaque background.  Children are
+        mouse-transparent so the whole pill is the click target on
+        every page.  Hidden at idle (no idle noise); the titlebar
+        Downloads tab remains the always-available entry.
         """
         # Bounded cache-only footer artwork state (single init site:
         # every real/bare window builds the bar through _setup_ui).
@@ -1663,6 +1669,12 @@ class MainWindow(
         self._downloads_artwork_current = None
         self._downloads_artwork_shown = None
         self._downloads_artwork_pool = None
+        # Pill fill/theme state (see _update_downloads_footer_style).
+        self._downloads_bar_fill_percent = 0
+        self._downloads_bar_fill_hex = None
+        self._downloads_bar_track_hex = None
+        self._downloads_bar_ink_hex = None
+        self._downloads_bar_styling = False
         bar = QPushButton(self.central_widget)
         bar.setObjectName("downloadsBar")
         bar.setAccessibleName("Downloads")
@@ -1675,91 +1687,36 @@ class MainWindow(
         bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         bar.clicked.connect(self.toggle_downloads_surface)
 
-        layout = QVBoxLayout(bar)
+        layout = QHBoxLayout(bar)
         layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(0)
-
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(8)
+        layout.setSpacing(8)
 
         # Left: cached-artwork thumbnail (tray-icon fallback) + elided name.
-        left = QHBoxLayout()
-        left.setContentsMargins(0, 0, 0, 0)
-        left.setSpacing(8)
-
         icon = QLabel(bar)
         icon.setObjectName("downloadsBarIcon")
         icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        icon.setFixedSize(36, 36)
+        icon.setFixedSize(40, 40)
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         icon.setStyleSheet("background: transparent; border: none;")
-        left.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
 
         name = ElidedLabel("", bar)
         name.setObjectName("downloadsBarName")
         name.setAccessibleName("Active download")
         name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         name.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        left.addWidget(name, 1)
-        row.addLayout(left, 1)
+        layout.addWidget(name, 1)
 
-        # Centre: constrained 300px track centred on the window itself,
-        # % immediately right of it (outside the centred span), one
-        # centred eliding detail line below.  Equal left/right stretches
-        # centre the fixed-width unit; a spacer on the track's left
-        # matching the % slot right of it (percent width + layout gap =
-        # 44px effective on both sides) puts the track's own centre
-        # exactly on the window centre.
-        track_width = 300
-        percent_width = 38
-        gap = 6
-        spacer_width = percent_width
-        center = QVBoxLayout()
-        center.setContentsMargins(0, 0, 0, 0)
-        center.setSpacing(3)
-
-        track_row = QHBoxLayout()
-        track_row.setContentsMargins(0, 0, 0, 0)
-        track_row.setSpacing(gap)
-
-        track_spacer = QLabel("", bar)
-        track_spacer.setObjectName("downloadsBarTrackSpacer")
-        track_spacer.setFixedSize(spacer_width, 6)
-        track_spacer.setStyleSheet("background: transparent; border: none;")
-        track_spacer.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        track_row.addWidget(track_spacer)
-
-        progress = QProgressBar(bar)
-        progress.setObjectName("downloadsBarProgress")
-        progress.setRange(0, 100)
-        progress.setValue(0)
-        progress.setTextVisible(False)
-        progress.setFixedSize(track_width, 6)
-        progress.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        track_row.addWidget(progress)
-
+        # "%" immediately left of the Pause control: the last slot
+        # before the right-hand button cluster (the name's stretch
+        # pushes this cluster to the pill's right edge).
         percent = QLabel("", bar)
         percent.setObjectName("downloadsBarPercent")
         percent.setAccessibleName("Download percent complete")
-        percent.setFixedWidth(percent_width)
-        percent.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        percent.setFixedWidth(42)
+        percent.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         percent.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        track_row.addWidget(percent)
-        center.addLayout(track_row)
-
-        # Mouse-transparent and tooltip-less by design: ElidedLabel
-        # clears its own tooltip on resize, so the full line lives on
-        # the bar's tooltip + this label's accessible description.
-        detail = ElidedLabel("", bar, enable_tooltip=False)
-        detail.setObjectName("downloadsBarDetail")
-        detail.setAccessibleName("Download progress")
-        detail.setFixedWidth(spacer_width + gap + track_width + gap + percent_width)
-        detail.setAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
-        detail.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        center.addWidget(detail)
-        row.addLayout(center)
-        row.setAlignment(center, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(percent, 0, Qt.AlignmentFlag.AlignVCenter)
 
         # Right (inset): the working icon-only Pause/Stop controls
         # (replacing the old duplicate progress section under the pager).
@@ -1770,7 +1727,6 @@ class MainWindow(
         right = QHBoxLayout()
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(6)
-        right.addStretch(1)
         sep = getattr(self, "_sep_label", None)
         if sep is not None:
             old_layout = getattr(self, "progress_controls_layout", None)
@@ -1788,14 +1744,18 @@ class MainWindow(
             if old_layout is not None:
                 old_layout.removeWidget(control)
             if isinstance(control, QPushButton):
+                from PyQt6.QtCore import QSize
+
                 control.setAutoDefault(False)
-                control.setFixedSize(28, 24)
+                control.setFixedSize(36, 36)
+                control.setIconSize(QSize(18, 18))
                 control.setCursor(Qt.CursorShape.PointingHandCursor)
                 control.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             right.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
-        row.addLayout(right, 1)
-
-        layout.addLayout(row, 1)
+        # QBoxLayout.addLayout takes no alignment: centre the sub-layout
+        # vertically via setAlignment, keeping stretch 0 (name stretches).
+        layout.addLayout(right, 0)
+        right.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         # Breathing room around the raised card: the wrapper (not the
         # button) owns the window-edge margins, and it shows/hides with
@@ -1813,9 +1773,12 @@ class MainWindow(
         self.downloads_bar = bar
         self.downloads_bar_wrapper = wrapper
         self.downloads_bar_name = name
-        self.downloads_bar_detail = detail
+        # No visible detail label / progress track any more: the pill
+        # itself is the progress bar.  Kept as None for existing
+        # getattr-guarded callers/tests that probe these attributes.
+        self.downloads_bar_detail = None
         self.downloads_bar_percent = percent
-        self.downloads_bar_progress = progress
+        self.downloads_bar_progress = None
         self.downloads_bar_icon = icon
         bar.setVisible(False)
         wrapper.setVisible(False)
@@ -1931,47 +1894,74 @@ class MainWindow(
     # AppID is still the footer's current one -- never stale art.
 
     def _downloads_artwork_pixmap(self, image) -> QPixmap:
-        """Centre-crop ``image`` to the square thumbnail slot (GUI thread)."""
+        """Contain-fit ``image`` whole into the square slot, rounded.
+
+        The full capsule is kept (``KeepAspectRatio`` -- no centre-crop
+        cutting the edges); the scaled image is centred on a square
+        transparent canvas and clipped to a rounded rect via an alpha
+        mask painted with QPainter, so corners are truly transparent.
+        """
+        from PyQt6.QtGui import QPainterPath
+
         icon = getattr(self, "downloads_bar_icon", None)
-        logical = icon.width() if icon is not None and icon.width() > 0 else 36
+        logical = icon.width() if icon is not None and icon.width() > 0 else 40
         dpr = float(icon.devicePixelRatioF()) if icon is not None else 1.0
         if not (dpr > 0):
             dpr = 1.0
         target = max(1, int(round(logical * dpr)))
-        side = min(image.width(), image.height())
-        if side <= 0:
+        if image is None or image.width() <= 0 or image.height() <= 0:
             return QPixmap()
-        x = (image.width() - side) // 2
-        y = (image.height() - side) // 2
-        cropped = image.copy(x, y, side, side)
-        scaled = cropped.scaled(
+        scaled = image.scaled(
             target, target,
-            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
-        pixmap = QPixmap.fromImage(scaled)
+        pixmap = QPixmap(target, target)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        radius = target * 0.28
+        clip = QPainterPath()
+        clip.addRoundedRect(0.0, 0.0, float(target), float(target), radius, radius)
+        painter.setClipPath(clip)
+        painter.drawImage(
+            (target - scaled.width()) // 2,
+            (target - scaled.height()) // 2,
+            scaled,
+        )
+        painter.end()
         if not pixmap.isNull():
             pixmap.setDevicePixelRatio(dpr)
         return pixmap
 
     def _refresh_downloads_bar_icon(self) -> None:
-        """Show the current game's cached art, else the tray glyph."""
+        """Show the current game's cached art, else the tray glyph.
+
+        Swapping the thumbnail also re-derives the pill theme (dominant
+        colour when art is shown, accent fallback on the tray glyph),
+        unless the footer style pass is already running (it calls this
+        and computes the same theme itself -- the guard stops a loop).
+        """
         icon = getattr(self, "downloads_bar_icon", None)
         if icon is None:
             return
         current = self._downloads_artwork_current
         image = self._downloads_artwork_cache.get(current) if current else None
+        shown = False
         if image is not None:
             pixmap = self._downloads_artwork_pixmap(image)
             if not pixmap.isNull():
                 icon.setPixmap(pixmap)
                 icon.setAccessibleName("Download artwork")
                 self._downloads_artwork_shown = current
-                return
-        accent = getattr(self, "accent_color", None) or "#a1c9fd"
-        icon.setPixmap(self._download_tray_pixmap(str(accent), size=24))
-        icon.setAccessibleName("Download")
-        self._downloads_artwork_shown = None
+                shown = True
+        if not shown:
+            accent = getattr(self, "accent_color", None) or "#a1c9fd"
+            icon.setPixmap(self._download_tray_pixmap(str(accent), size=28))
+            icon.setAccessibleName("Download")
+            self._downloads_artwork_shown = None
+        if not getattr(self, "_downloads_bar_styling", False):
+            self._update_downloads_footer_style()
 
     def _sync_downloads_bar_artwork(self, appid_value) -> None:
         """Point the footer thumbnail at ``appid_value`` (resetting first).
@@ -2083,24 +2073,93 @@ class MainWindow(
         if wrapper is not None:
             wrapper.setVisible(bool(visible))
 
-    def _update_downloads_footer_style(self) -> None:
-        """Style the raised bottom footer from surface/accent tokens.
+    def _apply_downloads_bar_pill_style(self) -> None:
+        """Repaint the pill background gradient at the current fill %.
 
-        The card fill blends the window background toward the accent so
-        it stays visually distinct on dark and light themes alike.  The
-        wrapper and every child re-assert transparent backgrounds here:
-        the central widget's cascading QSS (re-applied on every theme
-        change) would otherwise paint its opaque background over the
-        tint through any unstyled intermediate widget.
+        Lightweight by design: only the bar stylesheet is rebuilt, so
+        ``_set_downloads_bar`` can call it on integer-% changes without
+        re-deriving the theme or the thumbnail.  Falls back to a full
+        footer style pass when no theme has been derived yet.
         """
+        bar = getattr(self, "downloads_bar", None)
+        if bar is None:
+            return
+        fill_hex = getattr(self, "_downloads_bar_fill_hex", None)
+        track_hex = getattr(self, "_downloads_bar_track_hex", None)
+        if not fill_hex or not track_hex:
+            self._update_downloads_footer_style()
+            return
         accent = getattr(self, "accent_color", None) or "#a1c9fd"
-        # Ink follows the window background (readable on light themes,
-        # where old hard-coded white hover/status text vanished).
-        from utils.color_utils import get_best_foreground_color, surface_overlay_rgb
+        accent_color = QColor(str(accent))
+        border_hex = accent_color.name() if accent_color.isValid() else "#a1c9fd"
+        _bg = str(getattr(self, "background_color", "#111318") or "#111318")
+        from utils.color_utils import surface_overlay_rgb
+
+        _ov = surface_overlay_rgb(_bg)
+        percent = getattr(self, "_downloads_bar_fill_percent", 0)
+        try:
+            percent = max(0, min(100, int(percent)))
+        except (TypeError, ValueError):
+            percent = 0
+        if percent <= 0:
+            gradient = track_hex
+        elif percent >= 100:
+            gradient = fill_hex
+        else:
+            stop = f"{percent / 100:.2f}"
+            gradient = (
+                "qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+                f"stop:0 {fill_hex}, stop:{stop} {fill_hex}, "
+                f"stop:{stop} {track_hex}, stop:1 {track_hex})"
+            )
+        bar.setStyleSheet(
+            "QPushButton#downloadsBar {"
+            f" background: {gradient};"
+            f" border: 1px solid rgba({_ov}, 0.24);"
+            " border-radius: 28px;"
+            " padding: 0px; }"
+            f"QPushButton#downloadsBar:hover {{ background: {gradient};"
+            f" border: 1px solid rgba({_ov}, 0.36); }}"
+            f"QPushButton#downloadsBar:pressed {{ background: {gradient}; }}"
+            f"QPushButton#downloadsBar:checked {{ background: {gradient};"
+            f" border: 1px solid {border_hex}; }}"
+            f"QPushButton#downloadsBar:focus {{ border: 1px solid {border_hex}; }}"
+        )
+
+    def _update_downloads_footer_style(self) -> None:
+        """Style the pill from surface/accent/dominant-colour tokens.
+
+        With cached artwork the theme follows the thumbnail's dominant
+        colour: the track is that colour darkened
+        (``get_dark_container_color``) and the fill is the dominant
+        colour contrast-adjusted (value stepped until the chosen ink
+        reaches a 3:1 ratio on it, via ``get_contrast_ratio``); the ink
+        itself is the WCAG-best foreground on the track, so text stays
+        readable on both zones.  Without artwork the existing accent
+        fallback applies (tinted track, accent fill, same adjustment).
+        The radius is height/2 (56px pill -> 28px) for fully rounded
+        ends.  The wrapper and every child re-assert transparent
+        backgrounds here: the central widget's cascading QSS would
+        otherwise paint its opaque background over the fill.
+        """
+        if getattr(self, "_downloads_bar_styling", False):
+            return
+        self._downloads_bar_styling = True
+        try:
+            self._update_downloads_footer_style_inner()
+        finally:
+            self._downloads_bar_styling = False
+
+    def _update_downloads_footer_style_inner(self) -> None:
+        accent = getattr(self, "accent_color", None) or "#a1c9fd"
+        from utils.color_utils import (
+            get_best_foreground_color,
+            get_contrast_ratio,
+            surface_overlay_rgb,
+        )
 
         _bg = str(getattr(self, "background_color", "#111318") or "#111318")
         _ov = surface_overlay_rgb(_bg)
-        _ink = get_best_foreground_color(_bg, dark_color="#121214", light_color="#FFFFFF")
         _accent = QColor(str(accent))
         if not _accent.isValid():
             _accent = QColor("#a1c9fd")
@@ -2115,53 +2174,72 @@ class MainWindow(
                 round(_bg_color.blue() + (_accent.blue() - _bg_color.blue()) * amount),
             ).name()
 
+        def _contrast_adjusted_fill(base_hex: str, ink_hex: str) -> str:
+            color = QColor(base_hex)
+            if not color.isValid():
+                return base_hex
+            lighten = ink_hex.upper() != "#FFFFFF"
+            for _ in range(26):
+                if get_contrast_ratio(color.name(), ink_hex) >= 3.0:
+                    break
+                h, s, v, a = color.getHsv()
+                v = min(255, v + 10) if lighten else max(0, v - 10)
+                color = QColor.fromHsv(h, s, v, a)
+            return color.name()
+
+        # Theme base: dominant colour of the shown thumbnail, else accent.
+        track_hex = None
+        base_hex = _accent.name()
+        current = getattr(self, "_downloads_artwork_current", None)
+        cache = getattr(self, "_downloads_artwork_cache", None) or {}
+        image = cache.get(current) if current else None
+        if image is not None:
+            try:
+                from utils.color_utils import (
+                    extract_dominant_color,
+                    get_dark_container_color,
+                )
+
+                pixmap = self._downloads_artwork_pixmap(image)
+                dominant = (
+                    extract_dominant_color(pixmap, app_id=str(current))
+                    if not pixmap.isNull()
+                    else None
+                )
+            except Exception:
+                logger.debug("Footer dominant colour failed", exc_info=True)
+                dominant = None
+            if dominant is not None and dominant.isValid():
+                track_hex = get_dark_container_color(dominant.name())
+                base_hex = dominant.name()
+        if track_hex is None:
+            track_hex = _tint(0.16)
+        ink_hex = get_best_foreground_color(
+            track_hex, dark_color="#121214", light_color="#FFFFFF"
+        )
+        fill_hex = _contrast_adjusted_fill(base_hex, ink_hex)
+        self._downloads_bar_track_hex = track_hex
+        self._downloads_bar_fill_hex = fill_hex
+        self._downloads_bar_ink_hex = ink_hex
+
         wrapper = getattr(self, "downloads_bar_wrapper", None)
         if wrapper is not None:
             wrapper.setStyleSheet("background: transparent; border: none;")
-        bar = getattr(self, "downloads_bar", None)
-        if bar is not None:
-            bar.setStyleSheet(
-                "QPushButton#downloadsBar {"
-                f" background-color: {_tint(0.16)};"
-                f" border: 1px solid rgba({_ov}, 0.24);"
-                " border-radius: 10px;"
-                " padding: 0px; }"
-                f"QPushButton#downloadsBar:hover {{ background-color: {_tint(0.22)}; }}"
-                f"QPushButton#downloadsBar:pressed {{ background-color: {_tint(0.30)}; }}"
-                f"QPushButton#downloadsBar:checked {{ background-color: {_tint(0.22)}; }}"
-                f"QPushButton#downloadsBar:focus {{ border: 1px solid {_accent.name()}; }}"
-            )
+        self._apply_downloads_bar_pill_style()
         icon = getattr(self, "downloads_bar_icon", None)
         if icon is not None:
             icon.setStyleSheet("background: transparent; border: none;")
             # Cached artwork survives a theme change; otherwise the tray.
             self._refresh_downloads_bar_icon()
-        name = getattr(self, "downloads_bar_name", None)
-        if name is not None:
-            name.setStyleSheet(
-                f"font-size: 12px; font-weight: 600; color: {_ink};"
-                " background: transparent; border: none;"
-            )
-        percent = getattr(self, "downloads_bar_percent", None)
-        if percent is not None:
-            percent.setStyleSheet(
-                f"font-size: 12px; font-weight: 600; color: {_ink};"
-                " background: transparent; border: none;"
-            )
-        detail = getattr(self, "downloads_bar_detail", None)
-        if detail is not None:
-            detail.setStyleSheet(
-                f"font-size: 11px; font-weight: 500; color: rgba({_ov}, 0.70);"
-                " background: transparent; border: none;"
-            )
-        progress = getattr(self, "downloads_bar_progress", None)
-        if progress is not None:
-            progress.setStyleSheet(
-                "QProgressBar {"
-                f" background-color: rgba({_ov}, 0.16); border: none; border-radius: 3px;"
-                " }"
-                f"QProgressBar::chunk {{ background-color: {_accent.name()}; border-radius: 3px; }}"
-            )
+        for label in (
+            getattr(self, "downloads_bar_name", None),
+            getattr(self, "downloads_bar_percent", None),
+        ):
+            if label is not None:
+                label.setStyleSheet(
+                    f"font-size: 12px; font-weight: 600; color: {ink_hex};"
+                    " background: transparent; border: none;"
+                )
 
     def _update_downloads_button_text(self) -> None:
         """Refresh the bottom bar (and Downloads tab tooltip) from the
@@ -2318,15 +2396,16 @@ class MainWindow(
     def _set_downloads_bar(
         self, name: str, detail: str, progress_value, full_detail: str = ""
     ) -> None:
-        """Paint the footer: name, centred track, %, and detail below.
+        """Paint the pill: name, %, and the whole-pill progress fill.
 
-        The percentage is derived from ``progress_value`` and painted in
-        its own label immediately right of the track (empty when the
-        value is indeterminate/failed/queue-only, which also clears any
-        stale bar value).  ``detail`` is the centred line below the
-        track; ``full_detail`` carries the phase word, the raw speed
-        line and the queued count into the tooltip/accessible
-        description so nothing is lost by compacting the strip.
+        ``detail`` is accepted for caller compatibility but never shown:
+        the pill is single-row, so the phase word, raw speed line and
+        queued count (``full_detail``) live only in the tooltip /
+        accessible description.  The percentage is derived from
+        ``progress_value`` and painted immediately left of Pause (empty
+        when indeterminate/failed/queue-only, which also clears the
+        fill to the track).  The gradient is rebuilt only when the
+        integer percent actually changes.
         """
         bar = getattr(self, "downloads_bar", None)
         if bar is None:
@@ -2336,26 +2415,17 @@ class MainWindow(
             name_label.setText(name)
         if name_label is not None:
             name_label.setToolTip(name)
-        detail_label = getattr(self, "downloads_bar_detail", None)
         full = str(full_detail or detail or "").strip()
-        if detail_label is not None:
-            if detail_label.text() != detail:
-                detail_label.setText(detail)
-            # No setToolTip here: ElidedLabel clears it on resize and the
-            # label is mouse-transparent; the bar tooltip (below) and
-            # this accessible description carry the full line.
-            detail_label.setAccessibleDescription(full or detail)
-        # None (failed / queue-only) must clear any stale bar value.
         value = None
         if progress_value is not None:
             try:
                 value = max(0, min(100, int(progress_value)))
             except (TypeError, ValueError):
                 value = None
-        bar_progress = getattr(self, "downloads_bar_progress", None)
-        if bar_progress is not None:
-            if bar_progress.value() != (value or 0):
-                bar_progress.setValue(value or 0)
+        fill_percent = value if value is not None else 0
+        if getattr(self, "_downloads_bar_fill_percent", 0) != fill_percent:
+            self._downloads_bar_fill_percent = fill_percent
+            self._apply_downloads_bar_pill_style()
         percent_label = getattr(self, "downloads_bar_percent", None)
         if percent_label is not None:
             percent_text = f"{value}%" if value is not None else ""
@@ -2370,8 +2440,8 @@ class MainWindow(
             if getattr(self, "_downloads_open", False)
             else "Show downloads"
         )
-        description = " · ".join(p for p in (name, full) if p)
-        bar.setToolTip(f"{description} — {hint}" if description else hint)
+        description = " \u00b7 ".join(p for p in (name, full) if p)
+        bar.setToolTip(f"{description} \u2014 {hint}" if description else hint)
         bar.setAccessibleDescription(
             f"{description}. {hint}" if description else hint
         )
@@ -2444,10 +2514,9 @@ class MainWindow(
         info = getattr(self, "_downloads_active_info", ("", "", "", None))
         active_appid = info[3] if info and len(info) > 3 else None
         self._sync_downloads_bar_artwork(active_appid)
-        # On-screen: the percentage lives right of the track (painted by
-        # _set_downloads_bar from progress_value); the centred detail
-        # below carries only the compact speed while running.  The phase
-        # word, raw speed line and queued count go to the tooltip.
+        # On-screen: the percentage sits immediately left of Pause and
+        # the whole pill fills to it.  The phase word, raw speed line
+        # and queued count go to the tooltip/accessible description.
         progress = getattr(state, "progress", None)
         progress_value = None
         if progress is not None and phase != "failed":
@@ -2456,13 +2525,6 @@ class MainWindow(
             except (TypeError, ValueError):
                 pass
         speed_text = str(getattr(state, "speed_text", "") or "").strip()
-        visible = []
-        if speed_text and phase == "running":
-            compact = self._compact_downloads_speed_text(
-                speed_text, stealth=self._downloads_job_is_proxied()
-            )
-            if compact:
-                visible.append(compact)
         full = []
         phase_words = {
             "paused": "Paused",
@@ -2475,14 +2537,17 @@ class MainWindow(
         if progress_value is not None:
             full.append(f"{progress_value}%")
         if speed_text and phase == "running":
-            full.append(speed_text)
+            if self._downloads_job_is_proxied():
+                full.append(f"[Stealth] {speed_text}")
+            else:
+                full.append(speed_text)
         if count > 0:
             full.append(f"{count} queued")
         self._set_downloads_bar(
             name or "Downloads",
-            " · ".join(visible),
+            "",
             progress_value,
-            full_detail=" · ".join(full),
+            full_detail=" \u00b7 ".join(full),
         )
 
     def _sync_downloads_from_status(self, state) -> None:
@@ -2558,7 +2623,7 @@ class MainWindow(
             QPushButton {{
                 background-color: transparent;
                 border: 1px solid transparent;
-                border-radius: 4px;
+                border-radius: 18px;
                 color: {accent};
                 padding: 0px;
             }}

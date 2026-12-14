@@ -480,5 +480,63 @@ class DownloadsPreviewArtworkTests(unittest.TestCase):
         self.assert_no_forbidden_calls()
 
 
+class DownloadsBarThumbnailTests(unittest.TestCase):
+    """Footer pill thumbnail: contain-fit whole capsule, alpha-rounded."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _app()
+
+    def _pixmap_for(self, image):
+        from ui.main_window import MainWindow
+
+        mw = MainWindow.__new__(MainWindow)
+        mw.downloads_bar_icon = None  # fall back to the 40px slot
+        return mw._downloads_artwork_pixmap(image)
+
+    def _solid(self, width, height, color):
+        image = QImage(width, height, QImage.Format.Format_RGB32)
+        image.fill(QColor(color))
+        return image
+
+    def test_wide_art_contained_not_centre_cropped(self):
+        pixmap = self._pixmap_for(self._solid(96, 48, "#c02828"))
+        self.assertFalse(pixmap.isNull())
+        self.assertEqual(pixmap.width(), 40)
+        self.assertEqual(pixmap.height(), 40)
+        image = pixmap.toImage()
+        # Letterboxed: top/bottom centres are transparent (a centre
+        # crop would paint the edges), the middle row is the art.
+        self.assertEqual(image.pixelColor(20, 0).alpha(), 0)
+        self.assertEqual(image.pixelColor(20, 39).alpha(), 0)
+        centre = image.pixelColor(20, 20)
+        self.assertGreater(centre.alpha(), 200)
+        self.assertGreater(centre.red(), 150)
+
+    def test_tall_art_contained_not_centre_cropped(self):
+        pixmap = self._pixmap_for(self._solid(48, 96, "#2848c0"))
+        image = pixmap.toImage()
+        self.assertEqual(image.pixelColor(0, 20).alpha(), 0)
+        self.assertEqual(image.pixelColor(39, 20).alpha(), 0)
+        centre = image.pixelColor(20, 20)
+        self.assertGreater(centre.alpha(), 200)
+        self.assertGreater(centre.blue(), 150)
+
+    def test_corners_alpha_rounded_centre_opaque(self):
+        pixmap = self._pixmap_for(self._solid(48, 48, "#28a028"))
+        image = pixmap.toImage()
+        for x, y in ((0, 0), (39, 0), (0, 39), (39, 39)):
+            self.assertEqual(image.pixelColor(x, y).alpha(), 0, (x, y))
+        centre = image.pixelColor(20, 20)
+        self.assertGreater(centre.alpha(), 200)
+        self.assertGreater(centre.green(), 130)
+        # Edge midpoints survive the rounding.
+        self.assertGreater(image.pixelColor(20, 2).alpha(), 200)
+        self.assertGreater(image.pixelColor(2, 20).alpha(), 200)
+
+    def test_empty_image_returns_null_pixmap(self):
+        self.assertTrue(self._pixmap_for(QImage()).isNull())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
