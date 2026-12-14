@@ -357,5 +357,77 @@ class HealthSummarySyncTests(unittest.TestCase):
         self.assertEqual(dialog.health_summary_detail_lbl.text().count("•"), 1)
 
 
+class HealthSummaryEvalTests(unittest.TestCase):
+    """Pure decisions of the Qt-free summary evaluator (no widgets)."""
+
+    def _eval(self, binary, version, process, **extra):
+        from ui.dialogs.settings_tabs.health_summary import evaluate_health_summary
+
+        return evaluate_health_summary(binary, version, process, **extra)
+
+    def test_healthy_trio_is_ok_with_up_to_date_wording(self):
+        kind, title, detail = self._eval(
+            ("ok", "Detected", True),
+            ("ok", "Up to date!", True),
+            ("ok", "Active", True),
+        )
+        self.assertEqual(kind, "ok")
+        self.assertEqual(title, "All systems go")
+        self.assertEqual(detail, "SLSsteam is detected, up to date and running.")
+
+    def test_multiple_problems_are_all_listed_in_order(self):
+        kind, title, detail = self._eval(
+            ("error", "Not Detected", True),
+            ("warn", "Update!", True),
+            ("warn", "Inactive", True),
+        )
+        self.assertEqual(kind, "error")
+        self.assertEqual(title, "3 health issue(s) need attention")
+        self.assertEqual(detail.count("•"), 3)
+        self.assertTrue(detail.startswith("• SLSsteam not detected"))
+
+    def test_missing_binary_suppresses_dependent_restatements(self):
+        kind, title, detail = self._eval(
+            ("error", "Not Detected", True),
+            ("neutral", "Not Installed", True),
+            ("neutral", "Inactive", True),
+        )
+        self.assertEqual(kind, "error")
+        self.assertEqual(title, "SLSsteam not detected")
+        self.assertEqual(detail.count("•"), 1)
+
+    def test_pending_stays_pending(self):
+        kind, title, detail = self._eval(
+            ("ok", "Detected", True),
+            ("neutral", "Checking...", True),
+            ("ok", "Active", True),
+        )
+        self.assertEqual(kind, "neutral")
+        self.assertEqual(title, "Checking SLSsteam…")
+        self.assertIn("Checking the SLSsteam version", detail)
+
+    def test_missing_tile_counts_as_unknown(self):
+        kind, title, _detail = self._eval(
+            ("ok", "Detected", True),
+            ("ok", "Up to date!", True),
+            None,
+        )
+        self.assertEqual(kind, "neutral")
+        self.assertEqual(title, "SLSsteam status unknown")
+
+    def test_pysocks_and_config_join_the_problems(self):
+        kind, title, detail = self._eval(
+            ("ok", "Detected", True),
+            ("warn", "Update!", True),
+            ("warn", "Inactive", True),
+            pysocks_text="PySocks missing — Stealth-routed updates will fail.",
+            config_text="[!] SLS config has 2 issue(s) needing fix",
+        )
+        self.assertEqual(kind, "warn")
+        self.assertEqual(title, "4 health issue(s) need attention")
+        self.assertIn("PySocks missing", detail)
+        self.assertIn("SLS config needs repair/resync", detail)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

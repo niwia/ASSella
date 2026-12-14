@@ -6,7 +6,8 @@ replace the current ticks with one set of depot ids. The rules behind those
 sets - which depots Steam would install, which a platform preset wants, which
 the DLC rules allow - live in ``selection_policy`` and are pinned here against
 plain depot dictionaries and fake recommender functions: no display, no Steam
-install, no network.
+install, no network. How the content-grouped view groups depot rows into
+base game and add-ons is pinned the same way, against plain row snapshots.
 
     python3 scripts/test_selection_policy.py
 """
@@ -208,29 +209,165 @@ def main() -> int:
     check(sp.counts_toward_select_all("missing", True) is False,
           "a hidden Hubcap-only depot is still not a tick")
 
+    # ---------------------------------------------- content grouping (Qt-free)
+    print("=== how the content view groups depots ===")
+    from ui.dialogs.depot_selection import content_groups as cg
+
+    def crow(row, depot_id, **kw):
+        return cg.DepotRow(row=row, depot_id=str(depot_id), **kw)
+
+    grouped = cg.group_depots(
+        [
+            crow(0, "401", cfg="[Windows] My Game content", size_text="2 GB", checked=True),
+            crow(7, "402", owner="900", cfg="[DLC 1] My Game - Extra Pack", size_text="1 GB", checked=True),
+            crow(8, "403", owner="900", cfg="[DLC 1] My Game - Extra Pack (Linux)", size_text="512 KB"),
+        ],
+        "400", catalog={"900": "My Game - Extra Pack"}, game_name="My Game",
+    )
+    base = grouped["400"]
+    check(base.name == "Depots" and base.category == "game",
+          "base-game depots form the Depots group in the game category")
+    check(base.depots[0].row == 0 and base.depots[0].size == 2_000_000_000,
+          "the source row index and parsed size survive grouping")
+    dlc = grouped["900"]
+    check(dlc.name == "Extra Pack" and dlc.category == "dlc",
+          "a depot mapped to its DLC app groups under the shortened catalog name")
+    check([d.row for d in dlc.depots] == [7, 8] and dlc.checked_count == 1
+          and dlc.picked_size == 1_000_000_000 and dlc.total_size == 1_000_512_000,
+          "both DLC depots share one group, with its counts and sizes")
+
+    license_row = cg.group_depots(
+        [crow(0, "901", cfg="[DLC 2] My Game - Extra Pack", size_text="DlcData")],
+        "400", catalog={"901": "My Game - Extra Pack"}, game_name="My Game",
+    )
+    lic = license_row["901"].depots[0]
+    check(lic.tag == "license" and lic.size_text == "" and lic.size == 0,
+          "the DLC app itself in the catalog is a license row with no size shown")
+
+    unmapped = cg.group_depots(
+        [crow(0, "410", cfg="[DLC 3] Pack", size_text="1 GB"),
+         crow(1, "411", cfg="[DLC 3] Pack", size_text="1 GB")],
+        "400",
+    )
+    check(len(unmapped["name:pack"].depots) == 2 and unmapped["name:pack"].name == "Pack",
+          "unmapped DLC depots split by language/OS still form one named group")
+
+    tagged = cg.group_depots(
+        [
+            crow(0, "420", cfg="[Steam Owned] Bonus", owned=True, enabled=False, size_text="1 GB"),
+            crow(1, "421", kind="unreleased", cfg="[Unreleased] Future"),
+            crow(2, "422", kind="hidden_depot", cfg="[Linux] Other bin", size_text="1 GB"),
+            crow(3, "228980", cfg="Redist", size_text="512 KB"),
+            crow(4, "228981", cfg="Redist 2", owned=True, enabled=False),
+            crow(5, "423", kind="expander", cfg="More"),
+        ],
+        "400",
+    )["400"]
+    check([d.depot_id for d in tagged.depots] == ["420", "421", "422", "228980", "228981"],
+          "expander rows are skipped")
+    check([d.tag for d in tagged.depots] == ["owned", "unreleased", "other OS", "shared", "owned"],
+          "status tags follow the table: owned wins, then unreleased, other OS and shared redist")
+    check(tagged.depots[0].name == "Bonus" and tagged.depots[0].selectable is False
+          and tagged.depots[2].selectable is True,
+          "a status prefix becomes a tag, not part of the label")
+
+    missing = cg.group_depots(
+        [
+            crow(3, "430", kind="missing", cfg="[Missing] Pack depot", size_text="1 GB"),
+            crow(4, "431", kind="missing", owner="431", cfg="[Missing] Pack depot", size_text="1 GB"),
+        ],
+        "400", catalog={"900": "Pack"},
+        missing_info={"430": {"dlcappid": "900"}, "431": {"dlcappid": "900"}},
+    )["900"]
+    check([d.row for d in missing.depots] == [3, 4] and missing.status == "no key"
+          and missing.depots[0].name == "Pack depot",
+          "a missing depot with no (or its own) owner resolves to its DLC app and has no key")
+
+    mixed = cg.group_depots(
+        [
+            crow(0, "401", cfg="Base content", size_text="2 GB", checked=True),
+            crow(1, "450", owner="902", cfg="[DLC] Soundtrack", size_text="1 GB"),
+            crow(4, "453", owner="902", cfg="[DLC] Soundtrack Linux", size_text="512 KB"),
+            crow(2, "451", owner="903", cfg="[DLC] Art", size_text="1 GB"),
+            crow(3, "452", owner="904", cfg="[DLC] Pack", size_text="1 GB"),
+        ],
+        "400",
+        catalog={"902": "My Game - Original Soundtrack", "903": "My Game - Art Book",
+                 "904": "My Game - Extra Levels"},
+        game_name="My Game",
+    )
+    check([g.category for g in cg.ordered_groups(mixed, "400")] == ["game", "dlc", "music", "extras"],
+          "groups order by category: game, DLC, soundtracks, extras")
+    check([g.key for g in cg.ordered_groups(mixed, "400", "sound")] == ["902"],
+          "the filter matches a group by its name")
+    check([g.key for g in cg.ordered_groups(mixed, "400", "452")] == ["904"],
+          "or by a depot id inside it")
+    check([d.depot_id for _k, d in cg.ordered_depots(mixed, "400", "linux")] == ["453"],
+          "when the group name misses, the depot filter keeps only matching depots")
+    check([d.depot_id for _k, d in cg.ordered_depots(mixed, "400", "sound")] == ["450", "453"],
+          "but a matching group name keeps all of its depots")
+
+    by_status = cg.group_depots(
+        [
+            crow(0, "460", kind="missing", owner="910", cfg="[Missing] Aardvark pack"),
+            crow(1, "461", owner="911", cfg="[DLC] Zebra pack"),
+        ],
+        "400", catalog={"910": "Aardvark pack", "911": "Zebra pack"},
+    )
+    check([g.key for g in cg.ordered_groups(by_status, "400")] == ["400", "911", "910"],
+          "within a category a ready group sorts before one with no key, whatever the name")
+
+    shared_title = cg.group_depots(
+        [
+            crow(0, "470", owner="920", cfg="[DLC 1] Witcher Tale - Pack A", size_text="1 GB"),
+            crow(1, "471", owner="921", cfg="[DLC 2] Witcher Tale - Pack B", size_text="1 GB"),
+            crow(2, "472", owner="922", cfg="[DLC 3] Witcher Tale - Pack C", size_text="1 GB"),
+        ],
+        "400",
+        catalog={"920": "Witcher Tale - Pack A", "921": "Witcher Tale - Pack B",
+                 "922": "Witcher Tale - Pack C"},
+        game_name="Other Game",
+    )
+    check(shared_title["920"].name == "Pack A" and shared_title["920"].full_name == "Witcher Tale - Pack A",
+          "a title most DLCs share is dropped from group names, kept as the full name")
+    check("Witcher" not in shared_title["920"].depots[0].name,
+          "and from the depot label under it")
+
+    empty = cg.group_depots([crow(0, "480", kind="expander")], "400")
+    check(empty["400"].name == "Depots" and empty["400"].depots == [] and empty["400"].status == "owned",
+          "the base group always exists, even with no depots")
+    check(cg.parse_size("1.5 GB") == 1_500_000_000 and cg.parse_size("512 KB") == 512_000
+          and cg.parse_size("nonsense") == 0,
+          "sizes parse the way the classic table writes them")
+    check(cg.fmt_size(2_000_000_000) == "2.0 GB" and cg.fmt_size(512_000) == "512 KB",
+          "and format back the same way")
+
     # ------------------------------------------------------- Qt stays out
-    print("=== the module stays Qt-free ===")
+    print("=== the modules stay Qt-free ===")
     import subprocess
 
     probe = (
         "import importlib.util, sys\n"
-        "spec = importlib.util.spec_from_file_location('selection_policy_probe', sys.argv[1])\n"
+        "spec = importlib.util.spec_from_file_location('qt_free_probe', sys.argv[1])\n"
         "module = importlib.util.module_from_spec(spec)\n"
-        "sys.modules['selection_policy_probe'] = module\n"
+        "sys.modules['qt_free_probe'] = module\n"
         "spec.loader.exec_module(module)\n"
-        "assert callable(module.dlc_auto_selection), 'module did not load'\n"
+        "assert callable(getattr(module, sys.argv[2], None)), 'module did not load'\n"
         "assert 'PyQt6' not in sys.modules, 'PyQt6 was imported: ' + str(sorted(\n"
         "    m for m in sys.modules if m.startswith('PyQt6')))\n"
         "print('clean')\n"
     )
-    result = subprocess.run(
-        [sys.executable, "-c", probe, str(SRC_DIR / "ui" / "dialogs" / "depot_selection" / "selection_policy.py")],
-        capture_output=True, text=True, cwd=str(REPO_ROOT),
-    )
-    check(result.returncode == 0 and "clean" in result.stdout,
-          "the policy loads on its own without pulling PyQt6 in")
-    if result.returncode != 0:
-        print(f"    {result.stderr.strip().splitlines()[-1] if result.stderr else 'no output'!s}")
+    for filename, fn in (("selection_policy.py", "dlc_auto_selection"),
+                         ("content_groups.py", "group_depots")):
+        result = subprocess.run(
+            [sys.executable, "-c", probe,
+             str(SRC_DIR / "ui" / "dialogs" / "depot_selection" / filename), fn],
+            capture_output=True, text=True, cwd=str(REPO_ROOT),
+        )
+        check(result.returncode == 0 and "clean" in result.stdout,
+              f"{filename} loads on its own without pulling PyQt6 in")
+        if result.returncode != 0:
+            print(f"    {result.stderr.strip().splitlines()[-1] if result.stderr else 'no output'!s}")
 
     print(f"\n{'=' * 60}")
     if _failures:

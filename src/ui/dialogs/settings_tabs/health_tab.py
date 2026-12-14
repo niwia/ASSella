@@ -300,15 +300,7 @@ def create_rec_setting_row(title: str, desc: str, checkbox: QCheckBox) -> QWidge
 
 
 def _sync_health_summary(dialog) -> None:
-    """Update the top summary banner from the tiles' last set_state() answers.
-
-    Honest by construction: green only when binary, version and process are
-    all "ok". Every independent non-ok tile (plus the PySocks/config
-    findings, when present) is listed -- a real problem must not hide
-    behind whichever check happened to be evaluated first -- while
-    pending ("Checking...") tiles stay neutral instead of being dressed
-    up as failures, and a healthy trio still reads "All systems go".
-    """
+    """Update the top summary banner from the tiles' last set_state() answers."""
     title_lbl = getattr(dialog, "health_summary_title_lbl", None)
     detail_lbl = getattr(dialog, "health_summary_detail_lbl", None)
     if title_lbl is None or detail_lbl is None:
@@ -320,135 +312,17 @@ def _sync_health_summary(dialog) -> None:
         text = btn.status_lbl.text() if getattr(btn, "status_lbl", None) else ""
         return getattr(btn, "_tile_state", "neutral"), text, True
 
-    bin_state, bin_text, bin_present = _tile(getattr(dialog, "health_sls_bin_btn", None))
-    ver_state, ver_text, ver_present = _tile(getattr(dialog, "health_sls_ver_btn", None))
-    proc_state, proc_text, proc_present = _tile(getattr(dialog, "health_sls_proc_btn", None))
-
-    # (source, kind, message, single-issue title); kind follows the banner
-    # palette: "error"/"warn" are problems, "neutral" is pending/unknown.
-    issues: list[tuple[str, str, str, str]] = []
-
-    bin_missing = bin_present and (bin_state == "error" or bin_text == "Not Detected")
-    if not bin_present:
-        pass  # counted once as "status unknown" below
-    elif bin_missing:
-        issues.append((
-            "binary", "error",
-            "SLSsteam not detected. Install SLSsteam with h3adcrab below, then Refresh.",
-            "SLSsteam not detected",
-        ))
-    elif bin_text.startswith("Checking"):
-        issues.append((
-            "binary", "neutral",
-            "Checking for the SLSsteam binary…",
-            "Checking SLSsteam…",
-        ))
-    elif bin_state != "ok":
-        issues.append((
-            "binary", "neutral",
-            "SLSsteam binary status unknown. Refresh to check again.",
-            "SLSsteam status unknown",
-        ))
-
-    if not ver_present:
-        pass  # counted once as "status unknown" below
-    elif ver_text.startswith("Checking"):
-        issues.append((
-            "version", "neutral",
-            "Checking the SLSsteam version…",
-            "Checking SLSsteam…",
-        ))
-    elif ver_state == "warn":
-        issues.append((
-            "version", "warn",
-            "SLSsteam update available. Run h3adcrab below to update.",
-            "SLSsteam update available",
-        ))
-    elif ver_state == "error":
-        issues.append((
-            "version", "error",
-            "SLSsteam version could not be confirmed. Refresh to check again.",
-            "Version not confirmed",
-        ))
-    elif ver_state != "ok" and not (bin_missing and ver_text == "Not Installed"):
-        # Neutral answers (Unverified / Headcrab / Unknown / a contradictory
-        # Not Installed) mean the version could not be confirmed; binary
-        # missing already explains a plain Not Installed.
-        issues.append((
-            "version", "warn",
-            "SLSsteam version could not be confirmed. Refresh to check again.",
-            "Version not confirmed",
-        ))
-
-    if not proc_present:
-        pass  # counted once as "status unknown" below
-    elif proc_text.startswith("Checking"):
-        issues.append((
-            "process", "neutral",
-            "Checking the SLSsteam process…",
-            "Checking SLSsteam…",
-        ))
-    elif proc_state == "warn" or (proc_state != "ok" and not bin_missing):
-        # A neutral Inactive next to a missing binary is the same finding
-        # restated; a warn (or any non-ok with a binary) stands on its own.
-        proc_msg = (
-            "SLSsteam process not running. Start Steam after installing SLSsteam, then Refresh."
-            if bin_missing
-            else "SLSsteam is not running. Start Steam, then Refresh."
-        )
-        issues.append(("process", "warn", proc_msg, "SLSsteam is not running"))
-
-    if not (bin_present and ver_present and proc_present):
-        issues.append((
-            "status", "neutral",
-            "SLSsteam status unknown. Refresh to check the SLSsteam status again.",
-            "SLSsteam status unknown",
-        ))
-
-    # Independent findings that live outside the three tiles.
     pysocks_lbl = getattr(dialog, "health_pysocks_warning_lbl", None)
-    if pysocks_lbl is not None and pysocks_lbl.text():
-        issues.append((
-            "pysocks", "warn", pysocks_lbl.text(), "PySocks missing",
-        ))
     cfg_lbl = getattr(dialog, "assfixer_status_lbl", None)
-    if cfg_lbl is not None and cfg_lbl.text().startswith("[!]"):
-        cfg_detail = cfg_lbl.text()[3:].strip()
-        issues.append((
-            "config", "warn",
-            f"SLS config needs repair/resync: {cfg_detail}" if cfg_detail
-            else "SLS config needs repair/resync.",
-            "SLS config needs repair",
-        ))
+    from ui.dialogs.settings_tabs.health_summary import evaluate_health_summary
 
-    problems = [issue for issue in issues if issue[1] in ("error", "warn")]
-    pending = [issue for issue in issues if issue[1] == "neutral"]
-
-    if not issues:
-        kind = "ok"
-        title = "All systems go"
-        if ver_text == "Up to date!":
-            detail = "SLSsteam is detected, up to date and running."
-        else:
-            detail = "SLSsteam is detected and running."
-    else:
-        detail = "\n".join(f"• {message}" for _src, _k, message, _t in issues)
-        if any(k == "error" for _s, k, _m, _t in problems):
-            kind = "error"
-        elif problems:
-            kind = "warn"
-        else:
-            kind = "neutral"
-        if len(problems) == 1 and not pending:
-            title = problems[0][3]
-        elif problems:
-            title = f"{len(problems)} health issue(s) need attention"
-            if pending:
-                title += " — still checking"
-        elif any("Checking" in message for _s, _k, message, _t in pending):
-            title = "Checking SLSsteam…"
-        else:
-            title = "SLSsteam status unknown"
+    kind, title, detail = evaluate_health_summary(
+        binary=_tile(getattr(dialog, "health_sls_bin_btn", None)),
+        version=_tile(getattr(dialog, "health_sls_ver_btn", None)),
+        process=_tile(getattr(dialog, "health_sls_proc_btn", None)),
+        pysocks_text=pysocks_lbl.text() if pysocks_lbl is not None else "",
+        config_text=cfg_lbl.text() if cfg_lbl is not None else "",
+    )
 
     title_lbl.setText(title)
     detail_lbl.setText(detail)

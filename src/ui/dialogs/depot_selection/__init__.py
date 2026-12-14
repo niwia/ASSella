@@ -29,6 +29,11 @@ Which depots a preset ticks is shared in the same way:
 preset wants, what the edition menu reads, and which DLCs DLC-only mode may
 select, while the mixin keeps the table walking, the checkboxes and the menu.
 
+How the content-grouped view groups depots is shared too:
+``content_groups.py`` answers which group a row snapshot belongs to, its
+category, status tag and sizes, and how groups order and filter, while
+``content_dialog.py`` keeps the table snapshot, the icons and the widgets.
+
 Both ``ui.dialogs.depot_selection`` and the legacy facade
 ``ui.dialogs.depotselection`` export the full public API.
 """

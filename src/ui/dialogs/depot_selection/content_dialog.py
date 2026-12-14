@@ -21,8 +21,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
-from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import QCoreApplication, QEvent, QSize, Qt, QTimer
@@ -47,6 +45,17 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ui.dialogs.depot_selection.content_groups import (
+    CAT_HEADERS,
+    CAT_ORDER,
+    Depot,
+    DepotRow,
+    Group,
+    fmt_size as _fmt_size,
+    group_depots,
+    ordered_depots,
+    ordered_groups,
+)
 from ui.dialogs.depot_selection.dialog import DepotSelectionDialog
 
 logger = logging.getLogger(__name__)
@@ -57,22 +66,6 @@ R_KIND = Qt.ItemDataRole.UserRole + 2
 R_OWNED = Qt.ItemDataRole.UserRole + 25
 R_HEADER = Qt.ItemDataRole.UserRole + 300
 
-CAT_GAME, CAT_DLC, CAT_MUSIC, CAT_EXTRAS = "game", "dlc", "music", "extras"
-CAT_ORDER = (CAT_GAME, CAT_DLC, CAT_MUSIC, CAT_EXTRAS)
-CAT_HEADERS = {CAT_GAME: "Content", CAT_DLC: "DLC", CAT_MUSIC: "Soundtracks", CAT_EXTRAS: "Extras"}
-_MUSIC_RE = re.compile(r"\b(?:soundtrack|o\.?s\.?t\.?|music|score)\b", re.I)
-_EXTRAS_RE = re.compile(r"\b(?:art\s*-?\s*book|artbook|digital\s+(?:art|book)|wallpapers?|comic|guide|manual|making\s+of)\b", re.I)
-_TAG_PREFIX_RE = re.compile(r"^(?:\s*\[[^\]]*\]\s*)+")
-# Status prefixes the classic table puts in front of its label. Here they are
-# pills, so only these are lifted out; OS / arch / DLC / language tags stay.
-_STATUS_PREFIX_RE = re.compile(
-    r"^(?:\s*\[(?:Steam Owned|Unreleased|No Key|Key Ready|Awaiting Key|Missing|Checking|Recovered|"
-    r"Unavailable|Missing from Hubcap|Unavailable on Hubcap \(404\))\]\s*)+",
-    re.I,
-)
-_SIZE_RE = re.compile(r"([\d.,]+)\s*([KMGT]?i?B)", re.I)
-_UNIT = {"b": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12, "kib": 1024, "mib": 1024 ** 2, "gib": 1024 ** 3, "tib": 1024 ** 4}
-_SHARED_REDIST_IDS = {"228980", "228981", "228982", "228983", "228984", "228985", "228986", "228987", "228988", "228989", "228990", "229000", "229001", "229002", "229003", "229004", "229005", "229006", "229007", "229010", "229011", "229012", "229020", "229030", "229031", "229032", "229033"}
 TAG_COLORS = {
     "ready": ("rgba(76,175,80,0.16)", "#81C784"),
     "owned": ("rgba(255,255,255,0.08)", "rgba(255,255,255,0.62)"),
@@ -82,25 +75,6 @@ TAG_COLORS = {
     "shared": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.55)"),
     "license": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.55)"),
 }
-
-
-def _parse_size(text: str) -> int:
-    m = _SIZE_RE.search(text or "")
-    if not m:
-        return 0
-    try:
-        return int(float(m.group(1).replace(",", "")) * _UNIT.get(m.group(2).lower(), 1))
-    except ValueError:
-        return 0
-
-
-def _fmt_size(n: int) -> str:
-    v = float(n)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if v < 1000 or unit == "TB":
-            return f"{v:.0f} {unit}" if unit in ("B", "KB") else f"{v:.1f} {unit}"
-        v /= 1000
-    return f"{n} B"
 
 
 class _ElideLabel(QLabel):
@@ -151,61 +125,12 @@ def _tag(text: str, surface: Optional[str] = None) -> QLabel:
     return lbl
 
 
-@dataclass
-class _Depot:
-    row: int
-    depot_id: str
-    name: str
-    icon: QIcon
-    size_text: str
-    size: int
-    checked: bool
-    selectable: bool
-    tag: str = ""
-    tooltip: str = ""
-
-
-@dataclass
-class _Group:
-    key: str
-    name: str
-    category: str
-    depots: List[_Depot] = field(default_factory=list)
-    full_name: str = ""
-
-    @property
-    def selectable(self) -> List[_Depot]:
-        return [d for d in self.depots if d.selectable]
-
-    @property
-    def checked_count(self) -> int:
-        return sum(1 for d in self.depots if d.checked and d.selectable)
-
-    @property
-    def status(self) -> str:
-        if self.selectable:
-            return "ready"
-        tags = {d.tag for d in self.depots}
-        for t in ("owned", "unreleased", "no key"):
-            if t in tags:
-                return t
-        return "owned" if not self.depots else "no key"
-
-    @property
-    def picked_size(self) -> int:
-        return sum(d.size for d in self.depots if d.selectable and d.checked)
-
-    @property
-    def total_size(self) -> int:
-        return sum(d.size for d in self.depots if d.selectable)
-
-
 class ContentDepotSelectionDialog(DepotSelectionDialog):
     """DepotSelectionDialog presented as content groups + depots."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._groups: Dict[str, _Group] = {}
+        self._groups: Dict[str, Group] = {}
         self._current_group: Optional[str] = None
         self._group_filter = ""
         self._refreshing = False
@@ -1152,146 +1077,38 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
                     b.setChecked(True)
 
     # ---------------------------------------------------------------- model
-    @staticmethod
-    def _category_for(name: str, is_base: bool) -> str:
-        if is_base:
-            return CAT_GAME
-        if _MUSIC_RE.search(name):
-            return CAT_MUSIC
-        if _EXTRAS_RE.search(name):
-            return CAT_EXTRAS
-        return CAT_DLC
-
-    def _short_name(self, name: str) -> str:
-        """Drop the game's own title from DLC names ("Call of Duty Black Ops 6 - X" -> "Black Ops 6 - X")."""
-        title = re.sub(r"[\u00ae\u2122\u00a9]", "", str(self.game_name or "")).strip()
-        clean = re.sub(r"[\u00ae\u2122\u00a9]", "", name).strip()
-        if title and clean.lower().startswith(title.lower()):
-            rest = clean[len(title):].lstrip(" :-\u2013\u2014").strip()
-            if len(rest) >= 3:
-                return rest
-        return clean
-
-    def _collect_groups(self) -> Dict[str, _Group]:
+    def _collect_groups(self) -> Dict[str, Group]:
+        """Snapshot the classic table into plain rows; grouping itself is Qt-free."""
         t = self.table_widget
-        app_id = str(self.app_id)
-        catalog = {str(k): str(v) for k, v in (getattr(self, "dlc_catalog", None) or {}).items()}
         size_col = t.columnCount() - 1
-        groups: Dict[str, _Group] = {}
+        rows = []
         for row in range(t.rowCount()):
             it = t.item(row, 0)
             if it is None:
                 continue
-            kind = str(it.data(R_KIND) or "normal")
-            if kind == "expander":
-                continue
-            did = str(it.data(ROLE) or it.text() or "").strip()
-            owner = str(it.data(R_OWNER) or "").strip()
             cfg_item = t.item(row, 1)
-            cfg = cfg_item.text() if cfg_item else ""
             size_item = t.item(row, size_col)
-            size_text = size_item.text() if size_item else ""
-            if kind == "missing" and (not owner or owner == did):
-                # Missing rows carry their DLC in missing_depots_info, not the table.
-                minfo = (getattr(self, "missing_depots_info", None) or {}).get(did) or {}
-                owner = str(minfo.get("dlcappid") or owner or "").strip()
-            owned = bool(it.data(R_OWNED))
             flags = it.flags()
             enabled = flags != Qt.ItemFlag.NoItemFlags and bool(flags & Qt.ItemFlag.ItemIsEnabled)
-
-            is_dlc = (
-                (owner and owner != app_id and owner != did)
-                or did in catalog
-                or "[DLC" in cfg[:48].upper()
-            )
-            # Depot rows read exactly like the classic table (OS / arch / DLC /
-            # language tags kept); only status prefixes become pills.
-            label = _STATUS_PREFIX_RE.sub("", cfg).strip() or f"Depot {did}"
-            clean = self._short_name(_TAG_PREFIX_RE.sub("", cfg).strip()) or f"Depot {did}"
-            if not is_dlc:
-                key = app_id
-            elif owner and owner not in (app_id, did):
-                key = owner                      # depot mapped to its DLC app
-            elif did in catalog:
-                key = did                        # the DLC app itself (license / DlcData row)
-            else:
-                # Unmapped DLC content split across several depots (per language /
-                # OS) under one name: one group, not N identical rows.
-                key = "name:" + clean.lower()
-
-            tag = ""
-            if owned:
-                tag = "owned"
-            elif kind == "unreleased" or "[Unreleased]" in cfg:
-                tag = "unreleased"
-            elif kind == "missing":
-                tag = "no key"
-            elif kind == "hidden_depot":
-                tag = "other OS"
-            elif did in _SHARED_REDIST_IDS:
-                tag = "shared"
-            elif size_text.strip().lower() == "dlcdata":
-                tag = "license"
-            selectable = kind in ("normal", "hidden_depot") and enabled
-
-            g = groups.get(key)
-            if g is None:
-                if key == app_id:
-                    gname = "Depots"
-                else:
-                    gname = self._short_name(_TAG_PREFIX_RE.sub("", catalog.get(key) or clean).strip())
-                    if key.startswith("name:"):
-                        gname = clean
-                g = groups[key] = _Group(key, gname, self._category_for(gname, key == app_id))
-            g.depots.append(_Depot(
-                row=row, depot_id=did, name=label, icon=cfg_item.icon() if cfg_item else QIcon(),
-                size_text="" if tag == "license" else size_text, size=_parse_size(size_text),
-                checked=it.checkState() == Qt.CheckState.Checked, selectable=selectable, tag=tag,
+            rows.append(DepotRow(
+                row=row,
+                depot_id=str(it.data(ROLE) or it.text() or "").strip(),
+                kind=str(it.data(R_KIND) or "normal"),
+                owner=str(it.data(R_OWNER) or "").strip(),
+                cfg=cfg_item.text() if cfg_item else "",
+                size_text=size_item.text() if size_item else "",
+                owned=bool(it.data(R_OWNED)),
+                enabled=enabled,
+                checked=it.checkState() == Qt.CheckState.Checked,
                 tooltip=(cfg_item.toolTip() if cfg_item else "") or it.toolTip(),
             ))
-        if app_id not in groups:
-            groups[app_id] = _Group(app_id, "Depots", CAT_GAME)
-        self._strip_shared_prefix(groups, app_id)
-        return groups
-
-    _PREFIX_SEP_RE = re.compile(r"(?:\s[-\u2013\u2014:]\s|:\s)")
-
-    def _strip_shared_prefix(self, groups: Dict[str, _Group], app_id: str) -> None:
-        """Drop the title most DLCs share ("The Witcher 3: Wild Hunt - X" -> "X").
-
-        Store titles often differ from the game's own name, so _short_name alone
-        misses them. The full name stays in the tooltip.
-        """
-        dlcs = [g for k, g in groups.items() if k != app_id]
-        if len(dlcs) < 2:
-            return
-
-        def _norm(t: str) -> str:
-            return re.sub(r"[^a-z0-9]", "", t.lower())
-
-        def _heads(name: str):
-            # (normalised title, cut position) at every " - " / ": " in the name
-            return [(_norm(name[:m.start()]), m.end()) for m in self._PREFIX_SEP_RE.finditer(name)
-                    if m.start() >= 6 and len(name[m.end():].strip()) >= 3]
-
-        counts: Dict[str, int] = {}
-        for g in dlcs:
-            for h in {h for h, _ in _heads(g.name)}:
-                counts[h] = counts.get(h, 0) + 1
-        shared = [h for h, n in counts.items() if n >= 2 and n >= 0.6 * len(dlcs)]
-        if not shared:
-            return
-        head = max(shared, key=len)  # the longest title most DLCs start with
-        for g in dlcs:
-            cut = next((c for h, c in _heads(g.name) if h == head), 0)
-            if not cut:
-                continue
-            title = g.name[:cut]
-            g.full_name = g.name
-            g.name = g.name[cut:].strip()
-            for d in g.depots:
-                if title in d.name:
-                    d.name = d.name.replace(title, "", 1).strip()
+        return group_depots(
+            rows,
+            str(self.app_id),
+            catalog=getattr(self, "dlc_catalog", None),
+            game_name=self.game_name,
+            missing_info=getattr(self, "missing_depots_info", None),
+        )
 
     # -------------------------------------------------------------- refresh
     def _refresh_view(self) -> None:
@@ -1357,21 +1174,8 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             self._shown_once = True
             QTimer.singleShot(0, self._fit_height)
 
-    def _ordered_groups(self) -> List[_Group]:
-        flt = self._group_filter.lower()
-        out = [
-            g for g in self._groups.values()
-            if not flt
-            or flt in g.name.lower()
-            or flt in g.key.lower()
-            or any(flt in d.name.lower() or flt in d.depot_id.lower() for d in g.depots)
-        ]
-        out.sort(key=self._group_sort_key)
-        return out
-
-    def _group_sort_key(self, g: _Group):
-        order = {"ready": 0, "owned": 1, "no key": 2, "unreleased": 3}
-        return (CAT_ORDER.index(g.category), g.key != str(self.app_id), order.get(g.status, 9), g.name.lower())
+    def _ordered_groups(self) -> List[Group]:
+        return ordered_groups(self._groups, str(self.app_id), self._group_filter)
 
     def _add_separator(self) -> None:
         # Plain spacing between sections - no decorative rule line.
@@ -1494,7 +1298,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         self._group_list.setItemWidget(item, w)
         return item
 
-    def _add_depot_row(self, d: _Depot) -> QListWidgetItem:
+    def _add_depot_row(self, d: Depot) -> QListWidgetItem:
         """One base-game depot: checkbox, name, depot id, size."""
         item = QListWidgetItem()
         item.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -1549,7 +1353,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         self._click_source_row(row)
         self._schedule_refresh()
 
-    def _add_category_header(self, cat: str, cat_groups: List[_Group], collapsed: bool) -> None:
+    def _add_category_header(self, cat: str, cat_groups: List[Group], collapsed: bool) -> None:
         hdr_item = QListWidgetItem()
         hdr_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
         hdr_item.setData(R_HEADER, True)
@@ -1618,7 +1422,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             for depot in base.depots:
                 self._add_depot_row(depot)
 
-        by_cat: Dict[str, List[_Group]] = {}
+        by_cat: Dict[str, List[Group]] = {}
         addons = [g for g in self._ordered_groups() if g.key != base_key]
         for g in addons:
             by_cat.setdefault(g.category, []).append(g)
@@ -1698,7 +1502,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         if checked:
             self._scroll_to_highlight = False
 
-    def _make_group_row(self, g: _Group) -> QWidget:
+    def _make_group_row(self, g: Group) -> QWidget:
         w = QFrame()
         w.setObjectName("csRow")
         w.setStyleSheet(self._row_style(g.checked_count > 0))
@@ -1750,17 +1554,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
 
     def _ordered_depots(self) -> List[tuple]:
         """Every depot, grouped in content-list order: [(group_key, depot), ...]."""
-        flt = self._group_filter.lower()
-        out = []
-        for g in sorted(self._groups.values(), key=self._group_sort_key):
-            if not flt or flt in g.name.lower() or flt in g.key.lower():
-                out.extend((g.key, d) for d in g.depots)
-            else:
-                out.extend(
-                    (g.key, d) for d in g.depots
-                    if flt in d.name.lower() or flt in d.depot_id.lower()
-                )
-        return out
+        return ordered_depots(self._groups, str(self.app_id), self._group_filter)
 
     def _fill_depot_table(self) -> None:
         tbl = self._depot_table
@@ -1786,6 +1580,8 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             lit = hl_key is not None and key == hl_key
             if lit and first_hl < 0:
                 first_hl = r
+            src_item = self.table_widget.item(d.row, 1) if 0 <= d.row < self.table_widget.rowCount() else None
+            icon = src_item.icon() if src_item is not None else QIcon()
             id_item = QTableWidgetItem(d.depot_id)
             id_item.setFlags(Qt.ItemFlag.ItemIsEnabled | (Qt.ItemFlag.ItemIsUserCheckable if d.selectable else Qt.ItemFlag.NoItemFlags))
             id_item.setCheckState(Qt.CheckState.Checked if d.checked else Qt.CheckState.Unchecked)
@@ -1793,8 +1589,8 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             id_item.setForeground(QColor(t["muted"]))
             name_item = QTableWidgetItem(d.name)
             name_item.setForeground(QColor(t["ink"]))
-            if not d.icon.isNull():
-                name_item.setIcon(d.icon)
+            if not icon.isNull():
+                name_item.setIcon(icon)
             name_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             size_item = QTableWidgetItem(d.size_text)
             size_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -1816,9 +1612,9 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
                 hl = QHBoxLayout(holder)
                 hl.setContentsMargins(4, 0, 6, 0)
                 hl.setSpacing(6)
-                if not d.icon.isNull():
+                if not icon.isNull():
                     ic = QLabel()
-                    ic.setPixmap(d.icon.pixmap(QSize(46, 14)))
+                    ic.setPixmap(icon.pixmap(QSize(46, 14)))
                     ic.setFixedWidth(ic.pixmap().width() // max(1, int(ic.devicePixelRatioF())) + 2)
                     hl.addWidget(ic, 0, Qt.AlignmentFlag.AlignVCenter)
                 lbl = _ElideLabel(d.name, Qt.TextElideMode.ElideMiddle)
@@ -1857,7 +1653,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         # visibly janky for a 200-row one, so reuse the shared 30ms coalescer.
         self._schedule_refresh()
 
-    def _toggle_category(self, cat: str, cat_groups: List[_Group]) -> None:
+    def _toggle_category(self, cat: str, cat_groups: List[Group]) -> None:
         sel = [d for g in cat_groups for d in g.selectable]
         if not sel:
             return
