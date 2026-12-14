@@ -1219,23 +1219,20 @@ async fn fetch_decrypt_verify(
             Err(FetchError::AuthRequired(m))
             | Err(FetchError::NotFound(m))
             | Err(FetchError::NetConfig(m)) => return Err(m),
-            Err(FetchError::Transient(m)) => {
-                if !broker_retried && smart.take_transient_broker_for(depot_id) {
-                    broker_retried = true;
-                    let _ = events
-                        .send(OmegaEvent::ChunkFailed {
-                            depot_id,
-                            message: m.clone(),
-                        })
-                        .await;
-                    let cancel = smart.control().cancel_token();
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err("cancelled".to_owned()),
-                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                    }
-                    continue;
+            Err(FetchError::BrokerTransient(message)) if !broker_retried => {
+                broker_retried = true;
+                let _ = events
+                    .send(OmegaEvent::ChunkFailed { depot_id, message })
+                    .await;
+                let cancel = smart.control().cancel_token();
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err("cancelled".to_owned()),
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                 }
+                continue;
+            }
+            Err(FetchError::Transient(m) | FetchError::BrokerTransient(m)) => {
                 let _ = events
                     .send(OmegaEvent::ChunkFailed {
                         depot_id,

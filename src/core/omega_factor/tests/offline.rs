@@ -5327,6 +5327,10 @@ async fn lancache_broken_cache_falls_back_once_preserves_speed_limit_and_wire_by
             ..
         }
     )));
+    assert_eq!(
+        report.retries as usize,
+        broken_cache.received_requests().await.unwrap().len()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5377,7 +5381,8 @@ async fn explicit_broken_server_never_falls_back_to_directory() {
     let (manifest_bytes, _, _) = build_fixture();
     let broken = MockServer::start().await;
     Mock::given(method("GET"))
-        .respond_with(ResponseTemplate::new(503))
+        .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "0"))
+        .expect(1..)
         .mount(&broken)
         .await;
 

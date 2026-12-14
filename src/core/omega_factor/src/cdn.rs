@@ -94,43 +94,33 @@ impl Server {
     /// `https://host[:port]`, or bare `host[:port]` (http).
     pub fn parse_explicit(address: &str) -> Result<Self> {
         let trimmed = address.trim();
-        let (candidate, https) = if let Some(rest) = trimmed.strip_prefix("https://") {
-            let _ = rest;
-            (trimmed.to_owned(), true)
-        } else if let Some(rest) = trimmed.strip_prefix("http://") {
-            let _ = rest;
-            (trimmed.to_owned(), false)
-        } else if trimmed.contains("://") {
-            return Err(OmegaError::Config(format!(
-                "invalid CDN address '{address}'"
-            )));
-        } else {
-            (format!("http://{trimmed}"), false)
+        // A rejected URL can contain credentials or a signed query.
+        let invalid = || {
+            OmegaError::Config(
+                "invalid CDN address (expected HTTP(S) host and optional port)".into(),
+            )
         };
-        let parsed = reqwest::Url::parse(&candidate)
-            .map_err(|_| OmegaError::Config(format!("invalid CDN address '{address}'")))?;
-        if !parsed.username().is_empty()
+        let parsed = if trimmed.contains("://") {
+            reqwest::Url::parse(trimmed)
+        } else {
+            reqwest::Url::parse(&format!("http://{trimmed}"))
+        }
+        .map_err(|_| invalid())?;
+        let https = parsed.scheme() == "https";
+        if (!https && parsed.scheme() != "http")
+            || !parsed.username().is_empty()
             || parsed.password().is_some()
             || parsed.query().is_some()
             || parsed.fragment().is_some()
             || !matches!(parsed.path(), "" | "/")
         {
-            return Err(OmegaError::Config(format!(
-                "invalid CDN address '{address}'"
-            )));
+            return Err(invalid());
         }
-        let host = parsed
-            .host_str()
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| OmegaError::Config(format!("invalid CDN address '{address}'")))?
-            .to_owned();
-        let default_port = if https { 443 } else { 80 };
-        let port = parsed.port().unwrap_or(default_port);
-        if port == 0 {
-            return Err(OmegaError::Config(format!(
-                "invalid port in CDN address '{address}'"
-            )));
-        }
+        let host = parsed.host_str().ok_or_else(invalid)?.to_owned();
+        let port = parsed
+            .port_or_known_default()
+            .filter(|&p| p != 0)
+            .ok_or_else(invalid)?;
         Ok(Self {
             vhost: host.clone(),
             host,
@@ -510,6 +500,8 @@ mod tests {
 
     #[test]
     fn explicit_address_parsing() {
+        let err = Server::parse_explicit("https://user:secret@cdn.example").unwrap_err();
+        assert!(!err.to_string().contains("secret"));
         let s = Server::parse_explicit("http://127.0.0.1:8080").unwrap();
         assert_eq!(s.port, 8080);
         assert!(!s.https);

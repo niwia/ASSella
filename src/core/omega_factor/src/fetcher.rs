@@ -408,6 +408,8 @@ pub enum FetchError {
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
+    BrokerTransient(String),
+    #[error("{0}")]
     Transient(String),
 }
 
@@ -1012,10 +1014,19 @@ pub fn build_client(proxy: Option<&str>) -> Result<reqwest::Client, OmegaError> 
         .pool_max_idle_per_host(16)
         .user_agent("omega_factor/0.1.0");
     if let Some(p) = proxy {
-        crate::session::validate_proxy_url(p, false).map_err(|e| {
+        let addr = crate::session::validate_proxy_url(p, false).map_err(|e| {
             OmegaError::Config(e.trim_start_matches(CONFIG_ERROR_PREFIX).to_owned())
         })?;
-        let proxy = reqwest::Proxy::all(p)
+        // Match CM's proxy-side DNS: reqwest resolves plain socks5 locally.
+        let remote_dns;
+        let url = if addr.scheme == "socks5" {
+            let (_, endpoint) = p.trim().split_once("://").expect("validated proxy scheme");
+            remote_dns = format!("socks5h://{endpoint}");
+            &remote_dns
+        } else {
+            p.trim()
+        };
+        let proxy = reqwest::Proxy::all(url)
             // Never echo the proxy URL itself: it may embed credentials.
             .map_err(|_| OmegaError::Config("invalid proxy configuration".to_owned()))?;
         builder = builder.proxy(proxy);
@@ -1100,7 +1111,6 @@ pub struct SmartFetcher {
     token_broker: RwLock<Option<Arc<dyn TokenBroker>>>,
     tokens: Mutex<HashMap<(u32, String), String>>,
     refresh_counts: Mutex<HashMap<(u32, String), u32>>,
-    transient_broker_depots: std::sync::Mutex<HashSet<u32>>,
     lancache_fallback: Option<Arc<dyn LancacheFallback>>,
     fallback_gate: Mutex<FallbackProgress>,
     fallback_active: AtomicBool,
@@ -1145,7 +1155,6 @@ impl SmartFetcher {
             token_broker: RwLock::new(token_broker),
             tokens: Mutex::new(HashMap::new()),
             refresh_counts: Mutex::new(HashMap::new()),
-            transient_broker_depots: std::sync::Mutex::new(HashSet::new()),
             lancache_fallback: None,
             fallback_gate: Mutex::new(FallbackProgress::Untried),
             fallback_active: AtomicBool::new(false),
@@ -1173,13 +1182,6 @@ impl SmartFetcher {
 
     pub fn fallback_occurred(&self) -> bool {
         self.fallback_active.load(Ordering::Acquire)
-    }
-
-    pub fn take_transient_broker_for(&self, depot_id: u32) -> bool {
-        self.transient_broker_depots
-            .lock()
-            .map(|mut s| s.remove(&depot_id))
-            .unwrap_or(false)
     }
 
     pub fn control(&self) -> &Arc<Control> {
@@ -1499,15 +1501,15 @@ impl SmartFetcher {
         };
         match res {
             Ok(resolved) => {
-                self.pool
-                    .replace_servers(resolved.servers, &resolved.hints)
-                    .await;
                 if let Some(broker) = resolved.token_broker {
                     let mut slot = self.token_broker.write().await;
                     if slot.is_none() {
                         *slot = Some(broker);
                     }
                 }
+                self.pool
+                    .replace_servers(resolved.servers, &resolved.hints)
+                    .await;
                 self.fallback_active.store(true, Ordering::Release);
                 *guard = FallbackProgress::Switched;
                 Ok(true)
@@ -1654,6 +1656,10 @@ impl SmartFetcher {
         self.fetch_chunk_ex_with_host(depot_id, chunk_id, None)
             .await
             .map(|(bytes, _idx)| bytes)
+            .map_err(|err| match err {
+                FetchError::BrokerTransient(msg) => FetchError::Transient(msg),
+                other => other,
+            })
     }
 
     /// Like `fetch_chunk_ex`, but also returns the pool index of the host
@@ -1701,7 +1707,7 @@ impl SmartFetcher {
                 match self.pool.pick(depot_id.0, &tried).await {
                     Pick::AllAuthRequired => {
                         if let Some(diagnostic) = &last_transient_broker_error {
-                            return Err(FetchError::Transient(diagnostic.clone()));
+                            return Err(FetchError::BrokerTransient(diagnostic.clone()));
                         }
                         return Err(FetchError::AuthRequired(match &last_auth_diagnostic {
                             Some(diagnostic) => format!(
@@ -1726,10 +1732,15 @@ impl SmartFetcher {
                             continue;
                         }
                         if pick_wait_remaining.is_zero() {
-                            return Err(FetchError::Transient(pool_wait_timeout_message(
+                            let msg = pool_wait_timeout_message(
                                 depot_id.0,
                                 last_transient_broker_error.as_deref(),
-                            )));
+                            );
+                            return Err(if last_transient_broker_error.is_some() {
+                                FetchError::BrokerTransient(msg)
+                            } else {
+                                FetchError::Transient(msg)
+                            });
                         }
                         let slice = duration.min(pick_wait_remaining);
                         let seg_start = Instant::now();
@@ -1746,7 +1757,6 @@ impl SmartFetcher {
                 }
             };
             let idx = lease.idx();
-            let lease_gen = lease.gen();
 
             if attempt > 0 {
                 self.retries.fetch_add(1, Ordering::Relaxed);
@@ -1816,9 +1826,13 @@ impl SmartFetcher {
                     // If we are still on an un-fallen-back LAN cache and it
                     // returns an eligible cache failure, probe briefly once,
                     // then switch the shared pool one-way to public Directory.
-                    let in_lancache_probe = self.lancache_fallback.is_some()
-                        && !self.fallback_active.load(Ordering::Acquire);
-                    if in_lancache_probe {
+                    if self.lancache_fallback.is_some() && used_gen == 0 {
+                        // Late cache errors must not count as a 404 or auth denial on directory host 0.
+                        if self.fallback_active.load(Ordering::Acquire) {
+                            tried.clear();
+                            attempt = 1;
+                            continue;
+                        }
                         if let Some(cat) = fallback_category {
                             lan_probe_failures += 1;
                             if lan_probe_failures >= 2 {
@@ -1840,7 +1854,6 @@ impl SmartFetcher {
                                     last_transient_broker_error = None;
                                     last_auth_diagnostic = None;
                                     attempt = 1;
-                                    self.retries.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
                             } else {
@@ -1995,10 +2008,6 @@ impl SmartFetcher {
                                             );
                                             transient_broker_for_host
                                                 .insert(server.vhost.clone(), diagnostic.clone());
-                                            if let Ok(mut set) = self.transient_broker_depots.lock()
-                                            {
-                                                set.insert(depot_id.0);
-                                            }
                                             last_transient_broker_error = Some(diagnostic.clone());
                                             last_auth_diagnostic = Some(diagnostic);
                                             transient_broker_failure = true;
@@ -2139,7 +2148,6 @@ impl SmartFetcher {
                         )
                         .await;
                     lease.disarm();
-                    let _ = lease_gen;
                     let cur_pool_len = self.pool.len().max(1);
                     if not_found && not_found_servers.len() >= cur_pool_len {
                         return Err(FetchError::NotFound(format!(
@@ -2155,9 +2163,10 @@ impl SmartFetcher {
                 }
             }
         }
-        Err(FetchError::Transient(
-            last_transient_broker_error.unwrap_or(last_message),
-        ))
+        Err(match last_transient_broker_error {
+            Some(msg) => FetchError::BrokerTransient(msg),
+            None => FetchError::Transient(last_message),
+        })
     }
 }
 

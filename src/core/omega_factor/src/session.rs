@@ -190,14 +190,14 @@ pub(crate) fn validate_proxy_url(raw: &str, for_cm: bool) -> Result<ProxyAddr, S
     let scheme = parsed.scheme().to_ascii_lowercase();
     let (socks, default_port) = match scheme.as_str() {
         "socks5" | "socks5h" => (true, 1080u16),
-        "http" => (false, 8080u16),
+        "http" => (false, 80u16),
         "https" => {
             if for_cm {
                 return Err(format!(
                     "{CONFIG_ERROR_PREFIX}https:// proxies are not supported for CM tunneling (use socks5h:// or http://)"
                 ));
             }
-            (false, 8443u16)
+            (false, 443u16)
         }
         other => {
             return Err(format!(
@@ -901,6 +901,10 @@ fn parse_cm_servers_all(body: &str) -> Vec<CmServer> {
             }
         }
     }
+    // A long list of TCP endpoints must not exhaust the budget before WebSocket.
+    if !tcp.is_empty() && !ws.is_empty() {
+        tcp.insert(1, ws.remove(0));
+    }
     tcp.extend(ws);
     tcp
 }
@@ -1181,7 +1185,8 @@ mod tests {
 
         let p = parse_proxy_url("http://proxy.local").unwrap();
         assert!(!p.socks);
-        assert_eq!(p.port, 8080);
+        assert_eq!(p.port, 80);
+        assert_eq!(parse_proxy_url("http://proxy.local:80/").unwrap().port, 80);
 
         // Trailing slash parity with reqwest::Proxy::all.
         let p = parse_proxy_url("http://127.0.0.1:8080/").unwrap();
@@ -1227,6 +1232,7 @@ mod tests {
             "response": {
                 "serverlist": [
                     {"endpoint": "1.2.3.4:27017", "type": "netfilter"},
+                    {"endpoint": "1.2.3.5:27017", "type": "netfilter"},
                     {"endpoint": "ext1-iad1.steamserver.net:27019", "type": "websockets"},
                     {"endpoint": "ext2-iad1.steamserver.net:443", "type": "websockets"},
                     {"endpoint": "ext1-iad1.steamserver.net:27019", "type": "websockets"}
@@ -1245,7 +1251,7 @@ mod tests {
             ]
         );
         let all = parse_cm_servers_all(body);
-        assert_eq!(all.len(), 3);
+        assert_eq!(all.len(), 4);
         assert_eq!(all[0].protocol, Protocol::Tcp);
         assert_eq!(all[1].protocol, Protocol::WebSocket);
         assert!(parse_ws_cm_list(r#"{"response":{"serverlist":[]}}"#).is_err());
