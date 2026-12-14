@@ -4,7 +4,7 @@ Content-grouped depot selector (preview, opt-in for normal installs).
     ┌ thumb  Game name (appid)          [Edition ▾] [branch ▾] [Build ▾] ┐
     │ Content            │ Base game                    3 of 5 depots    │
     │ ☑ Base game  48 GB │ ☑ 1942281  [win] Content            46.1 GB  │
-    │ ☑ Expansion  ready │ ☐ 1942284  [lin] Linux bin  other OS  0.1 GB │
+    │ ☑ Expansion  ready │ ☐ 1942284  [lin] Linux bin  hidden    0.1 GB │
     │ ☐ Season 2  unrel. │ ...                                          │
     └ [Drive ▾] [Browse files]                                [Download]
 
@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Dict, List, Optional
+import re
+from typing import Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QCoreApplication, QEvent, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QIcon, QPainter
@@ -57,6 +58,7 @@ from ui.dialogs.depot_selection.content_groups import (
     ordered_groups,
 )
 from ui.dialogs.depot_selection.dialog import DepotSelectionDialog
+from utils.depot_platforms import ALL_PLATFORMS, depot_matches_platform, is_steamdeck_depot, platforms_for_depot
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +76,10 @@ TAG_COLORS = {
     "other OS": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.55)"),
     "shared": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.55)"),
     "license": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.55)"),
+    "windows": ("rgba(80,140,255,0.16)", "#7FB0FF"),
+    "linux": ("rgba(245,158,11,0.16)", "#FBBF24"),
+    "macos": ("rgba(255,255,255,0.10)", "#E5E7EB"),
+    "android": ("rgba(76,175,80,0.16)", "#81C784"),
 }
 
 
@@ -111,8 +117,8 @@ class _HighlightDelegate(QStyledItemDelegate):
         super().paint(painter, option, index)
 
 
-def _tag(text: str, surface: Optional[str] = None) -> QLabel:
-    bg, fg = TAG_COLORS.get(text, TAG_COLORS["owned"])
+def _tag(text: str, surface: Optional[str] = None, key: Optional[str] = None) -> QLabel:
+    bg, fg = TAG_COLORS.get(key or text, TAG_COLORS["owned"])
     ink, against = QColor(fg), QColor(surface or "")
     if ink.isValid() and against.isValid():
         from ui.theme import _readable_on
@@ -129,6 +135,9 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
     """DepotSelectionDialog presented as content groups + depots."""
 
     def __init__(self, *args, **kwargs):
+        # Before super(): the classic table reads this while populating and
+        # always carries hidden-depot rows for this view (see table mixin).
+        self._modern_content_view = True
         super().__init__(*args, **kwargs)
         self._groups: Dict[str, Group] = {}
         self._current_group: Optional[str] = None
@@ -165,8 +174,8 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         super()._populate_table()
         self._schedule_refresh()
 
-    def _apply_depot_checks(self, wanted) -> None:
-        super()._apply_depot_checks(wanted)
+    def _apply_depot_checks(self, wanted, **kwargs) -> None:
+        super()._apply_depot_checks(wanted, **kwargs)
         self._schedule_refresh()
 
     def _toggle_all_checkboxes(self, check=True):
@@ -497,29 +506,35 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         # macOS/Android are never reported by the helper above. Offer them only
         # when a specific depot is actually in the table and not hidden.
         try:
-            from ui.dialogs.depot_selection.rules import (
-                _depot_is_android,
-                _depot_is_macos,
-                is_bonus_or_media_depot,
-            )
+            from ui.dialogs.depot_selection.rules import is_bonus_or_media_depot
 
             # Only visible (normal-kind) rows count: hidden_depot rows behind
-            # the classic expander must not conjure a platform pill.
+            # the classic expander must not conjure a platform pill - unless
+            # the show-hidden setting puts those rows on screen anyway.
+            show_hidden = bool(getattr(self, "_show_hidden_depots", False))
             table_ids = set()
             table = getattr(self, "table_widget", None)
             if table is not None:
                 for r in range(table.rowCount()):
                     it = table.item(r, 0)
-                    if it is not None and str(it.data(R_KIND) or "") == "normal":
+                    kind = str(it.data(R_KIND) or "") if it is not None else ""
+                    if kind == "normal" or (show_hidden and kind == "hidden_depot"):
                         table_ids.add(str(it.data(ROLE) or ""))
             for did, data in (self.depots or {}).items():
                 if not isinstance(data, dict) or (table_ids and str(did) not in table_ids):
                     continue
                 if is_bonus_or_media_depot(data):
                     continue
-                if _depot_is_macos(data) and not self._cs_platform_hidden("macos"):
+                plats = platforms_for_depot(data)
+                if (
+                    "macos" in plats and "windows" not in plats and "linux" not in plats
+                    and not self._cs_platform_hidden("macos")
+                ):
                     found.add("macos")
-                if _depot_is_android(data) and not self._cs_platform_hidden("android"):
+                if (
+                    "android" in plats and "windows" not in plats and "linux" not in plats
+                    and not self._cs_platform_hidden("android")
+                ):
                     found.add("android")
         except Exception as err:
             logger.warning("[DepotSelection] macOS/Android platform scan failed for app %s: %s", self.app_id, err)
@@ -530,33 +545,29 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
     def _cs_depot_matches_platform(data: dict, platform: str, depot_id: str = "") -> bool:
         """Shared only when nothing names a platform; named rows must name `platform`.
 
-        A depot with an empty oslist but a "[Windows]" description tag is a
-        Windows depot, not a shared one - the description counts wherever the
-        oslist is silent. (`depot_id` kept for call compatibility.)
+        Delegates to utils.depot_platforms: the oslist (multi values and the
+        macosx alias included) is authoritative, description/name tags are
+        the fallback, and a depot naming nothing is shared. A depot with an
+        empty oslist but a "[Windows]" description tag is a Windows depot,
+        not a shared one. (`depot_id` kept for call compatibility.)
         """
-        plat = "macos" if str(platform or "").lower() == "macosx" else str(platform or "").lower()
-        oslist = (data.get("oslist") or "").lower().strip()
-        desc = (data.get("desc") or "").lower()
-        named = set()
-        if "windows" in oslist or "[windows]" in desc or ".exe" in desc:
-            named.add("windows")
-        if "linux" in oslist or "[linux]" in desc:
-            named.add("linux")
-        if "macos" in oslist or "macosx" in oslist or "[macos]" in desc or "[macosx]" in desc:
-            named.add("macos")
-        if "android" in oslist or "[android]" in desc:
-            named.add("android")
-        if not named:
-            return True  # no OS named in oslist or description: a shared row
-        return plat in named
+        return depot_matches_platform(data, platform)
+
+    def _cs_kind_counts_for_preset(self, kind: str) -> bool:
+        """Preset-visible rows: normal rows, plus hidden rows when the
+        show-hidden setting puts them on screen."""
+        return kind == "normal" or (
+            kind == "hidden_depot" and bool(getattr(self, "_show_hidden_depots", False))
+        )
 
     def _cs_platform_wanted(self, platform: str):
         """Visible matching depot ids for macOS/Android, shared rows retained.
 
-        Only selectable, unlocked, visible (normal-kind) rows count: owned rows
-        are excluded (no consent prompt, locks untouched by
-        _apply_depot_checks), hidden rows and bonus/media depots are left out,
-        and add-on groups the user has not selected stay unselected.
+        Only selectable, unlocked, visible rows count: owned rows are
+        excluded (no consent prompt, locks untouched by _apply_depot_checks),
+        hidden rows (unless show-hidden puts them on screen) and bonus/media
+        depots are left out, and add-on groups the user has not selected
+        stay unselected.
         """
         from ui.dialogs.depot_selection.rules import is_bonus_or_media_depot
 
@@ -570,7 +581,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
                     continue
                 if table is not None and 0 <= d.row < table.rowCount():
                     kind_item = table.item(d.row, 0)
-                    if kind_item is None or str(kind_item.data(R_KIND) or "") != "normal":
+                    if kind_item is None or not self._cs_kind_counts_for_preset(str(kind_item.data(R_KIND) or "")):
                         continue  # hidden / missing / locked rows never match
                 data = (self.depots or {}).get(d.depot_id)
                 if data is None:
@@ -601,7 +612,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
                     continue
                 if table is not None and 0 <= d.row < table.rowCount():
                     kind_item = table.item(d.row, 0)
-                    if kind_item is None or str(kind_item.data(R_KIND) or "") != "normal":
+                    if kind_item is None or not self._cs_kind_counts_for_preset(str(kind_item.data(R_KIND) or "")):
                         continue
                 universe.add(str(d.depot_id))
                 if d.checked:
@@ -629,15 +640,16 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
     def _select_platform(self, platform: str) -> None:
         plat = self._cs_norm_platform(platform)
         if plat not in ("macos", "android"):
-            # Existing Windows/Linux preset logic, untouched.
-            super()._select_platform(plat)
+            # Existing Windows/Linux preset logic; a ticked OS-filtered
+            # hidden depot keeps its tick instead of vanishing silently.
+            super()._select_platform(plat, preserve_hidden_checked=True)
             self._cs_set_current_platform(plat)
             return
         # Rules map macOS/Android presets onto Windows, so never call them here.
         self._cs_set_current_platform(plat)
         self._user_interacted = True
         self._has_saved_selection = True
-        self._apply_depot_checks(self._cs_platform_wanted(plat))
+        self._apply_depot_checks(self._cs_platform_wanted(plat), preserve_hidden_checked=True)
 
     def _cs_set_current_platform(self, platform: str) -> None:
         plat = self._cs_norm_platform(platform)
@@ -650,6 +662,135 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         self._current_platform = None
         for btn in (getattr(self, "_platform_buttons", {}) or {}).values():
             btn.setChecked(False)
+
+    # ------------------------------------------- OS filtering + row metadata
+    def _cs_filtered_from_content(self, d: Depot) -> bool:
+        """Whether a depot stays off the content page (Advanced still lists it).
+
+        Respecting the hide settings is the classic table's job - a macOS or
+        Android-only depot lands there as a hidden_depot row - and the
+        show-hidden setting puts those rows back on screen. The platform
+        check additionally catches a mac/Android-only depot that reached the
+        table as a normal row. When a platform preset is active, only depots
+        for that platform (named or shared) stay visible, for Windows/Linux
+        exactly as for macOS/Android. Shared (incl. Windows+Linux) depots
+        are never filtered: they stay visible and selectable for either
+        platform. Filtering is view-only: ticks are never touched here.
+        """
+        if bool(getattr(self, "_show_hidden_depots", False)):
+            return False
+        plats = tuple(d.platforms or ())
+        active = self._cs_norm_platform(getattr(self, "_current_platform", ""))
+        if active in self._PLATFORM_ORDER and plats != ALL_PLATFORMS and active not in plats:
+            return True
+        if d.kind == "hidden_depot":
+            return True
+        if plats and plats != ALL_PLATFORMS and "windows" not in plats and "linux" not in plats:
+            if "macos" in plats and self._cs_platform_hidden("macos"):
+                return True
+            if "android" in plats and self._cs_platform_hidden("android"):
+                return True
+        return False
+
+    def _cs_content_depots(self, depots) -> List[Depot]:
+        return [d for d in depots if not self._cs_filtered_from_content(d)]
+
+    def _cs_visible_group(self, g: Group) -> Group:
+        return Group(g.key, g.name, g.category, self._cs_content_depots(g.depots), g.full_name)
+
+    @staticmethod
+    def _cs_clean_row_name(name: str) -> str:
+        clean = re.sub(r"^(?:\s*\[[^\]]*\]\s*)+", "", str(name or "")).strip()
+        return clean or str(name or "").strip()
+
+    def _cs_platforms_text(self, plats) -> str:
+        plats = tuple(plats or ())
+        if plats == ALL_PLATFORMS:
+            return "Shared (any platform)"
+        if not plats:
+            return "Unknown OS"
+        return ", ".join(self._PLATFORM_LABELS.get(p, p.capitalize()) for p in plats)
+
+    def _cs_os_badges(self, d: Depot) -> List[str]:
+        """OS pill labels for a row; Other OS only when the platform is unknown."""
+        if d.tag in ("license", "shared"):
+            return []
+        plats = tuple(d.platforms or ())
+        if plats == ALL_PLATFORMS:
+            return ["Shared"]
+        if not plats:
+            return ["Other OS"]
+        return [self._PLATFORM_LABELS.get(p, p.capitalize()) for p in plats]
+
+    def _cs_status_text(self, d: Depot) -> str:
+        if d.tag == "owned":
+            return "Steam Owned"
+        if d.tag == "unreleased":
+            return "Unreleased"
+        if d.tag == "no key":
+            return "No key / missing manifest"
+        if d.tag == "license":
+            return "DLC data (no depot content)"
+        if d.kind == "hidden_depot":
+            return f"Hidden depot ({self._cs_platforms_text(d.platforms)})"
+        if d.tag == "shared":
+            return "Shared redistributable"
+        if not d.selectable:
+            return "Not selectable"
+        return "Selected" if d.checked else "Not selected"
+
+    def _cs_depot_tooltip(self, d: Depot) -> str:
+        lines = [
+            f"Depot {d.depot_id}: {self._cs_clean_row_name(d.name) or d.name}",
+            f"Status: {self._cs_status_text(d)}",
+            f"Platform: {self._cs_platforms_text(d.platforms)}",
+        ]
+        if d.arch:
+            lines.append(f"Architecture: {d.arch}")
+        if d.language:
+            lines.append(f"Language: {d.language}")
+        if d.steamdeck:
+            lines.append("Steam Deck: Yes")
+        if d.size_text:
+            lines.append(f"Size: {d.size_text}")
+        if d.tooltip:
+            lines.append(d.tooltip)
+        return "\n".join(lines)
+
+    def _cs_group_tooltip(self, g: Group) -> str:
+        lines = [g.full_name or g.name]
+        if not str(g.key).startswith("name:"):
+            lines.append(f"App {g.key}")
+        lines.append(f"Category: {CAT_HEADERS.get(g.category, 'Content')}")
+        if g.selectable:
+            lines.append(f"Status: {g.checked_count} of {len(g.selectable)} depots selected")
+        else:
+            lines.append(f"Status: {g.status}")
+        for d in g.depots:
+            bits = [f"Depot {d.depot_id}", self._cs_platforms_text(d.platforms), self._cs_status_text(d)]
+            if d.arch:
+                bits.append(d.arch)
+            if d.language:
+                bits.append(d.language)
+            if d.steamdeck:
+                bits.append("Steam Deck")
+            if d.size_text:
+                bits.append(d.size_text)
+            lines.append(" — ".join(bits))
+        return "\n".join(lines)
+
+    def _cs_operation_label(self) -> str:
+        if getattr(self, "_is_atom_mode", False):
+            return "Register to AT0-M"
+        return str(getattr(self, "_operation_label", "") or "Download").strip() or "Download"
+
+    def _cs_summary_heading_text(self) -> str:
+        if getattr(self, "_is_atom_mode", False):
+            return "Your AT0-M registration"
+        op = self._cs_operation_label()
+        if op.lower() == "download":
+            return "Your download"
+        return "Your " + op[0].lower() + op[1:]
 
     def _cs_build_platform_bar(self) -> QHBoxLayout:
         """Separate rounded platform presets above the list (no joined track).
@@ -807,7 +948,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         # goes above "Your download", not between the controls and the CTA.
         v.addStretch(1)
 
-        heading = QLabel("Your download")
+        heading = QLabel(self._cs_summary_heading_text())
         self._summary_heading = heading
         heading.setObjectName("csPanelTitle")
         v.addWidget(heading)
@@ -820,6 +961,16 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         self._summary_sub.setObjectName("csSub")
         self._summary_sub.setWordWrap(True)
         v.addWidget(self._summary_sub)
+        self._summary_platform = QLabel("Platform: —")
+        self._summary_platform.setObjectName("csSub")
+        self._summary_platform.setWordWrap(True)
+        self._summary_platform.setAccessibleName("Selected platform")
+        v.addWidget(self._summary_platform)
+        self._summary_sizes = QLabel("")
+        self._summary_sizes.setObjectName("csSub")
+        self._summary_sizes.setWordWrap(True)
+        self._summary_sizes.setAccessibleName("Download estimate and additional disk space")
+        v.addWidget(self._summary_sizes)
         v.addSpacing(10)
 
         branch_lbl = QLabel("Branch")
@@ -1079,8 +1230,12 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
     # ---------------------------------------------------------------- model
     def _collect_groups(self) -> Dict[str, Group]:
         """Snapshot the classic table into plain rows; grouping itself is Qt-free."""
+        from utils.depot_tag_helpers import extract_arch_code, extract_language_code
+
         t = self.table_widget
         size_col = t.columnCount() - 1
+        depots = getattr(self, "depots", None) or {}
+        missing_info = getattr(self, "missing_depots_info", None) or {}
         rows = []
         for row in range(t.rowCount()):
             it = t.item(row, 0)
@@ -1090,17 +1245,30 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             size_item = t.item(row, size_col)
             flags = it.flags()
             enabled = flags != Qt.ItemFlag.NoItemFlags and bool(flags & Qt.ItemFlag.ItemIsEnabled)
+            depot_id = str(it.data(ROLE) or it.text() or "").strip()
+            cfg_text = cfg_item.text() if cfg_item else ""
+            data = depots.get(depot_id)
+            if not isinstance(data, dict) and depot_id.isdigit():
+                data = depots.get(int(depot_id))
+            if not isinstance(data, dict):
+                data = missing_info.get(depot_id)
+            if not isinstance(data, dict):
+                data = {"desc": cfg_text}
             rows.append(DepotRow(
                 row=row,
-                depot_id=str(it.data(ROLE) or it.text() or "").strip(),
+                depot_id=depot_id,
                 kind=str(it.data(R_KIND) or "normal"),
                 owner=str(it.data(R_OWNER) or "").strip(),
-                cfg=cfg_item.text() if cfg_item else "",
+                cfg=cfg_text,
                 size_text=size_item.text() if size_item else "",
                 owned=bool(it.data(R_OWNED)),
                 enabled=enabled,
                 checked=it.checkState() == Qt.CheckState.Checked,
                 tooltip=(cfg_item.toolTip() if cfg_item else "") or it.toolTip(),
+                platforms=platforms_for_depot(data),
+                arch=extract_arch_code(data, cfg_text) or "",
+                language=extract_language_code(data, cfg_text) or str(data.get("language") or "").strip(),
+                steamdeck=is_steamdeck_depot(data) or bool(re.search(r"steam\s*deck|steamdeck|\[deck\]", cfg_text, re.I)),
             ))
         return group_depots(
             rows,
@@ -1121,11 +1289,13 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             self._groups = self._collect_groups()
             if self._current_group not in self._groups:
                 self._current_group = None
+            # Sync first: the active preset decides which rows the content
+            # page shows, so it must be settled before the list is rebuilt.
+            self._cs_sync_platform_active()
             self._filter_edit.setVisible(self._cs_filter_useful())
             self._fill_group_list()
             self._fill_depot_table()
             self._update_summary()
-            self._cs_sync_platform_active()
         finally:
             self._refreshing = False
         QTimer.singleShot(0, self._fit_height)
@@ -1137,7 +1307,10 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
     def _cs_filter_useful(self) -> bool:
         """Filtering only helps with at least five actual add-on groups."""
         base = str(self.app_id)
-        return sum(1 for key, g in self._groups.items() if key != base and g.depots) >= 5
+        return sum(
+            1 for key, g in self._groups.items()
+            if key != base and self._cs_content_depots(g.depots)
+        ) >= 5
 
     MAX_H = 640
     MIN_H = 520
@@ -1153,7 +1326,11 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         rows = sum(max(lst.sizeHintForRow(i), 1) for i in range(lst.count()))
         left = 8 + rows + 2 * lst.frameWidth() + 2 * lst.spacing() * lst.count() + 10
         chrome = self.height() - self._body.height()
-        target = max(self.MIN_H, min(self.MAX_H, chrome + max(left, self._aside.sizeHint().height()) + 2))
+        # The summary block sits low via the stretch above it; sizing the
+        # window to the panel's minimum height would collapse that stretch
+        # to ~0 when the panel drives the fit. Keep real breathing room.
+        aside_needed = self._aside.sizeHint().height() + 56
+        target = max(self.MIN_H, min(self.MAX_H, chrome + max(left, aside_needed) + 2))
         if abs(target - self.height()) > 2:
             self._fitting = True
             self.resize(self.width(), target)
@@ -1313,11 +1490,13 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         lay.setContentsMargins(4, 4, 12, 4)
         lay.setSpacing(10)
 
+        tip = self._cs_depot_tooltip(d)
+        display_name = self._cs_clean_row_name(d.name)
         cb = self._make_row_checkbox()
         cb.setChecked(d.checked)
         cb.setEnabled(d.selectable)
-        cb.setAccessibleName(d.name)
-        cb.setToolTip(d.tooltip or d.name)
+        cb.setAccessibleName(display_name)
+        cb.setToolTip(tip)
         if d.selectable:
             cb.clicked.connect(lambda _c=False, row=d.row: self._click_depot_row(row))
         self._row_checkboxes[("depot", d.depot_id)] = cb
@@ -1325,18 +1504,34 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
 
         col = QVBoxLayout()
         col.setSpacing(0)
-        name = _ElideLabel(d.name, Qt.TextElideMode.ElideRight)
+        name = _ElideLabel(display_name, Qt.TextElideMode.ElideRight)
         name.setObjectName("csRowName")
-        name.setToolTip(d.tooltip or d.name)
+        name.setToolTip(tip)
         col.addWidget(name)
-        sub = QLabel(f"Depot {d.depot_id}")
+        meta = [f"Depot {d.depot_id}"]
+        if d.arch:
+            meta.append(d.arch)
+        if d.language:
+            meta.append(d.language)
+        if d.steamdeck:
+            meta.append("Steam Deck")
+        sub = QLabel(" · ".join(meta))
         sub.setObjectName("csRowSub")
+        sub.setToolTip(tip)
         col.addWidget(sub)
         lay.addLayout(col, 1)
 
         surface = self._cs_theme_tokens["surface"]
-        if d.tag:
-            lay.addWidget(_tag(d.tag, surface), 0, Qt.AlignmentFlag.AlignVCenter)
+        if d.tag in ("owned", "unreleased", "no key", "license", "shared"):
+            pill = _tag(d.tag, surface)
+            pill.setToolTip(tip)
+            lay.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        for badge in self._cs_os_badges(d):
+            key = {"Windows": "windows", "Linux": "linux", "macOS": "macos",
+                   "Android": "android", "Shared": "shared", "Other OS": "other OS"}.get(badge, badge.lower())
+            pill = _tag(badge, surface, key=key)
+            pill.setToolTip(tip)
+            lay.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
         if d.size_text:
             sz = QLabel(d.size_text)
             sz.setObjectName("csRowSize")
@@ -1417,13 +1612,20 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
 
         base_key = str(self.app_id)
         base = self._groups.get(base_key)
-        if base is not None and base.depots:
-            self._add_section_heading("Base game")
-            for depot in base.depots:
-                self._add_depot_row(depot)
+        if base is not None:
+            # OS-filtered depots stay off the content page (see
+            # _cs_filtered_from_content); Advanced lists every depot.
+            visible_base = self._cs_content_depots(base.depots)
+            if visible_base:
+                self._add_section_heading("Base game")
+                for depot in visible_base:
+                    self._add_depot_row(depot)
 
         by_cat: Dict[str, List[Group]] = {}
-        addons = [g for g in self._ordered_groups() if g.key != base_key]
+        addons = [
+            vg for g in self._ordered_groups() if g.key != base_key
+            for vg in [self._cs_visible_group(g)] if vg.depots
+        ]
         for g in addons:
             by_cat.setdefault(g.category, []).append(g)
 
@@ -1469,14 +1671,14 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
     def _all_addons_checked(self) -> bool:
         sel = [
             d for key, g in self._groups.items() if key != str(self.app_id)
-            for d in g.selectable
+            for d in self._cs_content_depots(g.selectable)
         ]
         return bool(sel) and all(d.checked for d in sel)
 
     def _toggle_all_addons(self) -> None:
         """Select or clear every add-on group, with the same consent as one row."""
         groups = [g for key, g in self._groups.items() if key != str(self.app_id)]
-        sel = [d for g in groups for d in g.selectable]
+        sel = [d for g in groups for d in self._cs_content_depots(g.selectable)]
         if not sel:
             return
         target = sum(1 for d in sel if d.checked) < len(sel)
@@ -1528,17 +1730,54 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         col = QVBoxLayout()
         col.setSpacing(0)
         name = _ElideLabel(g.name, Qt.TextElideMode.ElideRight)
-        full = g.full_name or g.name
-        name.setToolTip(full if g.key.startswith("name:") else f"{full}\nApp {g.key}")
+        group_tip = self._cs_group_tooltip(g)
+        name.setToolTip(group_tip)
         name.setObjectName("csRowName")
         col.addWidget(name)
         count = len(g.depots)
-        sub = QLabel(f"{CAT_HEADERS.get(g.category, 'Content')} · {count} depot{'s' if count != 1 else ''}")
+        specific: List[str] = []
+        unknown_os = False
+        for d in g.depots:
+            if d.tag == "license":
+                continue
+            plats = tuple(d.platforms or ())
+            if not plats:
+                unknown_os = True
+            elif plats != ALL_PLATFORMS:
+                for p in plats:
+                    if p not in specific:
+                        specific.append(p)
+        sub_parts = [
+            CAT_HEADERS.get(g.category, 'Content'),
+            f"{count} depot{'s' if count != 1 else ''}",
+        ]
+        if specific:
+            sub_parts.append(" + ".join(self._PLATFORM_LABELS.get(p, p.capitalize()) for p in specific))
+        elif unknown_os:
+            sub_parts.append("Unknown OS")
+        elif g.depots:
+            sub_parts.append("Shared")
+        for field_name in ("arch", "language"):
+            values = {getattr(d, field_name) for d in g.depots if getattr(d, field_name)}
+            if len(values) == 1:
+                sub_parts.append(next(iter(values)))
+        if any(d.steamdeck for d in g.depots):
+            sub_parts.append("Steam Deck")
+        sub = QLabel(" · ".join(sub_parts))
         sub.setObjectName("csRowSub")
+        sub.setToolTip(group_tip)
         col.addWidget(sub)
         lay.addLayout(col, 1)
 
         surface = self._cs_theme_tokens["surface"]
+        for p in specific:
+            pill = _tag(self._PLATFORM_LABELS.get(p, p.capitalize()), surface, key=p)
+            pill.setToolTip(group_tip)
+            lay.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        if unknown_os and not specific:
+            pill = _tag("Other OS", surface, key="other OS")
+            pill.setToolTip(group_tip)
+            lay.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
         if sel:
             if all(d.tag == "owned" for d in g.depots):
                 lay.addWidget(_tag("owned", surface), 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1596,7 +1835,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             size_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             size_item.setForeground(QColor(t["muted"]))
-            tip = d.tooltip or d.name
+            tip = self._cs_depot_tooltip(d)
             for itm in (id_item, name_item, size_item):
                 itm.setToolTip(tip)
                 if lit:
@@ -1604,7 +1843,8 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             tbl.setItem(r, 0, id_item)
             tbl.setItem(r, 1, name_item)
             tbl.setItem(r, 2, size_item)
-            if d.tag or not d.selectable:
+            badges = self._cs_os_badges(d)
+            if d.tag or badges or not d.selectable:
                 # Name + tag pill in one cell (and greyed text for locked rows; the
                 # app stylesheet colours table items, so this uses labels).
                 holder = QWidget()
@@ -1617,12 +1857,20 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
                     ic.setPixmap(icon.pixmap(QSize(46, 14)))
                     ic.setFixedWidth(ic.pixmap().width() // max(1, int(ic.devicePixelRatioF())) + 2)
                     hl.addWidget(ic, 0, Qt.AlignmentFlag.AlignVCenter)
-                lbl = _ElideLabel(d.name, Qt.TextElideMode.ElideMiddle)
+                lbl = _ElideLabel(self._cs_clean_row_name(d.name), Qt.TextElideMode.ElideMiddle)
                 lbl.setToolTip(tip)
                 lbl.setStyleSheet(f"color: {t['ink'] if d.selectable else t['muted']}; background: transparent;")
                 hl.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
-                if d.tag:
-                    hl.addWidget(_tag(d.tag, t["surface"]), 0, Qt.AlignmentFlag.AlignVCenter)
+                if d.tag in ("owned", "unreleased", "no key", "license", "shared"):
+                    pill = _tag(d.tag, t["surface"])
+                    pill.setToolTip(tip)
+                    hl.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
+                for badge in badges:
+                    key = {"Windows": "windows", "Linux": "linux", "macOS": "macos",
+                           "Android": "android", "Shared": "shared", "Other OS": "other OS"}.get(badge, badge.lower())
+                    pill = _tag(badge, t["surface"], key=key)
+                    pill.setToolTip(tip)
+                    hl.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
                 name_item.setText("")
                 name_item.setIcon(QIcon())
                 tbl.setCellWidget(r, 1, holder)
@@ -1632,10 +1880,89 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             QTimer.singleShot(0, lambda r=first_hl: self._depot_table.scrollToItem(
                 self._depot_table.item(r, 0), QAbstractItemView.ScrollHint.PositionAtTop))
 
+    @staticmethod
+    def _cs_as_int(value) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    def _cs_size_estimates(self, picked_ids) -> Tuple[Optional[int], Optional[int]]:
+        """(download estimate, additional disk) for picked depots, or None each.
+
+        Only sizes the depot record actually carries are used: the manifest
+        branch entry's ``download`` / ``size``, else ``maxsize`` / ``size``.
+        A depot without a recorded value makes that figure unknown (None) -
+        never a partial sum dressed up as a total.
+        """
+        picked_ids = [str(d) for d in picked_ids]
+        if not picked_ids:
+            return None, None
+        branch = str(getattr(self, "branch", "") or "public")
+        depots = getattr(self, "depots", None) or {}
+        download_total = 0
+        disk_total = 0
+        download_known = True
+        disk_known = True
+        for did in picked_ids:
+            data = depots.get(did)
+            if not isinstance(data, dict) and did.isdigit():
+                data = depots.get(int(did))
+            if not isinstance(data, dict):
+                data = {}
+            manifests = data.get("manifests") if isinstance(data.get("manifests"), dict) else {}
+            entry = manifests.get(branch) or manifests.get("public") or {}
+            if not isinstance(entry, dict):
+                entry = {}
+            download = self._cs_as_int(entry.get("download")) or self._cs_as_int(data.get("download"))
+            disk = (
+                self._cs_as_int(entry.get("size"))
+                or self._cs_as_int(data.get("maxsize"))
+                or self._cs_as_int(data.get("size"))
+            )
+            if download:
+                download_total += download
+            else:
+                download_known = False
+            if disk:
+                disk_total += disk
+            else:
+                disk_known = False
+        return (
+            download_total if download_known else None,
+            disk_total if disk_known else None,
+        )
+
+    def _cs_summary_platform_text(self, picked) -> str:
+        specific: List[str] = []
+        unknown = False
+        for d in picked:
+            plats = tuple(d.platforms or ())
+            if not plats:
+                unknown = True
+            elif plats != ALL_PLATFORMS:
+                for p in plats:
+                    if p not in specific:
+                        specific.append(p)
+        if specific:
+            text = " + ".join(self._PLATFORM_LABELS.get(p, p.capitalize()) for p in specific)
+            if unknown:
+                text += " + unknown OS"
+            return text
+        if unknown:
+            return "Unknown OS"
+        if picked:
+            return "Shared"
+        current = self._cs_norm_platform(getattr(self, "_current_platform", ""))
+        return self._PLATFORM_LABELS.get(current, current.capitalize()) if current else "—"
+
     def _update_summary(self) -> None:
         summary = getattr(self, "_summary", None)
         if summary is None:
             return
+        heading = getattr(self, "_summary_heading", None)
+        if heading is not None:
+            heading.setText(self._cs_summary_heading_text())
         picked = [
             d for g in self._groups.values() for d in g.depots
             if d.checked and d.selectable and d.tag != "license"
@@ -1644,7 +1971,20 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         sub = getattr(self, "_summary_sub", None)
         if sub is not None:
             n = len(picked)
-            sub.setText(f"{n} depot{'s' if n != 1 else ''} selected" if n else "Nothing selected")
+            text = f"{n} depot{'s' if n != 1 else ''} selected" if n else "Nothing selected"
+            hidden_n = sum(1 for d in picked if self._cs_filtered_from_content(d))
+            if hidden_n:
+                text += f" · {hidden_n} hidden by OS filter"
+            sub.setText(text)
+        platform_lbl = getattr(self, "_summary_platform", None)
+        if platform_lbl is not None:
+            platform_lbl.setText(f"Platform: {self._cs_summary_platform_text(picked)}")
+        sizes_lbl = getattr(self, "_summary_sizes", None)
+        if sizes_lbl is not None:
+            download, disk = self._cs_size_estimates([d.depot_id for d in picked])
+            download_text = _fmt_size(download) if download is not None else "unknown"
+            disk_text = _fmt_size(disk) if disk is not None else "unknown"
+            sizes_lbl.setText(f"Download est.: {download_text} · Additional disk: {disk_text}")
 
     # -------------------------------------------------------- interactions
     def _on_filter(self, text: str) -> None:
@@ -1654,7 +1994,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         self._schedule_refresh()
 
     def _toggle_category(self, cat: str, cat_groups: List[Group]) -> None:
-        sel = [d for g in cat_groups for d in g.selectable]
+        sel = [d for g in cat_groups for d in self._cs_content_depots(g.selectable)]
         if not sel:
             return
         target = sum(1 for d in sel if d.checked) < len(sel)
@@ -1715,8 +2055,10 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         g = self._groups.get(key)
         if g is None:
             return
-        sel = g.selectable
-        target = g.checked_count < len(sel)
+        sel = self._cs_content_depots(g.selectable)
+        if not sel:
+            return
+        target = sum(1 for d in sel if d.checked) < len(sel)
         if target and any(d.tag == "owned" and not d.checked for d in sel):
             from ui.dialogs.themed_message_box import confirm_steam_owned_override
             if not confirm_steam_owned_override(self):

@@ -31,6 +31,35 @@ class SensitiveDataFilter(logging.Filter):
         (re.compile(r"smm_[a-zA-Z0-9_-]{16,}", re.IGNORECASE), "[REDACTED_API_KEY]"),
         # Bearer tokens in headers
         (re.compile(r"Bearer\s+[a-zA-Z0-9._~+/-]+", re.IGNORECASE), "Bearer [REDACTED_TOKEN]"),
+        # Quoted dict/JSON depot decryption keys, e.g. the nested Python repr
+        # {'4575721': {'key': '<64 hex>'}} or a direct {'4575721': '<64 hex>'} map.
+        # The 64-hex value requirement keeps ordinary depot/GID metadata intact.
+        (
+            re.compile(
+                r"(['\"](?:key|depot_key|depotkey|decryption_key|encryption_key|app_key|\d+)['\"]\s*:\s*['\"])[0-9a-fA-F]{64}(['\"])",
+                re.IGNORECASE,
+            ),
+            r"\1[REDACTED_KEY]\2",
+        ),
+        # Quoted dict/JSON token/password fields. The generic patterns below
+        # miss these because a quote sits between the field name and ':'.
+        (
+            re.compile(
+                r"(['\"](?:api_key|apikey|morrenus_api_key|ryuu_auth_key|auth_key|access_token|secret_key|private_key|token)['\"]\s*:\s*['\"])[^\s'\"]+(['\"])",
+                re.IGNORECASE,
+            ),
+            r"\1[REDACTED_KEY]\2",
+        ),
+        (
+            re.compile(
+                r"(['\"](?:password|steam_password|passwd)['\"]\s*:\s*['\"])[^\s'\"]+(['\"])",
+                re.IGNORECASE,
+            ),
+            r"\1[REDACTED_PASSWORD]\2",
+        ),
+        # Personal SteamID64 (17 digits, 7656119...). The word boundaries keep
+        # longer manifest GIDs intact; depot/app IDs are far shorter.
+        (re.compile(r"\b7656119\d{10}\b"), "[REDACTED_STEAM_ID]"),
         # URL or JSON auth parameters
         (
             re.compile(

@@ -46,7 +46,9 @@ class GameManagerUpdatesMixin:
         cleaned = {"done": False}
         timer_holder = {"timer": None}
 
-        def _unregister() -> None:
+        def _unregister(*_args, **_kwargs) -> None:
+            # Worker.finished emits its result payload, so signal args are
+            # accepted and ignored; cleanup stays idempotent from every source.
             with self._runners_lock:
                 if cleaned["done"]:
                     return

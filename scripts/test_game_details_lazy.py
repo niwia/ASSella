@@ -87,19 +87,28 @@ def check(cond, label):
     return bool(cond)
 
 
-def check_details_tabs(dialog_cls):
-    """details_tabs(): all 8 flag combos, stable order, no page building.
+def check_details_tabs(dialog):
+    """details_tabs(): 8 flag combos, bound callables, stable order, no pages.
 
-    Class-only lookups (no instantiation), so this builds no pages.
+    ``dialog`` is the actual first ``GameDetailsDialogV2`` instance; merely
+    accessing its bound builders/loaders must build nothing (the caller
+    snapshots the counters around this check to assert that).
     """
     from dataclasses import FrozenInstanceError
     from itertools import product
 
-    from ui.dialogs.game_details.tabs import details_tabs
+    from ui.dialogs.game_details.tabs import DetailTab, details_tabs
 
     lazy = {"builds", "achievements", "workshop", "luafix"}
+
+    def _bound(fn):
+        return callable(fn) and getattr(fn, "__self__", None) is dialog
+
+    def _noop(*_a, **_k):
+        return None
+
     for has_depots, has_cheevos, has_luafix in product((False, True), repeat=3):
-        expected = [("info", "Info")]
+        expected = [("info", "Overview")]
         if has_depots:
             expected.append(("depots", "Depots"))
         expected += [("builds", "Builds"), ("tools", "Tools")]
@@ -108,28 +117,186 @@ def check_details_tabs(dialog_cls):
         expected += [("workshop", "Workshop"), ("tickets", "Tickets")]
         if has_luafix:
             expected.append(("luafix", "LuaFix"))
-        specs = details_tabs(has_depots=has_depots, has_cheevos=has_cheevos,
+        specs = details_tabs(dialog, has_depots=has_depots, has_cheevos=has_cheevos,
                              has_luafix=has_luafix)
         tag = f"depots={has_depots} cheevos={has_cheevos} luafix={has_luafix}"
         check(isinstance(specs, tuple)
               and [(s.key, s.label) for s in specs] == expected,
               f"details_tabs[{tag}]: stable order")
-        check(all(s.build == f"_init_{s.key}_tab"
-                  and callable(getattr(dialog_cls, s.build, None))
+        check(all(_bound(s.build) for s in specs),
+              f"details_tabs[{tag}]: builders are bound dialog callables")
+        check(all((s.on_select is None or _bound(s.on_select))
+                  and (s.on_select is not None) == (s.key in lazy)
                   for s in specs),
-              f"details_tabs[{tag}]: builders exist on GameDetailsDialogV2")
-        check(all(s.on_select == (f"_ensure_{s.key}_loaded" if s.key in lazy else None)
-                  and (s.on_select is None
-                       or callable(getattr(dialog_cls, s.on_select, None)))
-                  for s in specs),
-              f"details_tabs[{tag}]: loaders match lazy keys only")
-    spec = details_tabs(has_depots=False, has_cheevos=False, has_luafix=False)[0]
+              f"details_tabs[{tag}]: zero-arg loaders only on lazy keys")
+
+    # Extras are appended after the built-ins, in caller order.
+    extras = (DetailTab("extra_b", "Extra B", _noop),
+              DetailTab("extra_a", "Extra A", _noop, _noop))
+    specs = details_tabs(dialog, has_depots=True, has_cheevos=False,
+                         has_luafix=False, extra_tabs=extras)
+    check(len(specs) == 8 and [s.key for s in specs[-2:]] == ["extra_b", "extra_a"]
+          and [s.label for s in specs[-2:]] == ["Extra B", "Extra A"],
+          "details_tabs: extra_tabs appended after built-ins in order")
+
+    # Duplicate keys are rejected with ValueError, including gated built-ins
+    # whether their flag is currently ON (present) or OFF (reserved key).
+    for key, flags in (
+        ("info", dict(has_depots=False, has_cheevos=False, has_luafix=False)),
+        ("depots", dict(has_depots=True, has_cheevos=False, has_luafix=False)),
+        ("luafix", dict(has_depots=False, has_cheevos=False, has_luafix=True)),
+        ("depots", dict(has_depots=False, has_cheevos=False, has_luafix=False)),
+        ("achievements", dict(has_depots=False, has_cheevos=False, has_luafix=False)),
+        ("luafix", dict(has_depots=False, has_cheevos=False, has_luafix=False)),
+    ):
+        try:
+            details_tabs(dialog, extra_tabs=(DetailTab(key, "Dup", _noop),), **flags)
+            rejected = False
+        except ValueError:
+            rejected = True
+        check(rejected, f"details_tabs rejects duplicate key {key!r} flags={flags}")
+    try:
+        details_tabs(dialog, has_depots=False, has_cheevos=False, has_luafix=False,
+                     extra_tabs=(DetailTab("dup", "One", _noop),
+                                 DetailTab("dup", "Two", _noop)))
+        rejected = False
+    except ValueError:
+        rejected = True
+    check(rejected, "details_tabs rejects duplicate keys within extras")
+
+    spec = details_tabs(dialog, has_depots=False, has_cheevos=False,
+                        has_luafix=False)[0]
     try:
         spec.key = "mutated"
         frozen = spec.key == "info"
     except FrozenInstanceError:
         frozen = True
     check(frozen, "details_tabs records are frozen")
+
+
+def check_validate_operations():
+    """Pure operation decision + label rendering, independent of wording."""
+    from ui.dialogs.game_details.operations import (
+        ValidateOperation,
+        busy_operation_label,
+        decide_validate_operation,
+        is_verify_operation,
+        validate_operation_label,
+    )
+
+    op = decide_validate_operation(is_installed=True, has_cache=True, has_keys=True)
+    check(op is ValidateOperation.VERIFY_REPAIR
+          and validate_operation_label(op) == "Verify & Repair"
+          and is_verify_operation(op),
+          "operation: complete cache -> Verify & Repair (verify)")
+
+    op = decide_validate_operation(
+        is_installed=True, pinned=True, has_cache=True, has_keys=True)
+    check(op is ValidateOperation.VERIFY_PINNED
+          and validate_operation_label(op) == "Verify Pinned Build"
+          and is_verify_operation(op),
+          "operation: pinned with cache+keys -> Verify Pinned Build")
+
+    op = decide_validate_operation(
+        is_installed=True, pinned=True, has_cache=True, has_keys=False)
+    check(op is ValidateOperation.REFRESH_MANIFESTS
+          and validate_operation_label(op) == "Refresh Manifests"
+          and not is_verify_operation(op)
+          and busy_operation_label(op) == "Refreshing Manifests...",
+          "operation: pinned but keys missing -> Refresh Manifests (not verify)")
+
+    op = decide_validate_operation(
+        is_installed=True, has_cache=True, has_keys=True, same_branch=False)
+    check(op is ValidateOperation.INSTALL_BRANCH
+          and validate_operation_label(op, branch="beta", branch_bid="222") == "Install beta (222)"
+          and not is_verify_operation(op),
+          "operation: other branch -> Install branch with build id")
+
+    # Wording independence: a branch whose name contains button words must
+    # not turn an install into a verify (previously substring-matched).
+    op = decide_validate_operation(
+        is_installed=True, has_cache=True, has_keys=True, same_branch=False)
+    tricky = validate_operation_label(op, branch="verify-update-branch", branch_bid="7")
+    check(op is ValidateOperation.INSTALL_BRANCH and not is_verify_operation(op)
+          and busy_operation_label(op) == "Starting Installation..."
+          and tricky == "Install verify-update-branch (7)",
+          "operation: branch named like a verify/update label stays an install")
+
+    op = decide_validate_operation(
+        is_installed=True, has_cache=True, has_keys=True, update_available=True)
+    check(op is ValidateOperation.DOWNLOAD_UPDATE
+          and validate_operation_label(op, latest_bid="999") == "Download Update (999)"
+          and validate_operation_label(op) == "Download Update"
+          and busy_operation_label(op) == "Preparing Update..."
+          and not is_verify_operation(op),
+          "operation: update available -> Download Update")
+
+    op = decide_validate_operation(is_installed=False, update_available=True)
+    check(op is ValidateOperation.INSTALL_GAME
+          and validate_operation_label(op) == "Install Game",
+          "operation: not installed -> Install Game (wins over update)")
+
+    op = decide_validate_operation(is_installed=True, is_vapor=True)
+    check(op is ValidateOperation.VERIFY_BUILD
+          and validate_operation_label(op) == "Verify Build",
+          "operation: AT0-M special mode -> Verify Build (disabled)")
+
+    op = decide_validate_operation(is_installed=True, is_fetching=True)
+    check(op is ValidateOperation.FETCHING
+          and validate_operation_label(op) == "Fetching...",
+          "operation: fetching branches -> Fetching...")
+
+    op = decide_validate_operation(is_installed=True)
+    check(op is ValidateOperation.REFRESH_MANIFESTS,
+          "operation: no cache/keys -> Refresh Manifests")
+
+
+def check_reconstruct_manifests():
+    """Shared depotcache: only this game's depots, never overwrite, skip ambiguous."""
+    import types as _types
+
+    from ui.dialogs.game_details.info_tab import reconstruct_manifests_from_depotcache
+
+    base = WORK_ROOT / "reconstruct_lib"
+    install = base / "steamapps" / "common" / "Game"
+    cache = base / "steamapps" / "depotcache"
+    install.mkdir(parents=True, exist_ok=True)
+    cache.mkdir(parents=True, exist_ok=True)
+    for name in (
+        "230_111.manifest",    # known depot (installed), single -> import
+        "999_111.manifest",    # unrelated game depot -> never import
+        "231_111.manifest",    # ambiguous pair below -> skip
+        "231_222.manifest",
+        "232_999.manifest",    # installed record already pins 555 -> keep known
+        "233_777.manifest",    # known via depot catalog -> import
+        "234_888.manifest",    # known via selected_depots -> import
+        "235_222.manifest",    # manifests already records 111 -> no overwrite
+    ):
+        (cache / name).write_bytes(b"manifest")
+
+    game_data = {
+        "install_path": str(install),
+        "installed_depots": {
+            "230": {},
+            "231": {},
+            "232": {"manifest": "555"},
+            "235": {},
+        },
+        "depots": {"233": {"config": {"os": "windows"}}},
+        "selected_depots": ["234"],
+        "manifests": {"235": "111"},
+    }
+    fake_dialog = _types.SimpleNamespace(game_data=game_data)
+    reconstruct_manifests_from_depotcache(fake_dialog)
+    check(game_data.get("manifests") == {"235": "111", "230": "111", "233": "777", "234": "888"},
+          f"reconstruct: imports only known unambiguous depots, never overwrites "
+          f"(got {game_data.get('manifests')})")
+
+    # No game-specific depot knowledge: nothing may be imported at all.
+    game_data2 = {"install_path": str(install), "manifests": {}}
+    reconstruct_manifests_from_depotcache(_types.SimpleNamespace(game_data=game_data2))
+    check(game_data2.get("manifests") == {},
+          "reconstruct: unknown depot ownership imports nothing")
 
 
 def pump_until(app, cond, timeout=10.0):
@@ -327,6 +494,38 @@ def install_fakes():
     desktop_shortcuts.has_shortcut = lambda appid: (
         counters.update({"desktop_check": 1}), False)[1]
 
+    # utils.depot_platforms is implemented separately; stub it only when
+    # absent so the aside platform row has a faithful platforms_for_depot.
+    try:
+        import utils.depot_platforms  # noqa: F401
+    except ImportError:
+        _dp = types.ModuleType("utils.depot_platforms")
+
+        def _platforms_for_depot(data):
+            if not isinstance(data, dict):
+                return ()
+            raw_parts = [str(data.get("oslist") or "")]
+            cfg = data.get("config")
+            if isinstance(cfg, dict):
+                raw_parts.append(str(cfg.get("os") or ""))
+            raw_parts.append(str(data.get("os") or ""))
+            text = " ".join(raw_parts).lower()
+            found = []
+            if "windows" in text or "win" in text:
+                found.append("windows")
+            if "linux" in text:
+                found.append("linux")
+            if "macos" in text or "macosx" in text or "mac" in text:
+                found.append("macos")
+            if "android" in text:
+                found.append("android")
+            if not found and "all" in text:
+                found = ["windows", "linux"]
+            return tuple(found)
+
+        _dp.platforms_for_depot = _platforms_for_depot
+        sys.modules["utils.depot_platforms"] = _dp
+
     # Ticket status reads used by the Tickets builder.
     import ui.dialogs.game_details.tickets_tab as tickets_mod
 
@@ -424,11 +623,6 @@ def main():
     lib = seed_steam_fixture()
     install_offline_guards()
     g2 = install_fakes()
-    print("=== details_tabs: 8 flag combos, no pages built ===")
-    check_details_tabs(g2.GameDetailsDialogV2)
-    check(all(counters[k] == 0 for k in ("build_builds", "build_tools", "build_workshop",
-                                         "build_tickets", "build_luafix", "build_achievements")),
-          "declaration checks built no pages")
     from ui.theme import apply_palette
     apply_palette(app, "#a1c9fd", "#111318")
 
@@ -523,6 +717,18 @@ def main():
     check(dlg.ws_tab_btn.isVisible(), "Workshop tab button shown from local conditions")
     check(hasattr(dlg, "luafix_tab_btn") and dlg.luafix_tab_btn.isVisible(),
           "LuaFix tab button shown when lua.tools is available")
+
+    print("=== validate operations (pure) + depotcache reconstruction ===")
+    check_validate_operations()
+    check_reconstruct_manifests()
+
+    # Declaration check against the real first dialog: all 8 flag combos
+    # must be pure attribute access, changing no builder/fetch counter.
+    print("=== details_tabs: 8 flag combos on the first dialog, no pages built ===")
+    before = snapshot()
+    check_details_tabs(dlg)
+    check(snapshot() == before,
+          "details_tabs declaration checks built no pages (counters unchanged)")
 
     # ------------------------------------------------------------------
     print("=== child titlebar X + flat maximize; borderless hero badges ===")
@@ -675,6 +881,8 @@ def main():
           and widget_visibly_sized(dlg.update_all_tile)
           and widget_visibly_sized(dlg.pin_tile),
           "Updates settings are full-width grouped rows")
+    check(dlg.pin_tile.title_lbl.text() == "Keep custom build",
+          "pin tile label is exactly 'Keep custom build'")
     check(widget_visibly_sized(dlg.sls_tile) and dlg.sls_tile.width() > 300,
           "Online settings are full-width grouped rows")
     _sls_was_enabled = dlg.sls_tile.isEnabled()
@@ -717,6 +925,23 @@ def main():
           and not dlg.validate_btn.isHidden()
           and widget_visibly_sized(dlg.folder_tile),
           "main fixture is ASSella-managed: Verify offered, single-choice branch hidden, folder accessible")
+    check(dlg._tab_buttons[0].text() == "Overview" and "Builds" in label_idx
+          and not any(b.text() == "Launch" for b in dlg.findChildren(QPushButton)),
+          "first tab renamed Overview (Builds kept), and no Launch button anywhere")
+    check(widget_visibly_sized(dlg.check_updates_btn)
+          and dlg.check_updates_btn.text() == "Check for Updates"
+          and dlg.check_updates_btn.isEnabled()
+          and _anc_is(dlg.check_updates_btn, dlg._info_aside),
+          "explicit Check for Updates button in the aside, enabled for managed tier")
+    check(dlg._install_status_lbl.text() == "Up to date"
+          and dlg._installed_build_lbl.text() == "999999999"
+          and dlg._installed_branch_lbl.text() == "public"
+          and dlg._latest_build_lbl.text().split(" ")[0] in ("123456", "999999999"),
+          f"aside Details show status/installed/latest/branch "
+          f"(status={dlg._install_status_lbl.text()!r} installed={dlg._installed_build_lbl.text()!r} "
+          f"latest={dlg._latest_build_lbl.text()!r} branch={dlg._installed_branch_lbl.text()!r})")
+    check(dlg._platform_lbl.text() == "Unknown",
+          "platform is Unknown without installed depot data (never guessed from the host OS)")
 
     # ------------------------------------------------------------------
     print("=== titlebar overlay on art + collapsing cover + SteamDB column ===")
@@ -952,10 +1177,28 @@ def main():
     pump_for(app, 0.4)
     check(44 < dlg.hero.height() < _full_h - 20,
           f"partial scroll partially collapses the cover (hero={dlg.hero.height()})")
-    # Partial collapse clamps the value to the new bottom (value == maximum),
-    # so setValue(maximum) there would be a Qt no-op; a real wheel-down tick
-    # at the bottom is the genuine "scroll further" signal.
-    check(sb.value() >= sb.maximum(), "partial scroll clamps to the bottom of the shrunk range")
+    # The aside's Details rows + Check for Updates button make the Info
+    # content taller (inner 410 -> 632 vs HEAD), so partial collapse no
+    # longer reaches the bottom of the shrunk range by itself -- the
+    # cover still shrinks 1:1 with scroll (60px -> hero 150 -> 90), it
+    # just sits inside a taller range. Assert the clamp directly:
+    # requesting beyond the shrunk maximum clamps to it (and fully
+    # collapses), then restore the partial state so the wheel-down tick
+    # below remains the genuine "scroll further" signal.
+    _shrunk_max = sb.maximum()
+    check(sb.value() < _shrunk_max,
+          f"partial scroll sits above the bottom of the taller shrunk range "
+          f"(value={sb.value()}, max={_shrunk_max}, hero={dlg.hero.height()})")
+    sb.setValue(_shrunk_max + 1000)
+    pump_until(app, lambda: dlg.hero.height() <= 44, timeout=3.0)
+    pump_for(app, 0.1)
+    check(sb.value() == sb.maximum() and dlg.hero.height() <= 44,
+          f"value beyond shrunk maximum clamps to the bottom "
+          f"(value={sb.value()}, max={sb.maximum()}, hero={dlg.hero.height()})")
+    sb.setValue(60)
+    pump_for(app, 0.4)
+    check(44 < dlg.hero.height() < _full_h - 20,
+          f"partial collapse restored at scroll 60 (hero={dlg.hero.height()})")
     _vp = dlg.uninstall_scroll.viewport()
     _vg = _vp.mapToGlobal(QPoint(100, 100))
     app.sendEvent(_vp, QWheelEvent(
@@ -964,7 +1207,7 @@ def main():
         Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
         Qt.ScrollPhase.NoScrollPhase, False))
     pump_for(app, 0.4)
-    check(dlg.hero.height() <= 44, "wheel-down at bottom after tab re-selection fully collapses (no duplicate binding)")
+    check(dlg.hero.height() <= 44, "wheel-down from partial collapse after tab re-selection fully collapses (no duplicate binding)")
     if sb.value() == 0:
         # Range clamped to 0/0 at full collapse: setValue(0) would be a no-op,
         # so restore the way a user does -- a wheel-up tick on the viewport.
@@ -1018,6 +1261,29 @@ def main():
           and not dlg.validate_btn.isHidden(),
           "async refresh back to 1 choice hides whole branch selector; folder/Verify accessible")
 
+    # Operation is explicit, never derived from button wording: relabel the
+    # button as a verify action -- the recorded refresh operation must run.
+    pump_for(app, 0.2)
+    check(dlg.validate_btn.text() == "Refresh Manifests"
+          and getattr(dlg._validate_operation, "value", None) == "refresh_manifests",
+          f"fixture operation is Refresh Manifests (got text={dlg.validate_btn.text()!r} "
+          f"op={getattr(dlg, '_validate_operation', None)!r})")
+    _fetch_n = len(parent.fetch_calls)
+    dlg.validate_btn.setText("Verify & Repair")  # misleading wording on purpose
+    dlg.validate_btn.click()
+    pump_for(app, 0.2)
+    _args, _kwargs = parent.fetch_calls[-1] if len(parent.fetch_calls) > _fetch_n else ((), {})
+    check(len(parent.fetch_calls) > _fetch_n
+          and _kwargs.get("download_only") is True
+          and "is_verify" not in _kwargs
+          and not (isinstance(_args[0], dict) and _args[0].get("_is_verify")),
+          "click follows the recorded operation, not the button text (download-only refresh)")
+    dlg.validate_btn.set_loading(False)
+    dlg._update_validate_button()
+    pump_for(app, 0.1)
+    check(dlg.validate_btn.text() == "Refresh Manifests",
+          "validate button label restored from the operation after the click")
+
     # ------------------------------------------------------------------
     print("=== restricted tier: Steam-managed presentation, actions stay gated ===")
     restricted_data = {k: v for k, v in game_data.items() if k != "source"}
@@ -1054,6 +1320,31 @@ def main():
     pump_for(app, 0.2)
 
     # ------------------------------------------------------------------
+    print("=== aside platform: from this game's installed depots only ===")
+    platform_data = {
+        **game_data,
+        "installed_depots": {
+            "230": {"config": {"os": "windows"}},
+            "231": {"oslist": "macos"},
+            "232": {},  # shared depot: platform comes from the game catalog
+        },
+        "depots": {
+            "230": {"manifest": "1"},
+            "232": {"oslist": "windows linux"},
+        },
+    }
+    pdlg = g2.GameDetailsDialogV2(parent, dict(platform_data))
+    live.append(pdlg)
+    pdlg.show()
+    app.processEvents()
+    pump_for(app, 0.3)
+    check(pdlg._platform_lbl.text() == "Windows, Linux, macOS",
+          f"installed platform unions installed depot data incl. shared Win/Linux depot "
+          f"(got {pdlg._platform_lbl.text()!r})")
+    pdlg.close()
+    pump_for(app, 0.2)
+
+    # ------------------------------------------------------------------
     print("=== theme update before visiting hidden tabs builds nothing ===")
     before = snapshot()
     dlg._apply_dynamic_accent(QColor("#ff4500"))
@@ -1073,6 +1364,9 @@ def main():
     check(dlg.stacked.count() == initial_count and holder_child_count(dlg, tools_idx) == 1,
           "Tools page relocated into its holder, count stable")
     check(hasattr(dlg, "choose_depots_btn"), "Tools widgets exist after build")
+    check(dlg.choose_depots_btn.text() == "Manage Content…"
+          and sum(1 for b in dlg.findChildren(QPushButton) if b.text() == "Reset Selection") == 1,
+          "Tools depot actions keep Manage Content… / Reset Selection labels")
     tools_child = holder_child(dlg, tools_idx)
     check(widget_visibly_sized(tools_child)
           and widget_visibly_sized(dlg.choose_depots_btn),
@@ -1251,6 +1545,178 @@ def main():
     pump_for(app, 0.3)
     check(snapshot() == before and lazy_state(dlg2) == built_before,
           "close with unbuilt pages builds/scans/fetches nothing")
+
+    # ------------------------------------------------------------------
+    print("=== constructor extra tab: lazy, click-activated, reused, isolated ===")
+    from ui.dialogs.game_details.tabs import DetailTab
+
+    built_custom = []
+
+    def _build_custom():
+        counters["build_custom"] += 1
+        page = QWidget()
+        page.setObjectName("customExtraPage")
+        built_custom.append(page)
+        return page
+
+    def _select_custom():
+        counters["select_custom"] += 1
+
+    cdlg = g2.GameDetailsDialogV2(
+        parent, dict(game_data),
+        extra_tabs=(DetailTab("custom", "Custom", _build_custom, _select_custom),))
+    live.append(cdlg)
+    cdlg.show()
+    app.processEvents()
+    pump_for(app, 0.2)
+
+    cpages = dict(cdlg._pages_info)
+    check(cpages.get("Custom") is not None
+          and list(cpages)[-1] == "Custom",
+          "custom tab supplied purely by constructor (no method names) is appended")
+    cidx = cpages["Custom"]
+    centry = cdlg._lazy_pages.get(cidx)
+    check(centry is not None and centry["key"] == "custom" and not centry["built"]
+          and counters["build_custom"] == 0 and not built_custom,
+          "constructor extra tab is lazy: page not built at open")
+    check(counters["select_custom"] == 0,
+          "constructor extra tab on_select not run before selection")
+
+    cdlg._tab_buttons[cidx].click()
+    pump_for(app, 0.2)
+    check(counters["build_custom"] == 1 and len(built_custom) == 1
+          and centry["built"] and cdlg.stacked.currentIndex() == cidx,
+          "real click on the extra tab builds it once and activates it")
+    check(counters["select_custom"] == 1,
+          "extra tab on_select runs once on activation")
+    check(widget_visibly_sized(built_custom[0]),
+          "extra tab page visible after click activation")
+
+    cdlg._tab_buttons[cpages["Overview"]].click()
+    pump_for(app, 0.1)
+    cdlg._tab_buttons[cidx].click()
+    pump_for(app, 0.1)
+    check(counters["build_custom"] == 1 and len(built_custom) == 1
+          and centry["built"] and cdlg.stacked.currentIndex() == cidx,
+          "revisiting the extra tab reuses the built page (no rebuild)")
+    check(counters["select_custom"] == 2,
+          "extra tab on_select runs per successful selection")
+    cdlg.close()
+    pump_for(app, 0.2)
+
+    check("Custom" not in [lbl for lbl, _i in dlg._pages_info],
+          "extra tab does not leak into a dialog constructed without it")
+
+    # ------------------------------------------------------------------
+    print("=== constructor extra tab: failed first build retries ===")
+    flaky_attempts = []
+    flaky_pages = []
+
+    def _flaky_build():
+        flaky_attempts.append(1)
+        if len(flaky_attempts) == 1:
+            raise RuntimeError("synthetic extra-tab build failure")
+        page = QWidget()
+        page.setObjectName("flakyExtraPage")
+        flaky_pages.append(page)
+        return page
+
+    def _flaky_select():
+        counters["select_flaky"] += 1
+
+    fdlg = g2.GameDetailsDialogV2(
+        parent, dict(game_data),
+        extra_tabs=(DetailTab("flaky", "Flaky", _flaky_build, _flaky_select),))
+    live.append(fdlg)
+    fdlg.show()
+    app.processEvents()
+    pump_for(app, 0.2)
+    fpages = dict(fdlg._pages_info)
+    fidx = fpages["Flaky"]
+    fentry = fdlg._lazy_pages[fidx]
+    fcount = fdlg.stacked.count()
+    flogger = logging.getLogger("ui.dialogs.gamelibrary_v2")
+    _old = flogger.level
+    flogger.setLevel(logging.CRITICAL)
+    try:
+        fdlg._tab_buttons[fidx].click()
+        pump_for(app, 0.2)
+    finally:
+        flogger.setLevel(_old)
+    check(len(flaky_attempts) == 1 and not fentry["built"]
+          and not flaky_pages and fdlg.stacked.count() == fcount,
+          "failed first build of the extra tab leaves it unbuilt and the stack intact")
+    check(fdlg.stacked.currentIndex() != fidx
+          and not fdlg._tab_buttons[fidx].isChecked()
+          and counters["select_flaky"] == 0,
+          "failed flaky click does not switch to, check, or activate the tab")
+    fdlg._tab_buttons[fidx].click()
+    pump_for(app, 0.2)
+    check(len(flaky_attempts) == 2 and fentry["built"]
+          and len(flaky_pages) == 1 and fdlg.stacked.count() == fcount,
+          "extra tab retries cleanly on the next click (stable stack, one page)")
+    check(fdlg.stacked.currentIndex() == fidx
+          and fdlg._tab_buttons[fidx].isChecked()
+          and counters["select_flaky"] == 1,
+          "second flaky click switches to, checks, and activates the tab exactly once")
+    fdlg.close()
+    pump_for(app, 0.2)
+
+    # ------------------------------------------------------------------
+    print("=== gated Depots tab: _init_depots_tab returns build_depots_panel(self) ===")
+    import ui.dialogs.game_details.depots_tab as depots_mod
+
+    depots_panels = []
+
+    def _fake_depots_panel(dialog_arg):
+        counters["depots_panel"] += 1
+        page = QWidget()
+        page.setObjectName("fakeDepotsPanel")
+        depots_panels.append((dialog_arg, page))
+        return page
+
+    _orig_depots_panel = depots_mod.build_depots_panel
+    depots_mod.build_depots_panel = _fake_depots_panel
+    try:
+        # is_atom gates Depots on without any decryption-key file/network.
+        ddlg = g2.GameDetailsDialogV2(parent, {**game_data, "is_atom": True})
+        live.append(ddlg)
+        ddlg.show()
+        app.processEvents()
+        pump_for(app, 0.2)
+        dpages = dict(ddlg._pages_info)
+        check(getattr(ddlg, "_has_depots", False) and "Depots" in dpages
+              and not depots_panels and counters["depots_panel"] == 0,
+              "atom-gated dialog shows Depots but builds no panel at open")
+        if "Depots" in dpages:
+            dep_idx = dpages["Depots"]
+            dentry = ddlg._lazy_pages[dep_idx]
+            check(dentry["key"] == "depots" and not dentry["built"],
+                  "Depots page is a lazy holder at open on the gated dialog")
+            direct = ddlg._init_depots_tab()
+            check(len(depots_panels) == 1 and depots_panels[0][0] is ddlg
+                  and direct is depots_panels[0][1] and not dentry["built"],
+                  "_init_depots_tab returns build_depots_panel(self) (fake panel)")
+            direct.deleteLater()
+            pump_for(app, 0.1)
+            ddlg._tab_buttons[dep_idx].click()
+            pump_for(app, 0.2)
+            check(counters["depots_panel"] == 2 and len(depots_panels) == 2
+                  and dentry["built"] and ddlg.stacked.currentIndex() == dep_idx
+                  and holder_child(ddlg, dep_idx) is depots_panels[1][1]
+                  and widget_visibly_sized(depots_panels[1][1]),
+                  "first Depots selection places the returned panel in its holder")
+            ddlg._tab_buttons[dpages["Overview"]].click()
+            pump_for(app, 0.1)
+            ddlg._tab_buttons[dep_idx].click()
+            pump_for(app, 0.1)
+            check(counters["depots_panel"] == 2
+                  and holder_child(ddlg, dep_idx) is depots_panels[1][1],
+                  "Depots panel not rebuilt on re-selection")
+        ddlg.close()
+        pump_for(app, 0.2)
+    finally:
+        depots_mod.build_depots_panel = _orig_depots_panel
 
     # ------------------------------------------------------------------
     print("=== close the main dialog ===")

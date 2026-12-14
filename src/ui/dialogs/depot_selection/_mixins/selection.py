@@ -111,8 +111,14 @@ class SelectionMixin:
         selection = selection_policy.dlc_auto_selection(facts, self.app_id)
         self._apply_depot_checks(selection.ids)
 
-    def _apply_depot_checks(self, wanted) -> None:
-        """Tick exactly these depot ids, and untick every other selectable row."""
+    def _apply_depot_checks(self, wanted, *, preserve_hidden_checked: bool = False) -> None:
+        """Tick exactly these depot ids, and untick every other selectable row.
+
+        With ``preserve_hidden_checked`` a ticked hidden-depot row keeps its
+        tick: the modern view's platform presets use it so an OS-filtered
+        depot the user cannot see in the content page is never silently
+        unticked by a preset click (it stays visible, ticked, in Advanced).
+        """
         wanted = {str(d) for d in wanted}
         self.table_widget.blockSignals(True)
         for i in range(self.table_widget.rowCount()):
@@ -124,6 +130,12 @@ class SelectionMixin:
                 continue
             if id_item.data(Qt.ItemDataRole.UserRole + 25):
                 # Suspected Steam-owned: untouched by auto-presets; user toggles explicitly
+                continue
+            if (
+                preserve_hidden_checked
+                and role == "hidden_depot"
+                and id_item.checkState() == Qt.CheckState.Checked
+            ):
                 continue
             depot_id = str(id_item.data(Qt.ItemDataRole.UserRole))
             is_wanted = (depot_id in wanted)
@@ -331,12 +343,42 @@ class SelectionMixin:
         self._has_saved_selection = True
         self._apply_depot_checks(selection_policy.recommended_depots(self.app_id, self.depots, platform="linux"))
 
-    def _select_platform(self, platform: str):
-        """Smart select depots matching a platform (linux/windows), including shared depots and filtering out bonus media/32-bit."""
+    def _select_platform(self, platform: str, *, preserve_hidden_checked: bool = False):
+        """Smart select depots matching a platform, including shared depots and filtering out bonus media/32-bit."""
         self._user_interacted = True
         self._has_saved_selection = True
+        plat = "macos" if str(platform or "").lower() == "macosx" else str(platform or "").lower()
+        if plat in ("macos", "android"):
+            # The Windows/Linux recommender maps every other target onto
+            # Windows, so a macOS/Android choice is matched directly here:
+            # real rows whose platforms include it (shared included), never
+            # bonus/media depots, never Steam-owned rows (those stay put).
+            from ui.dialogs.depot_selection.rules import is_bonus_or_media_depot
+            from utils.depot_platforms import depot_matches_platform
+
+            wanted = set()
+            for i in range(self.table_widget.rowCount()):
+                id_item = self.table_widget.item(i, 0)
+                if id_item is None:
+                    continue
+                role = id_item.data(Qt.ItemDataRole.UserRole + 2)
+                if role not in ("normal", "hidden_depot"):
+                    continue
+                if not (id_item.flags() & Qt.ItemFlag.ItemIsEnabled):
+                    continue
+                if id_item.data(Qt.ItemDataRole.UserRole + 25):
+                    continue
+                depot_id = str(id_item.data(Qt.ItemDataRole.UserRole))
+                data = selection_policy.depot_data(self.depots, depot_id)
+                if is_bonus_or_media_depot(data):
+                    continue
+                if depot_matches_platform(data, plat):
+                    wanted.add(depot_id)
+            self._apply_depot_checks(wanted, preserve_hidden_checked=preserve_hidden_checked)
+            return
         self._apply_depot_checks(
-            selection_policy.recommended_depots(self.app_id, self.depots, platform=platform, use_steam=False)
+            selection_policy.recommended_depots(self.app_id, self.depots, platform=plat, use_steam=False),
+            preserve_hidden_checked=preserve_hidden_checked,
         )
 
     def _show_edition_menu(self):

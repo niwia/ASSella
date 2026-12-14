@@ -568,6 +568,96 @@ class TestOmegaResume(unittest.TestCase):
         self.assertNotEqual(worker_tids[0], calling_tid, "discard I/O must run off GUI thread")
         self.assertFalse(spec_path.exists())
 
+    def test_main_window_conflict_resume_start_over_and_refusal(self):
+        import copy
+
+        from core.omega_resume import IncompleteOmegaJob
+        from ui.main_window import MainWindow
+
+        game_dir = Path(self.tmp) / "SteamLib" / "steamapps" / "common" / "ConflictGame"
+        spec_path = _write_job_spec(game_dir, app_id=480, status="running", key_for_fp="ab" * 32)
+        intent = dict(sanitize_intent_for_test(), worker_job_id="j-test")
+        # sanitize_intent describes depots 481+482; align to this spec's depot.
+        intent = dict(
+            intent,
+            desired_depot_ids=["481"],
+            manifests={"481": "999"},
+        )
+        _embed_spec_intent(game_dir, intent)
+        keep_file = game_dir / "game.pak"
+        keep_file.write_bytes(b"keep")
+        job = IncompleteOmegaJob(
+            app_id="480",
+            game_name="Spacewar",
+            output_dir=str(game_dir),
+            dest_path=str(Path(self.tmp) / "SteamLib"),
+            install_dir_name="ConflictGame",
+            is_standalone=False,
+            status="running",
+            saved_unix=1700000000,
+            verify=False,
+            depots=[{"depot_id": 481, "manifest_id": 999, "manifest_path": "", "key_hex": ""}],
+            incomplete_depot_ids=["481"],
+            key_fingerprints={"481": key_fingerprint("ab" * 32)},
+            matched_keys={"481": "ab" * 32},
+            missing_key_depots=[],
+            proxy_present=False,
+            job_id="j-test",
+            install_intent=intent,
+        )
+        mw = MagicMock()
+        mw.isVisible.return_value = True
+        mw.task_manager.is_processing = False
+        mw.job_queue = MagicMock()
+
+        # Resume reuses the queue path with the original attempt's data.
+        with patch("ui.dialogs.themed_message_box.ThemedMessageBox.choices", return_value="resume"):
+            MainWindow._on_incomplete_omega_jobs_found(mw, [job], omega_conflict=True)
+        mw.job_queue.add_resume_job.assert_called_once()
+        _gd, _sel, _dest = mw.job_queue.add_resume_job.call_args[0]
+        self.assertEqual(_gd.get("_omega_resume_job_id"), "j-test")
+        self.assertTrue(spec_path.exists())
+        mw.job_queue.add_resume_job.reset_mock()
+
+        # Start Over: exact job+fingerprint dismiss, no game-file deletion,
+        # and the retry-yourself notice is surfaced on the main thread.
+        seen = {}
+
+        def _choices(*args, **kwargs):
+            seen["args"] = args
+            return "start_over"
+
+        with patch("ui.dialogs.themed_message_box.ThemedMessageBox.choices", side_effect=_choices):
+            MainWindow._on_incomplete_omega_jobs_found(mw, [job], omega_conflict=True)
+            mw._omega_discard_thread.join(timeout=5.0)
+        self.assertIn(("Start Over", "start_over"), seen["args"][3])
+        self.assertFalse(spec_path.exists())
+        self.assertTrue(keep_file.exists())
+        mw._main_thread_callable.emit.assert_called_once()
+        surface = mw._main_thread_callable.emit.call_args[0][0]
+        with patch("ui.dialogs.themed_message_box.ThemedMessageBox.information") as info:
+            surface()
+        info.assert_called_once()
+        self.assertIn("retry your", str(info.call_args).lower())
+        mw._main_thread_callable.emit.reset_mock()
+
+        # Refusal: a stale fingerprint must leave the spec in place and
+        # surface nothing-was-discarded instead of silently succeeding.
+        spec_path = _write_job_spec(game_dir, app_id=480, status="running", key_for_fp="ab" * 32)
+        _embed_spec_intent(game_dir, intent)
+        stale_job = copy.copy(job)
+        stale_job.install_intent = dict(intent, buildid="999999")
+        with patch("ui.dialogs.themed_message_box.ThemedMessageBox.choices", return_value="start_over"):
+            MainWindow._on_incomplete_omega_jobs_found(mw, [stale_job], omega_conflict=True)
+            mw._omega_discard_thread.join(timeout=5.0)
+        self.assertTrue(spec_path.exists())
+        self.assertTrue(keep_file.exists())
+        mw._main_thread_callable.emit.assert_called_once()
+        surface = mw._main_thread_callable.emit.call_args[0][0]
+        with patch("ui.dialogs.themed_message_box.ThemedMessageBox.warning") as warn:
+            surface()
+        warn.assert_called_once()
+        self.assertIn("refused", str(warn.call_args).lower())
 
     def test_plugin_marker_cleanup_removes_omega_dir(self):
         from utils.plugin_games import _remove_accela_markers

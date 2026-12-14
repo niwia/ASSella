@@ -150,7 +150,7 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
     # Rollback toggle: set False to use the old 65px hero layout
     USE_V2_HERO = True
 
-    def __init__(self, parent, game_data):
+    def __init__(self, parent, game_data, *, extra_tabs=()):
         super().__init__(parent)
         self.parent_window = parent
         if parent is None or not hasattr(parent, "_fetch_game_manifest"):
@@ -161,6 +161,8 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
         else:
             self._library_delegate = None
         self.game_data = game_data
+        # Per-instance extra tabs only; never shared between dialogs.
+        self._extra_tabs = tuple(extra_tabs)
         self.appid = str(game_data.get("appid") or game_data.get("app_id") or "0")
         self.settings = get_settings()
         # Resolve capabilities from the record, never from the library tab:
@@ -430,9 +432,11 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
         has_cheevos = self.settings.value("enable_slsah_cheevos", False, type=bool)
 
         self._tab_specs = details_tabs(
+            self,
             has_depots=has_depots,
             has_cheevos=has_cheevos,
             has_luafix=self._is_luatools_available(),
+            extra_tabs=getattr(self, "_extra_tabs", ()),
         )
 
         self._pages_info = [(spec.label, idx) for idx, spec in enumerate(self._tab_specs)]
@@ -445,8 +449,8 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
         self._tickets_tab_index = page_dict.get("tickets")
         self.luafix_page_index = page_dict.get("luafix")
 
-        for label, idx in self._pages_info:
-            btn = QPushButton(label)
+        for idx, spec in enumerate(self._tab_specs):
+            btn = QPushButton(spec.label)
             btn.setObjectName("gameTabButton")
             btn.setFlat(True)
             btn.setCheckable(True)
@@ -455,7 +459,7 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
             btn.clicked.connect(lambda _c, i=idx: self._switch_tab(i))
             tab_bar_layout.addWidget(btn)
             self._tab_buttons.append(btn)
-            if label == "Workshop":
+            if spec.key == "workshop":
                 self.ws_tab_btn = btn
                 from utils.dlc_helpers import is_dlc_only_mode
                 # Local conditions only; availability/scan work is deferred to
@@ -468,7 +472,7 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
                 )
                 if not self._has_workshop:
                     btn.setVisible(False)
-            elif label == "LuaFix":
+            elif spec.key == "luafix":
                 # Shown whenever lua.tools is available (the condition that put
                 # it in the tab specs); the fixes fetch waits for first selection.
                 self.luafix_tab_btn = btn
@@ -502,7 +506,7 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
         # to the stack; _ensure_page_built relocates it into the holder.
         self.stacked = QStackedWidget()
         self.stacked.setStyleSheet("background: transparent;")
-        getattr(self, self._tab_specs[0].build)()
+        self._tab_specs[0].build()
         # Tier gating for the Info tiles used to ride along with the eager
         # Tools build: its refresh disables the sls/netsock/eos tiles for
         # catalog/DLC-only games (record-flag aware, unlike the
@@ -520,7 +524,7 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
             self._lazy_pages[idx] = {
                 "key": spec.key,
                 "holder": holder,
-                "build": getattr(self, spec.build),
+                "build": spec.build,
                 "built": False,
             }
         root.addWidget(self.stacked, 1)
@@ -531,16 +535,7 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
         # Re-apply after adaptation (it can flip the overlay panel's scrim).
         apply_titlebar_overlay(self)
 
-    def _switch_tab(self, index):
-        self._ensure_page_built(index)
-        self.stacked.setCurrentIndex(index)
-        # Bind this page's scroll to the collapsing cover (restoring the
-        # height its scroll position implies) before fitting, so the fit
-        # measures chrome at the cover's current height.
-        self._bind_cover_scroll()
-        self._sync_cover_from_scroll(animate=False)
-        if getattr(self, "_fitted_once", False):
-            self._fit_height_for_tab(index)
+    def _sync_tab_buttons(self, index):
         for i, btn in enumerate(self._tab_buttons):
             active = (i == index)
             if active:
@@ -564,14 +559,34 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
                     }}
                     QPushButton:hover {{ color: {self.accent_color}; }}
                 """)
+
+    def _switch_tab(self, index):
+        if not self._ensure_page_built(index):
+            # Failed/empty build: stay on the current page, restore its
+            # button state (a real click already toggled this one), and
+            # skip activation; the page stays registered for a retry.
+            self._sync_tab_buttons(self.stacked.currentIndex())
+            return
+        self.stacked.setCurrentIndex(index)
+        # Bind this page's scroll to the collapsing cover (restoring the
+        # height its scroll position implies) before fitting, so the fit
+        # measures chrome at the cover's current height.
+        self._bind_cover_scroll()
+        self._sync_cover_from_scroll(animate=False)
+        if getattr(self, "_fitted_once", False):
+            self._fit_height_for_tab(index)
+        self._sync_tab_buttons(index)
         adapt_child_stylesheets(self)
         apply_titlebar_overlay(self)
 
         _specs = getattr(self, "_tab_specs", ())
         if 0 <= index < len(_specs):
             _on_select = _specs[index].on_select
-            if _on_select:
-                getattr(self, _on_select)()
+            if _on_select is not None:
+                try:
+                    _on_select()
+                except Exception:
+                    logger.exception("[GameDetails] Activating %s tab failed", _specs[index].key)
 
     def _page_is_built(self, index) -> bool:
         """True for the eager Info page and for lazy pages already built."""
@@ -583,10 +598,12 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
     def _ensure_page_built(self, index) -> bool:
         """Build a lazy page on first selection, keeping its stacked index stable.
 
-        The page builders append their page to ``self.stacked``; relocate the
-        appended page into the holder registered for ``index`` so indices
-        never shift. A failed build discards the partial page, leaves the
-        holder empty, and stays registered so a later selection can retry.
+        A builder may either return the widget to place in the holder (new
+        tabs) or, legacy-style, append its page to ``self.stacked`` and
+        return ``None``; appended pages are relocated into the holder
+        registered for ``index`` so indices never shift. A failed or empty
+        build discards any partial page, leaves the holder empty, and stays
+        registered so a later selection can retry.
         """
         entry = getattr(self, "_lazy_pages", {}).get(index)
         if entry is None or entry["built"]:
@@ -597,32 +614,84 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
         if sip.isdeleted(holder):
             return False
         before = self.stacked.count()
-        built = False
+        result = None
+        failed = False
         self._building_page_index = index
         try:
-            entry["build"]()
-            built = True
+            result = entry["build"]()
         except Exception:
+            failed = True
             logger.exception("[GameDetails] Building %s tab failed", entry["key"])
         finally:
             self._building_page_index = None
-        for _ in range(self.stacked.count() - before):
+
+        # Widgets the builder appended to the stack (legacy path); detach
+        # them all first so the holder placement below is all-or-nothing.
+        appended = []
+        while self.stacked.count() > before:
             page = self.stacked.widget(before)
             if page is None:
                 break
             self.stacked.removeWidget(page)
-            if built:
-                layout = holder.layout()
-                if layout is not None:
-                    layout.addWidget(page)
-                    page.show()  # QStackedWidget removal hid it; undo that
+            appended.append(page)
+
+        def _discard(widget):
+            try:
+                if widget is not None and not sip.isdeleted(widget):
+                    widget.deleteLater()
+            except Exception:
+                logger.debug("[GameDetails] Failed to discard partial %s page", entry["key"])
+
+        # Normalize to one owned page list: a fresh returned widget wins,
+        # otherwise the legacy appended pages. A widget already parented
+        # elsewhere is borrowed — reject it rather than steal another tab.
+        pages = appended
+        if not failed and result is not None:
+            if not isinstance(result, QWidget) or sip.isdeleted(result):
+                failed = True
+                logger.error("[GameDetails] Building %s tab returned an invalid page widget", entry["key"])
+            elif not any(page is result for page in appended):
+                parent = result.parent()
+                if parent is not None and parent is not holder:
+                    failed = True
+                    logger.error("[GameDetails] Building %s tab returned a borrowed page widget", entry["key"])
                 else:
-                    page.deleteLater()
-            else:
-                page.deleteLater()
-        if built:
-            entry["built"] = True
-        return built
+                    pages = [result]
+
+        if failed:
+            for page in appended:
+                _discard(page)
+            return False
+
+        for page in appended:
+            if not any(owned is page for owned in pages):
+                _discard(page)
+
+        if not pages:
+            logger.warning("[GameDetails] Building %s tab produced no page; will retry on next selection", entry["key"])
+            return False
+        if sip.isdeleted(holder):
+            for page in pages:
+                _discard(page)
+            return False
+
+        layout = holder.layout()
+        if layout is None:
+            layout = QVBoxLayout(holder)
+            layout.setContentsMargins(0, 0, 0)
+            layout.setSpacing(0)
+        try:
+            for page in pages:
+                if layout.indexOf(page) < 0:
+                    layout.addWidget(page)
+                page.show()  # QStackedWidget removal hid it; undo that
+        except Exception:
+            logger.exception("[GameDetails] Placing %s tab page failed", entry["key"])
+            for page in pages:
+                _discard(page)
+            return False
+        entry["built"] = True
+        return True
 
     def _ensure_builds_page(self) -> bool:
         """Build the Builds page if a callback reaches it before first selection."""
@@ -1027,8 +1096,8 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
     #  Depots Tab Delegations (AT0-M mode)
     # ──────────────────────────────────────────
     def _init_depots_tab(self):
-        from ui.dialogs.game_details.depots_tab import init_depots_tab
-        init_depots_tab(self)
+        from ui.dialogs.game_details.depots_tab import build_depots_panel
+        return build_depots_panel(self)
 
     # ──────────────────────────────────────────
     #  LuaFix Tab Delegations (lua.tools integration)

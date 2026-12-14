@@ -197,6 +197,9 @@ class TaskManager(
         self._omega_ack_ok = True
         self._omega_cleanup_ok = True
         self._omega_consume_error = None
+        self._pending_omega_conflict_job = None
+        self._omega_conflict_offer_in_flight = False
+        self._omega_conflict_retry_scheduled = False
         self.current_job: Optional[str] = None
         self.current_job_metadata: Optional[Dict[str, Any]] = None
         self.game_data: Optional[Dict[str, Any]] = None
@@ -1831,7 +1834,12 @@ class TaskManager(
     def _on_download_task_stopped(self):
         self.download_runner = None
         self.is_awaiting_download_stop = False
-        self.main_window.job_queue.check_if_safe_to_start_next_job()
+        # A stashed Omega conflict is offered after cleanup and before the
+        # next queued job may dispatch (no concurrent dispatch). While the
+        # stash survives (offer not taken / retry pending), hold dispatch.
+        self._offer_pending_omega_conflict()
+        if getattr(self, "_pending_omega_conflict_job", None) is None:
+            self.main_window.job_queue.check_if_safe_to_start_next_job()
 
     def _on_workshop_task_stopped(self):
         self.workshop_runner = None
@@ -2646,6 +2654,165 @@ class TaskManager(
             + "\n\n".join(str(w) for w in warnings),
         )
 
+    def _omega_conflict_from_error(self, error_type, error_value):
+        """``(job, True)`` when an error payload is a typed Omega conflict."""
+        try:
+            from core.tasks.omega_download_task import OmegaJobConflictError
+        except Exception:
+            return None, False
+        typed = isinstance(error_value, OmegaJobConflictError) or (
+            isinstance(error_type, type)
+            and issubclass(error_type, OmegaJobConflictError)
+        )
+        if not typed:
+            return None, False
+        job = getattr(error_value, "omega_job", None)
+        if job is None:
+            job = getattr(
+                getattr(self, "download_task", None),
+                "_omega_conflict_job",
+                None,
+            )
+        game_data = getattr(self, "game_data", None)
+        if job is None and isinstance(game_data, dict):
+            job = game_data.get("_omega_conflict_job")
+        if job is None:
+            # Fallback for a typed payload without the carried job:
+            # re-inspect the resolved install dir (MainWindow resume
+            # revalidates the exact binding at dispatch).
+            candidates = []
+            task_dir = getattr(
+                getattr(self, "download_task", None), "download_dir", None
+            )
+            if task_dir:
+                candidates.append(task_dir)
+            if isinstance(game_data, dict) and game_data.get("_omega_output_dir"):
+                candidates.append(game_data["_omega_output_dir"])
+            for cand in candidates:
+                if cand and os.path.isfile(
+                    os.path.join(str(cand), ".omega", "job.json")
+                ):
+                    try:
+                        from core.omega_resume import inspect_omega_job
+
+                        job = inspect_omega_job(str(cand))
+                    except Exception as err:
+                        logger.debug(
+                            f"[TaskManager] Omega conflict re-inspect failed for {cand}: {err}"
+                        )
+                    if job is not None:
+                        break
+        return job, True
+
+    def _omega_conflict_dispatch_next(self, mw):
+        """Dispatch-next tail, run only once a conflict stash is resolved."""
+        jq = getattr(mw, "job_queue", None) if mw is not None else None
+        check = (
+            getattr(jq, "check_if_safe_to_start_next_job", None)
+            if jq is not None
+            else None
+        )
+        if callable(check) and not getattr(self, "is_processing", False):
+            check()
+
+    def _schedule_omega_conflict_retry(self):
+        """Schedule one coalesced 5s retry; never pile up timers."""
+        if self.__dict__.get("_omega_conflict_retry_scheduled", False):
+            return
+        self._omega_conflict_retry_scheduled = True
+        try:
+            QTimer.singleShot(5000, self._retry_pending_omega_conflict)
+        except Exception as err:
+            self._omega_conflict_retry_scheduled = False
+            logger.warning(
+                f"[TaskManager] Could not schedule Omega conflict retry: {err}"
+            )
+
+    def _retry_pending_omega_conflict(self):
+        self._omega_conflict_retry_scheduled = False
+        self._offer_pending_omega_conflict()
+
+    def _offer_pending_omega_conflict(self):
+        """Offer MainWindow recovery for a stashed conflict, once idle.
+
+        Ownership contract: the stash is only peeked here. It is cleared
+        (and the dispatch-next tail runs) only when the offer flow takes
+        ownership — returns anything other than ``False`` — or when no
+        offer callable exists at all (fail-open: startup scan re-offers
+        next launch). On ``False``/raise the stash stays, queued dispatch
+        stays held, and one coalesced 5s retry is scheduled. While an
+        offer call is in flight, re-entrant calls return immediately.
+        While the worker thread is still cleaning up (or another job is
+        running) the stash also stays; ``_on_download_task_stopped``
+        retries after clearing the runner flags, before dispatch.
+        Existing MainWindow pending prompts are left untouched.
+        """
+        job = getattr(self, "_pending_omega_conflict_job", None)
+        if job is None:
+            return False
+        if self.__dict__.get("_omega_conflict_offer_in_flight", False):
+            return False
+        if (
+            getattr(self, "is_processing", False)
+            or getattr(self, "is_awaiting_download_stop", False)
+            or getattr(self, "download_runner", None) is not None
+        ):
+            return False
+        mw = getattr(self, "main_window", None)
+        offer = (
+            getattr(mw, "_on_incomplete_omega_jobs_found", None)
+            if mw is not None
+            else None
+        )
+        if not callable(offer):
+            logger.warning(
+                "[TaskManager] Omega conflict recovery unavailable; "
+                "clearing stash, queued jobs will continue (startup scan "
+                "re-offers the interrupted attempt next launch)."
+            )
+            if getattr(self, "_pending_omega_conflict_job", None) is job:
+                self._pending_omega_conflict_job = None
+            self._omega_conflict_dispatch_next(mw)
+            return False
+        kwargs = {}
+        try:
+            import inspect
+
+            params = inspect.signature(offer).parameters
+            if "omega_conflict" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params.values()
+            ):
+                kwargs["omega_conflict"] = True
+        except (TypeError, ValueError):
+            kwargs["omega_conflict"] = True
+        self._omega_conflict_offer_in_flight = True
+        try:
+            result = offer([job], **kwargs)
+        except Exception:
+            logger.exception(
+                "[TaskManager] Failed to offer Omega conflict recovery; "
+                "keeping the stash and retrying shortly"
+            )
+            result = False
+        finally:
+            self._omega_conflict_offer_in_flight = False
+        if result is False:
+            logger.warning(
+                "[TaskManager] Omega conflict recovery not taken; "
+                "keeping the stash, holding queued dispatch, retrying in 5s."
+            )
+            self._schedule_omega_conflict_retry()
+            return False
+        # Offer took ownership (handled or deferred into MainWindow's own
+        # pending retry): clear only this exact stash entry.
+        if getattr(self, "_pending_omega_conflict_job", None) is job:
+            self._pending_omega_conflict_job = None
+        # Resume/Start Over/Later resolved: let the queue proceed if the
+        # flow did not already dispatch the resumed job.
+        self._omega_conflict_dispatch_next(mw)
+        return True
+
     def _handle_task_error(self, error_info):
         if not self.is_processing:
             return
@@ -2659,6 +2826,20 @@ class TaskManager(
         self._job_failed = True
 
         error_type, error_value, _ = error_info
+        conflict_job, is_omega_conflict = self._omega_conflict_from_error(
+            error_type, error_value
+        )
+        if is_omega_conflict:
+            # Fresh launch refused on a bound unfinished attempt: finish
+            # this attempt as failed (never successful), then offer the
+            # original attempt's recovery only once worker cleanup is
+            # done (see _offer_pending_omega_conflict /
+            # _on_download_task_stopped).
+            self._pending_omega_conflict_job = conflict_job
+            self._download_status_session().fail(error_value)
+            self.job_finished()
+            self._offer_pending_omega_conflict()
+            return
         if (
             isinstance(error_type, type) and issubclass(error_type, InterruptedError)
         ) or isinstance(error_value, InterruptedError):
@@ -2871,7 +3052,10 @@ class TaskManager(
         ):
             self.main_window.simplified_terminal.show_idle()
 
-        self.main_window.job_queue.check_if_safe_to_start_next_job()
+        # A stashed Omega conflict blocks dispatch until its recovery
+        # prompt has been offered after worker cleanup.
+        if getattr(self, "_pending_omega_conflict_job", None) is None:
+            self.main_window.job_queue.check_if_safe_to_start_next_job()
 
     def _update_status_button_color(self):
         status = self.get_component_status()

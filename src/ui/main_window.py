@@ -714,18 +714,31 @@ class MainWindow(
         self._pending_omega_jobs = None
         self._on_incomplete_omega_jobs_found(jobs)
 
-    def _on_incomplete_omega_jobs_found(self, jobs) -> None:
-        """Offer to resume interrupted omega_factor downloads discovered at startup."""
+    def _on_incomplete_omega_jobs_found(
+        self, jobs, *, omega_conflict: bool = False
+    ) -> bool:
+        """Offer to resume interrupted omega_factor downloads discovered at startup.
+
+        ``omega_conflict`` marks the fresh-launch collision flow: the same
+        Resume/Later choices, with Discard relabelled Start Over (discard
+        only that attempt's markers/intent, delete no game files, and tell
+        the user to retry themselves after the reset).
+
+        Returns True when this flow took ownership (prompt handled, or
+        deferred into ``_pending_omega_jobs`` for retry), False when it
+        did not (window not visible, or no job queue). Startup callers
+        ignore the return value; TaskManager's conflict stash obeys it.
+        """
         if not jobs or not self.isVisible():
-            return
+            return False
         if self.task_manager and self.task_manager.is_processing:
             # A download/update is already running: defer the prompt
             # instead of dropping it for the whole session.
             self._pending_omega_jobs = list(jobs)
             QTimer.singleShot(5000, self._retry_pending_omega_prompt)
-            return
+            return True
         if not self.job_queue:
-            return
+            return False
 
         from ui.dialogs.themed_message_box import ThemedMessageBox
         from core.omega_resume import (
@@ -744,17 +757,33 @@ class MainWindow(
                     f"(AppID {job.app_id}) but installation finalization did not complete.\n\n"
                     "Would you like to finish finalizing it now (no download needed)?"
                 )
+            elif omega_conflict:
+                text = (
+                    f"A fresh download was refused for '{job.game_name}' "
+                    f"(AppID {job.app_id}, depot(s): {depots_str}) because an "
+                    "earlier unfinished attempt is still bound on disk.\n\n"
+                    "Resume that original attempt, start over, or decide later?"
+                )
             else:
                 text = (
                     f"An interrupted download was found for '{job.game_name}' "
                     f"(AppID {job.app_id}, depot(s): {depots_str}).\n\n"
                     "Would you like to resume it now?"
                 )
-            informative_parts = [
-                "Some decryption keys are missing from cache; ASSella will attempt recovery from Hubcap."
-                if job.missing_key_depots
-                else f"Destination: {job.output_dir}"
-            ]
+            if omega_conflict:
+                informative_parts = [
+                    "Resume continues the original attempt with its original "
+                    "route/proxy guards. Start Over discards only this "
+                    "attempt's job markers/intent — no installed or downloaded "
+                    "game files are deleted — and does not retry for you: "
+                    "after the reset, retry your download/verify yourself."
+                ]
+            else:
+                informative_parts = [
+                    "Some decryption keys are missing from cache; ASSella will attempt recovery from Hubcap."
+                    if job.missing_key_depots
+                    else f"Destination: {job.output_dir}"
+                ]
             if getattr(job, "proxy_present", False):
                 informative_parts.append(
                     "The interrupted job used a stealth proxy. Choosing Resume "
@@ -781,13 +810,21 @@ class MainWindow(
                 + "\n".join(lines)
                 + "\n\nWould you like to resume them now?"
             )
-            informative = "Choose Discard to ignore these interrupted job markers without deleting files."
+            informative = (
+                "Choose Start Over to discard these interrupted job markers "
+                "without deleting files; you must retry any downloads yourself "
+                "afterwards."
+                if omega_conflict
+                else "Choose Discard to ignore these interrupted job markers without deleting files."
+            )
 
         choice = ThemedMessageBox.choices(
             self,
             "Incomplete Downloads Found",
             text,
-            [("Resume", "resume"), ("Discard", "discard"), ("Later", "later")],
+            [("Resume", "resume"), ("Start Over", "start_over"), ("Later", "later")]
+            if omega_conflict
+            else [("Resume", "resume"), ("Discard", "discard"), ("Later", "later")],
             default="resume",
             severity="question",
             informative=informative,
@@ -796,7 +833,7 @@ class MainWindow(
             for job in jobs:
                 game_data, selected_depots, dest_path = build_resume_game_data(job)
                 self.job_queue.add_resume_job(game_data, selected_depots, dest_path)
-        elif choice == "discard":
+        elif choice in ("discard", "start_over"):
             discard_targets = []
             for job in jobs:
                 # Bind the discard to the exact attempt that was prompted:
@@ -816,16 +853,70 @@ class MainWindow(
                 )
 
             def _discard_worker():
+                failures = []
+                removed_count = 0
                 for out_dir, jid, fp in discard_targets:
                     try:
-                        dismiss_incomplete_omega_job(
+                        if dismiss_incomplete_omega_job(
                             out_dir,
                             expected_job_id=jid,
                             expected_intent_fingerprint=fp,
-                        )
+                        ):
+                            removed_count += 1
+                        else:
+                            # Binding changed since the prompt (or the lease
+                            # is held): surface the refusal, never silently
+                            # treat a stale prompt as a successful reset.
+                            failures.append(out_dir)
+                            logger.warning(
+                                f"Refused to discard incomplete Omega job at {out_dir}: "
+                                "saved job/intent changed since the prompt"
+                            )
                     except Exception as err:
+                        failures.append(out_dir)
                         logger.warning(
                             f"Failed to discard incomplete Omega job at {out_dir}: {err}"
+                        )
+                if failures or (omega_conflict and removed_count):
+
+                    def _surface_discard_result():
+                        if failures:
+                            ThemedMessageBox.warning(
+                                self,
+                                "Start Over Refused"
+                                if omega_conflict
+                                else "Discard Refused",
+                                "The interrupted Omega attempt was NOT discarded "
+                                "because it changed since the prompt (or is "
+                                "currently in use). Nothing was removed and no "
+                                "game files were deleted; resume or revisit "
+                                "that attempt before starting over.\n\n"
+                                + "\n".join(str(p) for p in failures),
+                            )
+                        else:
+                            ThemedMessageBox.information(
+                                self,
+                                "Interrupted Attempt Discarded",
+                                "The interrupted attempt's markers/intent were "
+                                "discarded. No installed or downloaded game "
+                                "files were deleted. Please retry your "
+                                "download/verify yourself now.",
+                            )
+
+                    try:
+                        poster = getattr(self, "_main_thread_callable", None)
+                    except Exception:
+                        poster = None
+                    if poster is not None:
+                        try:
+                            poster.emit(_surface_discard_result)
+                        except Exception as post_err:
+                            logger.debug(
+                                f"[MainWindow] Could not surface discard result: {post_err}"
+                            )
+                    else:
+                        logger.debug(
+                            "[MainWindow] Discard result could not be surfaced (no main-thread poster)"
                         )
 
             discard_thread = threading.Thread(
@@ -835,6 +926,7 @@ class MainWindow(
             )
             self._omega_discard_thread = discard_thread
             discard_thread.start()
+        return True
 
     def _queue_after_update_check(self, callback) -> None:
         """Run `callback` once, after the running (or next) update check ends.
@@ -2881,9 +2973,16 @@ class MainWindow(
         except Exception as e:
             logger.error(f"Error during shutdown: {e}")
         finally:
+            try:
+                from utils.kuroko import stop_stealth_tunnels
+                stop_stealth_tunnels()
+            except Exception as e:
+                logger.debug(f"[MainWindow] Error stopping stealth tunnels on exit: {e}")
             MainWindow._cleanup_logging()
 
         super().closeEvent(event)
+        if event.isAccepted():
+            QApplication.exit(0)
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)

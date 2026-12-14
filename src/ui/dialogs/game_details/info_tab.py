@@ -30,6 +30,13 @@ from PyQt6.QtWidgets import (
 )
 from ui.dialogs.themed_message_box import ThemedMessageBox
 
+from ui.dialogs.game_details.operations import (
+    ValidateOperation,
+    busy_operation_label,
+    decide_validate_operation,
+    is_verify_operation,
+    validate_operation_label,
+)
 from ui.dialogs.game_details.widgets import CenteredComboBox, MaterialTile, SwitchTile
 from utils.build_identity import read_acf_build, read_installed_build, stamp_installed_build
 from ui.dialogs.game_details.hero_header import get_last_checked, refresh_status_line
@@ -223,6 +230,150 @@ def _require_managed_tier(dialog, action_label: str) -> bool:
         )
     ThemedMessageBox.information(dialog, "Not Available", message)
     return False
+
+
+def _branch_bid(dialog, branch: str) -> str:
+    """Build id recorded for ``branch`` in the loaded branches dict (or "")."""
+    b_dict = getattr(dialog, "_branches_dict", {})
+    if isinstance(b_dict, dict):
+        b_info = b_dict.get(branch, {})
+        if isinstance(b_info, dict):
+            return str(b_info.get("buildid", ""))
+    return ""
+
+
+_PLATFORM_ORDER = ("windows", "linux", "macos", "android")
+_PLATFORM_DISPLAY = {
+    "windows": "Windows",
+    "linux": "Linux",
+    "macos": "macOS",
+    "android": "Android",
+}
+
+
+def _installed_platforms(dialog) -> tuple:
+    """Platforms of this game's installed depots, from depot data only.
+
+    Each installed depot id is resolved against this game's own depot
+    records (installed entry, then the game's depot catalog); the most
+    specific (smallest) non-empty candidate per depot wins, so a shared
+    Win/Linux depot contributes both. An unmarked/shared candidate
+    (``ALL_PLATFORMS``) contributes nothing - alone or beside a specific
+    one - rather than claiming every OS. The host OS is never consulted,
+    so an unknown platform stays unknown.
+    """
+    try:
+        from utils.depot_platforms import platforms_for_depot
+    except Exception:
+        return ()
+    gd = getattr(dialog, "game_data", None) or {}
+    installed = gd.get("installed_depots") if isinstance(gd.get("installed_depots"), dict) else {}
+    catalog = gd.get("depots") if isinstance(gd.get("depots"), dict) else {}
+
+    def _entry(source, depot_id):
+        if not isinstance(source, dict):
+            return None
+        if depot_id in source:
+            return source[depot_id]
+        if depot_id.isdigit() and int(depot_id) in source:
+            return source[int(depot_id)]
+        return None
+
+    ids = [str(k) for k in installed.keys()]
+    if not ids:
+        selected = gd.get("selected_depots")
+        if isinstance(selected, (list, tuple, set, frozenset)):
+            ids = [str(s) for s in selected if isinstance(s, (str, int))]
+    found = set()
+    for depot_id in ids:
+        candidates = []
+        for entry in (_entry(installed, depot_id), _entry(catalog, depot_id)):
+            if not isinstance(entry, dict):
+                continue
+            try:
+                plats = platforms_for_depot(entry) or ()
+            except Exception:
+                plats = ()
+            names = {str(p).lower() for p in plats if isinstance(p, str)}
+            names.intersection_update(_PLATFORM_ORDER)
+            if names:
+                candidates.append(names)
+        # ALL_PLATFORMS == _PLATFORM_ORDER here: shared/unmarked never claims
+        # a platform in the aside; smallest specific candidate wins (ties
+        # keep installed-first order).
+        specific = [c for c in candidates if c != set(_PLATFORM_ORDER)]
+        if specific:
+            found.update(min(specific, key=len))
+    return tuple(p for p in _PLATFORM_ORDER if p in found)
+
+
+def refresh_details_aside(dialog) -> None:
+    """Fill the aside's Details rows (status/builds/branch/platform)."""
+    status_lbl = getattr(dialog, "_install_status_lbl", None)
+    if status_lbl is None:
+        return
+    gd = getattr(dialog, "game_data", None) or {}
+
+    resolved = _ensure_dialog_install_path(dialog)
+    is_installed = bool(resolved and os.path.isdir(str(resolved))) and gd.get("is_installed", True) is not False
+    status = str(gd.get("update_status") or "")
+    if _is_vapor_mode(dialog, status or None):
+        status_text = "Managed by Steam"
+    elif not is_installed:
+        status_text = "Not installed"
+    elif status == "update_available":
+        status_text = "Update available"
+    elif status == "checking":
+        status_text = "Checking…"
+    elif status == "up_to_date":
+        status_text = "Up to date"
+    else:
+        status_text = "Installed"
+    status_lbl.setText(status_text)
+    status_lbl.setToolTip(str(resolved or gd.get("install_path") or ""))
+
+    installed_bid = ""
+    if getattr(dialog, "settings", None):
+        installed_bid = read_installed_build(dialog.appid, settings=dialog.settings) or ""
+    if not installed_bid:
+        installed_bid = str(gd.get("buildid") or "")
+    if installed_bid == "Unknown":
+        installed_bid = ""
+    if hasattr(dialog, "_installed_build_lbl"):
+        dialog._installed_build_lbl.setText(installed_bid or "—")
+
+    combo = getattr(dialog, "branch_combo", None)
+    sel_branch = (combo.currentData() if combo is not None else None) or str(gd.get("selected_branch") or "")
+    installed_branch = ""
+    if getattr(dialog, "settings", None):
+        installed_branch = dialog.settings.value(f"installed_branch/{dialog.appid}", "", type=str) or ""
+    if not installed_branch:
+        installed_branch = str(gd.get("installed_branch") or "public")
+    if not sel_branch:
+        sel_branch = installed_branch
+    latest_bid = _branch_bid(dialog, sel_branch) or str(
+        gd.get("latest_buildid") or gd.get("buildid") or ""
+    )
+    if latest_bid == "Unknown":
+        latest_bid = ""
+    if hasattr(dialog, "_latest_build_lbl"):
+        dialog._latest_build_lbl.setText(
+            (f"{latest_bid} ({sel_branch})" if sel_branch != "public" else latest_bid) or "—"
+        )
+    if hasattr(dialog, "_installed_branch_lbl"):
+        branch_text = installed_branch
+        if sel_branch != installed_branch:
+            branch_text += f" (selected: {sel_branch})"
+        dialog._installed_branch_lbl.setText(branch_text)
+        dialog._installed_branch_lbl.setToolTip(
+            f"Installed branch: {installed_branch}\nSelected branch: {sel_branch}"
+        )
+    if hasattr(dialog, "_platform_lbl"):
+        platforms = _installed_platforms(dialog)
+        dialog._platform_lbl.setText(
+            ", ".join(_PLATFORM_DISPLAY.get(p, p.title()) for p in platforms) or "Unknown"
+        )
+        dialog._platform_lbl.setToolTip("Platforms of this game's installed depots")
 
 
 def _append_duplicate_install_banner(dialog, lay) -> None:
@@ -424,6 +575,38 @@ def init_info_tab(dialog) -> None:
         _adopt(_mode_value_layout, dialog.mode_logo_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
     _mode_value_layout.addWidget(_mode_text, 0, Qt.AlignmentFlag.AlignVCenter)
     _dl_row("Managed by", _mode_value)
+
+    # Explicit status check (existing check path, tier gating unchanged:
+    # disabled for AT0-M, where Steam checks updates itself).
+    dialog.check_updates_btn = QPushButton("Check for Updates", dialog)
+    dialog.check_updates_btn.setFixedHeight(36)
+    dialog.check_updates_btn.setMinimumWidth(0)
+    dialog.check_updates_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    dialog.check_updates_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    dialog.check_updates_btn.setStyleSheet(
+        f"QPushButton {{ background: {_at['tint']}; border: 1px solid {_at['border']};"
+        f" border-radius: 8px; color: {_at['ink']}; font-weight: 600; font-size: 9.5pt; }}"
+        f"QPushButton:hover {{ background: {_at['tint_hover']}; border-color: {_at['border_hover']}; }}"
+        f"QPushButton:disabled {{ background: {_at['tint_disabled']}; color: {_at['ink_disabled']}; }}"
+    )
+    dialog.check_updates_btn.setToolTip("Check Steam for a newer build of this game")
+    dialog.check_updates_btn.clicked.connect(lambda: on_status_btn_clicked(dialog))
+    if _is_vapor_mode(dialog):
+        dialog.check_updates_btn.setEnabled(False)
+        dialog.check_updates_btn.setToolTip("AT0-M games are updated natively by the Steam client.")
+    aside_layout.addWidget(dialog.check_updates_btn)
+
+    def _detail_value_lbl(attr):
+        lbl = QLabel("—")
+        lbl.setStyleSheet(f"color: {_at['ink']}; font-size: 9.5pt; font-weight: 600; background: transparent;")
+        setattr(dialog, attr, lbl)
+        return lbl
+
+    _dl_row("Status", _detail_value_lbl("_install_status_lbl"))
+    _dl_row("Installed build", _detail_value_lbl("_installed_build_lbl"))
+    _dl_row("Latest build", _detail_value_lbl("_latest_build_lbl"))
+    _dl_row("Branch", _detail_value_lbl("_installed_branch_lbl"))
+    _dl_row("Platform", _detail_value_lbl("_platform_lbl"))
     aside_layout.addSpacing(10)
 
     # Title-row action (Verify, hero right side); legacy hero falls back to a
@@ -510,7 +693,15 @@ def init_info_tab(dialog) -> None:
         _steamdb_btn.setText("SteamDB")
         _adopt(aside_layout, _steamdb_btn)
 
-    dialog.validate_btn = ProgressButton("Verify Build" if is_vapor_mode else "Verify Files", dialog)
+    dialog.validate_btn = ProgressButton(
+        validate_operation_label(
+            ValidateOperation.VERIFY_BUILD if is_vapor_mode else ValidateOperation.VERIFY_REPAIR
+        ),
+        dialog,
+    )
+    dialog._validate_operation = (
+        ValidateOperation.VERIFY_BUILD if is_vapor_mode else ValidateOperation.VERIFY_REPAIR
+    )
     dialog.validate_btn.setFixedHeight(36)
     dialog.validate_btn.setMinimumWidth(150)
     if is_vapor_mode or is_steam_owned:
@@ -608,7 +799,7 @@ def init_info_tab(dialog) -> None:
     _updates_lbl.setObjectName("infoSectionTitle")
     main_layout.addWidget(_updates_lbl)
 
-    dialog.pin_tile = MaterialTile("Pin Build", "Inactive", dialog, is_toggle=True, row_mode=True)
+    dialog.pin_tile = MaterialTile("Keep custom build", "Inactive", dialog, is_toggle=True, row_mode=True)
     if is_vapor_mode:
         # A pinned build is a ManifestIds entry in config.yaml; QSettings only
         # remembers builds pinned from the details dialog itself.
@@ -620,7 +811,7 @@ def init_info_tab(dialog) -> None:
     dialog.pin_tile.clicked.connect(lambda: on_pin_build_toggled(dialog, dialog.pin_tile.isChecked()))
 
     is_exclude = dialog.settings.value(f"exclude_from_update_all/{dialog.appid}", False, type=bool) if dialog.settings else False
-    dialog.update_all_tile = MaterialTile("Update-All", "Include" if not is_exclude else "Exclude", dialog, is_toggle=True, row_mode=True)
+    dialog.update_all_tile = MaterialTile("Include in bulk updates", "Include" if not is_exclude else "Exclude", dialog, is_toggle=True, row_mode=True)
     dialog.exclude_tile = dialog.update_all_tile
     dialog.update_all_tile.setChecked(not is_exclude)
     dialog.update_all_tile.update_state(not is_exclude, dialog.accent_color if not is_exclude else "#e05a47", active_sub="Include", inactive_sub="Exclude")
@@ -1101,6 +1292,7 @@ def on_branch_combo_changed(dialog) -> None:
         else:
             set_build_snippet(dialog, "", "unknown")
 
+    refresh_details_aside(dialog)
     update_validate_button(dialog)
 
 
@@ -1111,13 +1303,15 @@ def update_validate_button(dialog) -> None:
     from utils.game_modes import TIER_MANAGED
 
     if _game_tier(dialog) != TIER_MANAGED:
+        dialog._validate_operation = ValidateOperation.NONE
         dialog.validate_btn.setEnabled(False)
         return
 
     is_vm = _is_vapor_mode(dialog)
     if is_vm:
+        dialog._validate_operation = ValidateOperation.VERIFY_BUILD
         dialog.validate_btn.setEnabled(False)
-        dialog.validate_btn.setText("Verify Build")
+        dialog.validate_btn.setText(validate_operation_label(ValidateOperation.VERIFY_BUILD))
         dialog.validate_btn.setToolTip("Build verification is not available for AT0-M games.")
         dialog.validate_btn.setStyleSheet("""
             QPushButton, QPushButton:disabled {
@@ -1131,8 +1325,9 @@ def update_validate_button(dialog) -> None:
         return
 
     if getattr(dialog, "_is_fetching_branches", False):
+        dialog._validate_operation = ValidateOperation.FETCHING
         dialog.validate_btn.setEnabled(False)
-        dialog.validate_btn.setText("Fetching...")
+        dialog.validate_btn.setText(validate_operation_label(ValidateOperation.FETCHING))
         dialog.validate_btn.setToolTip("Fetching branch and depot data from Steam...")
         return
 
@@ -1224,42 +1419,25 @@ def update_validate_button(dialog) -> None:
     resolved_path = _ensure_dialog_install_path(dialog)
     is_installed = bool(resolved_path and os.path.isdir(resolved_path)) and dialog.game_data.get("is_installed", True)
 
-    if not is_installed:
-        dialog.validate_btn.setText("Install Game")
-        set_btn_style(accent_hex)
-    elif pinned and has_cache and not is_missing_manifest_or_lua:
-        dialog.validate_btn.setText("Verify Pinned Build")
-        set_btn_style(accent_hex)
-    elif not same_branch:
-        b_dict = getattr(dialog, "_branches_dict", {})
-        branch_bid = ""
-        if isinstance(b_dict, dict):
-            b_info = b_dict.get(sel_branch, {})
-            if isinstance(b_info, dict):
-                branch_bid = str(b_info.get("buildid", ""))
-        label = f"Install {sel_branch}"
-        if branch_bid:
-            label += f" ({branch_bid})"
-        dialog.validate_btn.setText(label)
-        set_btn_style(accent_hex)
-    elif dialog.game_data.get("update_status") == "update_available":
-        b_dict = getattr(dialog, "_branches_dict", {})
-        branch_bid = ""
-        if isinstance(b_dict, dict):
-            b_info = b_dict.get(sel_branch, {})
-            if isinstance(b_info, dict):
-                branch_bid = str(b_info.get("buildid", ""))
-        if not branch_bid:
-            branch_bid = str(dialog.game_data.get("latest_buildid") or dialog.game_data.get("buildid") or "")
-        label = f"Download Update ({branch_bid})" if branch_bid else "Download Update"
-        dialog.validate_btn.setText(label)
-        set_btn_style(accent_hex)
-    elif is_missing_manifest_or_lua:
-        dialog.validate_btn.setText("Refetch")
-        set_btn_style(accent_hex)
-    else:
-        dialog.validate_btn.setText("Verify Files")
-        set_btn_style(accent_hex)
+    branch_bid = _branch_bid(dialog, sel_branch)
+    latest_bid = branch_bid or str(
+        dialog.game_data.get("latest_buildid") or dialog.game_data.get("buildid") or ""
+    )
+    operation = decide_validate_operation(
+        is_installed=is_installed,
+        pinned=pinned,
+        has_cache=has_cache,
+        has_keys=has_keys,
+        same_branch=same_branch,
+        update_available=dialog.game_data.get("update_status") == "update_available",
+    )
+    dialog._validate_operation = operation
+    dialog.validate_btn.setText(
+        validate_operation_label(
+            operation, branch=sel_branch, branch_bid=branch_bid, latest_bid=latest_bid
+        )
+    )
+    set_btn_style(accent_hex)
 
 
 def on_validate_btn_clicked(dialog) -> None:
@@ -1272,23 +1450,36 @@ def on_validate_btn_clicked(dialog) -> None:
         return
 
     sel_branch = dialog.branch_combo.currentData() or "public" if hasattr(dialog, "branch_combo") else "public"
-    btn_text = dialog.validate_btn.text()
+
+    # Explicit operation recorded by update_validate_button; the button's
+    # current wording is display-only and never inspected here.
+    operation = getattr(dialog, "_validate_operation", None)
+    if not isinstance(operation, ValidateOperation):
+        try:
+            operation = ValidateOperation(operation) if operation is not None else None
+        except (ValueError, TypeError):
+            operation = None
+    if operation is None or operation is ValidateOperation.NONE:
+        update_validate_button(dialog)
+        operation = getattr(dialog, "_validate_operation", None)
+        if not isinstance(operation, ValidateOperation) or operation is ValidateOperation.NONE:
+            operation = ValidateOperation.VERIFY_REPAIR
+    branch_bid = _branch_bid(dialog, sel_branch)
+    latest_bid = branch_bid or str(
+        dialog.game_data.get("latest_buildid") or dialog.game_data.get("buildid") or ""
+    )
+    operation_label = validate_operation_label(
+        operation, branch=sel_branch, branch_bid=branch_bid, latest_bid=latest_bid
+    )
 
     dialog.validate_btn.set_loading(True)
     dialog.validate_btn.setEnabled(False)
     dialog.validate_btn.setToolTip("Task in progress...")
-    if "Install" in btn_text:
-        dialog.validate_btn.setText("Starting Installation...")
-    elif "Update" in btn_text:
-        dialog.validate_btn.setText("Preparing Update...")
-    elif btn_text == "Refetch":
-        dialog.validate_btn.setText("Refetching...")
-    else:
-        dialog.validate_btn.setText("Verifying...")
+    dialog.validate_btn.setText(busy_operation_label(operation))
 
-    is_verify_action = "Verify" in btn_text
+    is_verify_action = is_verify_operation(operation)
     try:
-        if btn_text == "Refetch":
+        if operation is ValidateOperation.REFRESH_MANIFESTS:
             parent._fetch_game_manifest(
                 dialog.game_data, dialog, branch=sel_branch, download_only=True
             )
@@ -1314,7 +1505,7 @@ def on_validate_btn_clicked(dialog) -> None:
         logger.error(f"Failed to start manifest fetch/action for AppID {dialog.appid}: {e}", exc_info=True)
         dialog.validate_btn.set_loading(False)
         dialog.validate_btn.setEnabled(True)
-        dialog.validate_btn.setText(btn_text)
+        dialog.validate_btn.setText(operation_label)
         dialog.validate_btn.setToolTip("")
         try:
             update_validate_button(dialog)
@@ -2289,6 +2480,10 @@ def update_status_ui(dialog, status) -> None:
             dialog.status_tile.title_lbl.setStyleSheet(f"font-weight: bold; font-size: 8.5pt; color: {purple_text}; background: transparent;")
             dialog.status_tile.sub_lbl.setStyleSheet("font-size: 7.5pt; font-style: italic; color: rgba(225, 190, 231, 0.85); background: transparent;")
         dialog.status_tile.setEnabled(False)
+        if hasattr(dialog, "check_updates_btn") and dialog.check_updates_btn:
+            dialog.check_updates_btn.setEnabled(False)
+            dialog.check_updates_btn.setToolTip("AT0-M games are updated natively by the Steam client.")
+        refresh_details_aside(dialog)
         refresh_status_line(dialog, _status_line)
         update_validate_button(dialog)
         return
@@ -2349,6 +2544,9 @@ def update_status_ui(dialog, status) -> None:
         dialog.status_tile.update_state(False, ac, inactive_sub=sub)
         dialog.status_tile.setEnabled(True)
 
+    if hasattr(dialog, "check_updates_btn") and dialog.check_updates_btn:
+        dialog.check_updates_btn.setEnabled(status != "checking")
+    refresh_details_aside(dialog)
     refresh_status_line(dialog, _status_line)
     update_validate_button(dialog)
 
@@ -2480,14 +2678,54 @@ def reconstruct_manifests_from_depotcache(dialog) -> None:
             else:
                 return
 
-        manifests_map = {}
+        # The depotcache is shared by every Steam library game, so only
+        # manifests for depots known to belong to *this* game may be
+        # imported; anything else is another game's file. Known manifests
+        # (already recorded, or pinned by the installed-depot record) are
+        # never overwritten, and a depot with several cached manifests is
+        # ambiguous -- skip it rather than guess.
+        gd = dialog.game_data
+        known_ids = set()
+        for key in ("installed_depots", "depots"):
+            records = gd.get(key)
+            if isinstance(records, dict):
+                known_ids.update(str(k) for k in records.keys())
+        selected = gd.get("selected_depots")
+        if isinstance(selected, (list, tuple, set, frozenset)):
+            known_ids.update(str(s) for s in selected if isinstance(s, (str, int)))
+        if not known_ids:
+            return
+
+        existing = gd.get("manifests") if isinstance(gd.get("manifests"), dict) else {}
+        installed_manifests = {}
+        installed_records = gd.get("installed_depots")
+        if isinstance(installed_records, dict):
+            for did, info in installed_records.items():
+                if isinstance(info, dict) and info.get("manifest"):
+                    installed_manifests[str(did)] = str(info["manifest"])
+
+        by_depot: dict = {}
         for f in depotcache_dir.glob("*.manifest"):
             parts = f.name.replace(".manifest", "").split("_")
             if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                manifests_map[parts[0]] = parts[1]
+                if parts[0] in known_ids:
+                    by_depot.setdefault(parts[0], set()).add(parts[1])
+
+        manifests_map = {}
+        for depot_id, manifest_ids in by_depot.items():
+            if depot_id in existing or depot_id in installed_manifests:
+                continue
+            if len(manifest_ids) != 1:
+                logger.debug(
+                    f"Skipping ambiguous depotcache manifests for depot {depot_id}: {sorted(manifest_ids)}"
+                )
+                continue
+            manifests_map[depot_id] = next(iter(manifest_ids))
 
         if manifests_map:
-            dialog.game_data.setdefault("manifests", {}).update(manifests_map)
+            if not isinstance(gd.get("manifests"), dict):
+                gd["manifests"] = {}
+            gd["manifests"].update(manifests_map)
             logger.info(f"Reconstructed {len(manifests_map)} manifests from depotcache: {manifests_map}")
     except Exception as e:
         logger.warning(f"Failed to reconstruct manifests from depotcache: {e}")

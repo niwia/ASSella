@@ -265,8 +265,8 @@ def main() -> int:
     )["400"]
     check([d.depot_id for d in tagged.depots] == ["420", "421", "422", "228980", "228981"],
           "expander rows are skipped")
-    check([d.tag for d in tagged.depots] == ["owned", "unreleased", "other OS", "shared", "owned"],
-          "status tags follow the table: owned wins, then unreleased, other OS and shared redist")
+    check([d.tag for d in tagged.depots] == ["owned", "unreleased", "linux", "shared", "owned"],
+          "status tags follow the table: owned wins, then unreleased, a known OS shows specifically, and shared redist")
     check(tagged.depots[0].name == "Bonus" and tagged.depots[0].selectable is False
           and tagged.depots[2].selectable is True,
           "a status prefix becomes a tag, not part of the label")
@@ -348,6 +348,7 @@ def main() -> int:
 
     probe = (
         "import importlib.util, sys\n"
+        "sys.path.insert(0, sys.argv[3])\n"
         "spec = importlib.util.spec_from_file_location('qt_free_probe', sys.argv[1])\n"
         "module = importlib.util.module_from_spec(spec)\n"
         "sys.modules['qt_free_probe'] = module\n"
@@ -361,7 +362,8 @@ def main() -> int:
                          ("content_groups.py", "group_depots")):
         result = subprocess.run(
             [sys.executable, "-c", probe,
-             str(SRC_DIR / "ui" / "dialogs" / "depot_selection" / filename), fn],
+             str(SRC_DIR / "ui" / "dialogs" / "depot_selection" / filename), fn,
+            str(SRC_DIR)],
             capture_output=True, text=True, cwd=str(REPO_ROOT),
         )
         check(result.returncode == 0 and "clean" in result.stdout,

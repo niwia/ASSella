@@ -47,6 +47,36 @@ def _is_verify_request(game_data: dict) -> bool:
     return bool(game_data.get("_is_verify") or game_data.get("_operation") == "verify")
 
 
+def _library_depot_operation(game_data, *, is_verify: bool = False):
+    """Contextual depot-selection operation for a Library job (label only).
+
+    Priority: verify, then a pinned/rollback (historical) build, then an
+    available update, then an already-installed game, else a new install.
+    """
+    from ui.dialogs.depot_selection.operations import DepotOperation
+
+    gd = game_data if isinstance(game_data, dict) else {}
+    if is_verify or _is_verify_request(gd):
+        return DepotOperation.VERIFY
+    if (
+        gd.get("_is_rollback")
+        or gd.get("is_rollback")
+        or gd.get("_pin_build")
+        or gd.get("pin_build")
+        or gd.get("_recommended_build_id")
+    ):
+        return DepotOperation.INSTALL_SELECTED_BUILD
+    if gd.get("update_status") == "update_available":
+        return DepotOperation.INSTALL_UPDATE
+    nested = gd.get("game_data") if isinstance(gd.get("game_data"), dict) else {}
+    installed = any(
+        src.get(key)
+        for src in (gd, nested)
+        for key in ("install_path", "library_path", "installed_depots", "_lock_storage")
+    )
+    return DepotOperation.APPLY_CHANGES if installed else DepotOperation.INSTALL_GAME
+
+
 def _job_manifest_targets(parsed_data, game_data):
     """Thin shared snapshot producer for DepotSelectionDialog carriers.
 
@@ -1882,6 +1912,9 @@ class LibraryActionsMixin:
                                 library_path=game_data.get("library_path") or game_data.get("install_path"),
                                 lock_storage=True,
                                 editions=parsed_data.get("editions") or game_data.get("editions"),
+                                operation=_library_depot_operation(
+                                    game_data, is_verify=bool(game_data.get("_is_verify"))
+                                ),
                             )
                             if depot_dialog.exec():
                                 result_holder[0] = depot_dialog.get_selected_depots()
@@ -2556,6 +2589,7 @@ class LibraryActionsMixin:
         try:
             if parsed_data and parsed_data.get("depots"):
                 from ui.dialogs.depotselection import DepotSelectionDialog
+                from ui.dialogs.depot_selection.operations import DepotOperation
                 depots = parsed_data.get("depots")
                 appid = str(parsed_data["appid"])
                 
@@ -2586,6 +2620,8 @@ class LibraryActionsMixin:
                     show_storage=True,
                     lock_storage=True,
                     editions=parsed_data.get("editions") or game_data.get("editions"),
+                    # Tools > Configure only saves a selection; it downloads nothing.
+                    operation=DepotOperation.CONFIGURE,
                 )
                 if depot_dialog.exec():
                     chosen = depot_dialog.get_selected_depots()
@@ -3913,6 +3949,7 @@ class LibraryActionsMixin:
                     dlc_catalog=game_data.get("_dlc_catalog") or {},
                     editions=parsed_data.get("editions") or game_data.get("editions"),
                     is_atom_mode=bool(game_data.get("_is_atom_dlc")),
+                    operation=_library_depot_operation(game_data, is_verify=is_verify),
                 )
 
                 # Apply recommended build selection if set. Under a

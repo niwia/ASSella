@@ -47,6 +47,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 DARK_BG = "#111318"
 DARK_ACCENT = "#a1c9fd"
+_EXIT_WITH_SECONDARY_CHILD = "ASSELLA_TEST_EXIT_WITH_SECONDARY_CHILD"
 
 
 def _app():
@@ -1178,6 +1179,86 @@ class ShellNavigationTests(unittest.TestCase):
         self.assertFalse(mw.isVisible())
         if mw in self._windows:
             self._windows.remove(mw)
+
+    # -- real app.exec() returns on main-window close ------------------------------------------------
+
+    def test_exit_with_secondary_window(self):
+        """Closing the main window ends the real loop, even with another window.
+
+        Regression target: ``closeEvent`` must call ``QApplication.exit(0)``
+        so a visible secondary QWidget does not keep ``app.exec()`` alive
+        (the app would appear to close but the process would hang).
+
+        ``app.exec()`` must not run in the shared suite process: its
+        exit/teardown poisons later Qt tests (deleted windows in
+        ``tearDown``).  The parent therefore re-runs only this test in a
+        child process (sentinel env var) and returns; ``check=True``
+        surfaces any child failure here.
+        """
+        if os.environ.get(_EXIT_WITH_SECONDARY_CHILD) != "1":
+            import subprocess
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    __file__,
+                    "ShellNavigationTests.test_exit_with_secondary_window",
+                ],
+                env={**os.environ, _EXIT_WITH_SECONDARY_CHILD: "1"},
+                timeout=15,
+                check=True,
+            )
+            return
+
+        from unittest import mock
+
+        from PyQt6.QtCore import QTimer
+        from PyQt6.QtWidgets import QWidget
+
+        from ui.main_window import MainWindow
+
+        self._windows = []
+        mw = self.make_window()
+        mw.game_manager = mock.Mock()
+        secondary = QWidget()
+        secondary.resize(120, 80)
+        secondary.show()
+        self.app.processEvents()
+        self.assertTrue(secondary.isVisible())
+
+        # Offline/harmless teardown: real stubs so nothing touches the net.
+        import core.steamdb_scraper as scraper
+        import utils.isp_bypass as isp
+        import utils.slssteam_integration as sls
+
+        stopped = []
+        QTimer.singleShot(50, mw.close)
+        watchdog = QTimer()
+        watchdog.timeout.connect(lambda: self.app.exit(91))
+        watchdog.start(5000)
+        with mock.patch.object(
+            MainWindow, "_cleanup_logging", staticmethod(lambda: None)
+        ), mock.patch.object(
+            isp.TorManager, "stop_tor", classmethod(lambda cls: stopped.append("tor"))
+        ), mock.patch.object(
+            scraper.ByparrManager,
+            "stop",
+            classmethod(lambda cls: stopped.append("byparr")),
+        ), mock.patch.object(
+            sls, "register_shutdown", lambda: None
+        ), mock.patch(
+            "utils.kuroko.stop_stealth_tunnels",
+            lambda: stopped.append("stealth"),
+        ):
+            code = self.app.exec()
+            watchdog.stop()
+
+        # Exit stops the loop, not widget visibility: assert only the
+        # exit code (0, not the watchdog's 91) and the teardown ran.
+        self.assertEqual(code, 0, "loop must end promptly, not hit the watchdog")
+        self.assertEqual(stopped.count("stealth"), 1)
+        # exec() may have torn mw down; keep tearDown off deleted objects.
+        self._windows = []
 
     # -- embedded accept() must route through the shell ---------------------------------------------------
     #

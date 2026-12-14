@@ -117,6 +117,117 @@ def find_buttons(widget, text: str) -> list:
 
 
 def main() -> int:
+    # ------------------------------------------- offline platform rules (no Qt)
+    print("\n=== depot platform detection (offline) ===")
+    from utils.depot_platforms import (
+        ALL_PLATFORMS,
+        depot_matches_platform,
+        is_steamdeck_depot,
+        platforms_for_depot,
+    )
+    from ui.dialogs.depot_selection.rules import (
+        _depot_is_android,
+        _depot_is_macos,
+        _depot_matches_platform,
+        get_smart_default_depots,
+    )
+
+    _multi = {"oslist": "windows,linux"}
+    check(platforms_for_depot(_multi) == ("windows", "linux"),
+          "a multi-OS oslist names both platforms")
+    check(depot_matches_platform(_multi, "windows") and depot_matches_platform(_multi, "linux")
+          and not depot_matches_platform(_multi, "macos"),
+          "a shared Win/Linux depot matches either, not macOS")
+    check(not _depot_is_macos(_multi), "a Win/Linux depot is not macOS-only")
+
+    _mac = {"oslist": "macosx"}
+    check(platforms_for_depot(_mac) == ("macos",), "the macosx alias normalises to macos")
+    check(_depot_is_macos(_mac) and not _depot_matches_platform(_mac, "windows")
+          and not _depot_matches_platform(_mac, "linux"),
+          "a mac-only depot matches no Windows/Linux preset")
+
+    _winmac = {"oslist": "windows,macosx"}
+    check(platforms_for_depot(_winmac) == ("windows", "macos")
+          and not _depot_is_macos(_winmac)
+          and depot_matches_platform(_winmac, "windows")
+          and depot_matches_platform(_winmac, "macos")
+          and not depot_matches_platform(_winmac, "linux"),
+          "a Win+Mac depot stays visible/selectable for Windows, not macOS-only")
+
+    _shared = {"oslist": "", "desc": "Shared Content"}
+    check(platforms_for_depot(_shared) == ALL_PLATFORMS
+          and depot_matches_platform(_shared, "android")
+          and not _depot_is_macos(_shared),
+          "an unmarked depot is shared and matches every platform")
+    check(platforms_for_depot({"name": "Shared"}) == ALL_PLATFORMS,
+          "a depot with no metadata at all is shared")
+    check(platforms_for_depot({"oslist": "all"}) == ALL_PLATFORMS,
+          "the 'all' oslist alias is shared")
+
+    check(platforms_for_depot({"oslist": "", "desc": "[Windows] Desc Only"}) == ("windows",)
+          and not depot_matches_platform({"oslist": "", "desc": "[Windows] Desc Only"}, "linux"),
+          "a desc-only [Windows] depot is a Windows depot, not shared")
+    check(platforms_for_depot({"desc": "", "name": "Linux Content"}) == ("linux",),
+          "the name is a platform fallback when the oslist is silent")
+    check(platforms_for_depot({"desc": "[Windows][Linux] Combined"}) == ("windows", "linux"),
+          "combined bracket tags name both platforms")
+    check(platforms_for_depot({"desc": "[Windows+Linux] Combined"}) == ("windows", "linux"),
+          "a combined [Windows+Linux] tag names both platforms")
+
+    _android = {"oslist": "android"}
+    check(platforms_for_depot(_android) == ("android",) and _depot_is_android(_android)
+          and not depot_matches_platform(_android, "windows"),
+          "an Android-only depot is detected and matches no desktop preset")
+    check(platforms_for_depot({"oslist": "ios"}) == ()
+          and not depot_matches_platform({"oslist": "ios"}, "windows"),
+          "an oslist naming only unknown platforms is truly unknown, not shared")
+
+    check(platforms_for_depot({"steamdeck": True}) == ("linux",)
+          and is_steamdeck_depot({"steamdeck": True}),
+          "a Deck-only marker maps to Linux (SteamOS)")
+    check(platforms_for_depot({"oslist": "windows", "steamdeck": True}) == ("windows",)
+          and is_steamdeck_depot({"oslist": "windows", "steamdeck": True}),
+          "a Deck-flagged Windows depot keeps its platform and its Deck mark")
+
+    _smart = get_smart_default_depots(
+        {
+            "1": {"oslist": "windows", "desc": "Win content", "size": 1000},
+            "2": {"oslist": "macosx", "desc": "Mac content", "size": 1000},
+            "3": {"oslist": "", "desc": "Shared content", "size": 1000},
+        },
+        target_platform="windows",
+    )
+    check(set(_smart) == {"1", "3"},
+          f"smart defaults keep Windows+shared and drop mac-only ({sorted(_smart)})")
+
+    print("\n=== content grouping carries raw OS metadata (offline) ===")
+    from ui.dialogs.depot_selection.content_groups import DepotRow as _SnapRow
+    from ui.dialogs.depot_selection.content_groups import group_depots as _group_depots
+
+    _grouped = _group_depots(
+        [
+            _SnapRow(row=0, depot_id="501", kind="hidden_depot", cfg="[macOS] [x64] [EN] Mac bin",
+                     size_text="1 GB", platforms=("macos",), arch="x64", language="EN", steamdeck=True),
+            _SnapRow(row=1, depot_id="502", kind="hidden_depot", cfg="[Windows] Win bin",
+                     size_text="1 GB", platforms=("windows",)),
+            _SnapRow(row=2, depot_id="503", kind="hidden_depot", cfg="[iOS] Other bin",
+                     size_text="1 GB", platforms=()),
+            _SnapRow(row=3, depot_id="504", cfg="Shared bin", size_text="1 GB", platforms=ALL_PLATFORMS),
+        ],
+        "400",
+    )["400"]
+    _by_id = {d.depot_id: d for d in _grouped.depots}
+    check(_by_id["501"].tag == "macos" and _by_id["501"].platforms == ("macos",)
+          and _by_id["501"].kind == "hidden_depot" and _by_id["501"].arch == "x64"
+          and _by_id["501"].language == "EN" and _by_id["501"].steamdeck,
+          "a hidden mac depot keeps its specific OS/arch/language/Deck metadata")
+    check(_by_id["502"].tag == "windows",
+          "a hidden Windows depot is tagged Windows, not other OS")
+    check(_by_id["503"].tag == "other OS",
+          "other OS is used only when the platform is truly unknown")
+    check(_by_id["504"].tag == "" and _by_id["504"].platforms == ALL_PLATFORMS,
+          "a normal shared depot carries no status tag and stays shared")
+
     from PyQt6.QtWidgets import QApplication, QLabel, QTableWidget
 
     app = QApplication.instance() or QApplication([])
@@ -213,7 +324,10 @@ def main() -> int:
     )
     check(isinstance(dlg2, SingleDepotSelectionDialog),
           "one depot and no missing depots selects the single-depot dialog")
-    check(bool(find_buttons(dlg2, "OK")), "OK button present on the single-depot dialog")
+    check(getattr(dlg2, "ok_btn", None) is not None
+          and dlg2.ok_btn.text() == "Download"
+          and dlg2.ok_btn.objectName() == "ok_button",
+          "primary button present on the single-depot dialog with the default 'Download' label")
     dlg2.close()
 
     # a missing Hubcap depot must keep the full dialog even for one depot
@@ -716,16 +830,30 @@ def main() -> int:
         app.processEvents()
         return {str(x) for x in cd3.get_selected_depots()}
 
+    def _content_depot_ids():
+        return {str(k) for kind, k in cd3._row_checkboxes if kind == "depot"}
+
     sel = _click_platform("windows")
     check({"770001", "770005", "770006"} <= sel and not sel & {"770002", "770003", "770004"},
           f"windows preset keeps windows+shared only ({sorted(sel)})")
     check(cd3._platform_buttons["windows"].isChecked()
           and not cd3._platform_buttons["macos"].isChecked(),
           "the active platform pill is highlighted")
+    check(_content_depot_ids() == {"770001", "770005", "770006", "770010"},
+          f"windows preset content shows windows+shared rows only ({sorted(_content_depot_ids())})")
 
     sel = _click_platform("linux")
     check({"770002", "770005"} <= sel and not sel & {"770001", "770003", "770004", "770006"},
           f"linux preset keeps linux+shared only ({sorted(sel)})")
+    check(_content_depot_ids() == {"770002", "770005"},
+          f"linux preset content shows linux+shared rows only ({sorted(_content_depot_ids())})")
+    cd3._advanced_btn.setChecked(True)
+    app.processEvents()
+    _adv_ids = {str(cd3._depot_table.item(r, 0).text()) for r in range(cd3._depot_table.rowCount())}
+    check({"770001", "770003", "770004", "770006", "770010"} <= _adv_ids,
+          "Advanced still lists every row the linux preset filtered from the content page")
+    cd3._advanced_btn.setChecked(False)
+    app.processEvents()
 
     _screen_dir = os.environ.get("DEPOT_SCREEN_DIR")
     if _screen_dir:
@@ -745,6 +873,14 @@ def main() -> int:
               "screenshot saved: depot_content_platforms.png")
     else:
         print("  [skip] DEPOT_SCREEN_DIR not set")
+
+    # Switching presets restores the newly matching rows (and re-filters).
+    sel = _click_platform("windows")
+    check(_content_depot_ids() == {"770001", "770005", "770006", "770010"},
+          f"switching back to windows restores its content rows ({sorted(_content_depot_ids())})")
+    sel = _click_platform("linux")
+    check(_content_depot_ids() == {"770002", "770005"},
+          f"switching back to linux re-filters the content rows ({sorted(_content_depot_ids())})")
 
     sel = _click_platform("macos")
     check({"770003", "770005", "770006"} <= sel
@@ -835,6 +971,136 @@ def main() -> int:
     _ps.setValue("hide_android_depots", False)
     cd4._refresh_timer.stop()
     cd4.close()
+
+    # --------------------------------- modern view OS filtering + metadata
+    print("\n=== modern view hides mac-only depots by default, Advanced shows them ===")
+    _ps.setValue("hide_macos_depots", True)
+    _ps.setValue("hide_android_depots", True)
+    _ps.setValue("show_hidden_depots_in_selector", False)
+
+    def _mac_filter_depots():
+        return {
+            "900001": {"name": "Win Content", "desc": "[Windows] Win Content",
+                       "size": 2_000_000, "oslist": "windows", "osarch": "64",
+                       "language": "english", "steamdeck": True,
+                       "manifests": {"public": {"size": 2_000_000, "download": 1_000_000}}},
+            "900002": {"name": "Mac Content", "desc": "[macOS] Mac Content",
+                       "size": 3_000_000, "oslist": "macosx", "osarch": "64",
+                       "language": "english",
+                       "manifests": {"public": {"size": 3_000_000, "download": 2_000_000}}},
+            "900003": {"name": "Shared Content", "desc": "Shared Content",
+                       "size": 1_000_000, "oslist": ""},
+            "900010": {"name": "Pack Content", "desc": "[Windows] Pack Content",
+                       "dlcappid": "900020", "size": 1_000_000, "oslist": "windows",
+                       "manifests": {"public": {"size": 1_000_000, "download": 500_000}}},
+            "900011": {"name": "Pack Mac Content", "desc": "[macOS] Pack Mac Content",
+                       "dlcappid": "900020", "size": 1_000_000, "oslist": "macosx"},
+        }
+
+    cd_mac = ContentDepotSelectionDialog(
+        "900000", "Mac Filter Game", _mac_filter_depots(),
+        dlc_catalog={"900020": "Mac Pack"},
+        show_storage=True, is_single_depot=False,
+        branch="public", branches={"public": {}}, require_proxy=True,
+    )
+    cd_mac.show()
+    app.processEvents()
+    cd_mac._refresh_view()
+    app.processEvents()
+
+    _mtable = cd_mac.table_widget
+    _mac_kind = next(
+        str(_mtable.item(i, 0).data(Qt.ItemDataRole.UserRole + 2))
+        for i in range(_mtable.rowCount())
+        if str(_mtable.item(i, 0).data(Qt.ItemDataRole.UserRole)) == "900002"
+    )
+    check(_mac_kind == "hidden_depot",
+          "the classic table carries the mac depot as a hidden row for the modern view")
+    check(("depot", "900002") not in cd_mac._row_checkboxes
+          and ("depot", "900001") in cd_mac._row_checkboxes
+          and ("depot", "900003") in cd_mac._row_checkboxes
+          and ("group", "900020") in cd_mac._row_checkboxes,
+          "content page omits the mac-only base/DLC depots, keeps Windows+shared")
+    _content_labels = [w.text() for w in cd_mac._group_list.findChildren(QLabel)]
+    check("macOS" not in _content_labels and "Other OS" not in _content_labels
+          and "Shared" in _content_labels,
+          "content rows badge Shared/Windows specifically, no macOS or other-OS pills")
+    check(any(t == "Depot 900001 · x64 · EN · Steam Deck" for t in _content_labels),
+          "base row shows depot id with arch/language/Deck metadata under its name")
+    check("Windows" in cd_mac._summary_platform.text()
+          and "macOS" not in cd_mac._summary_platform.text(),
+          f"summary names the selected platform ({cd_mac._summary_platform.text()!r})")
+    check("Download est.: unknown" in cd_mac._summary_sizes.text()
+          and "Additional disk:" in cd_mac._summary_sizes.text()
+          and not cd_mac._summary_sizes.text().split("Additional disk:")[-1].startswith(" unknown"),
+          f"summary marks the unknown download estimate, keeps known disk ({cd_mac._summary_sizes.text()!r})")
+    check(cd_mac._cs_size_estimates(["900001"]) == (1_000_000, 2_000_000),
+          "recorded manifest download/disk sizes are summed exactly")
+    check(cd_mac._cs_size_estimates(["900003"])[0] is None,
+          "a depot with no recorded download size stays unknown, never invented")
+
+    cd_mac._advanced_btn.setChecked(True)
+    app.processEvents()
+    _adv_ids = [str(cd_mac._depot_table.item(r, 0).text()) for r in range(cd_mac._depot_table.rowCount())]
+    check("900002" in _adv_ids and "900011" in _adv_ids,
+          "Advanced lists the mac-only depots the content page filtered out")
+    _mac_adv_row = _adv_ids.index("900002")
+    _mac_holder = cd_mac._depot_table.cellWidget(_mac_adv_row, 1)
+    _mac_pills = [w.text() for w in _mac_holder.findChildren(QLabel)] if _mac_holder else []
+    _mac_tip = cd_mac._depot_table.item(_mac_adv_row, 1).toolTip()
+    check("macOS" in _mac_pills and "Other OS" not in _mac_pills,
+          f"Advanced mac row carries a specific macOS badge ({_mac_pills})")
+    check("Depot 900002" in _mac_tip and "Status:" in _mac_tip and "Hidden depot" in _mac_tip
+          and "Platform: macOS" in _mac_tip,
+          "Advanced tooltip carries id, status and platform metadata")
+    cd_mac._advanced_btn.setChecked(False)
+    app.processEvents()
+
+    # Operation wording comes from the caller, AT0-M keeps its own label.
+    cd_mac._operation_label = "Install"
+    cd_mac._update_table_headers()
+    check(cd_mac.download_btn.text().startswith("Install"),
+          f"the CTA uses the caller's operation label ({cd_mac.download_btn.text()!r})")
+    cd_mac._update_summary()
+    check(cd_mac._summary_heading.text() == "Your install",
+          f"summary heading follows the operation ({cd_mac._summary_heading.text()!r})")
+    cd_mac._is_atom_mode = True
+    cd_mac._update_table_headers()
+    check(cd_mac.download_btn.text().startswith("Register to AT0-M"),
+          "AT0-M registration keeps its label over the operation label")
+    cd_mac._is_atom_mode = False
+    cd_mac._refresh_timer.stop()
+    cd_mac.close()
+
+    # A preselected hidden mac depot is not silently lost by filtering.
+    cd_mac2 = ContentDepotSelectionDialog(
+        "900000", "Mac Filter Game", _mac_filter_depots(),
+        dlc_catalog={"900020": "Mac Pack"},
+        selected_depots=["900002"],
+        show_storage=True, is_single_depot=False,
+        branch="public", branches={"public": {}}, require_proxy=True,
+    )
+    cd_mac2.show()
+    app.processEvents()
+    cd_mac2._refresh_view()
+    app.processEvents()
+    check("900002" in {str(x) for x in cd_mac2.get_selected_depots()},
+          "a preselected mac depot keeps its tick while filtered from the content page")
+    check("hidden" in cd_mac2._summary_sub.text()
+          and "macOS" in cd_mac2._summary_platform.text(),
+          f"summary flags the hidden selection instead of hiding it ({cd_mac2._summary_sub.text()!r})")
+    check("macos" not in cd_mac2._platform_buttons and "windows" in cd_mac2._platform_buttons,
+          "hidden macOS gets no platform pill by default")
+    cd_mac2._platform_buttons["windows"].click()
+    cd_mac2._refresh_view()
+    app.processEvents()
+    check("900002" in {str(x) for x in cd_mac2.get_selected_depots()},
+          "a platform preset never silently unticks the filtered hidden depot")
+    _ps.setValue("hide_macos_depots", False)
+    _ps.setValue("hide_android_depots", False)
+    _ps.setValue("show_hidden_depots_in_selector", False)
+    cd_mac2._refresh_timer.stop()
+    cd_mac2.close()
 
     # Locked storage stays a non-interactive display in the modern view.
     cd_locked = ContentDepotSelectionDialog(

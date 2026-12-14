@@ -57,6 +57,19 @@ from core.tasks.prepared_download import PreparedDownload
 logger = logging.getLogger(__name__)
 
 
+class OmegaJobConflictError(RuntimeError):
+    """A fresh launch collided with a bound, unfinished Omega attempt.
+
+    Carried (with the inspected ``IncompleteOmegaJob``) through the existing
+    terminal ``error`` signal so TaskManager can finish this attempt as
+    failed and offer the original attempt's recovery flow after cleanup.
+    """
+
+    def __init__(self, message, omega_job=None):
+        super().__init__(message)
+        self.omega_job = omega_job
+
+
 def find_omega_binary() -> Optional[str]:
     """Locate the omega_factor worker binary (deps/ or PATH)."""
     return _find_omega_binary()
@@ -280,6 +293,7 @@ class OmegaDownloadTask(QObject):
         self._worker_job_mismatch = False
         self._staged_intent_path = None
         self._intent_mismatch = False
+        self._omega_conflict_job = None
 
     @property
     def is_running_flag(self) -> bool:
@@ -965,6 +979,7 @@ class OmegaDownloadTask(QObject):
         self._worker_job_mismatch = False
         self._staged_intent_path = None
         self._intent_mismatch = False
+        self._omega_conflict_job = None
         helper = DownloadDepotsTask()
         self._helper = helper
         # Surface helper progress (manifest/key preparation narration).
@@ -1225,6 +1240,44 @@ class OmegaDownloadTask(QObject):
                     logger.error(f"[OmegaTask] {err_msg}")
                     self._emit_progress(f"ERROR: {err_msg}")
                     self._emit_error((RuntimeError, err_msg, None))
+                    return
+
+                # Fresh-launch collision guard: a cancelled/interrupted
+                # bound attempt in this resolved dir must be resumed or
+                # explicitly discarded, never silently superseded by a
+                # newly staged intent (Rust rejects that mismatch under
+                # the lease; refuse here, before staging/launch, with a
+                # typed conflict TaskManager routes to recovery).
+                conflict_job, conflict_unsafe_msg = (
+                    self._detect_fresh_bound_incomplete_job(game_data)
+                )
+                if conflict_job is not None:
+                    self._omega_conflict_job = conflict_job
+                    game_data["_omega_conflict_job"] = conflict_job
+                    game_data["_omega_output_dir"] = self.download_dir
+                    conflict_msg = (
+                        "Omega download refused: an unfinished attempt for "
+                        f"AppID {conflict_job.app_id} (job {conflict_job.job_id}) "
+                        f"already exists at {self.download_dir} and is bound to a "
+                        "different install intent. Resume the original attempt "
+                        "or choose Start Over to discard its markers (no game "
+                        "files are deleted, and you must retry the download "
+                        "yourself afterwards); this fresh attempt was not started."
+                    )
+                    logger.error(f"[OmegaTask] {conflict_msg}")
+                    self._emit_progress(f"ERROR: {conflict_msg}")
+                    self._emit_error(
+                        (
+                            OmegaJobConflictError,
+                            OmegaJobConflictError(conflict_msg, conflict_job),
+                            None,
+                        )
+                    )
+                    return
+                if conflict_unsafe_msg:
+                    logger.error(f"[OmegaTask] {conflict_unsafe_msg}")
+                    self._emit_progress(f"ERROR: {conflict_unsafe_msg}")
+                    self._emit_error((RuntimeError, conflict_unsafe_msg, None))
                     return
 
                 # Disk-space pre-check (same policy as DownloadDepotsTask.run).
@@ -1507,6 +1560,97 @@ class OmegaDownloadTask(QObject):
                     )
                 else:
                     self._emit_completed()
+
+    def _detect_fresh_bound_incomplete_job(self, game_data):
+        """Detect a bound, resumable unfinished attempt at the resolved dir.
+
+        Returns ``(job, None)`` for a typed conflict, ``(None, message)``
+        when a resumable attempt exists but cannot safely be superseded —
+        a different AppID in this folder, or a same-AppID attempt whose
+        bound identity cannot be verified (fail closed, no recovery
+        offer) — and ``(None, None)`` when a fresh launch may proceed
+        (no spec, same-AppID completed spec, or a legacy unbound spec
+        the Rust guard would not reject). Runs on the worker thread with
+        the prep-resolved ``download_dir``; the absent-spec case returns
+        before any scan.
+        """
+        output_dir = str(self.download_dir or "")
+        if not output_dir or not os.path.isfile(
+            os.path.join(output_dir, ".omega", "job.json")
+        ):
+            return None, None
+        fresh_appid = str((game_data or {}).get("appid") or "").strip()
+        try:
+            from core.omega_resume import inspect_omega_job, intent_matches_spec
+
+            job = inspect_omega_job(output_dir)
+        except Exception as err:
+            logger.warning(
+                f"[OmegaTask] Existing Omega job check failed at {output_dir}: {err}"
+            )
+            return None, (
+                "Omega download refused: an earlier Omega attempt exists at "
+                f"{output_dir} but its saved job could not be verified ({err}). "
+                "Refusing to overwrite it with a fresh attempt; restart ASSella "
+                "and resume or discard the interrupted download from the "
+                "incomplete-download prompt before retrying."
+            )
+        if job is None:
+            return None, None
+        if str(getattr(job, "app_id", "") or "") != fresh_appid:
+            # Another game's interrupted attempt in this folder: never
+            # overwrite it with this job's fresh attempt.
+            return None, (
+                "Omega download refused: an unfinished attempt for another "
+                f"game (AppID {job.app_id}) exists at {output_dir}, but this "
+                f"job is for AppID {fresh_appid or '<unknown>'}. Refusing to "
+                "overwrite that game's interrupted attempt; choose the "
+                "correct destination folder for this job, or restart ASSella "
+                "and use Resume or Start Over on the incomplete-download "
+                "prompt for that attempt before retrying here."
+            )
+        if str(getattr(job, "status", "") or "").lower() == "completed":
+            return None, None
+        if not getattr(job, "incomplete_depot_ids", None) and not getattr(
+            job, "finalization_only", False
+        ):
+            return None, None
+        intent = getattr(job, "install_intent", None)
+        if not isinstance(intent, dict):
+            # Legacy attempt with no bound intent: Rust's fresh guard keys
+            # off the bound intent, so it would not reject this launch.
+            return None, None
+        try:
+            # A present worker binding must match the spec job; an absent
+            # one is tolerated (build_resume_game_data falls back to the
+            # spec job id and dispatch revalidation still binds by
+            # intent id + fingerprint before any launch).
+            bound = bool(
+                getattr(job, "job_id", None)
+                and intent.get("intent_id")
+                and (
+                    not intent.get("worker_job_id")
+                    or str(intent.get("worker_job_id")) == str(job.job_id)
+                )
+                and intent_matches_spec(
+                    intent, getattr(job, "depots", None), str(job.app_id)
+                )
+            )
+        except Exception as err:
+            logger.warning(
+                f"[OmegaTask] Bound Omega identity check failed at {output_dir}: {err}"
+            )
+            bound = False
+        if not bound:
+            return None, (
+                "Omega download refused: an unfinished attempt for AppID "
+                f"{job.app_id} exists at {output_dir} but its bound install "
+                "intent/job identity could not be verified against the saved "
+                "job. Refusing to overwrite it with a fresh attempt; restart "
+                "ASSella and use Resume or Start Over on the "
+                "incomplete-download prompt for that attempt before retrying."
+            )
+        return job, None
 
     def _validate_resume_binding(self, game_data) -> Optional[str]:
         """Revalidate the queued resume against disk state at dispatch time.

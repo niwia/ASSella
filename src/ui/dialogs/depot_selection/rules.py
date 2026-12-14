@@ -9,70 +9,37 @@ re-exported from ``ui.dialogs.depotselection``.
 """
 
 
+from utils.depot_platforms import ALL_PLATFORMS, depot_matches_platform, platforms_for_depot
 from utils.text_format import format_size  # re-exported (implementation: utils.text_format)
 
 
+def _platforms_of(depot_data) -> tuple:
+    return platforms_for_depot(depot_data) if isinstance(depot_data, dict) else ()
+
+
 def _depot_matches_platform(depot_data: dict, platform: str) -> bool:
-    """Check if a depot matches the given platform (linux/windows).
+    """Check if a depot matches the given platform.
 
-    A depot matches if:
-    - Its oslist contains the platform name, OR
-    - Its description tags contain [PLATFORM], OR
-    - It has no oslist set (shared/common depot)
+    The oslist is authoritative (multi-OS values and the ``macosx`` alias
+    included); a silent oslist falls back to the description/name tags, and
+    a depot that names no platform anywhere is shared and matches all.
+    A desc-only ``[Windows]`` depot therefore no longer matches Linux.
     """
-    oslist = (depot_data.get("oslist") or "").lower()
-    desc = (depot_data.get("desc") or "").lower()
-    platform = platform.lower()
+    if not isinstance(depot_data, dict):
+        return False
+    return depot_matches_platform(depot_data, platform)
 
-    # No oslist means it's a shared depot (common to all platforms)
-    if not oslist:
-        return True
 
-    # Check oslist field (can be "windows", "linux", "windows,linux", etc.)
-    if platform in oslist:
-        return True
-
-    # Check description tags like [LINUX], [WINDOWS]
-    if f"[{platform}]" in desc:
-        return True
-
-    return False
 def _depot_is_macos(depot_data: dict) -> bool:
-    """Check if a depot is macOS-only (does not support Windows or Linux)."""
-    oslist = (depot_data.get("oslist") or "").lower()
-    desc = (depot_data.get("desc") or "").lower()
+    """macOS depot with no Windows/Linux support (a Win+Mac depot is not one)."""
+    plats = _platforms_of(depot_data)
+    return "macos" in plats and "windows" not in plats and "linux" not in plats
 
-    # If it also supports Windows or Linux, it is a shared depot, NOT macOS-only
-    if "windows" in oslist or "win" in oslist or "linux" in oslist or "[windows]" in desc or "[linux]" in desc:
-        return False
 
-    # Check oslist
-    if oslist in ("macosx", "macos"):
-        return True
-
-    # Check description tags
-    if "[macos]" in desc or "[macosx]" in desc:
-        return True
-
-    return False
 def _depot_is_android(depot_data: dict) -> bool:
-    """Check if a depot is Android-only (does not support Windows or Linux)."""
-    oslist = (depot_data.get("oslist") or "").lower()
-    desc = (depot_data.get("desc") or "").lower()
-
-    # If it also supports Windows or Linux, it is a shared depot, NOT Android-only
-    if "windows" in oslist or "win" in oslist or "linux" in oslist or "[windows]" in desc or "[linux]" in desc:
-        return False
-
-    # Check oslist
-    if oslist == "android":
-        return True
-
-    # Check description tags
-    if "[android]" in desc:
-        return True
-
-    return False
+    """Android depot with no Windows/Linux support (a Win+Android depot is not one)."""
+    plats = _platforms_of(depot_data)
+    return "android" in plats and "windows" not in plats and "linux" not in plats
 def is_bonus_or_media_depot(depot_data: dict) -> bool:
     """Check if depot is soundtrack, wallpaper, artbook, manual, etc."""
     text = (
@@ -96,7 +63,7 @@ def get_smart_default_depots(depots: dict, target_platform: str = "linux", langu
     1. If target_platform == "linux" and native Linux depots exist -> Target Linux + shared.
        If target_platform == "linux" and NO native Linux depots exist -> Target Windows + shared (for Proton).
        If target_platform == "windows" -> Target Windows + shared.
-    2. Exclude macOS-only and Android-only depots.
+    2. Exclude macOS-only, Android-only, and unknown-OS-only depots.
     3. Exclude soundtracks, wallpapers, artbooks, manuals, bonus media by default.
     4. Exclude 32-bit depots if 64-bit depots exist for the target architecture.
     5. Prioritize selected language (English) if language-specific depots exist.
@@ -110,15 +77,15 @@ def get_smart_default_depots(depots: dict, target_platform: str = "linux", langu
     for d_id, d_data in depots.items():
         if not isinstance(d_data, dict) or _depot_is_macos(d_data) or _depot_is_android(d_data):
             continue
-        oslist = (d_data.get("oslist") or "").lower()
-        desc = (d_data.get("desc") or "").lower()
-        is_lin = "linux" in oslist or "[linux]" in desc
-        is_win = "windows" in oslist or "win" in oslist or "[windows]" in desc or ".exe" in desc
-        if is_lin and not is_win:
+        plats = platforms_for_depot(d_data)
+        if plats != ALL_PLATFORMS and "linux" in plats and "windows" not in plats:
             has_linux = True
             break
 
-    if target_platform.lower() == "linux":
+    _target = str(target_platform or "").lower()
+    if _target in ("macosx", "macos", "android"):
+        active_platform = "macos" if _target.startswith("mac") else "android"
+    elif _target == "linux":
         active_platform = "linux" if has_linux else "windows"
     else:
         active_platform = "windows"
@@ -153,8 +120,15 @@ def get_smart_default_depots(depots: dict, target_platform: str = "linux", langu
         if not isinstance(d_data, dict):
             continue
 
-        # 1. Skip macOS
-        if _depot_is_macos(d_data):
+        # 1. Skip macOS-only depots unless macOS is the target itself
+        if active_platform != "macos" and _depot_is_macos(d_data):
+            continue
+        if active_platform != "android" and _depot_is_android(d_data):
+            continue
+
+        # 1b. Skip depots naming only an unknown OS (platforms == ()): they
+        # match no platform, so they can never be a sane smart default.
+        if not _platforms_of(d_data):
             continue
 
         # 2. Skip bonus/media (soundtracks, wallpapers, artbooks)

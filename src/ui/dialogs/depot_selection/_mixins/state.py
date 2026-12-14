@@ -7,6 +7,7 @@ from typing import Dict
 from PyQt6.QtCore import QTimer
 
 from ui.dialogs.depot_selection._mixins.branch_build import _capture_public_baseline, _normalize_manifest_targets
+from ui.dialogs.depot_selection.operations import operation_label
 from utils.depot_selection_store import load_depot_selection
 from utils.settings import get_settings
 
@@ -28,6 +29,7 @@ class DepotStateMixin:
         is_atom_mode: bool = False,
         require_proxy: bool = False,
         manifest_targets=None,
+        operation=None,
         **kwargs,
     ) -> None:
         """Store every constructor argument and wire up signals and timers.
@@ -38,7 +40,10 @@ class DepotStateMixin:
         self._depots_enriched_signal.connect(self._on_depots_enriched)
         self._missing_contents_checked_signal.connect(self._on_missing_contents_check_finished)
         self._missing_depots_updated_signal.connect(self._on_missing_depots_updated)
-        self.setWindowTitle("Select Depots to Download")
+        # Contextual operation resolved before any UI is built (default Download).
+        self._operation = operation if operation is not None else kwargs.get("operation")
+        self._operation_label = operation_label(self._operation)
+        self.setWindowTitle(f"Select Depots to {self._operation_label}")
         self.app_id = app_id
         # Immutable job policy (bool only): established before any builder runs.
         self._require_proxy = bool(require_proxy or kwargs.get("require_proxy", False))

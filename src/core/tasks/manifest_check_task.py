@@ -686,10 +686,10 @@ class ManifestCheckTask(QObject):
                                 if dlc_ids:
                                     res_dlc = None
                                     try:
-                                        from core.steam_api import get_steam_worker
+                                        from core.steam_api import _execute_pics_product_info, get_steam_worker
                                         worker = get_steam_worker()
                                         if getattr(worker.client, "connected", False) and getattr(worker.client, "logged_on", False):
-                                            res_dlc = worker.execute("get_product_info", apps=dlc_ids, timeout=10)
+                                            res_dlc = _execute_pics_product_info(worker, dlc_ids, timeout=10)
                                     except Exception:
                                         res_dlc = None
 

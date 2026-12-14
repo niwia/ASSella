@@ -507,15 +507,15 @@ def init_tools_tab(dialog) -> None:
     cr_layout.setContentsMargins(0, 0, 0, 0)
     cr_layout.setSpacing(0)
 
-    dialog.choose_depots_btn = _btn("Choose...", variant="pill-accent", height=34)
+    dialog.choose_depots_btn = _btn("Manage Content…", variant="pill-accent", height=34)
     dialog.choose_depots_btn.clicked.connect(dialog._configure_depots_wrapper)
 
     cr_divider = QFrame()
     cr_divider.setFixedWidth(1)
     cr_divider.setStyleSheet("background: rgba(255, 255, 255, 0.12);")
 
-    reset_btn = _btn("Reset", variant="pill-danger", height=34)
-    reset_btn.setFixedWidth(60)
+    reset_btn = _btn("Reset Selection", variant="pill-danger", height=34)
+    reset_btn.setFixedWidth(118)
     reset_btn.clicked.connect(dialog._reset_depots_wrapper)
 
     cr_layout.addWidget(dialog.choose_depots_btn, 1)
@@ -804,7 +804,9 @@ def update_depot_label(dialog) -> None:
         elif sel:
             btn_text = f"Depots: {len(sel)} Selected"
     if hasattr(dialog, "choose_depots_btn") and dialog.choose_depots_btn:
-        dialog.choose_depots_btn.setText(btn_text)
+        # Fixed label; the selection count lives in the tooltip.
+        dialog.choose_depots_btn.setText("Manage Content…")
+        dialog.choose_depots_btn.setToolTip(btn_text)
 
 
 def refresh_dlcdata_btn_text(dialog) -> None:

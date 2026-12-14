@@ -278,6 +278,110 @@ def main() -> int:
         cache.write_text("{not json", encoding="utf-8")
         check(ec._read_cache()["bundles"] == {}, "a broken cache is ignored")
 
+    print("=== package PICS falls back to the raw request, once ===")
+    from core import steam_api  # noqa: E402
+    from utils import edition_helpers  # noqa: E402
+
+    if steam_api.SteamClient is not None:
+        import vdf as _vdf
+
+        _pkg_buffer = b"\x00\x00\x00\x00" + _vdf.binary_dumps(
+            {"1001": {"appids": {"0": 703080}, "depotids": {"0": 703081}}}
+        )
+
+        class _FakePkg:
+            packageid = 1001
+            buffer = _pkg_buffer
+            missing_token = False
+            change_number = 3
+            sha = b"\x01\x02"
+            size = 42
+
+        class _FakeBody:
+            apps: list = []
+            packages = [_FakePkg()]
+            response_pending = False
+
+        class _FakeMsg:
+            body = _FakeBody()
+
+        class _FakeClient:
+            def __init__(self):
+                self.body = None
+
+            def send_job(self, message):
+                self.body = message.body
+                return "job_1"
+
+            def wait_event(self, job_id, timeout=None, raises=False):
+                return (_FakeMsg(),)
+
+        _client = _FakeClient()
+        _raw = steam_api._raw_pics_get_product_info(_client, packages=[1001])
+        check(
+            [p.packageid for p in _client.body.packages] == [1001],
+            "a package-only raw request names the package",
+        )
+        check(
+            _raw["packages"][1001]["appids"] == {"0": 703080}
+            and _raw["packages"][1001]["depotids"] == {"0": 703081},
+            "a package-only raw request parses the package buffer",
+        )
+    else:
+        print("  [skip] raw PICS proto unavailable in this environment")
+
+    class _FakeWorker:
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, func_name, **kwargs):
+            self.calls.append((func_name, kwargs))
+            if func_name == "get_product_info":
+                raise AttributeError(
+                    'Protocol message CMsgClientPICSProductInfoRequest has '
+                    'no "supports_package_tokens" field.'
+                )
+            if func_name == "_assella_raw_pics":
+                return {
+                    "apps": {},
+                    "packages": {
+                        pid: {"appids": {"0": 703080}, "depotids": {"0": 703081}}
+                        for pid in kwargs.get("packages", [])
+                    },
+                }
+            raise AssertionError(func_name)
+
+    _worker = _FakeWorker()
+    _saved_worker_fn = steam_api.get_steam_worker
+    steam_api.get_steam_worker = lambda: _worker  # type: ignore[assignment]
+    try:
+        edition_helpers._PACKAGE_CONTENTS_CACHE.pop("1001", None)
+        edition_helpers._PACKAGE_CONTENTS_CACHE.pop("1002", None)
+        _contents = edition_helpers.fetch_package_contents_batch([1001], timeout=6.0)
+        check(
+            _contents.get("1001", {}).get("appids") == {"703080"}
+            and _contents.get("1001", {}).get("depotids") == {"703081"},
+            "package contents come back through the raw fallback",
+        )
+        _contents2 = edition_helpers.fetch_package_contents_batch([1002], timeout=6.0)
+        check(
+            _contents2.get("1002", {}).get("appids") == {"703080"},
+            "a second package batch still resolves",
+        )
+    finally:
+        steam_api.get_steam_worker = _saved_worker_fn  # type: ignore[assignment]
+    check(
+        [name for name, _kw in _worker.calls]
+        == ["get_product_info", "_assella_raw_pics", "_assella_raw_pics"],
+        "the known steam-py failure is only paid once per worker",
+    )
+    check(
+        _worker.calls[0][1].get("packages") == [1001]
+        and _worker.calls[1][1].get("packages") == [1001]
+        and _worker.calls[2][1].get("packages") == [1002],
+        "both attempts name the requested packages",
+    )
+
     print()
     if _failures:
         print(f"FAILED ({len(_failures)}):")

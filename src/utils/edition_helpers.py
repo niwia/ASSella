@@ -205,9 +205,9 @@ def fetch_package_contents_batch(package_ids: List[int], timeout: float = 6.0) -
     missing_pids = [int(p) for p in package_ids if str(p) not in _PACKAGE_CONTENTS_CACHE]
     if missing_pids:
         try:
-            from core.steam_api import get_steam_worker
+            from core.steam_api import _execute_pics_product_info, get_steam_worker
             worker = get_steam_worker()
-            res = worker.execute("get_product_info", packages=missing_pids, timeout=timeout)
+            res = _execute_pics_product_info(worker, packages=missing_pids, timeout=timeout)
             if res and isinstance(res, dict):
                 pkgs_data = res.get("packages", {})
                 for pid_key, pdata in pkgs_data.items():

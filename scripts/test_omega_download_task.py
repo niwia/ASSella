@@ -575,6 +575,274 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertEqual(dl_calls, [])
         self.assertFalse((fake_dir / "argv.json").exists(), "no child may spawn")
 
+    def test_fresh_launch_refuses_bound_unfinished_attempt_without_staging(self):
+        # Cancelled attempt left a bound spec; a fresh verify must refuse
+        # BEFORE staging a new intent or spawning the worker, carrying the
+        # inspected job on the typed conflict error.
+        from core.omega_resume import build_install_intent, key_fingerprint
+
+        intent = build_install_intent(
+            {
+                "appid": "480",
+                "game_name": "Fake",
+                "installdir": "game",
+                "buildid": "888",
+                "branch": "public",
+            },
+            ["481"],
+            manifests={"481": "999"},
+        )
+        intent = dict(intent, worker_job_id="j-bound")
+        spec_path = Path(self.out_dir) / ".omega" / "job.json"
+        spec_path.parent.mkdir(parents=True, exist_ok=True)
+        spec = {
+            "schema_version": 1,
+            "status": "running",
+            "saved_unix": 1700000000,
+            "job_id": "j-bound",
+            "install_intent": intent,
+            "request": {
+                "app_id": 480,
+                "depots": [
+                    {
+                        "depot_id": 481,
+                        "manifest_id": 999,
+                        "manifest_path": self.manifest_file,
+                        "key_hex": "ab" * 32,
+                    }
+                ],
+                "output_dir": self.out_dir,
+                "verify": True,
+                "filelist": None,
+                "servers": {"kind": "directory"},
+                "proxy_present": False,
+            },
+            "key_fingerprints": {"481": key_fingerprint("ab" * 32)},
+        }
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        original_spec = spec_path.read_text(encoding="utf-8")
+        keep_file = Path(self.out_dir) / "game.pak"
+        keep_file.write_bytes(b"keep")
+
+        task = self._start("success")
+        task.run(self.game_data, ["481"], self.tmp)
+
+        self.assertEqual(self.events["completed"], 0)
+        self.assertEqual(len(self.events["error"]), 1)
+        kind, payload, _ = self.events["error"][0]
+        self.assertIs(kind, omega_mod.OmegaJobConflictError)
+        self.assertIsInstance(payload, omega_mod.OmegaJobConflictError)
+        self.assertEqual(payload.omega_job.app_id, "480")
+        self.assertEqual(payload.omega_job.job_id, "j-bound")
+        self.assertIn("unfinished attempt", str(payload))
+        # No spawn, no staging, saved attempt + installed files untouched.
+        self.assertFalse(Path(self.fake_dir, "argv.json").exists())
+        self.assertIsNone(task._staged_intent_path)
+        self.assertEqual(spec_path.read_text(encoding="utf-8"), original_spec)
+        self.assertTrue(keep_file.exists())
+
+    def test_omega_conflict_finishes_failed_and_offers_recovery_after_cleanup(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from managers.task_manager import TaskManager
+
+        job = SimpleNamespace(app_id="480", job_id="j-bound")
+        calls = []
+        tm = TaskManager.__new__(TaskManager)
+        tm.is_processing = True
+        tm.is_cancelling = False
+        tm._error_reported_for_job = False
+        tm._job_failed = False
+        tm._pending_omega_conflict_job = None
+        tm.download_runner = MagicMock()
+        tm.is_awaiting_download_stop = True
+        tm.download_task = MagicMock()
+        tm.download_task._omega_conflict_job = job
+        tm.game_data = {"appid": "480"}
+        session = MagicMock()
+        tm._download_status_session = lambda: session
+
+        def _fake_finished():
+            calls.append("finished")
+            tm.is_processing = False
+
+        tm.job_finished = _fake_finished
+        mw = MagicMock()
+        tm.main_window = mw
+
+        def _offer(jobs, omega_conflict=False):
+            calls.append(("offer", list(jobs), omega_conflict))
+
+        mw._on_incomplete_omega_jobs_found.side_effect = _offer
+        mw.job_queue.check_if_safe_to_start_next_job.side_effect = (
+            lambda: calls.append("check")
+        )
+
+        err = omega_mod.OmegaJobConflictError("conflict", job)
+        tm._handle_task_error((omega_mod.OmegaJobConflictError, err, None))
+
+        self.assertTrue(tm._job_failed)
+        session.fail.assert_called_once_with(err)
+        # Cleanup still pending (runner active): no prompt, no dispatch yet.
+        self.assertEqual(calls, ["finished"])
+        self.assertIs(tm._pending_omega_conflict_job, job)
+
+        tm._on_download_task_stopped()
+
+        self.assertIsNone(tm._pending_omega_conflict_job)
+        self.assertEqual(calls[1], ("offer", [job], True))
+        self.assertGreater(calls.index("check"), 1)
+
+    def _conflict_offer_tm(self, calls):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from managers.task_manager import TaskManager
+
+        job = SimpleNamespace(app_id="480", job_id="j-bound")
+        tm = TaskManager.__new__(TaskManager)
+        tm.is_processing = False
+        tm.is_cancelling = False
+        tm._pending_omega_conflict_job = job
+        tm._omega_conflict_offer_in_flight = False
+        tm._omega_conflict_retry_scheduled = False
+        tm.download_runner = None
+        tm.is_awaiting_download_stop = False
+        tm.download_task = MagicMock()
+        tm.game_data = {"appid": "480"}
+        mw = MagicMock()
+        tm.main_window = mw
+        mw.job_queue.check_if_safe_to_start_next_job.side_effect = (
+            lambda: calls.append("check")
+        )
+        return tm, mw, job
+
+    def test_omega_conflict_offer_raise_keeps_stash_holds_dispatch_and_retries(self):
+        from unittest.mock import MagicMock, patch
+
+        calls = []
+        tm, mw, job = self._conflict_offer_tm(calls)
+        mw._on_incomplete_omega_jobs_found.side_effect = RuntimeError("boom")
+        tm.download_runner = MagicMock()
+        tm.is_awaiting_download_stop = True
+        scheduled = []
+        with patch(
+            "managers.task_manager.QTimer.singleShot",
+            lambda ms, cb: scheduled.append((ms, cb)),
+        ):
+            tm._on_download_task_stopped()
+        # Stash retained, stopped-tail dispatch held, one retry scheduled.
+        self.assertIs(tm._pending_omega_conflict_job, job)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(scheduled), 1)
+        self.assertEqual(scheduled[0][0], 5000)
+
+        mw._on_incomplete_omega_jobs_found.side_effect = (
+            lambda jobs, omega_conflict=False: calls.append(
+                ("offer", list(jobs), omega_conflict)
+            )
+        )
+        scheduled[0][1]()
+        self.assertIsNone(tm._pending_omega_conflict_job)
+        self.assertEqual(calls[0], ("offer", [job], True))
+        self.assertIn("check", calls)
+
+    def test_omega_conflict_offer_false_then_true_dispatches_only_after_success(self):
+        from unittest.mock import patch
+
+        calls = []
+        tm, mw, job = self._conflict_offer_tm(calls)
+        results = [False, False, True]
+
+        def _offer(jobs, omega_conflict=False):
+            calls.append(("offer", list(jobs), omega_conflict))
+            return results.pop(0)
+
+        mw._on_incomplete_omega_jobs_found.side_effect = _offer
+        scheduled = []
+        with patch(
+            "managers.task_manager.QTimer.singleShot",
+            lambda ms, cb: scheduled.append((ms, cb)),
+        ):
+            self.assertFalse(tm._offer_pending_omega_conflict())
+            self.assertIs(tm._pending_omega_conflict_job, job)
+            self.assertNotIn("check", calls)
+            # Second failure: retry stays coalesced to a single timer.
+            self.assertFalse(tm._offer_pending_omega_conflict())
+            self.assertEqual(len(scheduled), 1)
+            self.assertNotIn("check", calls)
+            scheduled[0][1]()
+        self.assertIsNone(tm._pending_omega_conflict_job)
+        self.assertEqual(sum(1 for c in calls if c != "check"), 3)
+        self.assertIn("check", calls)
+
+    def test_omega_conflict_missing_offer_clears_stash_and_dispatches(self):
+        calls = []
+        tm, mw, job = self._conflict_offer_tm(calls)
+        mw._on_incomplete_omega_jobs_found = None
+        self.assertFalse(tm._offer_pending_omega_conflict())
+        self.assertIsNone(tm._pending_omega_conflict_job)
+        self.assertEqual(calls, ["check"])
+
+    def test_fresh_launch_refuses_other_appid_attempt_in_same_folder(self):
+        from core.omega_resume import build_install_intent, key_fingerprint
+
+        intent = build_install_intent(
+            {
+                "appid": "570",
+                "game_name": "OtherGame",
+                "installdir": "game",
+                "buildid": "888",
+                "branch": "public",
+            },
+            ["481"],
+            manifests={"481": "999"},
+        )
+        intent = dict(intent, worker_job_id="j-other")
+        spec_path = Path(self.out_dir) / ".omega" / "job.json"
+        spec_path.parent.mkdir(parents=True, exist_ok=True)
+        spec = {
+            "schema_version": 1,
+            "status": "running",
+            "saved_unix": 1700000000,
+            "job_id": "j-other",
+            "install_intent": intent,
+            "request": {
+                "app_id": 570,
+                "depots": [
+                    {
+                        "depot_id": 481,
+                        "manifest_id": 999,
+                        "manifest_path": self.manifest_file,
+                        "key_hex": "ab" * 32,
+                    }
+                ],
+                "output_dir": self.out_dir,
+                "verify": True,
+                "filelist": None,
+                "servers": {"kind": "directory"},
+                "proxy_present": False,
+            },
+            "key_fingerprints": {"481": key_fingerprint("ab" * 32)},
+        }
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        original_spec = spec_path.read_text(encoding="utf-8")
+
+        task = self._start("success")
+        task.run(self.game_data, ["481"], self.tmp)
+
+        self.assertEqual(self.events["completed"], 0)
+        self.assertEqual(len(self.events["error"]), 1)
+        kind, payload, _ = self.events["error"][0]
+        self.assertIs(kind, RuntimeError)
+        self.assertIsNot(kind, omega_mod.OmegaJobConflictError)
+        self.assertIn("another", str(payload))
+        self.assertIn("570", str(payload))
+        self.assertFalse(Path(self.fake_dir, "argv.json").exists())
+        self.assertIsNone(task._staged_intent_path)
+        self.assertEqual(spec_path.read_text(encoding="utf-8"), original_spec)
+
     def test_pause_resume_via_stdin_commands(self):
         task = self._start("pause")
         thread = threading.Thread(

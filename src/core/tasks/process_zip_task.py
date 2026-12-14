@@ -450,11 +450,25 @@ class ProcessZipTask:
                         if game_data.get("app_key") and _appid_for_cache:
                             _keys_to_save[str(_appid_for_cache)] = game_data["app_key"]
                         if _keys_to_save:
-                            _dkm.save_depot_keys(_appid_for_cache, _keys_to_save, timestamp=lua_timestamp)
-                            logger.info(
-                                f"[DepotKeyCache] Persisted {len(_keys_to_save)} depot key(s) "
-                                f"for AppID {_appid_for_cache} to depot_keys.db"
+                            _persist_ok = _dkm.save_depot_keys(_appid_for_cache, _keys_to_save, timestamp=lua_timestamp)
+                            _depot_key_count = sum(
+                                1 for _did in _keys_to_save
+                                if str(_did) != str(_appid_for_cache)
                             )
+                            _has_app_key = any(
+                                str(_did) == str(_appid_for_cache) for _did in _keys_to_save
+                            )
+                            if _persist_ok:
+                                logger.info(
+                                    f"[DepotKeyCache] Persisted {_depot_key_count} depot key(s)"
+                                    f"{' and app key' if _has_app_key else ''} "
+                                    f"for AppID {_appid_for_cache} to depot_keys.db"
+                                )
+                            else:
+                                logger.warning(
+                                    f"[DepotKeyCache] Failed to persist {_depot_key_count} depot key(s) "
+                                    f"for AppID {_appid_for_cache} to depot_keys.db"
+                                )
                         if token:
                             _dkm.save_app_token(_appid_for_cache, token, timestamp=lua_timestamp)
                             logger.info(
@@ -867,7 +881,14 @@ class ProcessZipTask:
                                     best_branch = None
                                     best_score = -1
                                     best_match_ratio = 0.0
-                                    for branch, (matches, total) in branch_scores.items():
+                                    # Deterministic order: "public" first, then
+                                    # lexical. Strict ">" below keeps the earliest
+                                    # branch on a full tie, so public wins GID ties
+                                    # and non-public ties go to the smallest name.
+                                    for branch, (matches, total) in sorted(
+                                        branch_scores.items(),
+                                        key=lambda item: (item[0] != "public", str(item[0])),
+                                    ):
                                         ratio = matches / total if total > 0 else 0.0
                                         # Prefer higher matches; tie-break on ratio
                                         if matches > best_score or (matches == best_score and ratio > best_match_ratio):
@@ -884,20 +905,29 @@ class ProcessZipTask:
                                 except Exception as _smart_err:
                                     logger.debug(f"Smart branch manifest matching failed: {_smart_err}")
 
-                            # Check if caller/user requested a specific non-public branch
+                            # An explicit caller-requested branch (metadata) wins
+                            # outright, including "public". Without one, a
+                            # non-public UI/installed selection is preserved;
+                            # otherwise the ZIP GID autodetect above applies.
                             from core.morrenus_api import get_selected_branch
-                            user_requested_branch = (
-                                (metadata.get("branch") if metadata else None)
-                                or get_selected_branch(game_data["appid"])
-                            )
-                            if user_requested_branch and user_requested_branch != "public":
-                                game_data["branch"] = user_requested_branch
+                            explicit_branch = str((metadata or {}).get("branch") or "").strip() or None
+                            if explicit_branch is not None:
+                                requested_branch = explicit_branch
+                            else:
+                                _selected_branch = get_selected_branch(game_data["appid"])
+                                requested_branch = (
+                                    _selected_branch
+                                    if _selected_branch and _selected_branch != "public"
+                                    else None
+                                )
+                            if requested_branch is not None:
+                                game_data["branch"] = requested_branch
                                 logger.info(
-                                    f"[ProcessZipTask] Preserving requested non-public branch: '{user_requested_branch}' "
+                                    f"[ProcessZipTask] Preserving requested branch: '{requested_branch}' "
                                     f"(overriding ZIP matched branch '{matched_branch or 'public'}')"
                                 )
                                 # Update buildid from branch info if available
-                                b_info = api_data.get("branches", {}).get(user_requested_branch)
+                                b_info = api_data.get("branches", {}).get(requested_branch)
                                 if isinstance(b_info, dict) and b_info.get("buildid"):
                                     game_data["buildid"] = str(b_info["buildid"])
                                     logger.info(f"[ProcessZipTask] Updated buildid to branch build: {game_data['buildid']}")
@@ -966,8 +996,10 @@ class ProcessZipTask:
                         # from the manifest bundle by design, so they must never
                         # be reported as missing content.
                         _base_languages = api_data.get("baselanguages") or {}
+                        # Counts only: raw depot payloads can carry decryption
+                        # keys, so never log api_details itself.
                         logger.debug(
-                            f"Received API details for processing: {api_details}"
+                            f"Received API details for {len(api_details or {})} depot(s) for processing"
                         )
 
                         game_data.setdefault("is_bundle_stale", False)

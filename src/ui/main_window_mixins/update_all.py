@@ -587,6 +587,7 @@ class MainWindowUpdateAllMixin:
                                     _apply_auto_snapshot(_frozen_auto)
                             else:
                                 # Depot dialog must run on the main thread
+                                from ui.dialogs.depot_selection.operations import DepotOperation
                                 from ui.dialogs.depotselection import DepotSelectionDialog
                                 result_holder = [None, None, {}, None, None, False]
                                 done_event = threading.Event()
@@ -657,6 +658,7 @@ class MainWindowUpdateAllMixin:
                                             current_build_id=_current_bid,
                                             require_proxy=_require,
                                             manifest_targets=_manifest_targets,
+                                            operation=DepotOperation.INSTALL_UPDATE,
                                         )
                                         if depot_dialog.exec():
                                             _result_holder[0] = depot_dialog.get_selected_depots()

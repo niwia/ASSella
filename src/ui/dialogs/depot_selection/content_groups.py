@@ -16,6 +16,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from utils.depot_platforms import ALL_PLATFORMS, platforms_for_depot
+
 CAT_GAME, CAT_DLC, CAT_MUSIC, CAT_EXTRAS = "game", "dlc", "music", "extras"
 CAT_ORDER = (CAT_GAME, CAT_DLC, CAT_MUSIC, CAT_EXTRAS)
 CAT_HEADERS = {CAT_GAME: "Content", CAT_DLC: "DLC", CAT_MUSIC: "Soundtracks", CAT_EXTRAS: "Extras"}
@@ -34,6 +36,31 @@ _SIZE_RE = re.compile(r"([\d.,]+)\s*([KMGT]?i?B)", re.I)
 _UNIT = {"b": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12, "kib": 1024, "mib": 1024 ** 2, "gib": 1024 ** 3, "tib": 1024 ** 4}
 _SHARED_REDIST_IDS = {"228980", "228981", "228982", "228983", "228984", "228985", "228986", "228987", "228988", "228989", "228990", "229000", "229001", "229002", "229003", "229004", "229005", "229006", "229007", "229010", "229011", "229012", "229020", "229030", "229031", "229032", "229033"}
 _PREFIX_SEP_RE = re.compile(r"(?:\s[-\u2013\u2014:]\s|:\s)")
+
+_LANG_CODES = {
+    "AR", "BG", "BR", "CS", "DA", "DE", "EL", "EN", "ES", "FI", "FR", "HU",
+    "ID", "IT", "JA", "KO", "NL", "NO", "PL", "PT", "RO", "RU", "SV", "TH",
+    "TR", "UK", "VI", "ZH", "ZH-CN", "ZH-TW", "ES-419",
+}
+_ARCH_RE = re.compile(r"\[(x64|x86)\]|\b(64-bit|32-bit|64\s*bit|32\s*bit)\b", re.I)
+_LANG_TAG_RE = re.compile(r"\[([A-Za-z]{2}(?:-[A-Za-z]{2,3})?)\]")
+_DECK_RE = re.compile(r"steam\s*deck|steamdeck|\[deck\]", re.I)
+
+
+def _cfg_arch(cfg: str) -> str:
+    m = _ARCH_RE.search(cfg or "")
+    if not m:
+        return ""
+    tok = (m.group(1) or m.group(2) or "").lower()
+    return "x64" if tok in ("x64", "64-bit", "64 bit") else "x86"
+
+
+def _cfg_language(cfg: str) -> str:
+    for m in _LANG_TAG_RE.finditer(cfg or ""):
+        code = m.group(1).upper()
+        if code in _LANG_CODES:
+            return code
+    return ""
 
 
 def parse_size(text: str) -> int:
@@ -90,6 +117,12 @@ class DepotRow:
     enabled: bool = True
     checked: bool = False
     tooltip: str = ""
+    # Raw depot metadata (from the depot record, not the rendered cell):
+    # platforms_for_depot() result, or None to derive it from the cfg text.
+    platforms: Optional[Tuple[str, ...]] = None
+    arch: str = ""
+    language: str = ""
+    steamdeck: bool = False
 
 
 @dataclass
@@ -103,6 +136,11 @@ class Depot:
     selectable: bool
     tag: str = ""
     tooltip: str = ""
+    kind: str = "normal"
+    platforms: Tuple[str, ...] = ALL_PLATFORMS
+    arch: str = ""
+    language: str = ""
+    steamdeck: bool = False
 
 
 @dataclass
@@ -223,6 +261,13 @@ def group_depots(
             # OS) under one name: one group, not N identical rows.
             key = "name:" + clean.lower()
 
+        # Raw metadata: the snapshot's record-derived values win; a bare
+        # snapshot (tests, license rows) derives what it can from the cfg text.
+        plats = tuple(snap.platforms) if snap.platforms is not None else platforms_for_depot({"desc": cfg})
+        arch = snap.arch or _cfg_arch(cfg)
+        language = snap.language or _cfg_language(cfg)
+        steamdeck = bool(snap.steamdeck or _DECK_RE.search(cfg))
+
         tag = ""
         if snap.owned:
             tag = "owned"
@@ -231,7 +276,15 @@ def group_depots(
         elif kind == "missing":
             tag = "no key"
         elif kind == "hidden_depot":
-            tag = "other OS"
+            # Specific OS where known; "other OS" only when the platform is
+            # truly unknown (oslist named something outside the known four).
+            if not plats:
+                tag = "other OS"
+            elif len(plats) == 1 and plats != ALL_PLATFORMS:
+                tag = plats[0]
+            elif plats == ALL_PLATFORMS:
+                tag = "shared"
+            # multi-platform hidden depots carry their OS badges, no OS tag
         elif did in _SHARED_REDIST_IDS:
             tag = "shared"
         elif size_text.strip().lower() == "dlcdata":
@@ -251,6 +304,7 @@ def group_depots(
             row=snap.row, depot_id=did, name=label,
             size_text="" if tag == "license" else size_text, size=parse_size(size_text),
             checked=snap.checked, selectable=selectable, tag=tag, tooltip=snap.tooltip or "",
+            kind=kind, platforms=plats, arch=arch, language=language, steamdeck=steamdeck,
         ))
     if app_id not in groups:
         groups[app_id] = Group(app_id, "Depots", CAT_GAME)

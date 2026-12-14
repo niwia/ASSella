@@ -318,7 +318,8 @@ jobs:
                        test_dashboard_widgets test_downloads_artwork \
                        test_downloads_preview test_downloads_surface \
                        test_game_details_lazy test_home_search \
-                       test_library_search test_shell_navigation; do
+                       test_library_search test_shell_navigation \
+                       test_game_manager_mixins test_async_ui_actions; do
             echo "::group::$suite"
             # Bound hangs (especially offscreen modal dialogs) per suite.
             QT_QPA_PLATFORM=offscreen XDG_RUNTIME_DIR=/tmp \

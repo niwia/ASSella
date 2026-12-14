@@ -181,7 +181,7 @@ class DepotSelectionDialog(
         library_path=None, refetched_depots=None, branch="public",
         branches=None, current_build_id="", lock_storage=False,
         dlc_only_mode=False, lock_dlc_only=False, is_atom_mode=False,
-        dlc_catalog=None, editions=None, require_proxy: bool = False, manifest_targets=None, **kwargs,
+        dlc_catalog=None, editions=None, require_proxy: bool = False, manifest_targets=None, operation=None, **kwargs,
     ):
         super().__init__(parent)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
@@ -197,6 +197,7 @@ class DepotSelectionDialog(
             editions=editions or kwargs.pop("editions", None),
             is_atom_mode=is_atom_mode or kwargs.pop("is_atom_mode", False),
             require_proxy=require_proxy or kwargs.pop("require_proxy", False), manifest_targets=manifest_targets or kwargs.pop("manifest_targets", None),
+            operation=operation if operation is not None else kwargs.pop("operation", None),
             **kwargs,
         )
         self.resize(700, 540)
@@ -216,7 +217,7 @@ class DepotSelectionDialog(
         root_layout.setSpacing(0)
 
         from ui.dialog_titlebar import DialogTitleBar
-        bar_title = "Select DLC Depots (AT0-M)" if (self._is_atom_mode and self._dlc_only_mode) else ("Configure AT0-M Depots" if self._is_atom_mode else "Select Depots to Download")
+        bar_title = "Select DLC Depots (AT0-M)" if (self._is_atom_mode and self._dlc_only_mode) else ("Configure AT0-M Depots" if self._is_atom_mode else f"Select Depots to {getattr(self, '_operation_label', 'Download')}")
         self.title_bar = DialogTitleBar(
             self,
             title=bar_title,

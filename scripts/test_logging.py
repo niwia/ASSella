@@ -177,6 +177,53 @@ def main() -> int:
     check("hunter2" not in text, "password redacted")
     check("[REDACTED" in text, "redaction marker present")
 
+    print("\n=== quoted dict/JSON and SteamID64 redaction ===")
+    # All values below are synthetic stand-ins, not real credentials or users.
+    fake_key = "0123456789abcdef" * 4  # 64 hex chars, shaped like a depot key
+    fake_sid = "7656119" + "0" * 9 + "1"  # 17 digits, below any real account
+    gid = "1234567890123456789"  # 19-digit manifest GID stand-in
+
+    nested = SensitiveDataFilter.sanitize_text(repr({
+        "4575721": {"key": fake_key, "desc": "Common", "manifest_id": gid},
+    }))
+    check(fake_key not in nested, "nested quoted depot key redacted")
+    check("4575721" in nested, "depot ID beside a redacted key is kept")
+    check(gid in nested and "Common" in nested, "manifest GID/metadata kept")
+
+    direct = SensitiveDataFilter.sanitize_text(repr({"4575721": fake_key}))
+    check(fake_key not in direct and "4575721" in direct,
+          "direct depot->key mapping redacted, depot ID kept")
+
+    text = SensitiveDataFilter.sanitize_text(
+        '{"token": "synthetic-token-123", "access_token": "synthetic-access-456"}'
+    )
+    check("synthetic-token-123" not in text, "quoted JSON token redacted")
+    check("synthetic-access-456" not in text, "quoted JSON access_token redacted")
+
+    text = SensitiveDataFilter.sanitize_text(repr({"password": "synthetic-pass-789"}))
+    check("synthetic-pass-789" not in text, "quoted dict password redacted")
+
+    text = SensitiveDataFilter.sanitize_text(f"found {fake_sid} from loginusers.vdf")
+    check(fake_sid not in text, "bare SteamID64 redacted")
+    check("[REDACTED_STEAM_ID]" in text, "SteamID redaction marker present")
+    text = SensitiveDataFilter.sanitize_text(repr({"steam_id": fake_sid}))
+    check(fake_sid not in text, "quoted steam_id redacted")
+
+    text = SensitiveDataFilter.sanitize_text(repr({
+        "key": "hello", "manifest_id": gid, "depot": 4575721,
+    }))
+    check("'hello'" in text, "non-hex 'key' metadata not swallowed")
+    check(gid in text and "4575721" in text, "manifest GID and depot ID kept")
+
+    rec = logging.LogRecord(
+        "t", logging.INFO, __file__, 1,
+        "depot %s gid %s", (4575721, gid), None,
+    )
+    SensitiveDataFilter().filter(rec)
+    check(rec.args == (4575721, gid), "lazy % args preserved by the filter")
+    check(rec.getMessage() == f"depot 4575721 gid {gid}",
+          "lazy formatting still renders after filtering")
+
     print("\n=== the log file keeps DEBUG regardless of display level ===")
     from utils.logger import LineRotatingFileHandler, update_log_filters
     import tempfile

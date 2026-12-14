@@ -2070,6 +2070,7 @@ class FetchManifestDialog(QDialog):
 
         if parsed_data.get("depots"):
             self._dismiss_loading_overlay()
+            from ui.dialogs.depot_selection.operations import DepotOperation
             from ui.dialogs.depotselection import DepotSelectionDialog
             from utils.settings import get_settings
             from utils.paths import is_valid_download_directory
@@ -2146,6 +2147,11 @@ class FetchManifestDialog(QDialog):
                     editions=parsed_data.get("editions"),
                     is_bundle_stale=is_bundle_stale,
                     stale_depots=parsed_data.get("stale_depots", []),
+                    operation=(
+                        DepotOperation.INSTALL_SELECTED_BUILD
+                        if is_bundle_stale
+                        else DepotOperation.INSTALL_GAME
+                    ),
                 )
                 depot_dialog.raise_()
                 depot_dialog.activateWindow()

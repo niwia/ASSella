@@ -140,6 +140,19 @@ def main() -> int:
     sel2 = rules.get_smart_default_depots(win_only, target_platform="linux")
     check("100" in sel2, "falls back to windows when no native linux depots exist")
 
+    # Unknown-OS-only depot (oslist "ios" -> platforms == ()) can never be a
+    # smart default; a shared (unmarked) depot still is.
+    unknown_os = {
+        "200": {"oslist": "ios", "name": "iOS base"},
+        "201": {"oslist": "linux", "name": "Linux base"},
+        "202": {"oslist": "", "name": "Shared"},
+    }
+    sel_unknown_linux = rules.get_smart_default_depots(unknown_os, target_platform="linux")
+    sel_unknown_windows = rules.get_smart_default_depots(unknown_os, target_platform="windows")
+    check("200" not in sel_unknown_linux and "200" not in sel_unknown_windows
+          and "202" in sel_unknown_linux and "202" in sel_unknown_windows,
+          "ios-only depot (platforms == ()) excluded for linux/windows; shared depot included")
+
     check(rules.get_smart_default_depots({}, "linux") == [], "empty input -> empty output")
 
     print("\n=== size formatting (units matter: KiB not KB) ===")

@@ -30,6 +30,7 @@ from ui.dialogs.depot_selection.manifest_dump import (
     discard_keys_file,
     prepare_manifest_dump,
 )
+from ui.dialogs.depot_selection.operations import operation_label
 from utils.image_fetcher import ImageFetcher
 from utils.logger import logger
 
@@ -63,12 +64,16 @@ class SingleDepotSelectionDialog(QDialog):
         lock_storage=False,
         require_proxy: bool = False,
         manifest_targets=None,
+        operation=None,
         **kwargs,
     ):
         super().__init__(parent)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self._depots_enriched_signal.connect(self._on_depots_enriched)
-        self.setWindowTitle("Select Depots to Download")
+        # Contextual operation resolved before any UI is built (default Download).
+        self._operation = operation if operation is not None else kwargs.get("operation")
+        self._operation_label = operation_label(self._operation)
+        self.setWindowTitle(f"Select Depots to {self._operation_label}")
 
         self.app_id = str(app_id)
         self.game_name = game_name or "Unknown Game"
@@ -219,7 +224,7 @@ class SingleDepotSelectionDialog(QDialog):
         from ui.dialog_titlebar import DialogTitleBar
         self.title_bar = DialogTitleBar(
             self,
-            title="Select Depots to Download",
+            title=f"Select Depots to {self._operation_label}",
             can_minimize=True,
             can_maximize=False,
             use_power_close=True,
@@ -521,10 +526,10 @@ class SingleDepotSelectionDialog(QDialog):
         from utils.color_utils import get_best_foreground_color
         btn_text_color = get_best_foreground_color(self.accent_color, dark_color="#111318", light_color="#FFFFFF")
 
-        self.ok_btn = QPushButton("OK")
+        self.ok_btn = QPushButton(self._operation_label)
         self.ok_btn.setObjectName("ok_button")
         self.ok_btn.setFixedHeight(30)
-        self.ok_btn.setMinimumWidth(80)
+        self.ok_btn.setMinimumWidth(max(80, self.ok_btn.fontMetrics().horizontalAdvance(self._operation_label) + 32))
         self.ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.ok_btn.clicked.connect(self._on_ok_clicked)
         self.ok_btn.setStyleSheet(f"""

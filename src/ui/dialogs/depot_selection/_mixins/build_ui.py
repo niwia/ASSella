@@ -622,11 +622,11 @@ class BuildUIMixin:
         from utils.color_utils import get_best_foreground_color
         text_hex = get_best_foreground_color(self.accent_color, dark_color="#111318", light_color="#FFFFFF")
 
-        btn_text = "Register to AT0-M" if is_atom else "Download"
+        btn_text = "Register to AT0-M" if is_atom else getattr(self, "_operation_label", "Download")
         self.download_btn = QPushButton(btn_text)
         self.download_btn.setObjectName("ok_button")
         self.download_btn.setFixedHeight(btn_h)
-        self.download_btn.setMinimumWidth(125)
+        self.download_btn.setMinimumWidth(max(125, self.download_btn.fontMetrics().horizontalAdvance(btn_text) + 32))
         self.download_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.download_btn.setStyleSheet(f"""
             QPushButton {{

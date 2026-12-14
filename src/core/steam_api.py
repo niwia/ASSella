@@ -1222,7 +1222,7 @@ def get_app_depots(
     return {}
 
 
-def _raw_pics_get_product_info(client, apps):
+def _raw_pics_get_product_info(client, apps=None, packages=None):
     """Minimal ClientPICSProductInfoRequest round-trip on a live client.
 
     Used only when the installed steam-py build cannot run its own
@@ -1237,7 +1237,9 @@ def _raw_pics_get_product_info(client, apps):
 
     import vdf
 
-    if not apps:
+    apps = [apps] if isinstance(apps, (int, str, dict)) else (apps or [])
+    packages = [packages] if isinstance(packages, (int, str, dict)) else (packages or [])
+    if not apps and not packages:
         return {"apps": {}, "packages": {}}
 
     message = MsgProto(EMsg.ClientPICSProductInfoRequest)
@@ -1249,6 +1251,14 @@ def _raw_pics_get_product_info(client, apps):
                 app_info.access_token = app["access_token"]
         else:
             app_info.appid = int(app)
+    for package in packages:
+        package_info = message.body.packages.add()
+        if isinstance(package, dict):
+            package_info.packageid = int(package.get("packageid", 0))
+            if package.get("access_token") is not None:
+                package_info.access_token = package["access_token"]
+        else:
+            package_info.packageid = int(package)
     message.body.meta_data_only = False
     message.body.num_prev_failed = 0
 
@@ -1283,31 +1293,49 @@ def _raw_pics_get_product_info(client, apps):
     return data
 
 
-def _execute_pics_product_info(worker, request_list, timeout):
+def _execute_pics_product_info(worker, request_list=None, timeout=15, packages=None):
     """Run get_product_info on the worker, with the raw fallback above."""
-    try:
-        return worker.execute(
-            "get_product_info",
-            apps=request_list,
-            timeout=timeout,
-            auto_access_tokens=False,
-        )
-    except AttributeError as err:
-        if "supports_package_tokens" not in str(err):
-            raise
-        logger.debug(
-            "[SteamAPI] get_product_info unavailable in this steam build "
-            "(%s); falling back to raw PICS request",
-            err,
-        )
-    if SteamClient is None or not hasattr(SteamClient, "_assella_raw_pics"):
-        def _raw_method(self, apps=None):
-            return _raw_pics_get_product_info(self, apps or [])
+    request_apps = (
+        [request_list] if isinstance(request_list, (int, str, dict)) else (request_list or [])
+    )
+    request_packages = (
+        [packages] if isinstance(packages, (int, str, dict)) else (packages or [])
+    )
+    # The supports_package_tokens failure is a property of the installed
+    # steam-py build, not of a single query: once a worker has seen it, go
+    # straight to the raw request instead of repeating the known error
+    # (and its log line) on every batch.
+    if getattr(worker, "_pics_package_tokens_unsupported", False) is not True:
+        primary_kwargs = {
+            "apps": request_apps,
+            "timeout": timeout,
+            "auto_access_tokens": False,
+        }
+        if request_packages:
+            primary_kwargs["packages"] = request_packages
+        try:
+            return worker.execute("get_product_info", **primary_kwargs)
+        except AttributeError as err:
+            if "supports_package_tokens" not in str(err):
+                raise
+            logger.debug(
+                "[SteamAPI] get_product_info unavailable in this steam build "
+                "(%s); falling back to raw PICS request",
+                err,
+            )
+            try:
+                worker._pics_package_tokens_unsupported = True
+            except Exception:
+                pass
+    if SteamClient is not None and not hasattr(SteamClient, "_assella_raw_pics"):
+        def _raw_method(self, apps=None, packages=None):
+            return _raw_pics_get_product_info(self, apps or [], packages or [])
 
         SteamClient._assella_raw_pics = _raw_method
-    return worker.execute(
-        "_assella_raw_pics", apps=request_list, timeout=max(timeout, 20)
-    )
+    raw_kwargs = {"apps": request_apps, "timeout": max(timeout or 15, 20)}
+    if request_packages:
+        raw_kwargs["packages"] = request_packages
+    return worker.execute("_assella_raw_pics", **raw_kwargs)
 
 
 def _fetch_with_steam_client(
@@ -1357,19 +1385,6 @@ def _fetch_with_steam_client(
 
         worker = get_steam_worker()
         result = _execute_pics_product_info(worker, request_list, timeout=12)
-        # Only write the debug dump when DEBUG logging is explicitly enabled
-        if logger.isEnabledFor(logging.DEBUG):
-            debug_dump_path = os.path.join(
-                tempfile.gettempdir(), f"mistwalker_steamclient_response_{int_app_id}.json"
-            )
-            try:
-                with open(debug_dump_path, "w", encoding="utf-8") as f:
-                    json.dump(result, f, indent=4, default=str)
-                logger.debug(
-                    f"DEBUG: Raw steam.client response dumped to {debug_dump_path}"
-                )
-            except Exception as e:
-                logger.error(f"DEBUG: Failed to dump raw response: {e}", exc_info=True)
         try:
             cleaned_result = json.loads(json.dumps(result, default=str))
         except Exception as e:

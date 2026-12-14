@@ -21,6 +21,7 @@ from ui.dialogs.depot_selection.rules import (
     format_size,
     get_smart_default_depots,
 )
+from utils.depot_platforms import ALL_PLATFORMS, platforms_for_depot
 from utils.dlc_helpers import is_dlc_depot, is_base_game_main_depot
 
 logger = logging.getLogger(__name__)
@@ -46,11 +47,8 @@ class DepotTableMixin:
         for d_data in all_depot_dicts:
             if not isinstance(d_data, dict) or _depot_is_macos(d_data) or _depot_is_android(d_data):
                 continue
-            oslist = (d_data.get("oslist") or "").lower()
-            desc = (d_data.get("desc") or d_data.get("name") or "").lower()
-            is_lin = "linux" in oslist or "[linux]" in desc
-            is_win = "windows" in oslist or "win" in oslist or "[windows]" in desc or ".exe" in desc
-            if is_lin and not is_win:
+            plats = platforms_for_depot(d_data)
+            if plats != ALL_PLATFORMS and "linux" in plats and "windows" not in plats:
                 return True
         return False
 
@@ -175,21 +173,14 @@ class DepotTableMixin:
         def get_sort_key(depot_item):
             _depot_id, data = depot_item
 
-            os_val = data.get("oslist")
-            if os_val is None:
-                os_str = ""
-            else:
-                os_str = os_val.lower()
-
-            has_win = "windows" in os_str or "win" in os_str
-            has_lin = "linux" in os_str
-            has_mac = "macosx" in os_str or "macos" in os_str or "apple" in os_str
-            has_and = "android" in os_str
-            plat_count = sum([bool(has_win), bool(has_lin), bool(has_mac), bool(has_and)])
-            is_multi = plat_count >= 2 or "all" in os_str or "shared" in os_str
+            plats = platforms_for_depot(data)
+            has_win = "windows" in plats
+            has_lin = "linux" in plats
+            has_mac = "macos" in plats
+            is_multi = len(plats) >= 2
 
             # Common / multi-OS depots get priority 0 (top of list)
-            if is_multi or os_val is None or not os_str:
+            if is_multi or plats == ALL_PLATFORMS:
                 os_priority = 0
             elif has_win and not has_lin:
                 os_priority = 1
@@ -326,7 +317,15 @@ class DepotTableMixin:
                 else:
                     pre_selected_set = set(get_smart_default_depots(self.depots, target_platform="linux"))
 
-        include_hidden = getattr(self, "_show_hidden_depots", False) and bool(hidden_depots)
+        # The classic view keeps hidden depots behind its expander, and only
+        # when the show-hidden setting asks for them. The modern content view
+        # (_modern_content_view, set before super().__init__) always carries
+        # the rows so its Advanced page can show them with their real source
+        # row mapping; its content page filters them out itself.
+        include_hidden = bool(hidden_depots) and (
+            getattr(self, "_show_hidden_depots", False)
+            or getattr(self, "_modern_content_view", False)
+        )
 
         # Collect depotless DLCs, unreleased DLCs, and missing key content depots from dlc_catalog
         from managers.db_manager import DatabaseManager
@@ -1043,7 +1042,10 @@ class DepotTableMixin:
             self.status_summary_label.setText(summary_text)
 
         if hasattr(self, "download_btn"):
-            prefix = "Register to AT0-M" if getattr(self, "_is_atom_mode", False) else "Download"
+            # The caller owns the operation wording (_operation_label, set
+            # before this UI is built); AT0-M registration keeps its label.
+            operation = str(getattr(self, "_operation_label", "") or "Download").strip() or "Download"
+            prefix = "Register to AT0-M" if getattr(self, "_is_atom_mode", False) else operation
             if total_count > 0:
                 self.download_btn.setText(f"{prefix} ({sel_count}/{total_count})")
             else:
