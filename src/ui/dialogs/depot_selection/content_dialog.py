@@ -155,6 +155,13 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         h = int(height)
         if hero.height() == h and hero.minimumHeight() == h:
             return
+        self._cover_applying = True
+        try:
+            self._apply_cover_height_inner(hero, h)
+        finally:
+            self._cover_applying = False
+
+    def _apply_cover_height_inner(self, hero, h: int) -> None:
         src = getattr(self, "_hero_source_pixmap", None)
         if src is None or src.isNull() or hero.width() <= 0:
             hero.setFixedHeight(h)  # empty label (no artwork): still reclaim space

@@ -81,13 +81,14 @@ def _canvas_color(widget) -> QColor:
         color = QColor(str(value or "#111318"))
         if color.isValid():
             return color
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"[SearchWidget] Could not read canvas color from settings: {e}")
     try:
         from PyQt6.QtGui import QPalette
 
         return widget.palette().color(QPalette.ColorRole.Window)
-    except Exception:
+    except Exception as e:
+        logger.debug(f"[SearchWidget] Could not read canvas palette color: {e}")
         return QColor("#111318")
 
 
