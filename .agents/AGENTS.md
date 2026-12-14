@@ -179,3 +179,10 @@ Every GitHub Actions release run automatically generates and publishes standalon
 - Installer scripts must query GitHub API (`https://api.github.com/repos/niwia/ASSella/releases`) with channel filtering (`--beta`, `--canary`, `--stable`).
 - Auto-detect channel from `$LOCAL_VER` (e.g. `2.7.0dev` → beta channel) when run interactively or without arguments.
 - Always verify assets end with `.AppImage` and exclude `.zsync` files from binary download targets.
+
+---
+
+## 5. Local Test Execution (Agent Rule)
+
+- Run test suites and checks **directly** (`python3 scripts/test_*.py`, `compileall`, `ruff`) in the terminal. Do NOT route routine verification through the OpenChamber heavy-run queue (`ELECTRON_RUN_AS_NODE=1 ... heavy.cjs wait/claim`): its memory-pressure gate (swap > 1 GiB + low `MemAvailable`) forces closing other apps for no benefit, and Electron is not part of this PyQt6 app.
+- Only fall back to the heavy helper when a direct run fails from resource pressure (OOM-killed, severe thrash/hang) or several suites must run in parallel without contention. If the helper is used, prefer plain system `node` (`node .../heavy.cjs`); use `ELECTRON_RUN_AS_NODE` only when `node` is unavailable.
