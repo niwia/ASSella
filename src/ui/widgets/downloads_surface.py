@@ -58,9 +58,11 @@ class DownloadsSurface(QWidget):
         self._background = str(background or "#111318")
         self._accent = str(accent or "#a1c9fd")
         self._last_state = None
+        self._last_stealth = False
         self._active = ("", "", "", None)
         self._queue_rows: list[tuple[str, str, str | None]] = []
         self._preview_accepts_appid = False
+        self._preview_accepts_stealth = False
         self._preview = None
 
         self.setObjectName("downloadsSurface")
@@ -130,15 +132,31 @@ class DownloadsSurface(QWidget):
             )
         except (TypeError, ValueError):
             self._preview_accepts_appid = False
+        try:
+            params = inspect.signature(preview.render).parameters
+            self._preview_accepts_stealth = "stealth" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            self._preview_accepts_stealth = False
         return preview
 
     # -- feeding the preview (mirrors its micro-interface) -------------------
 
-    def render(self, state) -> None:
-        """Forward one real ``DownloadStatusState`` snapshot to the preview."""
+    def render(self, state, *, stealth=None) -> None:
+        """Forward one real ``DownloadStatusState`` snapshot to the preview.
+
+        ``stealth`` marks a live proxied job (host-decided); omitted calls
+        reuse the last value so theme rebuilds/replays keep the prefix.
+        """
         self._last_state = state
+        if stealth is not None:
+            self._last_stealth = bool(stealth)
         if self._preview is not None:
-            self._preview.render(state)
+            if self._preview_accepts_stealth:
+                self._preview.render(state, stealth=self._last_stealth)
+            else:
+                self._preview.render(state)
 
     def set_active(self, name: str = "", subtitle: str = "", detail: str = "",
                    appid=None) -> None:
@@ -198,7 +216,7 @@ class DownloadsSurface(QWidget):
         self._preview = new_preview
         self.scroll_area.setWidget(new_preview)
         if self._last_state is not None:
-            new_preview.render(self._last_state)
+            self.render(self._last_state)
         if self._active[0]:
             self.set_active(*self._active[:3], appid=self._active[3])
         if self._queue_rows:

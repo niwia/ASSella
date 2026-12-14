@@ -232,20 +232,20 @@ class TestLibraryWidgetsBadges(unittest.TestCase):
             "depots": {"workshopdepot": "555555"},
         }
         w_pending = GameItemWidget(gd_pending_ws, "10 GB", "#a1c9fd", "#121214")
-        self.assertEqual(w_pending.status_label.text(), "AT0-M: Awaiting Hubcap Key")
+        self.assertEqual(w_pending.status_label.text(), "AT0-M: Missing Key")
         self.assertFalse(w_pending.workshop_badge.isHidden())
         self.assertEqual(w_pending.workshop_badge.text(), "No workshop key")
         self.assertIn("#FFB74D", w_pending.workshop_badge.styleSheet())
 
         # Case C: Tile Widget layout structure
         tile = GameTileWidget(gd_pending_ws, "10 GB", "#a1c9fd", "#121214")
-        self.assertEqual(tile.status_label.text(), "AT0-M: Awaiting Hubcap Key")
+        self.assertEqual(tile.status_label.text(), "AT0-M: Missing Key")
         self.assertFalse(tile.workshop_badge.isHidden())
         self.assertEqual(tile.workshop_badge.text(), "No workshop key")
 
         # Case D: Compact Widget layout structure
         compact = GameCompactWidget(gd_pending_ws, "10 GB", "#a1c9fd", "#121214")
-        self.assertEqual(compact.status_label.text(), "AT0-M: Awaiting Hubcap Key")
+        self.assertEqual(compact.status_label.text(), "AT0-M: Missing Key")
         self.assertFalse(compact.workshop_badge.isHidden())
         self.assertEqual(compact.workshop_badge.text(), "No workshop key")
 

@@ -117,7 +117,7 @@ def find_buttons(widget, text: str) -> list:
 
 
 def main() -> int:
-    from PyQt6.QtWidgets import QApplication, QTableWidget
+    from PyQt6.QtWidgets import QApplication, QLabel, QTableWidget
 
     app = QApplication.instance() or QApplication([])
 
@@ -369,6 +369,513 @@ def main() -> int:
           "Table widget updates to dynamic thumbnail accent color after ambient color update")
 
     dlg.close()
+    app.processEvents()
+
+    # ------------------------------------------------ content-grouped view
+    print("\n=== content view builds the redesigned shell ===")
+    from ui.dialogs.depot_selection.content_dialog import ContentDepotSelectionDialog
+    from utils.color_utils import get_contrast_ratio
+
+    cd = ContentDepotSelectionDialog(
+        "2185060", "Two Point Museum", make_depots(4),
+        header_url="",
+        show_storage=True, is_single_depot=False,
+        branch="public", branches={"public": {}, "public_beta": {}},
+        current_build_id="25799969", require_proxy=True,
+    )
+    cd.show()
+    app.processEvents()
+
+    check(getattr(cd, "_shell", None) is not None, "content shell built")
+    check(getattr(cd, "_aside", None) is not None, "summary panel built")
+    check(getattr(cd, "_summary", None) is not None, "live size label exists")
+    check(cd._aside.isAncestorOf(cd.download_btn), "primary CTA lives in the summary panel")
+    check(cd.branch_combo is not None and cd._aside.isAncestorOf(cd.branch_combo),
+          "branch control lives in the summary panel")
+
+    # base depots are individual rows, each with its own checkbox
+    base = cd._groups.get(str(cd.app_id))
+    check(base is not None and len(base.depots) == 4, "base depots grouped")
+    depot_boxes = [_key for kind, _key in cd._row_checkboxes if kind == "depot"]
+    check(len(depot_boxes) == 4, f"one checkbox per base depot ({len(depot_boxes)})")
+
+    # Advanced toggle is outside the stack, so the raw page is never a dead end
+    check(cd._advanced_btn is not None, "advanced raw-list toggle exists")
+    check(not cd._content_stack.isAncestorOf(cd._advanced_btn),
+          "advanced toggle stays reachable outside the stack")
+    cd._advanced_btn.setChecked(True)
+    check(cd._content_stack.currentIndex() == 1, "advanced toggle shows the raw depot list")
+    check("Back to content" in cd._advanced_btn.text(), "advanced toggle offers a way back")
+    cd._advanced_btn.setChecked(False)
+    check(cd._content_stack.currentIndex() == 0, "advanced toggle returns to content groups")
+
+    # selection semantics unchanged: a row tick goes through the depot table
+    dep = base.depots[0]
+    before_ids = set(cd.get_selected_depots())
+    before_size = cd._summary.text()
+    cd._click_depot_row(dep.row)
+    cd._refresh_view()
+    after_ids = set(cd.get_selected_depots())
+    check((str(dep.depot_id) in before_ids) != (str(dep.depot_id) in after_ids),
+          "a content-row tick toggles the real depot selection")
+    check(cd._summary.text() != before_size, "the summary size follows the selection")
+    check(any(cd._summary.text() and ch.isdigit() for ch in cd._summary.text()),
+          f"summary shows a live size ({cd._summary.text()!r})")
+
+    # compact 800x560 stays readable and keeps the aside in its width band
+    cd.resize(800, 560)
+    app.processEvents()
+    check(272 <= cd._aside.width() <= 340, f"aside width in band at 800x560 ({cd._aside.width()})")
+    check(cd._group_list.width() >= 240, f"content list keeps a usable width ({cd._group_list.width()})")
+    check(cd.height() >= 520, f"compact layout keeps its height ({cd.height()})")
+
+    # light and dark canvases both resolve readable ink
+    for bg in ("#111318", "#f3f4f8"):
+        cd.background_color = bg
+        cd._cs_apply_theme()
+        cd._refresh_view()
+        app.processEvents()
+        t = cd._cs_theme_tokens
+        check(t["surface"].lower() == bg.lower(), f"surface token follows the canvas ({bg})")
+        check(get_contrast_ratio(t["ink"], bg) >= 4.5,
+              f"ink stays readable on {bg} ({t['ink']})")
+
+    # ------------------------------------------- add-ons stay their own group
+    print("\n=== content view separates the base game from add-ons ===")
+    from unittest.mock import patch
+
+    addon_depots = {
+        "880001": {"name": "Base Content", "desc": "Game Content", "size": 2_000_000, "oslist": "windows"},
+        "880002": {"name": "Add-on Pack", "desc": "Bonus Content",
+                   "dlcappid": "880010", "size": 3_000_000, "oslist": "windows"},
+    }
+    with patch("core.steam_helpers.get_owned_steam_appids", return_value=set()), \
+         patch("utils.dlc_helpers.get_owned_dlcs_from_steam", return_value=set()):
+        cd2 = ContentDepotSelectionDialog(
+            "880000", "Addon Game", addon_depots,
+            dlc_catalog={"880010": "Add-on Pack"},
+            show_storage=True, is_single_depot=False,
+            branch="public", branches={"public": {}}, require_proxy=True,
+        )
+    cd2.show()
+    app.processEvents()
+
+    check(("group", "880010") in cd2._row_checkboxes, "add-on group row rendered")
+    check(cd2._select_all_btn is not None, "add-on section offers Select all")
+    check(cd2._filter_edit.isHidden() and not cd2._cs_filter_useful(),
+          "a single add-on group gets no filter field")
+    check(cd._filter_edit.isHidden() and not cd._cs_filter_useful(),
+          "no add-on groups gets no filter field either")
+    _labels = [w.text() for w in cd2._group_list.findChildren(QLabel)]
+    check(not any("DLC" in t and t.strip().endswith("(1)") for t in _labels),
+          "a single add-on category has no redundant DLC subheading")
+
+    dlc_ids = {d.depot_id for d in cd2._groups["880010"].depots}
+    base_checked = {d.depot_id for d in cd2._groups["880000"].depots if d.checked}
+    before_addon = dlc_ids & set(cd2.get_selected_depots())
+    cd2._toggle_group("880010")
+    cd2._refresh_view()
+    check((dlc_ids & set(cd2.get_selected_depots())) != before_addon,
+          "add-on group tick flips its depots")
+    check({d.depot_id for d in cd2._groups["880000"].depots if d.checked} == base_checked,
+          "ticking an add-on leaves the base game alone")
+    cd2._toggle_group("880010")
+    cd2._refresh_view()
+    check((dlc_ids & set(cd2.get_selected_depots())) == before_addon,
+          "a second click restores the add-on")
+
+    # The filter only earns its space at five actual add-on groups: four
+    # groups show every row with no field, five bring the field in.
+    print("\n=== content view filter appears at five add-on groups, not four ===")
+
+    def _addon_game(n_packs: int, soundtrack: bool = False):
+        depots = {"880001": {"name": "Base Content", "desc": "Game Content",
+                             "size": 2_000_000, "oslist": "windows"}}
+        catalog = {}
+        pack_names = ("Alpha Pack", "Bravo Pack", "Charlie Pack", "Delta Pack")
+        for i in range(n_packs):
+            dlc_id = f"8800{(i + 1) * 10}"
+            depots[f"88010{i}"] = {"name": f"{pack_names[i]} Content", "desc": "Bonus Content",
+                                   "dlcappid": dlc_id, "size": 1_000_000, "oslist": "windows"}
+            catalog[dlc_id] = pack_names[i]
+        if soundtrack:
+            depots["880105"] = {"name": "Score Content", "desc": "Bonus Content",
+                                "dlcappid": "880050", "size": 1_000_000, "oslist": "windows"}
+            catalog["880050"] = "Original Score"
+        return depots, catalog
+
+    def _addon_group_count(dlg) -> int:
+        return sum(1 for k, g in dlg._groups.items() if k != str(dlg.app_id) and g.depots)
+
+    _depots4, _catalog4 = _addon_game(4)
+    with patch("core.steam_helpers.get_owned_steam_appids", return_value=set()), \
+         patch("utils.dlc_helpers.get_owned_dlcs_from_steam", return_value=set()):
+        cd_filter4 = ContentDepotSelectionDialog(
+            "880000", "Addon Game", _depots4,
+            dlc_catalog=_catalog4,
+            show_storage=True, is_single_depot=False,
+            branch="public", branches={"public": {}}, require_proxy=True,
+        )
+    cd_filter4.show()
+    cd_filter4.resize(800, 560)
+    app.processEvents()
+    cd_filter4._refresh_view()
+    app.processEvents()
+    check(_addon_group_count(cd_filter4) == 4,
+          f"the four-pack fixture really has four add-on groups ({_addon_group_count(cd_filter4)})")
+    check(cd_filter4._filter_edit.isHidden() and not cd_filter4._cs_filter_useful(),
+          "four add-on groups get no filter field")
+    check(sum(1 for kind, _k in cd_filter4._row_checkboxes if kind == "group") == 4,
+          "all four add-on groups are listed without a filter")
+    cd_filter4._refresh_timer.stop()
+    cd_filter4.close()
+
+    _depots5, _catalog5 = _addon_game(4, soundtrack=True)
+    with patch("core.steam_helpers.get_owned_steam_appids", return_value=set()), \
+         patch("utils.dlc_helpers.get_owned_dlcs_from_steam", return_value=set()):
+        cd5 = ContentDepotSelectionDialog(
+            "880000", "Addon Game", _depots5,
+            dlc_catalog=_catalog5,
+            show_storage=True, is_single_depot=False,
+            branch="public", branches={"public": {}}, require_proxy=True,
+        )
+    cd5.show()
+    cd5.resize(800, 560)
+    app.processEvents()
+    cd5._refresh_view()
+    app.processEvents()
+    check(_addon_group_count(cd5) == 5,
+          f"the five-group fixture really has five add-on groups ({_addon_group_count(cd5)})")
+    check(not cd5._filter_edit.isHidden() and cd5._cs_filter_useful(),
+          "the filter is offered at five add-on groups")
+    check(cd5._group_list.isAncestorOf(cd5._filter_edit), "the filter sits in the add-ons heading")
+    check(cd5._filter_edit.width() >= cd5._group_list.viewport().width() - 24,
+          f"the filter field is full-width ({cd5._filter_edit.width()})")
+    _labels5 = [w.text() for w in cd5._group_list.findChildren(QLabel)]
+    check(any("DLC" in t and t.strip().endswith("(4)") for t in _labels5)
+          and any("Soundtracks" in t and t.strip().endswith("(1)") for t in _labels5),
+          "several add-on categories keep their subheadings")
+    cd5._filter_edit.setFocus()
+    app.processEvents()
+    cd5._filter_edit.setText("Score")
+    cd5._refresh_view()
+    app.processEvents()
+    check(cd5._filter_edit.hasFocus(), "the filter keeps focus across a rebuild while typing")
+    check(cd5._filter_edit.cursorPosition() == 5 and cd5._filter_edit.text() == "Score",
+          "the filter keeps its caret and text while typing")
+    check(("group", "880050") in cd5._row_checkboxes and ("group", "880010") not in cd5._row_checkboxes,
+          "the add-on filter hides non-matching groups")
+    cd5._filter_edit.setText("")
+    cd5._refresh_view()
+    app.processEvents()
+    check(("group", "880010") in cd5._row_checkboxes, "clearing the add-on filter restores groups")
+    cd5._refresh_timer.stop()
+    cd5.close()
+
+    cd2.resize(800, 560)
+    app.processEvents()
+
+    # opt-in screenshots for visual review
+    out_dir = os.environ.get("DEPOT_SCREEN_DIR")
+    if out_dir:
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+
+        def grab(name):
+            pixmap = cd2.grab()
+            check(not pixmap.isNull() and pixmap.save(str(out / name)), f"screenshot saved: {name}")
+
+        from ui.theme import apply_palette
+        apply_palette(app, "#a1c9fd", "#111318")
+        cd2.background_color = "#111318"
+        cd2._cs_apply_theme()
+        cd2._refresh_view()
+        app.processEvents()
+        grab("depot_content_dark.png")
+
+        cd2._advanced_btn.setChecked(True)
+        app.processEvents()
+        grab("depot_content_advanced.png")
+        cd2._advanced_btn.setChecked(False)
+        app.processEvents()
+
+        apply_palette(app, "#2858b8", "#f3f4f8")
+        cd2.background_color = "#f3f4f8"
+        cd2._cs_apply_theme()
+        cd2._refresh_view()
+        app.processEvents()
+        grab("depot_content_light.png")
+    else:
+        print("  [skip] DEPOT_SCREEN_DIR not set")
+
+    # ------------------------------------------- platform presets (modern only)
+    print("\n=== content view platform group sits below the header ===")
+    from PyQt6.QtCore import QPoint
+
+    check(list(cd._platform_buttons) == ["windows"],
+          f"an all-OS depot set offers only the Windows pill ({list(cd._platform_buttons)})")
+
+    from utils.settings import get_settings as _platform_settings
+
+    def _platform_depots():
+        return {
+            "770001": {"name": "Windows Content", "desc": "[Windows] Windows Content",
+                       "size": 2_000_000, "oslist": "windows"},
+            "770002": {"name": "Linux Content", "desc": "[Linux] Linux Content",
+                       "size": 2_000_000, "oslist": "linux"},
+            "770003": {"name": "macOS Content", "desc": "[macOS] macOS Content",
+                       "size": 2_000_000, "oslist": "macosx"},
+            "770004": {"name": "Android Content", "desc": "[Android] Android Content",
+                       "size": 2_000_000, "oslist": "android"},
+            "770005": {"name": "Shared Content", "desc": "Shared Content",
+                       "size": 1_000_000, "oslist": ""},
+            "770006": {"name": "Win Mac Content", "desc": "Win Mac Content",
+                       "size": 2_000_000, "oslist": "windows,macosx"},
+            "770007": {"name": "Mac Add-on Content", "desc": "[macOS] Mac Add-on Content",
+                       "dlcappid": "770020", "size": 2_000_000, "oslist": "macosx"},
+            "770008": {"name": "macOS Soundtrack", "desc": "[macOS] Soundtrack",
+                       "size": 1_000_000, "oslist": "macosx"},
+            "770010": {"name": "Desc Only Content", "desc": "[Windows] Desc Only Content",
+                       "size": 2_000_000, "oslist": ""},
+        }
+
+    _ps = _platform_settings()
+    for _k in ("hide_macos_depots", "hide_android_depots", "hide_linux_depots", "hide_windows_depots"):
+        _ps.setValue(_k, False)
+
+    cd3 = ContentDepotSelectionDialog(
+        "770000", "Platform Game", _platform_depots(),
+        dlc_catalog={"770020": "Mac Add-on"},
+        show_storage=True, is_single_depot=False,
+        branch="public", branches={"public": {}}, require_proxy=True,
+    )
+    cd3.show()
+    cd3.resize(800, 560)
+    app.processEvents()
+    cd3._refresh_view()
+    app.processEvents()
+
+    check(list(cd3._platform_buttons) == ["windows", "linux", "macos", "android"],
+          f"platform pills only where available ({list(cd3._platform_buttons)})")
+    check(cd3._platform_buttons["macos"].text() == "macOS", "macOS pill is labelled macOS")
+
+    def _dlg_pos(w):
+        return w.mapTo(cd3, QPoint(0, 0))
+
+    _win_btn, _aside = cd3._platform_buttons["windows"], cd3._aside
+    _plat_btns = list(cd3._platform_buttons.values())
+    check(all(_dlg_pos(b).y() == _dlg_pos(_win_btn).y() for b in _plat_btns)
+          and all(_dlg_pos(b).x() - (_dlg_pos(p).x() + p.width()) >= 6
+                  for p, b in zip(_plat_btns, _plat_btns[1:])),
+          "platform presets are separate buttons with gaps, not a joined track")
+    _ancestors, _node = [], _win_btn.parentWidget()
+    while _node is not None:
+        _ancestors.append(_node.objectName())
+        _node = _node.parentWidget()
+    check("csSeg" not in _ancestors and "csSeg" not in cd3._shell.styleSheet(),
+          "no shared platform track wraps the buttons")
+    check(all(b.width() >= b.fontMetrics().horizontalAdvance(b.text()) + 32 for b in _plat_btns),
+          "every platform button is wide enough for its label (Windows included, no clipping)")
+    check(_dlg_pos(_win_btn).x() <= _dlg_pos(cd3._group_list).x() + 2,
+          "platform buttons are left-aligned, not centred")
+    check(abs(_dlg_pos(_win_btn).y() - _dlg_pos(_aside).y()) <= 2,
+          "platform buttons top aligns with the summary panel")
+    check(not cd3._cs_depot_matches_platform({"oslist": "", "desc": "[Windows] Desc Only"}, "macos")
+          and cd3._cs_depot_matches_platform({"oslist": "", "desc": "[Windows] Desc Only"}, "windows"),
+          "a desc-only [Windows] depot is not treated as shared")
+    check(cd3._cs_depot_matches_platform({"oslist": "", "desc": "Shared Content"}, "android"),
+          "a depot naming no platform stays shared")
+    check(_dlg_pos(_win_btn).y() + _win_btn.height() <= _dlg_pos(cd3._group_list).y() + 1,
+          "platform buttons sit above the Base game list")
+    check(_dlg_pos(_win_btn).y() >= _dlg_pos(cd3.header_label).y() + cd3.header_label.height() - 1,
+          "platform buttons sit below the header art")
+    check(_dlg_pos(cd3.builds_btn).y() + cd3.builds_btn.height() <= _dlg_pos(_win_btn).y() + 1,
+          "build/edition pills stay in the header, above the platform buttons")
+    check(not cd3._content_stack.isAncestorOf(cd3._advanced_btn),
+          "Advanced toggle stays outside the stack with the platform buttons visible")
+
+    # Summary panel runs down beside the footer: its CTA and the Advanced
+    # button share a bottom edge, and the download block sits low and tight.
+    _aside_bottom = _dlg_pos(_aside).y() + _aside.height()
+    _adv_bottom = _dlg_pos(cd3._advanced_btn).y() + cd3._advanced_btn.height()
+    _cta_bottom = _dlg_pos(cd3.download_btn).y() + cd3.download_btn.height()
+    check(abs(_cta_bottom - _adv_bottom) <= 3,
+          f"CTA bottom aligns with the Advanced footer ({_cta_bottom} vs {_adv_bottom})")
+    check(abs(_aside_bottom - _adv_bottom - 16) <= 3,
+          f"panel bottom runs to the footer row, not above it ({_aside_bottom} vs {_adv_bottom})")
+    check(_dlg_pos(cd3._summary_heading).y() > _dlg_pos(_aside).y() + 40,
+          "the Your download block sits low in the panel")
+    _controls_gap = _dlg_pos(cd3.download_btn).y() - (
+        _dlg_pos(cd3._drive_combo).y() + cd3._drive_combo.height())
+    check(0 <= _controls_gap <= 16,
+          f"no giant gap between the controls and the CTA ({_controls_gap}px)")
+
+    def _click_platform(name):
+        cd3._platform_buttons[name].click()
+        cd3._refresh_view()
+        app.processEvents()
+        return {str(x) for x in cd3.get_selected_depots()}
+
+    sel = _click_platform("windows")
+    check({"770001", "770005", "770006"} <= sel and not sel & {"770002", "770003", "770004"},
+          f"windows preset keeps windows+shared only ({sorted(sel)})")
+    check(cd3._platform_buttons["windows"].isChecked()
+          and not cd3._platform_buttons["macos"].isChecked(),
+          "the active platform pill is highlighted")
+
+    sel = _click_platform("linux")
+    check({"770002", "770005"} <= sel and not sel & {"770001", "770003", "770004", "770006"},
+          f"linux preset keeps linux+shared only ({sorted(sel)})")
+
+    _screen_dir = os.environ.get("DEPOT_SCREEN_DIR")
+    if _screen_dir:
+        _out = Path(_screen_dir)
+        _out.mkdir(parents=True, exist_ok=True)
+        from ui.theme import apply_palette as _apply_palette
+
+        _apply_palette(app, "#a1c9fd", "#111318")
+        cd3.background_color = "#111318"
+        cd3._cs_apply_theme()
+        cd3._refresh_view()
+        cd3.resize(800, 560)
+        app.processEvents()
+        check(cd3._platform_buttons["linux"].isChecked(), "linux pill highlighted for the platform capture")
+        _pix = cd3.grab()
+        check(not _pix.isNull() and _pix.save(str(_out / "depot_content_platforms.png")),
+              "screenshot saved: depot_content_platforms.png")
+    else:
+        print("  [skip] DEPOT_SCREEN_DIR not set")
+
+    sel = _click_platform("macos")
+    check({"770003", "770005", "770006"} <= sel
+          and not sel & {"770001", "770002", "770004", "770007", "770008", "770010"},
+          f"macOS preset: visible matching + shared only (no desc-only/bonus/unselected add-on) ({sorted(sel)})")
+
+    sel = _click_platform("android")
+    check({"770004", "770005"} <= sel
+          and not sel & {"770001", "770002", "770003", "770006", "770007", "770008", "770010"},
+          f"android preset selects matching visible rows + shared ({sorted(sel)})")
+
+    # The highlight follows the actual selection (edition-style applies too).
+    cd3._apply_depot_checks({"770001", "770005", "770006", "770010"})
+    cd3._refresh_view()
+    app.processEvents()
+    check(cd3._platform_buttons["windows"].isChecked()
+          and not cd3._platform_buttons["android"].isChecked(),
+          "the highlighted pill follows an edition-style selection change")
+    cd3._apply_depot_checks({"770001"})
+    cd3._refresh_view()
+    app.processEvents()
+    check(not any(b.isChecked() for b in cd3._platform_buttons.values()),
+          "a selection matching no preset highlights no pill")
+
+    # A locked (Steam-owned) macOS depot is neither prompted for nor ticked.
+    _table = cd3.table_widget
+    _mac_row = next(i for i in range(_table.rowCount())
+                    if str(_table.item(i, 0).data(Qt.ItemDataRole.UserRole)) == "770003")
+    _table.item(_mac_row, 0).setData(Qt.ItemDataRole.UserRole + 25, 1)
+    _table.item(_mac_row, 0).setCheckState(Qt.CheckState.Unchecked)
+    cd3._refresh_view()
+    sel = _click_platform("macos")
+    check("770003" not in sel and "770006" in sel,
+          "a locked macOS depot stays unticked while unlocked ones apply")
+
+    # A hidden (expander) row never matches the macOS/Android wanted set.
+    _winmac_row = next(i for i in range(_table.rowCount())
+                       if str(_table.item(i, 0).data(Qt.ItemDataRole.UserRole)) == "770006")
+    _table.item(_winmac_row, 0).setData(Qt.ItemDataRole.UserRole + 2, "hidden_depot")
+    cd3._refresh_view()
+    _wanted = cd3._cs_platform_wanted("macos")
+    check("770006" not in _wanted and "770005" in _wanted,
+          "hidden rows are excluded from the macOS wanted set")
+
+    # Ticking a row by hand clears the preset highlight.
+    _shared = next(d for d in cd3._groups["770000"].depots if d.depot_id == "770005")
+    cd3._click_depot_row(_shared.row)
+    cd3._refresh_view()
+    app.processEvents()
+    check(not any(b.isChecked() for b in cd3._platform_buttons.values()),
+          "a manual tick clears the active platform pill")
+
+    # Borderless tonal styling, focus kept, dark/light platform contrast.
+    check("border: none" in cd3._row_style(True) and cd3._row_style(True) != cd3._row_style(False),
+          "rows are borderless with tonal selected feedback")
+    check(":focus" in cd3._make_row_checkbox().styleSheet(), "row checkboxes keep a focus indicator")
+    for _bg in ("#111318", "#f3f4f8"):
+        cd3.background_color = _bg
+        cd3._cs_apply_theme()
+        cd3._refresh_view()
+        app.processEvents()
+        _t = cd3._cs_theme_tokens
+        _sheet = cd3._shell.styleSheet()
+        check("QPushButton#csPlatform:checked" in _sheet
+              and f"background: {_t['accent']}" in _sheet
+              and "QPushButton#csPlatform:focus" in _sheet,
+              f"platform buttons are separate rounded buttons with active/focus feedback ({_bg})")
+        check(get_contrast_ratio(_t["on_accent"], _t["accent"]) >= 4.5,
+              f"active platform button contrasts on {_bg} ({_t['on_accent']} on {_t['accent']})")
+    cd3.background_color = "#111318"
+    cd3._cs_apply_theme()
+    cd3._refresh_view()
+    app.processEvents()
+
+    # Hidden macOS/Android depots get no pill at all.
+    _ps.setValue("hide_macos_depots", True)
+    _ps.setValue("hide_android_depots", True)
+    cd4 = ContentDepotSelectionDialog(
+        "770000", "Platform Game", _platform_depots(),
+        show_storage=True, is_single_depot=False,
+        branch="public", branches={"public": {}}, require_proxy=True,
+    )
+    cd4.show()
+    app.processEvents()
+    check(list(cd4._platform_buttons) == ["windows", "linux"],
+          f"hidden macOS/Android depots get no pill ({list(cd4._platform_buttons)})")
+    _ps.setValue("hide_macos_depots", False)
+    _ps.setValue("hide_android_depots", False)
+    cd4._refresh_timer.stop()
+    cd4.close()
+
+    # Locked storage stays a non-interactive display in the modern view.
+    cd_locked = ContentDepotSelectionDialog(
+        "770000", "Platform Game", _platform_depots(),
+        show_storage=True, is_single_depot=False, lock_storage=True,
+        library_path=str(Path(_TMP) / "SteamLibrary"),
+        branch="public", branches={"public": {}}, require_proxy=True,
+    )
+    cd_locked.show()
+    app.processEvents()
+    check(getattr(cd_locked, "_locked_storage_btn", None) is not None
+          and not cd_locked._locked_storage_btn.isEnabled(),
+          "locked storage stays non-interactive in the modern view")
+    check(not hasattr(cd_locked, "_drive_combo"), "locked storage offers no drive picker")
+    check(list(cd_locked._platform_buttons) == ["windows", "linux", "macos", "android"],
+          "platform presets stay available when storage is locked")
+    cd_locked._refresh_timer.stop()
+    cd_locked.close()
+
+    # A custom preselection highlights no pill on open (not a default preset).
+    cd6 = ContentDepotSelectionDialog(
+        "770000", "Platform Game", _platform_depots(),
+        selected_depots=["770003"],
+        show_storage=True, is_single_depot=False,
+        branch="public", branches={"public": {}}, require_proxy=True,
+    )
+    cd6.show()
+    app.processEvents()
+    cd6._refresh_view()
+    app.processEvents()
+    check(not any(b.isChecked() for b in cd6._platform_buttons.values()),
+          "initial highlight reflects a custom preselection, not a preset")
+    cd6._refresh_timer.stop()
+    cd6.close()
+    cd3._refresh_timer.stop()
+    cd3.close()
+
+    cd2._refresh_timer.stop()
+    cd2.close()
+    cd._refresh_timer.stop()
+    cd.close()
     app.processEvents()
 
     print()

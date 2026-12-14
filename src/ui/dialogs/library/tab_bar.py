@@ -59,10 +59,11 @@ class LibraryTabBar(QWidget):
     def _setup_ui(self) -> None:
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(8)
 
         self.btn_accela = QPushButton("ASSella")
         self.btn_accela.setCheckable(True)
+        self.btn_accela.setFixedHeight(34)
         self.btn_accela.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_accela.setAccessibleName("ASSella games")
         self.btn_accela.setToolTip("ASSella games")
@@ -70,6 +71,7 @@ class LibraryTabBar(QWidget):
 
         self.btn_atom = QPushButton("AT0-M")
         self.btn_atom.setCheckable(True)
+        self.btn_atom.setFixedHeight(34)
         self.btn_atom.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_atom.setAccessibleName("AT0-M games")
         self.btn_atom.setToolTip("AT0-M games")
@@ -77,6 +79,7 @@ class LibraryTabBar(QWidget):
 
         self.btn_steam = QPushButton("Steam (Beta)")
         self.btn_steam.setCheckable(True)
+        self.btn_steam.setFixedHeight(34)
         self.btn_steam.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_steam.setAccessibleName("Steam games")
         self.btn_steam.setToolTip("Steam games")
@@ -149,45 +152,47 @@ class LibraryTabBar(QWidget):
                 _bg = "#111318"
         _ov = surface_overlay_rgb(_bg)
         _ink = get_best_foreground_color(_bg, dark_color="#121214", light_color="#FFFFFF")
-        # Flat Metro: no fills, light type, one subtle accent underline.
+        # Pill chips: tinted outline when idle; the active source is a solid
+        # ink pill (white on dark themes, dark on light ones) like the
+        # redesign's white active chip. Accent only marks keyboard focus.
         style = f"""
             QPushButton {{
-                background-color: transparent;
-                color: rgba({_ov}, 0.72);
-                border: none;
-                border-bottom: 2px solid transparent;
-                border-radius: 0px;
-                padding: 6px 10px;
+                background-color: rgba({_ov}, 0.06);
+                color: rgba({_ov}, 0.78);
+                border: 1px solid rgba({_ov}, 0.18);
+                border-radius: 17px;
+                padding: 0px 14px;
                 font-family: "Segoe UI", "Noto Sans", sans-serif;
                 font-size: 12px;
-                font-weight: 400;
-                letter-spacing: 0.4px;
-                min-height: 24px;
+                font-weight: 600;
+                letter-spacing: 0.3px;
             }}
             QPushButton:hover {{
-                background-color: rgba({_ov}, 0.08);
+                background-color: rgba({_ov}, 0.12);
                 color: {_ink};
             }}
             QPushButton:pressed {{
-                background-color: rgba({_ov}, 0.16);
+                background-color: rgba({_ov}, 0.18);
                 color: {_ink};
             }}
             QPushButton:focus {{
-                border-bottom: 2px solid rgba({_ov}, 0.45);
+                border: 2px solid {self.accent_color};
                 color: {_ink};
             }}
             QPushButton:checked {{
-                background-color: transparent;
-                color: {_ink};
-                border-bottom: 2px solid {self.accent_color};
-                font-weight: 600;
+                background-color: {_ink};
+                color: {_bg};
+                border: 1px solid {_ink};
+                font-weight: 700;
             }}
             QPushButton:checked:hover {{
-                background-color: rgba({_ov}, 0.08);
-                color: {_ink};
+                background-color: {_ink};
+                color: {_bg};
             }}
             QPushButton:disabled {{
+                background-color: rgba({_ov}, 0.04);
                 color: rgba({_ov}, 0.35);
+                border-color: rgba({_ov}, 0.10);
             }}
         """
         for btn in self._buttons.values():
@@ -231,12 +236,12 @@ class LibraryTabBar(QWidget):
         c_atom = self._counts[TAB_ATOM]
         c_steam = self._counts[TAB_STEAM]
 
-        self.btn_accela.setText(f"ASSella ({c_accela})" if c_accela > 0 else "ASSella")
-        self.btn_atom.setText(f"AT0-M ({c_atom})" if c_atom > 0 else "AT0-M")
+        self.btn_accela.setText(f"ASSella {c_accela}" if c_accela > 0 else "ASSella")
+        self.btn_atom.setText(f"AT0-M {c_atom}" if c_atom > 0 else "AT0-M")
         if self._is_scanning.get(TAB_STEAM):
-            self.btn_steam.setText("Steam (Beta) (Scanning...)")
+            self.btn_steam.setText("Steam (Beta) \u2026")
         elif c_steam > 0:
-            self.btn_steam.setText(f"Steam (Beta) ({c_steam})")
+            self.btn_steam.setText(f"Steam (Beta) {c_steam}")
         else:
             self.btn_steam.setText("Steam (Beta)")
 

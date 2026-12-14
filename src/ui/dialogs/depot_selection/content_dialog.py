@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from PyQt6.QtCore import QSize, Qt, QTimer
+from PyQt6.QtCore import QCoreApplication, QEvent, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QIcon, QPainter
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -39,6 +39,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QSizePolicy,
+    QStackedWidget,
     QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
@@ -72,10 +73,6 @@ _STATUS_PREFIX_RE = re.compile(
 _SIZE_RE = re.compile(r"([\d.,]+)\s*([KMGT]?i?B)", re.I)
 _UNIT = {"b": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12, "kib": 1024, "mib": 1024 ** 2, "gib": 1024 ** 3, "tib": 1024 ** 4}
 _SHARED_REDIST_IDS = {"228980", "228981", "228982", "228983", "228984", "228985", "228986", "228987", "228988", "228989", "228990", "229000", "229001", "229002", "229003", "229004", "229005", "229006", "229007", "229010", "229011", "229012", "229020", "229030", "229031", "229032", "229033"}
-
-TEXT = "#E8E8EE"
-MUTED = "rgba(255,255,255,0.50)"
-DIM = "rgba(255,255,255,0.38)"
 TAG_COLORS = {
     "ready": ("rgba(76,175,80,0.16)", "#81C784"),
     "owned": ("rgba(255,255,255,0.08)", "rgba(255,255,255,0.62)"),
@@ -140,11 +137,16 @@ class _HighlightDelegate(QStyledItemDelegate):
         super().paint(painter, option, index)
 
 
-def _tag(text: str) -> QLabel:
+def _tag(text: str, surface: Optional[str] = None) -> QLabel:
     bg, fg = TAG_COLORS.get(text, TAG_COLORS["owned"])
+    ink, against = QColor(fg), QColor(surface or "")
+    if ink.isValid() and against.isValid():
+        from ui.theme import _readable_on
+
+        fg = _readable_on(ink, against, 4.5).name()  # keep the pill legible on light themes
     lbl = QLabel(text)
     lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    lbl.setStyleSheet(f"background: {bg}; color: {fg}; border-radius: 4px; padding: 1px 7px; font-size: 8pt;")
+    lbl.setStyleSheet(f"background: {bg}; color: {fg}; border-radius: 6px; padding: 1px 7px; font-size: 8pt;")
     lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     return lbl
 
@@ -246,67 +248,246 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         super()._toggle_all_checkboxes(check)
         self._schedule_refresh()
 
-    # ------------------------------------------------------------ building
-    def _pill_style(self) -> str:
-        ac = getattr(self, "accent_color", "#a1c9fd")
-        return (
-            "QPushButton { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.16);"
-            f" border-radius: 6px; color: {TEXT}; font-size: 8.5pt; font-weight: 500; padding: 3px 10px; }}"
-            f"QPushButton:hover {{ border-color: {ac}; background: rgba(255,255,255,0.10); }}"
-            "QPushButton:disabled { background: rgba(255,255,255,0.02); border-color: rgba(255,255,255,0.07);"
-            f" color: {DIM}; }}"
+    # ------------------------------------------------------------- theming
+    def _cs_surface(self) -> str:
+        """The canvas this dialog is drawn on (custom themes can be light)."""
+        for owner in (self.parent(), self):
+            if owner is None:
+                continue
+            bg = getattr(owner, "background_color", None)
+            if isinstance(bg, str) and QColor(bg).isValid():
+                return bg
+        settings = getattr(self, "_settings", None)
+        bg = settings.value("background_color", "#111318", type=str) if settings else None
+        return bg if isinstance(bg, str) and QColor(bg).isValid() else "#111318"
+
+    def _cs_tokens(self) -> Dict[str, str]:
+        from utils.color_utils import (
+            get_best_foreground_color,
+            get_raised_surface_tokens,
+            surface_overlay_rgb,
         )
 
+        surface = self._cs_surface()
+        tokens = get_raised_surface_tokens(surface)
+        overlay = surface_overlay_rgb(surface)
+        tokens.update(
+            surface=surface,
+            overlay=overlay,
+            muted=f"rgba({overlay}, 0.62)",
+            faint=f"rgba({overlay}, 0.45)",
+            panel=f"rgba({overlay}, 0.05)",
+            accent=str(getattr(self, "accent_color", "#a1c9fd") or "#a1c9fd"),
+        )
+        tokens["on_accent"] = get_best_foreground_color(
+            tokens["accent"], dark_color="#111318", light_color="#FFFFFF"
+        )
+        return tokens
+
+    def _pill_style(self, tokens: Optional[Dict[str, str]] = None) -> str:
+        t = tokens or self._cs_tokens()
+        return (
+            f"QPushButton {{ background: {t['tint']}; border: none;"
+            f" border-radius: 14px; color: {t['ink']}; font-size: 8.5pt; font-weight: 600;"
+            " padding: 3px 12px; }"
+            f"QPushButton:hover {{ background: {t['tint_hover']}; }}"
+            f"QPushButton:focus {{ border: 1px solid {t['accent']}; }}"
+            f"QPushButton:checked {{ background: {t['accent']}; border: none;"
+            f" color: {t['on_accent']}; font-weight: 700; }}"
+            f"QPushButton:disabled {{ background: {t['tint_disabled']}; border: none;"
+            f" color: {t['ink_disabled']}; }}"
+        )
+
+    def _cs_apply_theme(self) -> None:
+        """Re-paint the shell from the current canvas + accent (light/dark aware)."""
+        if getattr(self, "_shell", None) is None:
+            return
+        t = self._cs_tokens()
+        self._cs_theme_tokens = t
+        accent = t["accent"]
+        self._shell.setStyleSheet(f"""
+            QWidget#csShell {{ background: {t['surface']}; color: {t['ink']}; }}
+            QFrame#csPanel {{ background: {t['panel']}; border: none; border-radius: 16px; }}
+            QFrame#csRow {{ background: {t['tint']}; border: none; border-radius: 12px; }}
+            QLabel#csH1 {{ color: {t['ink']}; font-size: 17pt; font-weight: bold; background: transparent; }}
+            QLabel#csSub {{ color: {t['muted']}; font-size: 9pt; background: transparent; }}
+            QLabel#csSection {{ color: {t['ink']}; font-size: 11pt; font-weight: bold; background: transparent; }}
+            QLabel#csPanelTitle {{ color: {t['muted']}; font-size: 9pt; font-weight: bold; background: transparent; }}
+            QLabel#csBig {{ color: {t['ink']}; font-size: 24pt; font-weight: bold; background: transparent; }}
+            QLabel#csLabel {{ color: {t['muted']}; font-size: 8pt; font-weight: bold; background: transparent; }}
+            QLabel#csRowName {{ color: {t['ink']}; font-size: 9.5pt; font-weight: 600; background: transparent; }}
+            QLabel#csRowSub {{ color: {t['muted']}; font-size: 8pt; background: transparent; }}
+            QLabel#csRowSize {{ color: {t['muted']}; font-size: 8.5pt; font-weight: 600; background: transparent; }}
+            QLineEdit#csFilter {{ background: {t['tint_hover']}; border: none; border-radius: 14px;
+                padding: 0 14px; color: {t['ink']}; font-size: 9pt;
+                selection-background-color: {accent}; selection-color: {t['on_accent']}; }}
+            QLineEdit#csFilter:focus {{ background: {t['tint_hover']}; border: 1px solid {accent}; }}
+            QPushButton#csPlatform {{ background: {t['tint']}; border: 1px solid transparent; border-radius: 12px;
+                color: {t['ink']}; font-size: 9pt; font-weight: 600; padding: 0 15px; }}
+            QPushButton#csPlatform:hover {{ background: {t['tint_hover']}; color: {t['ink']}; }}
+            QPushButton#csPlatform:focus {{ border: 1px solid {accent}; }}
+            QPushButton#csPlatform:checked {{ background: {accent}; border: 1px solid transparent;
+                color: {t['on_accent']}; font-weight: 700; }}
+            QPushButton#csPlatform:checked:hover {{ background: {accent}; }}
+            QPushButton#csPlatform:checked:focus {{ border: 1px solid {t['on_accent']}; }}
+            QPushButton#csPill {{ background: {t['tint']}; border: none; border-radius: 14px;
+                color: {t['ink']}; font-size: 8.5pt; font-weight: 600; padding: 0 16px; }}
+            QPushButton#csPill:hover {{ background: {t['tint_hover']}; }}
+            QPushButton#csPill:focus {{ border: 1px solid {accent}; }}
+            QPushButton#csPill:checked {{ background: {accent}; border: none; color: {t['on_accent']}; }}
+            QPushButton#csPill:disabled {{ background: {t['tint_disabled']}; border: none;
+                color: {t['ink_disabled']}; }}
+            QListWidget#csGroupList {{ background: transparent; border: none; outline: none; color: {t['ink']}; }}
+            QListWidget#csGroupList::item {{ background: transparent; border: none; padding: 0; margin: 2px 2px; }}
+            QListWidget#csGroupList::item:selected {{ background: transparent; }}
+            QTableWidget#csDepotTable {{ background: transparent; border: none; outline: none; color: {t['ink']}; }}
+            QTableWidget#csDepotTable::item {{ border: none; padding: 0 4px; color: {t['ink']}; }}
+            QTableWidget#csDepotTable::item:selected {{ background: transparent; color: {t['ink']}; }}
+            QScrollBar:vertical {{ background: transparent; width: 8px; }}
+            QScrollBar::handle:vertical {{ background: {t['border_hover']}; border-radius: 4px; min-height: 24px; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+        """)
+
+        cover = getattr(self, "header_label", None)
+        if cover is not None:
+            cover.setStyleSheet(
+                f"background: {t['tint']}; border-radius: 12px; color: {t['muted']}; font-size: 8.5pt;"
+            )
+
+        pill = self._pill_style(t)
+        for attr in ("edition_button", "branch_btn", "builds_btn"):
+            w = getattr(self, attr, None)
+            if isinstance(w, QPushButton):
+                w.setStyleSheet(pill)
+
+        # Single-branch games cannot change branch, but "public" is still useful
+        # information: keep it readable instead of the dim disabled pill.
+        branch_btn = getattr(self, "branch_btn", None)
+        if isinstance(branch_btn, QPushButton) and not branch_btn.isEnabled():
+            branch_btn.setStyleSheet(
+                f"QPushButton, QPushButton:disabled {{ background: {t['tint']}; border: none;"
+                f" border-radius: 14px; color: {t['ink']}; font-size: 8.5pt; font-weight: 600; padding: 3px 12px; }}"
+            )
+
+        appid = getattr(self, "appid_btn", None)
+        if appid is not None:
+            appid.setStyleSheet(
+                f"QPushButton {{ background: transparent; border: none; color: {t['muted']};"
+                " font-size: 9pt; padding: 0; text-align: left; }"
+                f"QPushButton:hover {{ color: {accent}; text-decoration: underline; }}"
+            )
+
+        for attr in ("_detail_title", "_detail_sub"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                size = "10pt; font-weight: bold;" if attr == "_detail_title" else "8pt;"
+                lbl.setStyleSheet(f"color: {t['ink'] if attr == '_detail_title' else t['muted']}; font-size: {size}"
+                                  " background: transparent;")
+
+        self._cs_style_cta(t)
+
+    def _cs_style_cta(self, tokens: Optional[Dict[str, str]] = None) -> None:
+        btn = getattr(self, "download_btn", None)
+        if btn is None:
+            return
+        t = tokens or self._cs_tokens()
+        btn.setFixedHeight(40)
+        btn.setMinimumWidth(0)
+        btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {t['accent']};
+                color: {t['on_accent']};
+                border: none;
+                border-radius: 12px;
+                font-weight: bold;
+                font-size: 10pt;
+                padding: 0 18px;
+            }}
+            QPushButton:focus {{ border: 2px solid {t['on_accent']}; }}
+            QPushButton:disabled {{
+                background: {t['tint_disabled']} !important;
+                border: none !important;
+                color: {t['ink_disabled']} !important;
+            }}
+        """)
+
+    def _apply_dynamic_theme(self, color: QColor) -> None:
+        super()._apply_dynamic_theme(color)
+        self._cs_apply_theme()
+        self._schedule_refresh()
+
+    # ------------------------------------------------------------ building
     def _cs_build_shell(self) -> None:
         root = self.layout()
         old_container = root.itemAt(root.count() - 1).widget() if root.count() > 1 else None
 
         shell = QWidget()
+        shell.setObjectName("csShell")
+        self._shell = shell
         lay = QVBoxLayout(shell)
-        lay.setContentsMargins(12, 8, 12, 10)
-        lay.setSpacing(8)
+        lay.setContentsMargins(16, 10, 16, 12)
+        lay.setSpacing(12)
 
         lay.addLayout(self._cs_build_top_bar())
+        # No global footer row: Advanced/Browse live in the body's left
+        # column (see _cs_build_body), so the summary panel beside them
+        # extends to the same bottom edge instead of ending above it.
         lay.addWidget(self._cs_build_body(), 1)
-        lay.addLayout(self._cs_build_bottom_bar())
 
         if old_container is not None:
             old_container.setVisible(False)  # its controls now live in the shell
         root.addWidget(shell, 1)
+        self._cs_apply_theme()
+        self.setMinimumSize(700, 520)
+        self.resize(800, 560)
+
+    def _cs_game_title(self) -> str:
+        if getattr(self, "title_label", None) is not None and self.title_label.text().strip():
+            return self.title_label.text().strip()
+        name = str(self.game_name or "Game")
+        if self.app_id and f"({self.app_id})" in name:
+            name = name.replace(f"({self.app_id})", "").strip()
+        return name or "Game"
 
     def _cs_build_top_bar(self) -> QHBoxLayout:
         bar = QHBoxLayout()
-        bar.setSpacing(10)
+        bar.setSpacing(14)
+        bar.setContentsMargins(0, 0, 0, 0)
 
         thumb = getattr(self, "header_label", None)
         if thumb is not None:
-            pm = thumb.pixmap()
-            thumb.setFixedSize(86, 40)
+            thumb.setFixedSize(220, 84)
             thumb.setScaledContents(True)
-            if pm is not None and not pm.isNull():
-                thumb.setPixmap(pm)
-            bar.addWidget(thumb, 0, Qt.AlignmentFlag.AlignVCenter)
+            thumb.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            bar.addWidget(thumb, 0, Qt.AlignmentFlag.AlignTop)
 
         title_col = QVBoxLayout()
-        title_col.setSpacing(0)
-        name = _ElideLabel(str(self.game_name or "Game"))
-        name.setStyleSheet(f"color: {TEXT}; font-size: 10.5pt; font-weight: 600;")
+        title_col.setSpacing(3)
+        name = _ElideLabel(self._cs_game_title(), Qt.TextElideMode.ElideRight)
+        name.setObjectName("csH1")
+        name.setAccessibleName(self._cs_game_title())
         title_col.addWidget(name)
+
         sub = QHBoxLayout()
         sub.setSpacing(4)
         appid_btn = getattr(self, "appid_btn", None)
         if appid_btn is not None:
-            appid_btn.setText(str(self.app_id))
-            appid_btn.setStyleSheet(
-                f"QPushButton {{ background: transparent; border: none; color: {MUTED}; font-size: 8pt; font-style: italic;"
-                " padding: 0; text-align: left; }}"
-                f"QPushButton:hover {{ color: {getattr(self, 'accent_color', '#a1c9fd')}; text-decoration: underline; }}"
-            )
+            appid_btn.setText(f"App {self.app_id}")
+            appid_btn.setFixedHeight(20)
+            appid_btn.setAutoDefault(False)
+            appid_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             appid_btn.setToolTip("Copy AppID")
             sub.addWidget(appid_btn)
+        tail = QLabel("·  Choose what to download")
+        tail.setObjectName("csSub")
+        sub.addWidget(tail)
         sub.addStretch(1)
         title_col.addLayout(sub)
-        bar.addLayout(title_col, 1)
+
+        pills = QHBoxLayout()
+        pills.setSpacing(8)
 
         builds = getattr(self, "builds_btn", None)
         if builds is not None:
@@ -314,36 +495,23 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             builds.setText = lambda text, _set=_set: _set(str(text).replace("Build: ", "", 1).strip())
             builds.setText(builds.text())
             builds.setToolTip(builds.toolTip() or "Build ID")
-        combo = getattr(self, "branch_combo", None)
-        if combo is not None and combo.count() <= 1:
-            combo.setEnabled(False)  # one branch: nothing to pick (painted greyed)
+            builds.setFixedHeight(30)
+            builds.setAutoDefault(False)
+            pills.addWidget(builds, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        pill = self._pill_style()
-        for attr in ("edition_button", "branch_combo", "branch_btn", "builds_btn"):
-            w = getattr(self, attr, None)
-            if w is None:
-                continue
-            if isinstance(w, QPushButton):
-                w.setStyleSheet(pill)
-            w.setFixedHeight(28)
-            if attr == "edition_button":
-                w.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-                self._fit_edition_button(w)
-            bar.addWidget(w, 0, Qt.AlignmentFlag.AlignVCenter)
+        edition = getattr(self, "edition_button", None)
+        if edition is not None:
+            edition.setFixedHeight(30)
+            edition.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            edition.setAutoDefault(False)
+            self._fit_edition_button(edition)
+            pills.addWidget(edition, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        branch = getattr(self, "branch_btn", None)
-        if branch is not None:
-            # "Branch: public" -> "Public"
-            _bset = branch.setText
-            branch.setText = lambda text, _s=_bset: _s(
-                (str(text).split(":", 1)[-1].strip() or "public")[:1].upper()
-                + (str(text).split(":", 1)[-1].strip() or "public")[1:]
-            )
-            branch.setText(branch.text())
-            branch.setMinimumWidth(0)
+        pills.addStretch(1)
+        title_col.addLayout(pills)
+        title_col.addStretch(1)
+        bar.addLayout(title_col, 1)
         return bar
-
-    EDITION_MAX_W = 220
 
     def _fit_edition_button(self, btn: QPushButton) -> None:
         """Size the edition button to its text, up to EDITION_MAX_W; past that the
@@ -359,87 +527,312 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             room = self.EDITION_MAX_W - pad - fm.horizontalAdvance(arrow)
             shown = fm.elidedText(name, Qt.TextElideMode.ElideRight, room) + arrow
             _set(shown)
-            btn.setFixedWidth(max(72, min(self.EDITION_MAX_W, fm.horizontalAdvance(shown) + pad)))
+            btn.setFixedWidth(max(90, min(self.EDITION_MAX_W, fm.horizontalAdvance(shown) + pad)))
             btn.setToolTip(name if shown != full else "Select game edition / package")
 
         btn.setText = set_text
         btn.setText(btn.text())
 
-    def _cs_build_body(self) -> QFrame:
-        ac = getattr(self, "accent_color", "#a1c9fd")
-        body = QFrame()
-        body.setObjectName("csBody")
-        body.setStyleSheet(f"""
-            QFrame#csBody {{ background: rgba(255,255,255,0.025); border: 1px solid rgba(255,255,255,0.09); border-radius: 8px; }}
-            QListWidget, QTableWidget {{ background: transparent; border: none; outline: none; color: {TEXT}; }}
-            QListWidget::item {{ border-radius: 6px; margin: 0 4px; padding: 0; }}
-            QListWidget::item:selected {{ background: rgba(255,255,255,0.07); border: 1px solid {ac}; }}
-            QListWidget::item:hover:!selected {{ background: rgba(255,255,255,0.04); }}
-            QTableWidget::item {{ border-bottom: 1px solid rgba(255,255,255,0.05); padding: 0 4px; color: {TEXT}; }}
-            QTableWidget::item:selected {{ background: transparent; color: {TEXT}; }}
-            QLineEdit#csFilter {{ background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.10); border-radius: 5px; padding: 2px 8px; color: #fff; font-size: 8.5pt; }}
-            QLineEdit#csFilter:focus {{ border-color: {ac}; }}
-            QScrollBar:vertical {{ background: transparent; width: 6px; }}
-            QScrollBar::handle:vertical {{ background: rgba(255,255,255,0.18); border-radius: 3px; min-height: 24px; }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-        """)
+    EDITION_MAX_W = 220
+
+    _PLATFORM_ORDER = ("windows", "linux", "macos", "android")
+    _PLATFORM_LABELS = {"windows": "Windows", "linux": "Linux", "macos": "macOS", "android": "Android"}
+
+    @staticmethod
+    def _cs_norm_platform(platform) -> str:
+        p = str(platform or "").lower()
+        return "macos" if p == "macosx" else p
+
+    def _cs_platform_hidden(self, platform: str) -> bool:
+        if platform not in ("macos", "android"):
+            return False
+        attr = "_hide_macos" if platform == "macos" else "_hide_android"
+        key = "hide_macos_depots" if platform == "macos" else "hide_android_depots"
+        hide = getattr(self, attr, None)
+        if hide is None:
+            try:
+                settings = getattr(self, "_settings", None)
+                hide = settings.value(key, True, type=bool) if settings else True
+            except Exception:
+                hide = True
+        return bool(hide) and not bool(getattr(self, "_show_hidden_depots", False))
+
+    def _cs_platforms(self) -> List[str]:
+        # Windows/Linux keep the classic availability logic (hide_* settings,
+        # store oslist, depot scan) via get_available_platforms/_available_platforms.
+        platforms = list(getattr(self, "_available_platforms", None) or [])
+        if not platforms:
+            try:
+                from utils.edition_helpers import get_available_platforms
+
+                platforms = get_available_platforms(self.depots, self.app_id, allow_network=False)
+            except Exception:
+                platforms = []
+        found = {self._cs_norm_platform(p) for p in platforms if p}
+        # macOS/Android are never reported by the helper above. Offer them only
+        # when a specific depot is actually in the table and not hidden.
+        try:
+            from ui.dialogs.depot_selection.rules import (
+                _depot_is_android,
+                _depot_is_macos,
+                is_bonus_or_media_depot,
+            )
+
+            # Only visible (normal-kind) rows count: hidden_depot rows behind
+            # the classic expander must not conjure a platform pill.
+            table_ids = set()
+            table = getattr(self, "table_widget", None)
+            if table is not None:
+                for r in range(table.rowCount()):
+                    it = table.item(r, 0)
+                    if it is not None and str(it.data(R_KIND) or "") == "normal":
+                        table_ids.add(str(it.data(ROLE) or ""))
+            for did, data in (self.depots or {}).items():
+                if not isinstance(data, dict) or (table_ids and str(did) not in table_ids):
+                    continue
+                if is_bonus_or_media_depot(data):
+                    continue
+                if _depot_is_macos(data) and not self._cs_platform_hidden("macos"):
+                    found.add("macos")
+                if _depot_is_android(data) and not self._cs_platform_hidden("android"):
+                    found.add("android")
+        except Exception as err:
+            logger.warning("[DepotSelection] macOS/Android platform scan failed for app %s: %s", self.app_id, err)
+        ordered = [p for p in self._PLATFORM_ORDER if p in found]
+        return ordered or ["windows"]
+
+    @staticmethod
+    def _cs_depot_matches_platform(data: dict, platform: str, depot_id: str = "") -> bool:
+        """Shared only when nothing names a platform; named rows must name `platform`.
+
+        A depot with an empty oslist but a "[Windows]" description tag is a
+        Windows depot, not a shared one - the description counts wherever the
+        oslist is silent. (`depot_id` kept for call compatibility.)
+        """
+        plat = "macos" if str(platform or "").lower() == "macosx" else str(platform or "").lower()
+        oslist = (data.get("oslist") or "").lower().strip()
+        desc = (data.get("desc") or "").lower()
+        named = set()
+        if "windows" in oslist or "[windows]" in desc or ".exe" in desc:
+            named.add("windows")
+        if "linux" in oslist or "[linux]" in desc:
+            named.add("linux")
+        if "macos" in oslist or "macosx" in oslist or "[macos]" in desc or "[macosx]" in desc:
+            named.add("macos")
+        if "android" in oslist or "[android]" in desc:
+            named.add("android")
+        if not named:
+            return True  # no OS named in oslist or description: a shared row
+        return plat in named
+
+    def _cs_platform_wanted(self, platform: str):
+        """Visible matching depot ids for macOS/Android, shared rows retained.
+
+        Only selectable, unlocked, visible (normal-kind) rows count: owned rows
+        are excluded (no consent prompt, locks untouched by
+        _apply_depot_checks), hidden rows and bonus/media depots are left out,
+        and add-on groups the user has not selected stay unselected.
+        """
+        from ui.dialogs.depot_selection.rules import is_bonus_or_media_depot
+
+        table = getattr(self, "table_widget", None)
+        wanted = set()
+        for g in (getattr(self, "_groups", None) or {}).values():
+            if g.key != str(self.app_id) and g.checked_count == 0:
+                continue  # an unselected add-on is not switched on by accident
+            for d in g.depots:
+                if not d.selectable or d.tag in ("owned", "other OS"):
+                    continue
+                if table is not None and 0 <= d.row < table.rowCount():
+                    kind_item = table.item(d.row, 0)
+                    if kind_item is None or str(kind_item.data(R_KIND) or "") != "normal":
+                        continue  # hidden / missing / locked rows never match
+                data = (self.depots or {}).get(d.depot_id)
+                if data is None:
+                    try:
+                        data = (self.depots or {}).get(int(d.depot_id))
+                    except (TypeError, ValueError):
+                        data = None
+                if not isinstance(data, dict) or is_bonus_or_media_depot(data):
+                    continue
+                if self._cs_depot_matches_platform(data, platform, d.depot_id):
+                    wanted.add(str(d.depot_id))
+        return wanted
+
+    def _cs_sync_platform_active(self) -> None:
+        """Highlight the platform whose preset the current selection matches.
+
+        Recomputed on every refresh, so the highlight follows edition/branch
+        picks and manual ticks instead of sticking to the first click.
+        """
+        buttons = getattr(self, "_platform_buttons", {}) or {}
+        if not buttons or not getattr(self, "_groups", None):
+            return
+        table = getattr(self, "table_widget", None)
+        universe, selected = set(), set()
+        for g in self._groups.values():
+            for d in g.depots:
+                if not d.selectable or d.tag == "owned":
+                    continue
+                if table is not None and 0 <= d.row < table.rowCount():
+                    kind_item = table.item(d.row, 0)
+                    if kind_item is None or str(kind_item.data(R_KIND) or "") != "normal":
+                        continue
+                universe.add(str(d.depot_id))
+                if d.checked:
+                    selected.add(str(d.depot_id))
+        matches = []
+        for plat in buttons:
+            if plat in ("windows", "linux"):
+                try:
+                    from ui.dialogs.depot_selection import selection_policy
+
+                    wanted = {
+                        str(x) for x in selection_policy.recommended_depots(
+                            self.app_id, self.depots, platform=plat, use_steam=False)
+                    }
+                except Exception as err:
+                    logger.warning("[DepotSelection] platform preset recompute failed for %s: %s", plat, err)
+                    continue
+            else:
+                wanted = self._cs_platform_wanted(plat)
+            wanted &= universe
+            if wanted and wanted == selected:
+                matches.append(plat)
+        self._cs_set_current_platform(matches[0] if matches else "")
+
+    def _select_platform(self, platform: str) -> None:
+        plat = self._cs_norm_platform(platform)
+        if plat not in ("macos", "android"):
+            # Existing Windows/Linux preset logic, untouched.
+            super()._select_platform(plat)
+            self._cs_set_current_platform(plat)
+            return
+        # Rules map macOS/Android presets onto Windows, so never call them here.
+        self._cs_set_current_platform(plat)
+        self._user_interacted = True
+        self._has_saved_selection = True
+        self._apply_depot_checks(self._cs_platform_wanted(plat))
+
+    def _cs_set_current_platform(self, platform: str) -> None:
+        plat = self._cs_norm_platform(platform)
+        buttons = getattr(self, "_platform_buttons", {}) or {}
+        self._current_platform = plat if plat in buttons else None
+        for key, btn in buttons.items():
+            btn.setChecked(key == self._current_platform)
+
+    def _cs_clear_platform_active(self) -> None:
+        self._current_platform = None
+        for btn in (getattr(self, "_platform_buttons", {}) or {}).values():
+            btn.setChecked(False)
+
+    def _cs_build_platform_bar(self) -> QHBoxLayout:
+        """Separate rounded platform presets above the list (no joined track).
+
+        Each button is sized to its label (Windows included) so its text
+        never clips; the checked preset takes the accent, focus draws a
+        contrasting border (see the ``csPlatform`` stylesheet).
+        """
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.setContentsMargins(0, 0, 0, 0)
+
+        self._platform_buttons: Dict[str, QPushButton] = {}
+        for platform in self._cs_platforms():
+            label = self._PLATFORM_LABELS.get(platform, platform.capitalize())
+            btn = QPushButton(label)
+            btn.setObjectName("csPlatform")
+            btn.setCheckable(True)
+            btn.setFixedHeight(36)
+            btn.ensurePolished()
+            # 15px padding + 1px border per side, plus slack: the button can
+            # never squeeze below its text.
+            btn.setMinimumWidth(btn.fontMetrics().horizontalAdvance(label) + 36)
+            btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setAutoDefault(False)
+            btn.setToolTip(f"Select the depots Steam installs for {label} (keeps shared depots)")
+            btn.setAccessibleName(f"{label} platform preset")
+            btn.clicked.connect(lambda _c=False, p=platform: self._select_platform(p))
+            self._platform_buttons[platform] = btn
+            row.addWidget(btn, 0)
+        default = self._cs_norm_platform(getattr(self, "_default_platform", ""))
+        self._cs_set_current_platform(default if default in self._platform_buttons else next(iter(self._platform_buttons), "windows"))
+        row.addStretch(1)  # left-aligned under the header, like the summary column edge
+        return row
+
+    def _cs_build_body(self) -> QWidget:
+        body = QWidget()
         h = QHBoxLayout(body)
         h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(0)
+        h.setSpacing(14)
 
-        left = QWidget()
-        left.setFixedWidth(250)
-        ll = QVBoxLayout(left)
-        ll.setContentsMargins(4, 8, 4, 6)   # same top margin as the right pane
-        ll.setSpacing(4)
-        content_hdr = QLabel("Content")
-        content_hdr.setFixedHeight(self.HEAD_H)
-        content_hdr.setStyleSheet(f"color: {TEXT}; font-size: 9.5pt; font-weight: 600; padding-left: 6px;")
-        ll.addWidget(content_hdr)
+        stack = QStackedWidget()
+        self._content_stack = stack
+
+        # ------------------------------------------------ content groups
+        content_page = QWidget()
+        self._content_page = content_page
+        cl = QVBoxLayout(content_page)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(8)
+
+        # The filter lives full-width under the Add-ons heading (see
+        # _add_section_heading, which reuses one heading widget so typing
+        # never reparents it). Parked on this page until first built.
         self._filter_edit = QLineEdit()
         self._filter_edit.setObjectName("csFilter")
-        self._filter_edit.setPlaceholderText("Filter content...")
-        self._filter_edit.setFixedHeight(26)
+        self._filter_edit.setPlaceholderText("Filter add-ons…")
+        self._filter_edit.setClearButtonEnabled(True)
+        self._filter_edit.setFixedHeight(34)
+        self._filter_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._filter_edit.setAccessibleName("Filter add-ons")
         self._filter_edit.textChanged.connect(self._on_filter)
         self._filter_edit.setVisible(False)
-        ll.addWidget(self._filter_edit)
+        self._addons_heading_widget = None
+        self._addons_heading_item = None
+        self._addons_heading_label = None
+        self._filter_focus_state = None
+
         self._group_list = QListWidget()
+        self._group_list.setObjectName("csGroupList")
+        self._group_list.setAccessibleName("Content groups")
+        self._group_list.setAccessibleDescription(
+            "Base game and add-ons. Each row is a checkbox; click a group name to preview its depots."
+        )
         self._group_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self._group_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._group_list.itemClicked.connect(self._on_group_clicked)
-        ll.addWidget(self._group_list, 1)
-        h.addWidget(left)
+        cl.addWidget(self._group_list, 1)
+        stack.addWidget(content_page)
 
-        div = QFrame()
-        div.setFixedWidth(1)
-        div.setStyleSheet("background: rgba(255,255,255,0.09);")
-        h.addWidget(div)
-        self._left_pane, self._left_div = left, div
-        self._body = body
-
-        right = QWidget()
-        rl = QVBoxLayout(right)
-        rl.setContentsMargins(10, 8, 6, 6)
-        rl.setSpacing(4)
+        # -------------------------------------------------- raw depot list
+        raw_page = QWidget()
+        rl = QVBoxLayout(raw_page)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(6)
         head = QHBoxLayout()
         head.setSpacing(8)
-        self._detail_title = _ElideLabel("Depots")
-        self._detail_title.setFixedHeight(self.HEAD_H)
-        self._detail_title.setStyleSheet(f"color: {TEXT}; font-size: 9.5pt; font-weight: 600;")
+        self._detail_title = _ElideLabel("Raw depot list", Qt.TextElideMode.ElideRight)
+        self._detail_title.setObjectName("csSection")
         self._detail_sub = QLabel("")
-        self._detail_sub.setStyleSheet(f"color: {MUTED}; font-size: 8pt;")
+        self._detail_sub.setObjectName("csSub")
         head.addWidget(self._detail_title, 1)
         head.addWidget(self._detail_sub, 0)
         rl.addLayout(head)
 
         t = QTableWidget(0, 3)
+        t.setObjectName("csDepotTable")
+        t.setAccessibleName("Raw depot list")
+        t.setAccessibleDescription(
+            "Every depot with its id, content, size and status. Checked rows are included in the download."
+        )
         t.horizontalHeader().setVisible(False)
         t.verticalHeader().setVisible(False)
         t.setShowGrid(False)
         t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         t.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         t.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        t.setIconSize(QSize(46, 14))
         t.setWordWrap(False)
         t.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         t.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -447,49 +840,160 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        t.setColumnWidth(0, 100)
-        t.setColumnWidth(2, 90)
+        t.setColumnWidth(0, 92)
+        t.setColumnWidth(2, 88)
         t.setItemDelegate(_HighlightDelegate(t))
-        t.verticalHeader().setDefaultSectionSize(30)
+        t.verticalHeader().setDefaultSectionSize(34)
         t.cellClicked.connect(self._on_depot_clicked)
         self._depot_table = t
         rl.addWidget(t, 1)
-        h.addWidget(right, 1)
+        stack.addWidget(raw_page)
+
+        # Platform buttons below the header, above Base game, top-aligned
+        # with the summary panel (both start at the top of this row). The
+        # Advanced/Browse footer closes this column; its 16px bottom margin
+        # matches the panel's, so the footer buttons and the panel's CTA
+        # share a bottom edge while the panel itself runs to the row bottom.
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 16)
+        left.setSpacing(8)
+        left.addLayout(self._cs_build_platform_bar())
+        left.addWidget(stack, 1)
+        left.addLayout(self._cs_build_bottom_bar())
+        h.addLayout(left, 3)
+
+        h.addWidget(self._cs_build_summary_panel(), 0)
+        self._body = body
         return body
+
+    def _cs_build_summary_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setObjectName("csPanel")
+        panel.setMinimumWidth(272)
+        panel.setMaximumWidth(340)
+        panel.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self._aside = panel
+
+        v = QVBoxLayout(panel)
+        v.setContentsMargins(16, 16, 16, 16)
+        v.setSpacing(4)
+
+        # The whole block sits low and tight against the CTA: the stretch
+        # goes above "Your download", not between the controls and the CTA.
+        v.addStretch(1)
+
+        heading = QLabel("Your download")
+        self._summary_heading = heading
+        heading.setObjectName("csPanelTitle")
+        v.addWidget(heading)
+
+        self._summary = QLabel("0 B")
+        self._summary.setObjectName("csBig")
+        self._summary.setAccessibleName("Selected download size")
+        v.addWidget(self._summary)
+        self._summary_sub = QLabel("Nothing selected")
+        self._summary_sub.setObjectName("csSub")
+        self._summary_sub.setWordWrap(True)
+        v.addWidget(self._summary_sub)
+        v.addSpacing(10)
+
+        branch_lbl = QLabel("Branch")
+        branch_lbl.setObjectName("csLabel")
+        v.addWidget(branch_lbl)
+        combo = getattr(self, "branch_combo", None)
+        branch_btn = getattr(self, "branch_btn", None)
+        if combo is not None:
+            combo.setFixedHeight(34)
+            combo.setMinimumWidth(0)
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            v.addWidget(combo)
+        elif branch_btn is not None:
+            _set = branch_btn.setText
+            branch_btn.setText = lambda text, _s=_set: _s(str(text).split(":", 1)[-1].strip() or "public")
+            branch_btn.setText(branch_btn.text())
+            branch_btn.setFixedHeight(34)
+            branch_btn.setMinimumWidth(0)
+            branch_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            v.addWidget(branch_btn)
+        v.addSpacing(6)
+
+        install_lbl = QLabel("Install to")
+        install_lbl.setObjectName("csLabel")
+        if getattr(self, "show_storage", True):
+            v.addWidget(install_lbl)
+            if bool(getattr(self, "lock_storage", False)):
+                locked_row = QHBoxLayout()
+                locked_row.setContentsMargins(0, 0, 0, 0)
+                self._cs_add_locked_storage(locked_row)
+                v.addLayout(locked_row)
+            else:
+                from ui.widgets.modern_dropdown import ModernComboBox
+
+                self._drive_combo = ModernComboBox()
+                self._drive_combo.setFixedHeight(34)
+                self._drive_combo.setMinimumWidth(0)
+                self._drive_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                self._prev_drive_idx = 0
+                self._fill_drive_combo()
+                self._drive_combo.currentIndexChanged.connect(self._on_drive_changed)
+                v.addWidget(self._drive_combo)
+
+        self._cs_add_secondary_actions(v)
+
+        dl = getattr(self, "download_btn", None)
+        if dl is not None:
+            dl.setAutoDefault(True)
+            v.addWidget(dl)
+        return panel
+
+    def _cs_add_secondary_actions(self, layout: QVBoxLayout) -> None:
+        """DLC-only actions (inject / AT0-M) stay one click away in the panel."""
+        if not getattr(self, "_dlc_only_mode", False):
+            return
+        for attr in ("inject_btn", "move_to_atom_btn"):
+            btn = getattr(self, attr, None)
+            if btn is None or btn.isHidden():
+                continue
+            btn.setFixedHeight(34)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.setAutoDefault(False)
+            layout.addWidget(btn)
+            layout.addSpacing(6)
 
     def _cs_build_bottom_bar(self) -> QHBoxLayout:
         bar = QHBoxLayout()
         bar.setSpacing(8)
+        bar.setContentsMargins(0, 0, 0, 0)
 
-        # Update / verify / DLC flows over an installed game keep the game
-        # where it is, so offer no choice at all: a drive picker would imply
-        # the install could be moved, which those paths cannot do.
-        if bool(getattr(self, "lock_storage", False)):
-            self._cs_add_locked_storage(bar)
-        else:
-            from ui.widgets.modern_dropdown import ModernComboBox
-            self._drive_combo = ModernComboBox()
-            self._drive_combo.setFixedHeight(30)
-            self._drive_combo.setFixedWidth(190)
-            self._prev_drive_idx = 0
-            self._fill_drive_combo()
-            self._drive_combo.currentIndexChanged.connect(self._on_drive_changed)
-            bar.addWidget(self._drive_combo)
+        # Always visible (outside the stack) so the raw list is never a dead end.
+        self._advanced_btn = QPushButton("Advanced: raw depot list")
+        self._advanced_btn.setObjectName("csPill")
+        self._advanced_btn.setCheckable(True)
+        self._advanced_btn.setFixedHeight(34)
+        self._advanced_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._advanced_btn.setAutoDefault(False)
+        self._advanced_btn.setAccessibleName("Show raw depot list")
+        self._advanced_btn.setToolTip("Show every depot, including platform variants and locked rows")
+        self._advanced_btn.toggled.connect(self._on_advanced_toggled)
+        bar.addWidget(self._advanced_btn, 0)
 
-            browse = next((b for b in self.findChildren(QPushButton) if b.text().startswith("Browse Files")), None)
+        # File customisation stays put. For updates over an installed game the
+        # install location is locked and the classic selector hides this too.
+        if not bool(getattr(self, "lock_storage", False)):
+            browse = next(
+                (b for b in self.findChildren(QPushButton) if b.text().startswith("Browse Files")),
+                None,
+            )
             if browse is not None:
                 browse.setText("Browse files")
-                browse.setStyleSheet(self._pill_style())
-                browse.setFixedSize(140, self._drive_combo.height())
-                bar.addWidget(browse)
+                browse.setObjectName("csPill")
+                browse.setStyleSheet("")
+                browse.setFixedHeight(34)
+                browse.setAutoDefault(False)
+                browse.setAccessibleName("Browse files to customize this download")
+                bar.addWidget(browse, 0)
 
         bar.addStretch(1)
-
-        dl = getattr(self, "download_btn", None)
-        if dl is not None:
-            dl.setFixedHeight(32)
-            dl.setMinimumWidth(110)
-            bar.addWidget(dl)
         return bar
 
     # --------------------------------------------------------------- drives
@@ -516,9 +1020,11 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         )
         if not target:
             unavailable = QPushButton("Install location unavailable")
-            unavailable.setFixedHeight(30)
+            unavailable.setFixedHeight(34)
+            unavailable.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             unavailable.setEnabled(False)
             unavailable.setToolTip("Could not determine the existing install location.")
+            self._locked_storage_unavailable = unavailable
             bar.addWidget(unavailable, 1)
             return
 
@@ -527,10 +1033,11 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             target,
             described.label,
             described.free,
-            height=30,
-            radius=4,
+            height=34,
+            radius=12,
             accent_color=getattr(self, "accent_color", None),
         )
+        btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._locked_storage_btn = btn
         self.selected_storage_path = target
         self.selected_is_standalone = not is_path_in_steam_library(target)
@@ -791,47 +1298,45 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         if self._refreshing or not hasattr(self, "_group_list"):
             return
         if not hasattr(self, "_collapsed_cats"):
-            self._collapsed_cats = {CAT_DLC, CAT_MUSIC, CAT_EXTRAS}
+            self._collapsed_cats = set()  # add-ons are visible by default in this view
         self._refreshing = True
         try:
             self._groups = self._collect_groups()
             if self._current_group not in self._groups:
                 self._current_group = None
-            # Base depots only: the content list would just repeat "Depots".
-            only_base = all(k == str(self.app_id) for k, g in self._groups.items() if g.depots)
-            self._left_pane.setVisible(not only_base)
-            self._left_div.setVisible(not only_base)
-            self._filter_edit.setVisible(not only_base)
+            self._filter_edit.setVisible(self._cs_filter_useful())
             self._fill_group_list()
             self._fill_depot_table()
             self._update_summary()
+            self._cs_sync_platform_active()
         finally:
             self._refreshing = False
         QTimer.singleShot(0, self._fit_height)
 
-    MAX_H = 540   # classic window height stays the maximum
-    MIN_H = 220
-    HEAD_H = 22   # "Content" / "Depots" header rows share this height
-    ROW_H = 30
+    def _has_addons(self) -> bool:
+        base = str(self.app_id)
+        return any(g.depots for key, g in self._groups.items() if key != base)
+
+    def _cs_filter_useful(self) -> bool:
+        """Filtering only helps with at least five actual add-on groups."""
+        base = str(self.app_id)
+        return sum(1 for key, g in self._groups.items() if key != base and g.depots) >= 5
+
+    MAX_H = 640
+    MIN_H = 520
 
     def _fit_height(self) -> None:
-        """Size the window to its content (every depot row), up to the classic 540 px.
+        """Size the window to its content, bounded to a compact 800x560-ish dialog.
 
         Stops adapting once the user resizes the window themselves.
         """
         if getattr(self, "_user_resized", False) or self.isMaximized() or not hasattr(self, "_body"):
             return
-        # Right pane: margins 8+6, header row, spacing, every depot row.
-        right = 8 + self.HEAD_H + 4 + max(self._depot_table.rowCount(), 1) * self.ROW_H + 6 + 2
-        left = 0
-        if self._left_pane.isVisible():
-            lst = self._group_list
-            rows = sum(max(lst.sizeHintForRow(i), 1) for i in range(lst.count()))
-            left = 8 + self.HEAD_H + 4 + rows + 2 * lst.frameWidth() + 2 * lst.spacing() * lst.count() + 6 + 8
-            if self._filter_edit.isVisible():
-                left += self._filter_edit.height() + 4
+        lst = self._group_list
+        rows = sum(max(lst.sizeHintForRow(i), 1) for i in range(lst.count()))
+        left = 8 + rows + 2 * lst.frameWidth() + 2 * lst.spacing() * lst.count() + 10
         chrome = self.height() - self._body.height()
-        target = max(self.MIN_H, min(self.MAX_H, chrome + max(left, right) + 2))
+        target = max(self.MIN_H, min(self.MAX_H, chrome + max(left, self._aside.sizeHint().height()) + 2))
         if abs(target - self.height()) > 2:
             self._fitting = True
             self.resize(self.width(), target)
@@ -839,9 +1344,9 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        # The content list widens with the window so long DLC names fit when maximised.
-        if hasattr(self, "_left_pane"):
-            self._left_pane.setFixedWidth(max(250, min(480, int(self.width() * 0.3))))
+        # The summary panel keeps its readable width while the depot content flexes.
+        if hasattr(self, "_aside"):
+            self._aside.setFixedWidth(max(272, min(340, int(self.width() * 0.34))))
         if (getattr(self, "_shown_once", False) and not getattr(self, "_fitting", False)
                 and event.oldSize().height() > 0 and event.size().height() != event.oldSize().height()):
             self._user_resized = True
@@ -868,23 +1373,13 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         order = {"ready": 0, "owned": 1, "no key": 2, "unreleased": 3}
         return (CAT_ORDER.index(g.category), g.key != str(self.app_id), order.get(g.status, 9), g.name.lower())
 
-    ALL_KEY = "__all__"
-
     def _add_separator(self) -> None:
+        # Plain spacing between sections - no decorative rule line.
         sep = QListWidgetItem()
         sep.setFlags(Qt.ItemFlag.NoItemFlags)
         sep.setData(R_HEADER, True)
-        sep.setSizeHint(QSize(0, 11))
+        sep.setSizeHint(QSize(0, 8))
         self._group_list.addItem(sep)
-        line = QFrame()
-        line.setStyleSheet("background: transparent;")
-        ll = QVBoxLayout(line)
-        ll.setContentsMargins(10, 5, 10, 5)
-        bar = QFrame()
-        bar.setFixedHeight(1)
-        bar.setStyleSheet("background: rgba(255,255,255,0.12);")
-        ll.addWidget(bar)
-        self._group_list.setItemWidget(sep, line)
 
     ROW_CHECKBOX_SIZE = 22
 
@@ -899,25 +1394,174 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         clipping.
         """
         cb = QCheckBox()
+        accent = (getattr(self, "_cs_theme_tokens", {}) or {}).get(
+            "accent", getattr(self, "accent_color", "#a1c9fd") or "#a1c9fd"
+        )
         cb.setStyleSheet(
             "QCheckBox { padding: 0px; margin: 0px; spacing: 0px; background: transparent; }"
+            f"QCheckBox:focus {{ border: 1px solid {accent}; border-radius: 5px; }}"
         )
         cb.setFixedSize(self.ROW_CHECKBOX_SIZE, self.ROW_CHECKBOX_SIZE)
         return cb
+
+    def _row_style(self, checked: bool) -> str:
+        # Borderless rows: tonal separation only, checked rows get an accent wash.
+        t = self._cs_theme_tokens
+        ac = QColor(t["accent"])
+        if checked:
+            bg = f"rgba({ac.red()}, {ac.green()}, {ac.blue()}, 0.14)"
+            hover = f"rgba({ac.red()}, {ac.green()}, {ac.blue()}, 0.20)"
+        else:
+            bg, hover = t["tint"], t["tint_hover"]
+        return (
+            f"QFrame#csRow {{ background: {bg}; border: none; border-radius: 12px; }}"
+            f"QFrame#csRow:hover {{ background: {hover}; }}"
+            "QLabel { background: transparent; }"
+        )
+
+    def _add_section_heading(self, text: str, select_all: bool = False) -> QListWidgetItem:
+        item = QListWidgetItem()
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        item.setData(R_HEADER, True)
+
+        if select_all and getattr(self, "_addons_heading_widget", None) is not None:
+            # Reuse the one heading widget: the filter inside it is never
+            # reparented per keystroke, so focus and caret survive typing.
+            w = self._addons_heading_widget
+            lbl = self._addons_heading_label
+            lbl.setText(text)
+            lbl.setAccessibleName(text)
+            self._select_all_btn = self._addons_select_all_btn
+            self._select_all_btn.setText("Clear" if self._all_addons_checked() else "Select all")
+            item.setSizeHint(QSize(0, 80 if not self._filter_edit.isHidden() else 40))
+            self._group_list.addItem(item)
+            self._group_list.setItemWidget(item, w)
+            self._addons_heading_item = item
+            state = getattr(self, "_filter_focus_state", None)
+            if state is not None and state[0] and not self._filter_edit.isHidden():
+                self._filter_edit.setFocus()
+                self._filter_edit.setCursorPosition(state[1])
+                if state[3] > 0:
+                    self._filter_edit.setSelection(state[2], state[3])
+            return item
+
+        if select_all:
+            # Build the one reused heading widget: label + Select all on the
+            # first row, the full-width filter field below it.
+            item.setSizeHint(QSize(0, 80 if not self._filter_edit.isHidden() else 40))
+            self._group_list.addItem(item)
+            box = QWidget()
+            box.setStyleSheet("background: transparent;")
+            vlay = QVBoxLayout(box)
+            vlay.setContentsMargins(4, 2, 4, 6)
+            vlay.setSpacing(6)
+            top = QHBoxLayout()
+            top.setContentsMargins(0, 0, 0, 0)
+            top.setSpacing(8)
+            lbl = QLabel(text)
+            lbl.setObjectName("csSection")
+            lbl.setAccessibleName(text)
+            top.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+            btn = QPushButton("Clear" if self._all_addons_checked() else "Select all")
+            btn.setObjectName("csPill")
+            btn.setFixedHeight(30)
+            btn.setAutoDefault(False)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setAccessibleName("Toggle every add-on")
+            btn.clicked.connect(self._toggle_all_addons)
+            self._select_all_btn = btn
+            top.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
+            vlay.addLayout(top)
+            vlay.addWidget(self._filter_edit)
+            self._addons_heading_widget = box
+            self._addons_heading_item = item
+            self._addons_heading_label = lbl
+            self._addons_select_all_btn = btn
+            self._group_list.setItemWidget(item, box)
+            return item
+
+        item.setSizeHint(QSize(0, 36))
+        self._group_list.addItem(item)
+        w = QWidget()
+        w.setStyleSheet("background: transparent;")
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(4, 2, 4, 0)
+        lay.setSpacing(8)
+        lbl = QLabel(text)
+        lbl.setObjectName("csSection")
+        lbl.setAccessibleName(text)
+        lay.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+        self._group_list.setItemWidget(item, w)
+        return item
+
+    def _add_depot_row(self, d: _Depot) -> QListWidgetItem:
+        """One base-game depot: checkbox, name, depot id, size."""
+        item = QListWidgetItem()
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        item.setData(R_HEADER, True)  # a row click never moves the group highlight
+        item.setSizeHint(QSize(0, 56))
+        self._group_list.addItem(item)
+
+        w = QFrame()
+        w.setObjectName("csRow")
+        w.setStyleSheet(self._row_style(d.checked))
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(4, 4, 12, 4)
+        lay.setSpacing(10)
+
+        cb = self._make_row_checkbox()
+        cb.setChecked(d.checked)
+        cb.setEnabled(d.selectable)
+        cb.setAccessibleName(d.name)
+        cb.setToolTip(d.tooltip or d.name)
+        if d.selectable:
+            cb.clicked.connect(lambda _c=False, row=d.row: self._click_depot_row(row))
+        self._row_checkboxes[("depot", d.depot_id)] = cb
+        lay.addWidget(cb, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        col = QVBoxLayout()
+        col.setSpacing(0)
+        name = _ElideLabel(d.name, Qt.TextElideMode.ElideRight)
+        name.setObjectName("csRowName")
+        name.setToolTip(d.tooltip or d.name)
+        col.addWidget(name)
+        sub = QLabel(f"Depot {d.depot_id}")
+        sub.setObjectName("csRowSub")
+        col.addWidget(sub)
+        lay.addLayout(col, 1)
+
+        surface = self._cs_theme_tokens["surface"]
+        if d.tag:
+            lay.addWidget(_tag(d.tag, surface), 0, Qt.AlignmentFlag.AlignVCenter)
+        if d.size_text:
+            sz = QLabel(d.size_text)
+            sz.setObjectName("csRowSize")
+            sz.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            lay.addWidget(sz, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._group_list.setItemWidget(item, w)
+        return item
+
+    def _click_depot_row(self, row: int) -> None:
+        # The table's own handler: owned / missing / unreleased guards, edition
+        # button turning "Custom", header totals, saved-selection flags.
+        self._cs_clear_platform_active()
+        self._click_source_row(row)
+        self._schedule_refresh()
 
     def _add_category_header(self, cat: str, cat_groups: List[_Group], collapsed: bool) -> None:
         hdr_item = QListWidgetItem()
         hdr_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
         hdr_item.setData(R_HEADER, True)
         hdr_item.setData(ROLE, f"__cat__:{cat}")
-        hdr_item.setSizeHint(QSize(0, 28))
+        hdr_item.setSizeHint(QSize(0, 32))
         self._group_list.addItem(hdr_item)
 
         w = QWidget()
         w.setStyleSheet("background: transparent;")
         w.setCursor(Qt.CursorShape.PointingHandCursor)
         lay = QHBoxLayout(w)
-        lay.setContentsMargins(6, 0, 6, 0)
+        lay.setContentsMargins(8, 0, 8, 0)
         lay.setSpacing(8)
 
         sel_depots = [d for g in cat_groups for d in g.selectable]
@@ -937,101 +1581,171 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
 
         arrow = "▸" if collapsed else "▾"
         lbl = QLabel(f"{arrow}  {CAT_HEADERS[cat]} ({len(cat_groups)})")
-        lbl.setStyleSheet(f"color: {MUTED}; font-size: 8.5pt; font-weight: 600; background: transparent;")
+        lbl.setStyleSheet(
+            f"color: {self._cs_theme_tokens['muted']}; font-size: 8.5pt;"
+            " font-weight: 600; background: transparent;"
+        )
         lay.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
 
         self._group_list.setItemWidget(hdr_item, w)
 
     def _fill_group_list(self) -> None:
-        """All | DLC | Soundtracks | Extras, each section collapsible with a tri-state checkbox."""
+        """Base game rows, then add-ons grouped by category (collapsible sections)."""
         lst = self._group_list
         scroll = lst.verticalScrollBar().value()
+        # Detach the reused Add-ons heading (filter inside it) so clear()
+        # cannot delete it; the filter's focus/caret are restored on reuse.
+        _filter = getattr(self, "_filter_edit", None)
+        if _filter is not None:
+            _sel_start = _filter.selectionStart()
+            _sel_len = len(_filter.selectedText()) if _sel_start >= 0 else 0
+            self._filter_focus_state = (_filter.hasFocus(), _filter.cursorPosition(), _sel_start, _sel_len)
+        _heading_item = getattr(self, "_addons_heading_item", None)
+        if _heading_item is not None and lst.row(_heading_item) >= 0:
+            lst.removeItemWidget(_heading_item)
+            # Qt queues deletion on removal, but this heading is reused.
+            QCoreApplication.removePostedEvents(self._addons_heading_widget, QEvent.Type.DeferredDelete.value)
+            self._addons_heading_item = None
         lst.blockSignals(True)
         lst.clear()
+        self._row_checkboxes: Dict[tuple, QCheckBox] = {}
+        self._select_all_btn = None
 
-        everything = _Group(self.ALL_KEY, "All", CAT_GAME,
-                            [d for g in self._groups.values() for d in g.depots])
-        all_item = QListWidgetItem()
-        all_item.setData(ROLE, self.ALL_KEY)
-        all_item.setSizeHint(QSize(0, 32))
-        lst.addItem(all_item)
-        lst.setItemWidget(all_item, self._make_group_row(everything))
-        if self._current_group is None:
-            lst.setCurrentItem(all_item)
+        base_key = str(self.app_id)
+        base = self._groups.get(base_key)
+        if base is not None and base.depots:
+            self._add_section_heading("Base game")
+            for depot in base.depots:
+                self._add_depot_row(depot)
 
-        base = str(self.app_id)
         by_cat: Dict[str, List[_Group]] = {}
-        for g in self._ordered_groups():
-            if g.key == base:
-                continue  # base depots are part of "All"
+        addons = [g for g in self._ordered_groups() if g.key != base_key]
+        for g in addons:
             by_cat.setdefault(g.category, []).append(g)
 
-        collapsed_set = getattr(self, "_collapsed_cats", set())
-        filtering = bool(self._group_filter)
-        for cat in CAT_ORDER:
-            cat_groups = by_cat.get(cat)
-            if not cat_groups:
-                continue
-            self._add_separator()
-            is_collapsed = (cat in collapsed_set) and not filtering
-            self._add_category_header(cat, cat_groups, is_collapsed)
-            if is_collapsed:
-                continue
-            for g in cat_groups:
-                item = QListWidgetItem()
-                item.setData(ROLE, g.key)
-                item.setSizeHint(QSize(0, 32))
-                lst.addItem(item)
-                lst.setItemWidget(item, self._make_group_row(g))
-                if g.key == self._current_group:
+        if addons or self._group_filter:
+            self._add_section_heading(f"Add-ons ({len(addons)})", select_all=True)
+            collapsed_set = getattr(self, "_collapsed_cats", set())
+            filtering = bool(self._group_filter)
+            # One add-on category needs no subheading under "Add-ons" (the
+            # common case: a single DLC section). Keep headers only to tell
+            # several categories apart.
+            show_cat_headers = len(by_cat) > 1
+            for cat in CAT_ORDER:
+                cat_groups = by_cat.get(cat)
+                if not cat_groups:
+                    continue
+                if show_cat_headers:
+                    self._add_separator()
+                    is_collapsed = (cat in collapsed_set) and not filtering
+                    self._add_category_header(cat, cat_groups, is_collapsed)
+                    if is_collapsed:
+                        continue
+                for g in cat_groups:
+                    item = QListWidgetItem()
+                    item.setData(ROLE, g.key)
+                    item.setSizeHint(QSize(0, 58))
+                    lst.addItem(item)
+                    lst.setItemWidget(item, self._make_group_row(g))
+                    if g.key == self._current_group:
+                        lst.setCurrentItem(item)
+
+        if lst.count() == 0:
+            self._add_section_heading("No depots available")
+
+        if self._current_group is not None:
+            for i in range(lst.count()):
+                item = lst.item(i)
+                if item is not None and str(item.data(ROLE) or "") == self._current_group:
                     lst.setCurrentItem(item)
+                    break
         lst.blockSignals(False)
         lst.verticalScrollBar().setValue(scroll)
 
+    def _all_addons_checked(self) -> bool:
+        sel = [
+            d for key, g in self._groups.items() if key != str(self.app_id)
+            for d in g.selectable
+        ]
+        return bool(sel) and all(d.checked for d in sel)
+
+    def _toggle_all_addons(self) -> None:
+        """Select or clear every add-on group, with the same consent as one row."""
+        groups = [g for key, g in self._groups.items() if key != str(self.app_id)]
+        sel = [d for g in groups for d in g.selectable]
+        if not sel:
+            return
+        target = sum(1 for d in sel if d.checked) < len(sel)
+        if target and any(d.tag == "owned" and not d.checked for d in sel):
+            from ui.dialogs.themed_message_box import confirm_steam_owned_override
+            if not confirm_steam_owned_override(self):
+                self._fill_group_list()
+                return
+        self._cs_clear_platform_active()
+        self._suppress_owned_confirm = True
+        try:
+            for d in sel:
+                if d.checked != target:
+                    self._click_source_row(d.row)
+        finally:
+            self._suppress_owned_confirm = False
+        self._schedule_refresh()
+
+    def _on_advanced_toggled(self, checked: bool) -> None:
+        self._content_stack.setCurrentIndex(1 if checked else 0)
+        self._advanced_btn.setText("Back to content" if checked else "Advanced: raw depot list")
+        self._advanced_btn.setAccessibleName("Show content groups" if checked else "Show raw depot list")
+        if checked:
+            self._scroll_to_highlight = False
+
     def _make_group_row(self, g: _Group) -> QWidget:
-        w = QWidget()
-        w.setStyleSheet("background: transparent;")
+        w = QFrame()
+        w.setObjectName("csRow")
+        w.setStyleSheet(self._row_style(g.checked_count > 0))
         lay = QHBoxLayout(w)
-        lay.setContentsMargins(6, 0, 6, 0)
-        lay.setSpacing(8)
+        lay.setContentsMargins(4, 4, 12, 4)
+        lay.setSpacing(10)
         cb = self._make_row_checkbox()
         sel = g.selectable
-        if g.key in (str(self.app_id), self.ALL_KEY):
-            # Base depots are picked individually on the right; keep the slot so names line up.
-            sp = cb.sizePolicy()
-            sp.setRetainSizeWhenHidden(True)
-            cb.setSizePolicy(sp)
-            cb.setVisible(False)
-        elif sel:
+        if sel:
             n = g.checked_count
             cb.setTristate(True)
             cb.setCheckState(
                 Qt.CheckState.Checked if n == len(sel) else (Qt.CheckState.PartiallyChecked if n else Qt.CheckState.Unchecked)
             )
             cb.clicked.connect(lambda _c, key=g.key: self._toggle_group(key))
+            cb.setAccessibleName(g.name)
+            self._row_checkboxes[("group", g.key)] = cb
         else:
             cb.setChecked(g.status == "owned")
             cb.setEnabled(False)
         lay.addWidget(cb, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        col = QVBoxLayout()
+        col.setSpacing(0)
         name = _ElideLabel(g.name, Qt.TextElideMode.ElideRight)
         full = g.full_name or g.name
-        if g.key == self.ALL_KEY:
-            name.setToolTip("Every depot of this game")
-        else:
-            name.setToolTip(full if g.key.startswith("name:") else f"{full}\nApp {g.key}")
-        name.setStyleSheet(f"color: {TEXT if sel else DIM}; font-size: 9pt; background: transparent;")
-        name.setMinimumHeight(24)
-        lay.addWidget(name, 1, Qt.AlignmentFlag.AlignVCenter)
+        name.setToolTip(full if g.key.startswith("name:") else f"{full}\nApp {g.key}")
+        name.setObjectName("csRowName")
+        col.addWidget(name)
+        count = len(g.depots)
+        sub = QLabel(f"{CAT_HEADERS.get(g.category, 'Content')} · {count} depot{'s' if count != 1 else ''}")
+        sub.setObjectName("csRowSub")
+        col.addWidget(sub)
+        lay.addLayout(col, 1)
+
+        surface = self._cs_theme_tokens["surface"]
         if sel:
             if all(d.tag == "owned" for d in g.depots):
-                lay.addWidget(_tag("owned"), 0, Qt.AlignmentFlag.AlignVCenter)
+                lay.addWidget(_tag("owned", surface), 0, Qt.AlignmentFlag.AlignVCenter)
             total = g.picked_size or g.total_size
             if total >= 1_000_000:  # sub-MB entries are license stubs, not downloads
                 sz = QLabel(_fmt_size(total))
-                sz.setStyleSheet(f"color: {MUTED}; font-size: 8pt; background: transparent;")
+                sz.setObjectName("csRowSize")
+                sz.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 lay.addWidget(sz, 0, Qt.AlignmentFlag.AlignVCenter)
         else:
-            lay.addWidget(_tag(g.status), 0, Qt.AlignmentFlag.AlignVCenter)
+            lay.addWidget(_tag(g.status, surface), 0, Qt.AlignmentFlag.AlignVCenter)
         return w
 
     def _ordered_depots(self) -> List[tuple]:
@@ -1058,10 +1772,12 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
 
         sel = [d for _k, d in rows if d.selectable]
         picked = [d for d in sel if d.checked and d.tag != "license"]
-        self._detail_title.setFullText("Depots")
+        group = self._groups.get(hl_key) if hl_key else None
+        self._detail_title.setFullText(group.name if group is not None else "All depots")
         self._detail_sub.setText(
             f"{len(picked)} of {len(sel)} depot{'s' if len(sel) != 1 else ''} · {_fmt_size(sum(d.size for d in picked))}"
         )
+        t = self._cs_theme_tokens
 
         tbl.setRowCount(0)
         tbl.setRowCount(len(rows))
@@ -1074,16 +1790,16 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             id_item.setFlags(Qt.ItemFlag.ItemIsEnabled | (Qt.ItemFlag.ItemIsUserCheckable if d.selectable else Qt.ItemFlag.NoItemFlags))
             id_item.setCheckState(Qt.CheckState.Checked if d.checked else Qt.CheckState.Unchecked)
             id_item.setData(ROLE, d.row)
-            id_item.setForeground(QColor(255, 255, 255, 120))
+            id_item.setForeground(QColor(t["muted"]))
             name_item = QTableWidgetItem(d.name)
-            name_item.setForeground(QColor(TEXT))
+            name_item.setForeground(QColor(t["ink"]))
             if not d.icon.isNull():
                 name_item.setIcon(d.icon)
             name_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             size_item = QTableWidgetItem(d.size_text)
             size_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            size_item.setForeground(QColor(255, 255, 255, 140))
+            size_item.setForeground(QColor(t["muted"]))
             tip = d.tooltip or d.name
             for itm in (id_item, name_item, size_item):
                 itm.setToolTip(tip)
@@ -1107,10 +1823,10 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
                     hl.addWidget(ic, 0, Qt.AlignmentFlag.AlignVCenter)
                 lbl = _ElideLabel(d.name, Qt.TextElideMode.ElideMiddle)
                 lbl.setToolTip(tip)
-                lbl.setStyleSheet(f"color: {TEXT if d.selectable else DIM}; background: transparent;")
+                lbl.setStyleSheet(f"color: {t['ink'] if d.selectable else t['muted']}; background: transparent;")
                 hl.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
                 if d.tag:
-                    hl.addWidget(_tag(d.tag), 0, Qt.AlignmentFlag.AlignVCenter)
+                    hl.addWidget(_tag(d.tag, t["surface"]), 0, Qt.AlignmentFlag.AlignVCenter)
                 name_item.setText("")
                 name_item.setIcon(QIcon())
                 tbl.setCellWidget(r, 1, holder)
@@ -1124,14 +1840,15 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         summary = getattr(self, "_summary", None)
         if summary is None:
             return
-        picked_groups = [g for g in self._groups.values() if g.checked_count]
-        picked = [d for g in picked_groups for d in g.depots if d.checked and d.selectable and d.tag != "license"]
-        total = sum(d.size for d in picked)
-        if self._left_pane.isVisible():
-            lead = f"{len(picked_groups)} group{'s' if len(picked_groups) != 1 else ''} · "
-        else:
-            lead = ""
-        summary.setText(f"{lead}{len(picked)} depot{'s' if len(picked) != 1 else ''} · {_fmt_size(total)}")
+        picked = [
+            d for g in self._groups.values() for d in g.depots
+            if d.checked and d.selectable and d.tag != "license"
+        ]
+        summary.setText(_fmt_size(sum(d.size for d in picked)))
+        sub = getattr(self, "_summary_sub", None)
+        if sub is not None:
+            n = len(picked)
+            sub.setText(f"{n} depot{'s' if n != 1 else ''} selected" if n else "Nothing selected")
 
     # -------------------------------------------------------- interactions
     def _on_filter(self, text: str) -> None:
@@ -1150,6 +1867,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             if not confirm_steam_owned_override(self):
                 self._fill_group_list()
                 return
+        self._cs_clear_platform_active()
         self._suppress_owned_confirm = True
         try:
             for d in sel:
@@ -1180,14 +1898,8 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         if item.data(R_HEADER):
             return
         key = role_val
-        if key == self.ALL_KEY or key == self._current_group:
-            self._current_group = None
-            self._group_list.blockSignals(True)
-            self._group_list.setCurrentRow(0)  # "All"
-            self._group_list.blockSignals(False)
-        else:
-            self._current_group = key
-            self._scroll_to_highlight = True
+        self._current_group = None if key == self._current_group else key
+        self._scroll_to_highlight = self._current_group is not None
         self._fill_depot_table()
 
     def _click_source_row(self, row: int) -> None:
@@ -1199,6 +1911,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         item = self._depot_table.item(r, 0)
         if item is None or not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
             return
+        self._cs_clear_platform_active()
         self._click_source_row(int(item.data(ROLE)))
         self._schedule_refresh()
 
@@ -1213,6 +1926,7 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             if not confirm_steam_owned_override(self):
                 self._fill_group_list()
                 return
+        self._cs_clear_platform_active()
         self._suppress_owned_confirm = True
         try:
             for d in sel:

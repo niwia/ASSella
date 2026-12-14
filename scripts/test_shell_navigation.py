@@ -121,7 +121,7 @@ class ShellNavigationTests(unittest.TestCase):
 
     # -- bare real-layout main window (adapted from test_balanced_screens) --
 
-    def make_window(self, background=DARK_BG):
+    def make_window(self, background=DARK_BG, game_manager=None):
         from PyQt6.QtCore import QObject, QTimer
         from PyQt6.QtWidgets import QMainWindow
 
@@ -168,7 +168,11 @@ class ShellNavigationTests(unittest.TestCase):
         mw.task_manager = FakeTaskManager(mw)
         mw.ui_state = UIStateManager(mw)
         mw.job_queue = JobQueueManager(mw)
-        mw.game_manager = None
+        mw.game_manager = game_manager
+        if game_manager is not None:
+            # _do_update_stats would otherwise drive the real status
+            # refresh against the bare harness.
+            mw.refresh_system_status = lambda: None
         mw.update_check_timer = QTimer(mw)
         mw.update_check_timer.setSingleShot(True)
         mw.stats_task_runner = None
@@ -540,6 +544,119 @@ class ShellNavigationTests(unittest.TestCase):
             bar._sync_star_timer()
         self.assertFalse(bar._star_timer.isActive())
 
+    # -- default window size / compact resize retained -----------------------------------
+
+    def test_default_window_size_800x540_both_paths_and_compact_retained(self):
+        from unittest.mock import patch
+
+        from PyQt6.QtCore import QRect
+        from PyQt6.QtWidgets import QApplication
+
+        mw = self.make_window()
+
+        class _Screen:
+            def availableGeometry(self):  # noqa: N802 - Qt naming
+                return QRect(0, 0, 1920, 1080)
+
+        with patch.object(QApplication, "primaryScreen", return_value=_Screen()):
+            mw._setup_window_properties()
+        self.assertEqual((mw.width(), mw.height()), (800, 540))
+
+        with patch.object(QApplication, "primaryScreen", return_value=None):
+            mw._setup_window_properties()
+        self.assertEqual((mw.width(), mw.height()), (800, 540))
+
+        # Compact stays reachable: nothing forces the 540 default back.
+        self.assertLess(mw.minimumHeight(), 540)
+        mw.resize(800, 410)
+        self.app.processEvents()
+        self.assertEqual((mw.width(), mw.height()), (800, 410))
+
+    # -- navigation sky photo (bundled / custom override / fallback) ---------------------
+
+    def test_navigation_sky_bundled_custom_override_and_fallback(self):
+        import tempfile
+        from unittest.mock import patch
+
+        from PyQt6.QtGui import QColor, QPixmap
+
+        mw = self.make_window()
+        bar = mw.bottom_titlebar
+
+        # Bundled photograph, loaded once at startup and cached.
+        self.assertFalse(bar._sky_pixmap.isNull())
+        self.assertFalse(bar._sky_is_custom)
+        self.assertEqual(bar._sky_pixmap.width(), 2000)
+        image = bar.grab().toImage()
+        top_colours = {
+            image.pixelColor(x, 2).name() for x in range(0, bar.width(), 7)
+        }
+        self.assertGreater(
+            len(top_colours), 8, "bundled sky must paint photographic variation"
+        )
+        # No file IO per frame: repainting never re-resolves the override.
+        with patch("ui.bottom_titlebar.get_data_file_path") as resolve:
+            bar.update()
+            bar.grab()
+            bar.grab()
+            resolve.assert_not_called()
+
+        with tempfile.TemporaryDirectory(prefix="nav-sky-") as tmp:
+            root = Path(tmp)
+            # PNG content in the .jpg-named override file loads by content.
+            override = root / "navigation-background.jpg"
+            solid = QPixmap(400, 100)
+            solid.fill(QColor("#ff00ff"))
+            self.assertTrue(solid.save(str(override), "PNG"))
+            with patch(
+                "ui.bottom_titlebar.get_data_file_path", return_value=override
+            ):
+                loaded, is_custom = bar._load_navigation_sky()
+            self.assertTrue(is_custom)
+            self.assertFalse(loaded.isNull())
+
+            # Custom image: painted (theme-washed), with NO synthetic
+            # grey fleck overlay on top of it.
+            bar._sky_pixmap, bar._sky_is_custom = loaded, True
+            fleck_calls = []
+            bar._star_field.draw = lambda *a, **k: fleck_calls.append(1)
+            self.app.processEvents()
+            custom_image = bar.grab().toImage()
+            self.assertEqual(fleck_calls, [])
+            sample = custom_image.pixelColor(bar.width() // 2, 2)
+            self.assertGreater(sample.red(), 45, sample.name())
+            self.assertGreater(sample.blue(), 45, sample.name())
+            self.assertLess(sample.green(), 60, sample.name())
+
+            # Light theme: the wash follows the surface colour, so the
+            # same photo sits behind dark ink instead of the dark wash.
+            mw.background_color = "#f5f7fa"
+            bar._apply_style()
+            self.assertEqual(bar._sky_overlay.alpha(), 212)
+            self.assertGreater(bar._sky_overlay.lightness(), 128)
+            light_sample = bar.grab().toImage().pixelColor(bar.width() // 2, 2)
+            self.assertGreater(light_sample.green(), 150, light_sample.name())
+            mw.background_color = DARK_BG
+            bar._apply_style()
+            del bar._star_field.draw
+
+            # Corrupt override falls back to the bundled sky...
+            corrupt = root / "navigation-background.jpg"
+            corrupt.write_bytes(b"not an image")
+            with patch(
+                "ui.bottom_titlebar.get_data_file_path", return_value=corrupt
+            ):
+                loaded, is_custom = bar._load_navigation_sky()
+            self.assertFalse(is_custom)
+            self.assertEqual(loaded.width(), 2000)
+
+            # ...and with no image at all the synthetic flecks take over.
+            bar._sky_pixmap = QPixmap()
+            fleck_calls = []
+            bar._star_field.draw = lambda *a, **k: fleck_calls.append(1)
+            bar.grab()
+            self.assertEqual(len(fleck_calls), 1)
+
     # -- strip click handlers must be void ---------------------------------------------
 
     def test_strip_clickable_labels_tolerate_non_none_handler_returns(self):
@@ -579,6 +696,37 @@ class ShellNavigationTests(unittest.TestCase):
                 ("settings", "Providers"),
             ],
         )
+
+    # -- status dot rings -----------------------------------------------------------
+
+    def test_status_dot_paints_hollow_ring_all_statuses(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtGui import QColor
+        from ui.main_window_mixins.system_status import _StatusDot
+
+        for color in ("#ff0000", "#00ff00", "#888888"):
+            with self.subTest(color=color):
+                dot = _StatusDot()
+                dot.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+                dot.set_color(color)
+                dot.show()
+                self.app.processEvents()
+                pixmap = dot.grab()
+                image = pixmap.toImage()
+                self.assertFalse(image.isNull())
+                # Ring edge carries the colour; the centre stays hollow.
+                edge = image.pixelColor(3, 0)
+                self.assertGreater(edge.alpha(), 160)
+                self.assertEqual(edge.name(), QColor(color).name())
+                centre = image.pixelColor(3, 3)
+                self.assertEqual(centre.alpha(), 0, (color, centre.name()))
+                # Still decorative only: never clickable/focusable.
+                self.assertTrue(
+                    dot.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                )
+                self.assertEqual(dot.focusPolicy(), Qt.FocusPolicy.NoFocus)
+                dot.deleteLater()
+        self.app.processEvents()
 
     # -- settings persistence ------------------------------------------------------
 
@@ -944,6 +1092,274 @@ class ShellNavigationTests(unittest.TestCase):
         self.assertFalse(mw.isVisible())
         if mw in self._windows:
             self._windows.remove(mw)
+
+    # -- embedded accept() must route through the shell ---------------------------------------------------
+    #
+    # Regression (blank centred titlebar after a game update): the
+    # embedded Settings/Library pages are plain widgets, so the inherited
+    # QDialog.accept() merely hid the page while the shell still claimed
+    # that page was active -- Home sections stayed hidden and only the
+    # titlebar remained, stretched down the window.  Accept (the path
+    # library/actions.py takes after queueing/configuring) must navigate
+    # like Esc/reject does: Downloads for a queued job, Home otherwise.
+
+    def _assert_home_visible_at_compact_size(self, mw):
+        self.app.processEvents()
+        self.assertEqual(mw._shell_page, "home")
+        self.assertEqual((mw.width(), mw.height()), (800, 410))
+        self.assertTrue(mw.bottom_titlebar.isVisible())
+        self.assertEqual(mw.bottom_titlebar.y(), 0)
+        self.assertTrue(mw.main_container.isVisible())
+        self.assertTrue(mw.bottom_widget.isVisible())
+        self.assertTrue(mw.simplified_terminal.isVisible())
+        self.assertTrue(mw.simplified_terminal.panel_mid.isVisible())
+        self.assertTrue(mw.simplified_terminal.refresh_updates_btn.isVisible())
+
+    def test_embedded_settings_accept_returns_home(self):
+        mw = self.make_window()
+        mw.resize(800, 410)
+        self.app.processEvents()
+        mw.open_settings()
+        self.app.processEvents()
+        dialog = mw._settings_dialog
+        self.assertIsNotNone(dialog)
+        self.assertEqual(mw._shell_page, "settings")
+        self.assertTrue(dialog.isVisible())
+        self.assertFalse(mw.main_container.isVisible())
+
+        dialog.accept()
+        self._assert_home_visible_at_compact_size(mw)
+        self.assertFalse(dialog.isVisible())
+        self.assertTrue(getattr(dialog, "_embedded_paused", False))
+
+        # A second (stale) accept on the paused page stays a no-op.
+        dialog.accept()
+        self._assert_home_visible_at_compact_size(mw)
+
+    def test_embedded_library_accept_without_job_returns_home(self):
+        mw = self.make_window()
+        mw.resize(800, 410)
+        self.app.processEvents()
+        mw.open_game_library()
+        self.app.processEvents()
+        library = mw._library_dialog
+        self.assertIsNotNone(library)
+        self.assertEqual(mw._shell_page, "library")
+        self.assertTrue(library.isVisible())
+        self.assertEqual(mw.job_queue.job_queue, [])
+        self.assertFalse(mw.task_manager.is_processing)
+
+        library.accept()
+        self._assert_home_visible_at_compact_size(mw)
+        self.assertFalse(library.isVisible())
+        self.assertTrue(getattr(library, "_embedded_paused", False))
+
+    def test_embedded_library_accept_with_queued_job_opens_downloads(self):
+        mw = self.make_window()
+        mw.resize(800, 410)
+        self.app.processEvents()
+        mw.open_game_library()
+        self.app.processEvents()
+        library = mw._library_dialog
+        self.assertIsNotNone(library)
+
+        # The actions.py queued path: add_job() has just run (job waiting
+        # in the queue) and the accept is marked for Downloads.
+        mw.job_queue.job_queue.append(
+            {
+                "path": "/tmp/game.zip",
+                "metadata": {"game_name": "Game Alpha", "appid": "480"},
+            }
+        )
+        library._embedded_accept_target = "downloads"
+        library.accept()
+        self.app.processEvents()
+
+        self.assertEqual(mw._shell_page, "downloads")
+        self.assertEqual((mw.width(), mw.height()), (800, 410))
+        self.assertIsNotNone(mw.downloads_surface)
+        self.assertTrue(mw.downloads_surface.isVisible())
+        self.assertTrue(mw.bottom_titlebar.isVisible())
+        self.assertEqual(mw.bottom_titlebar.y(), 0)
+        self.assertFalse(library.isVisible())
+        self.assertTrue(getattr(library, "_embedded_paused", False))
+        self.assertFalse(mw.main_container.isVisible())
+
+    def test_paused_embedded_library_accept_does_not_navigate(self):
+        mw = self.make_window()
+        mw.resize(800, 410)
+        self.app.processEvents()
+        mw.open_game_library()
+        self.app.processEvents()
+        library = mw._library_dialog
+        mw.open_downloads_surface()
+        self.app.processEvents()
+        self.assertEqual(mw._shell_page, "downloads")
+        self.assertTrue(getattr(library, "_embedded_paused", False))
+
+        # A stale background completion accepting the hidden page must
+        # not yank the user away from Downloads.
+        library.accept()
+        self.app.processEvents()
+        self.assertEqual(mw._shell_page, "downloads")
+        self.assertTrue(mw.downloads_surface.isVisible())
+        self.assertFalse(library.isVisible())
+
+    def test_standalone_library_accept_still_closes_as_dialog(self):
+        from PyQt6.QtWidgets import QDialog
+
+        from ui.dialogs.gamelibrary import GameLibraryDialog
+
+        mw = self.make_window()
+        original_scan = GameLibraryDialog._trigger_steam_scan
+        GameLibraryDialog._trigger_steam_scan = lambda self: None
+        try:
+            library = GameLibraryDialog(mw)
+        finally:
+            GameLibraryDialog._trigger_steam_scan = original_scan
+        self._windows.append(library)
+        library.show()
+        self.app.processEvents()
+        self.assertFalse(getattr(library, "_embedded", True))
+        self.assertEqual(mw._shell_page, "home")
+
+        library.accept()
+        self.app.processEvents()
+        self.assertEqual(library.result(), QDialog.DialogCode.Accepted)
+        self.assertFalse(library.isVisible())
+        self.assertEqual(mw._shell_page, "home")
+        self.assertIsNone(mw._library_dialog)
+
+    # -- "Check again" real click: visible feedback + correct completion ----------------------------------
+
+    def _fake_update_gm(self, parent, games, early_exit=False):
+        from PyQt6.QtCore import QObject, pyqtSignal
+
+        class FakeGM(QObject):
+            library_updated = pyqtSignal()
+            game_update_status_changed = pyqtSignal(str, str)
+            scan_complete = pyqtSignal(int)
+            update_check_started = pyqtSignal()
+            all_updates_checked = pyqtSignal()
+            update_checks_finished = pyqtSignal()
+
+            def __init__(self):
+                super().__init__(parent)
+                self.games = games
+                self.is_scanning = False
+                self.manifest_check_task = None
+                self.manifest_check_runner = None
+                self.check_calls = []
+                self._early_exit = early_exit
+
+            def check_game_updates_async(self, is_periodic=False, force_refresh=False):
+                self.check_calls.append((is_periodic, force_refresh))
+                if self._early_exit:
+                    # Real GameManager early exit: no manifest games, so
+                    # no started signal -- all_updates_checked fires and
+                    # the AT0-M tail follows behind update_checks_finished.
+                    self.all_updates_checked.emit()
+                else:
+                    self.manifest_check_task = object()
+                    self.manifest_check_runner = object()
+                    self.update_check_started.emit()
+
+            def finish_manifest_stage(self):
+                self.manifest_check_task = None
+                self.manifest_check_runner = None
+                self.all_updates_checked.emit()
+
+        return FakeGM()
+
+    def _pump(self, rounds=6):
+        for _ in range(rounds):
+            self.app.processEvents()
+
+    def test_check_again_real_click_feedback_and_completion(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+
+        games = [
+            {"appid": "480", "game_name": "Spacewar", "update_status": "update_available"},
+            {"appid": "570", "game_name": "Dota 2", "update_status": "up_to_date"},
+            {"appid": "730", "game_name": "Standalone", "update_status": "standalone"},
+        ]
+        gm = self._fake_update_gm(None, games)
+        mw = self.make_window(game_manager=gm)
+        mw.resize(800, 410)
+        self._pump()
+        btn = mw.simplified_terminal.refresh_updates_btn
+        self.assertTrue(btn.isVisible())
+        self.assertTrue(btn.isEnabled())
+        self.assertEqual(btn.text(), "Check again")
+
+        # A genuine mouse click (not .click()): press+release at centre.
+        QTest.mouseClick(btn, Qt.MouseButton.LeftButton, pos=btn.rect().center())
+        self._pump()
+
+        # The click reached force_check_all_updates exactly once, forced.
+        self.assertEqual(gm.check_calls, [(False, True)])
+        # Cache/display policy unchanged: pending + standalone kept,
+        # the up-to-date game reset for re-verification.
+        self.assertEqual(games[0]["update_status"], "update_available")
+        self.assertEqual(games[1]["update_status"], "checking")
+        self.assertEqual(games[2]["update_status"], "standalone")
+        # Visible feedback while the check runs.
+        self.assertTrue(getattr(btn, "_is_loading", False))
+        self.assertFalse(btn.isEnabled())
+        self.assertEqual(btn.text(), "")
+
+        # Manifest stage done (all_updates_checked) but the AT0-M tail
+        # is still running: completion is NOT yet due.
+        gm.finish_manifest_stage()
+        self._pump()
+        self.assertTrue(
+            getattr(btn, "_is_loading", False),
+            "spinner must survive until update_checks_finished",
+        )
+        self.assertFalse(btn.isEnabled())
+        self.assertEqual(btn.text(), "")
+
+        gm.update_checks_finished.emit()
+        self._pump()
+        self.assertFalse(getattr(btn, "_is_loading", True))
+        self.assertTrue(btn.isEnabled())
+        self.assertEqual(btn.text(), "Check again")
+
+    def test_check_again_early_exit_path_shows_feedback_until_final_stage(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+
+        games = [
+            {"appid": "480", "game_name": "Spacewar", "update_status": "up_to_date"},
+        ]
+        gm = self._fake_update_gm(None, games, early_exit=True)
+        mw = self.make_window(game_manager=gm)
+        mw.resize(800, 410)
+        self._pump()
+        btn = mw.simplified_terminal.refresh_updates_btn
+        self.assertTrue(btn.isVisible())
+        self.assertTrue(btn.isEnabled())
+
+        QTest.mouseClick(btn, Qt.MouseButton.LeftButton, pos=btn.rect().center())
+        self._pump()
+
+        self.assertEqual(gm.check_calls, [(False, True)])
+        # Silent-refresh regression: the early-exit all_updates_checked
+        # must not instantly clear the feedback -- the AT0-M tail is
+        # still running behind update_checks_finished.
+        self.assertTrue(
+            getattr(btn, "_is_loading", False),
+            "manual check must show loading on the early-exit path",
+        )
+        self.assertFalse(btn.isEnabled())
+        self.assertEqual(btn.text(), "")
+
+        gm.update_checks_finished.emit()
+        self._pump()
+        self.assertFalse(getattr(btn, "_is_loading", True))
+        self.assertTrue(btn.isEnabled())
+        self.assertEqual(btn.text(), "Check again")
 
     # -- modal callers keep standalone Settings -------------------------------------------------------------
 
@@ -1347,6 +1763,16 @@ class ShellNavigationTests(unittest.TestCase):
             mw.show()
             self.app.processEvents()
             self.assertEqual((mw.width(), mw.height()), (800, 410))
+
+            # The opt-in captures must show the starry navigation sky:
+            # the top strip (y=2, above every tab/icon) is photographic
+            # variation, never the flat bar surface colour.
+            bar_image = mw.bottom_titlebar.grab().toImage()
+            top_colours = {
+                bar_image.pixelColor(x, 2).name()
+                for x in range(0, mw.bottom_titlebar.width(), 7)
+            }
+            self.assertGreater(len(top_colours), 4, "navigation sky not visible")
 
             # Populated Home lists (fixture rows, still offline).
             mw.game_manager = SimpleNamespace(

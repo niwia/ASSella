@@ -3,10 +3,13 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtWidgets import QListWidgetItem
 
 from ui.dialogs.library.widgets import (
+    CARD_GAP,
+    CARD_HEIGHT,
+    CARD_MIN_WIDTH,
     GameItemWidget,
     GameTileWidget,
     GameCompactWidget,
@@ -403,6 +406,8 @@ class LibraryFilterSortMixin:
                     visible_size += int(data.get("size_on_disk") or 0)
         finally:
             self.games_list.setUpdatesEnabled(True)
+            # Icon-grid cells reflow around hidden cards.
+            self.games_list.scheduleDelayedItemsLayout()
 
         if searching:
             self._prune_selection_to_visible()
@@ -717,6 +722,10 @@ class LibraryFilterSortMixin:
                 self._add_game_to_list(game)
         finally:
             self.games_list.setUpdatesEnabled(True)
+
+        _schedule_grid = getattr(self, "_schedule_grid_update", None)
+        if callable(_schedule_grid):
+            _schedule_grid()
 
         self._initial_refresh_done = True
         self._refreshing = False
@@ -1087,6 +1096,7 @@ class LibraryFilterSortMixin:
                         item.setHidden(not matches)
         finally:
             self.games_list.setUpdatesEnabled(True)
+            self.games_list.scheduleDelayedItemsLayout()
 
         # Trigger batch image loader for newly added items
         if getattr(self, "_pending_image_fetches", None):
@@ -1129,7 +1139,11 @@ class LibraryFilterSortMixin:
 
         item = QListWidgetItem()
         item.setData(Qt.ItemDataRole.UserRole, game)
-        item.setSizeHint(widget.sizeHint())
+        _grid = self.games_list.gridSize()
+        if _grid.isValid() and _grid.width() > CARD_MIN_WIDTH:
+            item.setSizeHint(QSize(max(CARD_MIN_WIDTH, _grid.width() - CARD_GAP), CARD_HEIGHT))
+        else:
+            item.setSizeHint(widget.sizeHint())
         if row is None or row >= self.games_list.count():
             self.games_list.addItem(item)
         else:

@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ui.assets import MINIMIZE, MAXIMIZE, POWER_SVG
+from ui.assets import CLOSE, MAXIMIZE, MINIMIZE
 from ui.theme import _mix, _readable_on
 from utils.color_utils import get_best_foreground_color
 from utils.settings import get_settings
@@ -70,10 +70,16 @@ class DialogTitleBar(QFrame):
 
         if self.can_maximize:
             self.maximize_btn = self._create_svg_button(MAXIMIZE, self._toggle_maximize, "Maximize")
+            # Flat + non-default so it cannot take the raised :default button
+            # look (or Enter) from the dialog; focus stays keyboard-reachable.
+            self.maximize_btn.setFlat(True)
             layout.addWidget(self.maximize_btn)
 
+        # Child dialogs always close with an X (the main window keeps its
+        # power button in BottomTitleBar); use_power_close is kept only so
+        # existing callers passing it keep working.
         self.close_btn = self._create_svg_button(
-            POWER_SVG, self._on_close, "Close"
+            CLOSE, self._on_close, "Close"
         )
         layout.addWidget(self.close_btn)
 
@@ -95,6 +101,15 @@ class DialogTitleBar(QFrame):
         btn.setToolTip(tooltip)
         btn.setFixedSize(22, 22)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        # Keyboard-focusable and never the dialog's default button (Enter
+        # must not trigger a window control).
+        btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        btn.setAutoDefault(False)
+        # Show the glyph from creation; update_style()/update_accent_color()
+        # later rebuild the same pixmap in the themed ink.
+        pixmap = self._build_svg_pixmap(svg_data, self._ink)
+        btn.setIcon(QIcon(pixmap))
+        btn.setIconSize(pixmap.size())
         btn.setStyleSheet("background-color: transparent; border: 1px solid transparent; border-radius: 6px; padding: 2px; margin: 0px;")
         if on_click:
             btn.clicked.connect(on_click)
@@ -118,7 +133,7 @@ class DialogTitleBar(QFrame):
                 background-color: rgba({ink.red()}, {ink.green()}, {ink.blue()}, 0.16);
             }}
             QPushButton:focus {{
-                border: 1px solid {focus.name()};
+                background-color: rgba({focus.red()}, {focus.green()}, {focus.blue()}, 0.22);
             }}
             QPushButton:disabled {{
                 background-color: transparent;
@@ -198,7 +213,7 @@ class DialogTitleBar(QFrame):
         for btn, svg in [
             (self.minimize_btn, MINIMIZE),
             (self.maximize_btn, MAXIMIZE),
-            (self.close_btn, POWER_SVG),
+            (self.close_btn, CLOSE),
         ]:
             if btn:
                 pixmap = self._build_svg_pixmap(svg, ink)
@@ -226,7 +241,7 @@ class DialogTitleBar(QFrame):
         for btn, svg in [
             (self.minimize_btn, MINIMIZE),
             (self.maximize_btn, MAXIMIZE),
-            (self.close_btn, POWER_SVG),
+            (self.close_btn, CLOSE),
         ]:
             if btn:
                 pixmap = self._build_svg_pixmap(svg, self._ink)

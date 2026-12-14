@@ -70,6 +70,8 @@ class SettingsDialog(QDialog):
         self.assfixer_done_signal.connect(self._handle_assfixer_check_done)
         self.assfixer_repair_done_signal.connect(self._handle_assfixer_repair_done)
         self.sls_version_check_signal.connect(self._handle_sls_version_check_done)
+        if hasattr(parent, "refresh_system_status_signal"):
+            parent.refresh_system_status_signal.connect(self._refresh_visible_health)
         self._initial_tab = initial_tab
         self._initial_subtab = ""
         # Last non-Health page shown (embedded Health is a top-level shell
@@ -306,6 +308,15 @@ class SettingsDialog(QDialog):
                 return
         else:
             self.tab_widget.setCurrentIndex(idx)
+        self._refresh_visible_health()
+
+    def _refresh_visible_health(self) -> None:
+        # Re-showing Health must re-apply live status: the page is built
+        # once and reused (embedded), so tiles would otherwise keep the
+        # state from their first build. Automatic applies are cached-only
+        # (no network, no worker), so repeated triggers stay cheap.
+        if self.tab_widget.currentIndex() == self._health_tab_index and getattr(self, "health_sls_ver_btn", None) is not None:
+            tabs.refresh_health_tab_status(self, automatic=True)
 
     def show_settings_page(self, initial_tab: Optional[str] = None) -> None:
         """Return from Health to the previous (or requested) Settings page."""
@@ -872,7 +883,12 @@ class SettingsDialog(QDialog):
         tab_name = self.tab_widget.tabText(index)
         if tab_name and tab_name.lower() != "health":
             self._last_non_health_tab = tab_name
-        if (
+        if tab_name == "Health":
+            # Sidebar arrival on an already-built page: refresh its tiles
+            # from the cache only (no duplicate boot network check).
+            if getattr(self, "health_sls_ver_btn", None) is not None:
+                tabs.refresh_health_tab_status(self, automatic=True)
+        elif (
             tab_name == "Providers"
             and not self.morrenus_tab_initialized
         ):
@@ -1191,7 +1207,16 @@ class SettingsDialog(QDialog):
             timer.start(2000)
 
     def accept(self) -> None:
-        """Save all settings and close."""
+        """Save all settings and close.
+
+        Embedded, accept() must go Home through the shell like reject()
+        does: the inherited QDialog.accept() would only hide the page
+        and leave the shell on an invisible Settings page (blank window
+        with just the centred titlebar).  Paused pages fall through to
+        the save-once guard below, unchanged.
+        """
+        if getattr(self, "_embedded", False) and self._show_home_from_embedded():
+            return
         if getattr(self, "_closing_saved", False):
             return
         self._closing_saved = True

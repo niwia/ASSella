@@ -162,7 +162,7 @@ jobs:
           app = QApplication(["-platform", "offscreen"])
           from utils.paths import Paths
           print(f"Resource base: {Paths.BASE_DIR}")
-          required = ["version", "logo/accela.png", "logo/icon.png"]
+          required = ["version", "logo/accela.png", "logo/icon.png", "night-sky.jpg"]
           missing = [r for r in required if not Paths.resource(r).exists()]
           if missing:
               print(f"::error::Missing required resources: {missing}")
@@ -313,7 +313,12 @@ jobs:
                        test_library_dlc_update_regressions \
                        test_required_proxy_dispatch test_depot_selection_privacy \
                        test_download_selection_snapshot \
-                       test_stealth_proxy_callers test_pics_unavailable; do
+                       test_stealth_proxy_callers test_pics_unavailable \
+                       test_balanced_screens test_balanced_theme \
+                       test_dashboard_widgets test_downloads_artwork \
+                       test_downloads_preview test_downloads_surface \
+                       test_game_details_lazy test_home_search \
+                       test_library_search test_shell_navigation; do
             echo "::group::$suite"
             # Bound hangs (especially offscreen modal dialogs) per suite.
             QT_QPA_PLATFORM=offscreen XDG_RUNTIME_DIR=/tmp \

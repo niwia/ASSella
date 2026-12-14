@@ -220,6 +220,23 @@ class LibrarySearchTests(unittest.TestCase):
 
         QTest.qWait(ms)
 
+    def pump_until(self, predicate, timeout_ms=4000):
+        """Heavy wait/claim helper: pump the Qt loop until predicate() holds.
+
+        Grid relayout after a resize lands on a coalesced singleShot(0), so
+        fixed sleeps can observe the pre-resize geometry; poll instead.
+        """
+        import time
+
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.app.processEvents()
+        return bool(predicate())
+
     def type_query(self, dlg, text):
         dlg.search_input.setText(text)
         self.pump(110)
@@ -332,12 +349,14 @@ class LibrarySearchTests(unittest.TestCase):
             self.assertTrue(normal.save(str(out / "library_embedded_800x410.png")))
             page_normal = library.grab()
 
-            # Hover the first row: card labels must follow the hovered row.
+            # Hover the first card: labels must sit on the hovered card.
             item = library.games_list.item(0)
             widget = library.games_list.itemWidget(item)
             self.assertIsNotNone(widget)
             row_rect = library.games_list.visualItemRect(item)
-            QTest.mouseMove(library.games_list.viewport(), row_rect.center())
+            hover_pos = row_rect.center()
+            hover_pos.setY(min(hover_pos.y(), library.games_list.viewport().height() - 5))
+            QTest.mouseMove(library.games_list.viewport(), hover_pos)
             QTest.qWait(120)
 
             hovered = mw.grab()
@@ -350,17 +369,23 @@ class LibrarySearchTests(unittest.TestCase):
                 page.save(str(out / "library_embedded_page_hover_800x410.png"))
             )
 
+            # Card surface: a point inside each label (clear of glyphs) and
+            # a point just below it on the card body must paint identically,
+            # in both normal and hovered states (no opaque label strip).
+            hover_probe = None
             for label in (widget.name_label, widget.manifest_label):
                 pos = label.mapTo(library, QPoint(0, 0))
-                inside = (pos.x() + label.width() - 3, pos.y() + 2)
-                outside = (pos.x() + label.width() + 8, pos.y() + 5)
+                inside = (pos.x() + 2, pos.y() + 2)
+                below = (pos.x() + 2, pos.y() + label.height() + 4)
                 self.assert_same_surface(
-                    page, inside, outside, f"text strip behind {label.text()!r}"
+                    page, inside, below, f"card surface around {label.text()!r}"
                 )
+                hover_probe = below
+            self.assertIsNotNone(hover_probe)
             self.assertNotEqual(
-                self.sample_rgb(page_normal, *outside),
-                self.sample_rgb(page, *outside),
-                "row hover must actually apply for the strip check",
+                self.sample_rgb(page_normal, *hover_probe),
+                self.sample_rgb(page, *hover_probe),
+                "card hover must actually apply for the surface check",
             )
 
             icon = library.search_island.findChild(QLabel, "LibrarySearchIcon")
@@ -685,7 +710,7 @@ class LibrarySearchTests(unittest.TestCase):
         self.assertGreaterEqual(dlg.games_list.height(), 120)
         for btn in (dlg.sort_button, dlg.select_mode_button, dlg.overflow_button):
             self.assertTrue(btn.isVisible())
-            self.assertLessEqual(btn.height(), 34)
+            self.assertLessEqual(btn.height(), 38)
         dark_sheet = dlg.search_island.styleSheet()
         self.assertIn("255, 255, 255", dark_sheet)
 
@@ -696,8 +721,270 @@ class LibrarySearchTests(unittest.TestCase):
         light_sheet = light.search_island.styleSheet()
         self.assertNotIn("#FFFFFF", light_sheet)
         self.assertNotIn("255, 255, 255", light_sheet)
-        self.assertIn("#2858b8", light.search_input.styleSheet())
+        # The accent ring is painted by the island itself, not an inner
+        # QLineEdit border/underline.
+        self.assertEqual(light.search_island._accent.name(), "#2858b8")
+        self.assertNotIn("border-bottom", light.search_input.styleSheet())
         self.assertIn("#2858b8", light.tab_bar.btn_accela.styleSheet())
+
+    def test_search_focus_ring_full_island_and_never_moves_text(self):
+        """Focus paints one full-perimeter ring on the island only.
+
+        Focus/type/clear/blur must leave island + edit geometry and both
+        stylesheets untouched (no inner-edit underline, no per-keystroke
+        style churn), the clear button must keep focus/caret in the edit,
+        and the ~120ms tint transition must snap under reduced motion.
+        """
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtGui import QColor
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QToolButton
+
+        dlg = self.make_dialog()
+        dlg.resize(800, 410)
+        dlg.show()
+        self.pump(80)
+        island = dlg.search_island
+        edit = dlg.search_input
+
+        # Probe: record every focus transition so the typing/clearing
+        # phases below can prove the edit never loses focus (a lost then
+        # regained focus would restart the island fade mid-typing).
+        focus_transitions = []
+
+        def _record_focus(_old, now):
+            focus_transitions.append(now)
+
+        self.app.focusChanged.connect(_record_focus)
+
+        def geometry():
+            return (island.geometry().getRect(), edit.geometry().getRect())
+
+        def styles():
+            return (island.styleSheet(), edit.styleSheet())
+
+        def border_samples(pixmap):
+            w, h = pixmap.width(), pixmap.height()
+            points = [(w // 2, 0), (w // 2, h - 1), (0, h // 2), (w - 1, h // 2)]
+            return [self.sample_rgb(pixmap, x, y) for x, y in points]
+
+        def max_channel_diff(a, b):
+            return max(abs(ca - cb) for ca, cb in zip(a, b))
+
+        # Keyboard entry point intact; no partial inner underline anywhere.
+        self.assertNotEqual(edit.focusPolicy(), Qt.FocusPolicy.NoFocus)
+        self.assertNotIn("border-bottom", edit.styleSheet())
+        self.assertEqual(island.focus_mix, 0.0)
+        base_geometry, base_styles = geometry(), styles()
+        baseline = border_samples(island.grab())
+
+        # Reduced motion: focus/blur land instantly, with no animation wait.
+        with patch("ui.dialogs.gamelibrary.prefers_reduced_motion", return_value=True):
+            edit.setFocus()
+            self.app.processEvents()
+            self.assertIs(self.app.focusWidget(), edit)
+            self.assertEqual(island.focus_mix, 1.0)
+            dlg.sort_button.setFocus()
+            self.app.processEvents()
+            self.assertEqual(island.focus_mix, 0.0)
+
+        # Normal motion: one bounded 120ms one-shot transition on the island.
+        self.assertEqual(island._focus_anim.duration(), 120)
+        self.assertEqual(island._focus_anim.loopCount(), 1)
+        edit.setFocus()
+        QTest.qWait(200)
+        self.assertIs(self.app.focusWidget(), edit)
+        self.assertEqual(island.focus_mix, 1.0)
+        self.assertEqual(island._focus_anim.state(), island._focus_anim.State.Stopped)
+        self.assertEqual(geometry(), base_geometry, "focus must not move the island or text")
+        self.assertEqual(styles(), base_styles, "focus must not swap stylesheets")
+
+        # The ring spans the whole island perimeter in the accent colour and
+        # differs from the unfocused border on every side.
+        focused = border_samples(island.grab())
+        accent = QColor("#a1c9fd")
+        for sample, base in zip(focused, baseline):
+            self.assertLessEqual(
+                max_channel_diff(sample, (accent.red(), accent.green(), accent.blue())),
+                40,
+                f"focused border sample {sample} is not the accent",
+            )
+            self.assertGreater(max_channel_diff(sample, base), 60)
+        for sample in focused[1:]:
+            self.assertLessEqual(max_channel_diff(sample, focused[0]), 10)
+
+        # Typing with real keystrokes: filter applies, caret + ring stay,
+        # and nothing restyles or moves per keystroke. The probe must show
+        # focus never left the edit across keystrokes + the debounce pump.
+        typing_start = len(focus_transitions)
+        QTest.keyClicks(edit, "alpha")
+        self.pump(120)
+        self.assertEqual(edit.text(), "alpha")
+        self.assertGreater(edit.cursorPosition(), 0)
+        self.assertIn("111", self.visible_appids(dlg))
+        self.assertIs(self.app.focusWidget(), edit)
+        self.assertTrue(
+            all(now is edit for now in focus_transitions[typing_start:]),
+            f"focus left the edit while typing: {focus_transitions[typing_start:]!r}",
+        )
+        self.assertEqual(island.focus_mix, 1.0)
+        self.assertEqual(geometry(), base_geometry)
+        self.assertEqual(styles(), base_styles)
+
+        # Clear button: clears the query while focus/caret stay in the edit.
+        clear_button = edit.findChild(QToolButton)
+        self.assertIsNotNone(clear_button)
+        self.assertTrue(clear_button.isVisible())
+        self.assertTrue(clear_button.isEnabled())
+        QTest.mouseClick(
+            clear_button, Qt.MouseButton.LeftButton, pos=clear_button.rect().center()
+        )
+        self.pump(120)
+        self.assertEqual(edit.text(), "")
+        self.assertEqual(edit.cursorPosition(), 0)
+        self.assertIs(self.app.focusWidget(), edit)
+        self.assertTrue(
+            all(now is edit for now in focus_transitions[typing_start:]),
+            f"focus left the edit while clearing: {focus_transitions[typing_start:]!r}",
+        )
+        self.app.focusChanged.disconnect(_record_focus)
+        self.assertEqual(set(self.visible_appids(dlg)), {"111", "555"})
+        self.assertEqual(island.focus_mix, 1.0)
+        self.assertEqual(geometry(), base_geometry)
+        self.assertEqual(styles(), base_styles)
+
+        # Blur: the ring fades fully back to the unfocused border.
+        dlg.sort_button.setFocus()
+        QTest.qWait(200)
+        self.assertIs(self.app.focusWidget(), dlg.sort_button)
+        self.assertEqual(island.focus_mix, 0.0)
+        self.assertEqual(island._focus_anim.state(), island._focus_anim.State.Stopped)
+        for sample, base in zip(border_samples(island.grab()), baseline):
+            self.assertLessEqual(max_channel_diff(sample, base), 8)
+        self.assertEqual(geometry(), base_geometry)
+        self.assertEqual(styles(), base_styles)
+
+    def _card_columns(self, dlg):
+        """(first-row column count, visible rects) for the icon grid."""
+        rects = []
+        for i in range(dlg.games_list.count()):
+            item = dlg.games_list.item(i)
+            if item and not item.isHidden():
+                rects.append(dlg.games_list.visualItemRect(item))
+        if not rects:
+            return 0, rects
+        top_y = min(r.y() for r in rects)
+        return len({r.x() for r in rects if r.y() == top_y}), rects
+
+    def test_card_grid_columns_and_compact_chrome(self):
+        from PyQt6.QtCore import QPoint
+
+        dlg = self.make_dialog()
+        dlg.resize(800, 560)
+        dlg.show()
+        self.assertTrue(
+            self.pump_until(lambda: self._card_columns(dlg)[0] == 2),
+            "800px wide must lay out 2 cards per row",
+        )
+
+        # Idle shelf: the active source chip is the white pill. (In an
+        # all-sources search no chip is checked, by design.)
+        self.assertTrue(dlg.tab_bar.btn_accela.isChecked())
+        chip_pos = dlg.tab_bar.btn_accela.mapTo(dlg, QPoint(5, dlg.tab_bar.btn_accela.height() // 2))
+        chip_rgb = self.sample_rgb(dlg.grab(), chip_pos.x(), chip_pos.y())
+        self.assertTrue(
+            all(channel >= 235 for channel in chip_rgb),
+            f"active source chip must be the white pill, got {chip_rgb}",
+        )
+
+        self.type_query(dlg, "alpha")
+        self.assertTrue(
+            self.pump_until(lambda: self._card_columns(dlg)[0] == 2),
+            "800px wide must lay out 2 cards per row",
+        )
+        _cols, rects = self._card_columns(dlg)
+        self.assertEqual(len({r.y() for r in rects}), 2, "4 cards fill 2 rows")
+        self.assertLessEqual(
+            max(r.bottom() for r in rects),
+            dlg.games_list.viewport().height(),
+            "both card rows fit fully at 800x560",
+        )
+
+        # No shelf heading any more (neither wording); the source chips
+        # keep a clear extra gap above the grid and the footer is visible.
+        from PyQt6.QtWidgets import QLabel as _QLabel
+
+        self.assertFalse(hasattr(dlg, "shelf_title"))
+        self.assertFalse(
+            any(
+                lbl.text() in ("Your shelf", "Your deck")
+                for lbl in dlg.findChildren(_QLabel)
+            )
+        )
+        chips_bottom = dlg.tab_bar.y() + dlg.tab_bar.height()
+        self.assertGreaterEqual(
+            dlg.games_list.y() - chips_bottom, 14,
+            f"source chips -> grid gap {dlg.games_list.y() - chips_bottom}px",
+        )
+        self.assertTrue(dlg.info_label.isVisible())
+        self.assertGreaterEqual(dlg.info_label.y(), 0)
+        self.assertLessEqual(
+            dlg.info_label.y() + dlg.info_label.height(), dlg.height()
+        )
+        # Card anatomy: full-width art on top, title+status then metadata below.
+        first = dlg.games_list.itemWidget(dlg.games_list.item(0))
+        first_rect = dlg.games_list.visualItemRect(dlg.games_list.item(0))
+        self.assertGreaterEqual(first.image_label.width(), first_rect.width() - 8)
+        self.assertLessEqual(first.image_label.y(), 2)
+        self.assertGreaterEqual(
+            first.name_label.y(), first.image_label.y() + first.image_label.height() - 2
+        )
+        self.assertGreater(first.status_label.x(), first.name_label.x())
+        self.assertEqual(first.image_label.text(), "AA", "colourful initials fallback")
+
+        # Wider dialog: 3+ cards per row.
+        dlg.resize(1100, 640)
+        self.assertTrue(
+            self.pump_until(lambda: self._card_columns(dlg)[0] >= 3),
+            "1100px wide must lay out 3+ cards per row",
+        )
+
+        # Back at the short height the chrome still fits and 2-up holds.
+        dlg.resize(800, 410)
+        self.assertTrue(self.pump_until(lambda: self._card_columns(dlg)[0] == 2))
+        self.assertTrue(dlg.search_island.isVisible())
+        self.assertTrue(dlg.tab_bar.isVisible())
+        self.assertGreaterEqual(dlg.games_list.height(), 120)
+        self.assertTrue(dlg.info_label.isVisible())
+
+    def test_card_long_text_elides_with_tooltip(self):
+        from ui.dialogs.library.widgets import GameItemWidget
+
+        long_name = "A Very Long Game Name That Exceeds The Card Width And Must Elide"
+        widget = GameItemWidget(
+            {"appid": "999001", "game_name": long_name, "update_status": "up_to_date"},
+            "123.45 MiB",
+            "#a1c9fd",
+            "#111318",
+        )
+        self.addCleanup(widget.deleteLater)
+        widget.setFixedSize(280, 162)
+        widget.show()
+        self.assertTrue(
+            self.pump_until(lambda: widget.name_label.width() <= 280)
+        )
+        self.assertEqual(widget.name_label.toolTip(), long_name)
+        self.assertIn("\u2026", widget.name_label.text())
+        self.assertLessEqual(widget.name_label.width(), 280)
+
+        numeric = GameItemWidget(
+            {"appid": "999002", "game_name": "100 Christmas Cats"},
+            "1 MiB",
+            "#a1c9fd",
+            "#111318",
+        )
+        self.addCleanup(numeric.deleteLater)
+        self.assertEqual(numeric.image_label.text(), "100")
 
     def test_screenshots_when_enabled(self):
         out_dir = os.environ.get("LIBRARY_SCREEN_DIR")
@@ -710,6 +997,7 @@ class LibrarySearchTests(unittest.TestCase):
         self.type_query(dlg, "alpha")
         for width, height, name in (
             (800, 410, "library_search_800x410.png"),
+            (800, 560, "library_search_800x560.png"),
             (1100, 640, "library_search_wide.png"),
         ):
             dlg.resize(width, height)

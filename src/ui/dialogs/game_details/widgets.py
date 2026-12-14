@@ -5,7 +5,7 @@ Custom UI widgets for GameDetailsDialogV2.
 import logging
 
 from PyQt6.QtCore import Qt, QSize, QPropertyAnimation, pyqtProperty, pyqtSignal, QEvent
-from PyQt6.QtGui import QColor, QPainter, QLinearGradient, QPalette
+from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QLinearGradient, QPalette
 from PyQt6.QtWidgets import (
     QWidget,
     QPushButton,
@@ -80,26 +80,73 @@ class CenteredComboBox(ModernComboBox):
 
 
 class HeroBanner(QWidget):
-    """Compact header art: fades from solid bg on left → art visible on right."""
+    """Compact header art: fades from solid bg on left → art visible on right.
+
+    Empty art is the frameless window's drag surface (the title strip it
+    replaced is gone): press-drag moves the window, double-click toggles
+    maximize — the same behaviour DialogTitleBar offered. Child badges and
+    buttons keep their own clicks. The scaled cover is cached per size, so
+    the collapse animation repaints without rescaling the pixmap per frame.
+    """
     def __init__(self, bg_hex="#1a1a1e", parent=None):
         super().__init__(parent)
         self._px = None
+        self._scaled = None
+        self._scaled_key = None
         c = QColor(bg_hex) if bg_hex.startswith("#") else QColor("#1a1a1e")
         self._r, self._g, self._b = c.red(), c.green(), c.blue()
 
     def set_pixmap(self, px):
         self._px = px
+        self._scaled = None
+        self._scaled_key = None
         self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            window = self.window()
+            self._drag_start_pos = event.globalPosition().toPoint() - window.frameGeometry().topLeft()
+            handle = window.windowHandle()
+            # Offscreen has no system move; the manual move below covers it.
+            if handle is not None and QGuiApplication.platformName() != "offscreen":
+                handle.startSystemMove()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.MouseButton.LeftButton and hasattr(self, "_drag_start_pos"):
+            window = self.window()
+            if not window.isMaximized():
+                window.move(event.globalPosition().toPoint() - self._drag_start_pos)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            window = self.window()
+            if window.isMaximized():
+                window.showNormal()
+            else:
+                window.showMaximized()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         w, h = self.width(), self.height()
         p.fillRect(0, 0, w, h, QColor(self._r, self._g, self._b))
-        if self._px and not self._px.isNull():
-            sc = self._px.scaled(QSize(w, h),
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation)
+        if self._px and not self._px.isNull() and w > 0 and h > 0:
+            key = (w, h, round(self.devicePixelRatioF() * 100))
+            if self._scaled_key != key:
+                self._scaled_key = key
+                self._scaled = self._px.scaled(QSize(w, h),
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation)
+            sc = self._scaled
             sx = max(0, (sc.width() - w) // 2)
             sy = max(0, (sc.height() - h) // 2)
             p.drawPixmap(0, 0, sc, sx, sy, w, h)
@@ -113,11 +160,17 @@ class HeroBanner(QWidget):
 
 
 class MaterialTile(QPushButton):
-    """A premium Material You quick-settings-like tile button."""
-    def __init__(self, title, subtext, parent=None, is_toggle=True, icon_char=None):
+    """A premium Material You quick-settings-like tile button.
+
+    ``row_mode`` renders the flat settings-row variant used by the Game
+    Details Info tab: transparent fill, label + state text left, switch
+    knob right (no solid accent fill when checked).
+    """
+    def __init__(self, title, subtext, parent=None, is_toggle=True, icon_char=None, row_mode=False):
         super().__init__(parent)
         self.setCheckable(is_toggle)
-        self.setFixedHeight(50)
+        self.row_mode = bool(row_mode)
+        self.setFixedHeight(56 if self.row_mode else 50)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.title = title
         self.subtext = subtext
@@ -157,6 +210,14 @@ class MaterialTile(QPushButton):
         text_layout.addWidget(self.sub_lbl)
         layout.addLayout(text_layout, 1)
 
+        if self.row_mode:
+            layout.setContentsMargins(2, 6, 2, 6)
+            text_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.knob = _Knob(self)
+            layout.addWidget(self.knob, 0, Qt.AlignmentFlag.AlignVCenter)
+
     def _surface_tokens(self):
         """Ink/overlay tokens for the surface this tile is drawn on.
 
@@ -174,7 +235,8 @@ class MaterialTile(QPushButton):
         return get_raised_surface_tokens(surface)
 
     def _apply_disabled_ink(self, tokens):
-        self.title_lbl.setStyleSheet(f"font-weight: bold; font-size: 8.5pt; color: {tokens['ink_disabled']}; background: transparent;")
+        _tsize = "9.5pt" if getattr(self, "row_mode", False) else "8.5pt"
+        self.title_lbl.setStyleSheet(f"font-weight: bold; font-size: {_tsize}; color: {tokens['ink_disabled']}; background: transparent;")
         self.sub_lbl.setStyleSheet(f"font-size: 7.5pt; font-style: italic; color: {tokens['ink_subtle']}; background: transparent;")
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
@@ -185,6 +247,30 @@ class MaterialTile(QPushButton):
         tokens = self._surface_tokens()
         self._is_active = checked
         self._current_text_color = text_color
+
+        if getattr(self, "row_mode", False):
+            # Flat settings row: no fill in either state; the knob on the
+            # right carries the state (accent when on).
+            self._current_text_color = tokens["ink"]
+            self.setChecked(bool(checked))
+            self.setStyleSheet(f"""
+                QPushButton {{ background: transparent; border: none; }}
+                QPushButton:hover {{ background: {tokens['tint']}; }}
+                QPushButton:pressed {{ background: {tokens['tint_hover']}; }}
+                QPushButton:focus {{ background: {tokens['tint_hover']}; border: none; }}
+                QPushButton:disabled {{ background: transparent; border: none; }}
+            """)
+            self.title_lbl.setStyleSheet(f"font-weight: 600; font-size: 10pt; color: {tokens['ink']}; background: transparent;")
+            self.sub_lbl.setStyleSheet(f"font-size: 8.5pt; color: {tokens['ink_muted']}; background: transparent;")
+            self.sub_lbl.setText(active_sub if checked else inactive_sub)
+            if hasattr(self, "knob"):
+                self.knob.on = bool(checked)
+                self.knob.color = QColor(bg_color)
+                self.knob.dim = not self.isEnabled()
+                self.knob.update()
+            if not self.isEnabled():
+                self._apply_disabled_ink(tokens)
+            return
 
         if checked:
             self.setChecked(True)
@@ -243,6 +329,9 @@ class MaterialTile(QPushButton):
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.Type.EnabledChange:
+            if getattr(self, "row_mode", False) and hasattr(self, "knob"):
+                self.knob.dim = not self.isEnabled()
+                self.knob.update()
             tokens = self._surface_tokens()
             if not self.isEnabled():
                 self._apply_disabled_ink(tokens)
@@ -286,14 +375,20 @@ class SwitchTile(MaterialTile):
     (setChecked / update_state / clicked / title_lbl / sub_lbl), so the
     existing SLSonline / Netsock / EOS logic drives it unchanged."""
 
-    def __init__(self, title, subtext="", parent=None, is_toggle=True):
-        super().__init__(title, subtext, parent, is_toggle=is_toggle)
+    def __init__(self, title, subtext="", parent=None, is_toggle=True, row_mode=False):
+        super().__init__(title, subtext, parent, is_toggle=is_toggle, row_mode=row_mode)
         self.setFixedHeight(34)
         lay = self.layout()
         lay.setContentsMargins(10, 0, 12, 0)
         lay.setSpacing(8)
-        self.knob = _Knob(self)
-        lay.insertWidget(0, self.knob, 0, Qt.AlignmentFlag.AlignVCenter)
+        if row_mode and hasattr(self, "knob"):
+            # Reuse the row-mode knob MaterialTile already placed at the
+            # right; the Info tab moves it (it starts left here, as before).
+            lay.removeWidget(self.knob)
+            lay.insertWidget(0, self.knob, 0, Qt.AlignmentFlag.AlignVCenter)
+        else:
+            self.knob = _Knob(self)
+            lay.insertWidget(0, self.knob, 0, Qt.AlignmentFlag.AlignVCenter)
         self.sub_lbl.setVisible(False)
         self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
@@ -311,14 +406,25 @@ class SwitchTile(MaterialTile):
         self.knob.color = QColor(custom_color or accent_color)
         self.knob.dim = not self.isEnabled()
         self.knob.update()
-        self.setStyleSheet(f"""
-            QPushButton {{ background-color: {tokens['tint']}; border: 1px solid {tokens['border']}; border-radius: 8px; }}
-            QPushButton:hover {{ background-color: {tokens['tint_hover']}; border-color: {tokens['border_hover']}; }}
-            QPushButton:pressed {{ background-color: {tokens['tint_hover']}; border-color: {tokens['border']}; }}
-            QPushButton:focus {{ border: 1px solid {tokens['border_hover']}; }}
-            QPushButton:disabled {{ background-color: {tokens['tint_disabled']}; border: 1px solid {tokens['border_disabled']}; }}
-        """)
-        self.title_lbl.setStyleSheet(f"font-weight: 600; font-size: 8.5pt; color: {tokens['ink']}; background: transparent;")
+        if getattr(self, "row_mode", False):
+            self.setStyleSheet(f"""
+                QPushButton {{ background: transparent; border: none; }}
+                QPushButton:hover {{ background: {tokens['tint']}; }}
+                QPushButton:pressed {{ background: {tokens['tint_hover']}; }}
+                QPushButton:focus {{ background: {tokens['tint_hover']}; border: none; }}
+                QPushButton:disabled {{ background: transparent; border: none; }}
+            """)
+            self.title_lbl.setStyleSheet(f"font-weight: 600; font-size: 10pt; color: {tokens['ink']}; background: transparent;")
+            self.sub_lbl.setStyleSheet(f"font-size: 8.5pt; color: {tokens['ink_muted']}; background: transparent;")
+        else:
+            self.setStyleSheet(f"""
+                QPushButton {{ background-color: {tokens['tint']}; border: 1px solid {tokens['border']}; border-radius: 8px; }}
+                QPushButton:hover {{ background-color: {tokens['tint_hover']}; border-color: {tokens['border_hover']}; }}
+                QPushButton:pressed {{ background-color: {tokens['tint_hover']}; border-color: {tokens['border']}; }}
+                QPushButton:focus {{ border: 1px solid {tokens['border_hover']}; }}
+                QPushButton:disabled {{ background-color: {tokens['tint_disabled']}; border: 1px solid {tokens['border_disabled']}; }}
+            """)
+            self.title_lbl.setStyleSheet(f"font-weight: 600; font-size: 8.5pt; color: {tokens['ink']}; background: transparent;")
         if not self.isEnabled():
             self._apply_disabled_ink(tokens)
 

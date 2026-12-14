@@ -410,7 +410,11 @@ def check_slssteam_binary_is_latest(force_refresh: bool = False, cached_only: bo
                     if cached_data.get("status") == "error"
                     else _BINARY_VERSION_CACHE_TTL
                 )
-                if age < ttl:
+                # cached_only callers (GUI thread) get the last known
+                # answer even past the TTL: nothing on that path refills
+                # the cache, so honouring expiry there left the strip on
+                # "checking" forever. Background checks still refresh it.
+                if cached_only or age < ttl:
                     return dict(cached_data)
 
     result: dict = {
@@ -447,6 +451,11 @@ def check_slssteam_binary_is_latest(force_refresh: bool = False, cached_only: bo
     if not local_so or not os.path.exists(local_so):
         result["status"] = "no_local"
         result["error"] = "SLSsteam.so not found locally"
+        # Cache terminal answers too: otherwise a cached_only caller never
+        # gets a snapshot on a machine without SLSsteam and stays on
+        # "checking" forever.
+        with _binary_version_cache_lock:
+            _binary_version_cache = {"timestamp": time.time(), "data": dict(result)}
         return result
 
     try:
@@ -454,6 +463,8 @@ def check_slssteam_binary_is_latest(force_refresh: bool = False, cached_only: bo
         result["local_mtime"] = local_mtime
     except Exception as exc:
         result["error"] = f"Failed to inspect local binary mtime: {exc}"
+        with _binary_version_cache_lock:
+            _binary_version_cache = {"timestamp": time.time(), "data": dict(result)}
         return result
 
     # NixOS store files always have mtime=1 (1970-01-01) and live under /nix/store/.
@@ -474,6 +485,8 @@ def check_slssteam_binary_is_latest(force_refresh: bool = False, cached_only: bo
 
     if not is_internet_available(force=force_refresh):
         result["error"] = "Offline (no internet connectivity)"
+        with _binary_version_cache_lock:
+            _binary_version_cache = {"timestamp": time.time(), "data": dict(result)}
         return result
 
     try:

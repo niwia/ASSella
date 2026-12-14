@@ -3880,6 +3880,8 @@ class LibraryActionsMixin:
                             dialog.accept()
                         except RuntimeError as _silent_err:
                             logger.debug("[actions] _on_zip_parse_complete: ignored %s", _silent_err, exc_info=False)
+                    # Config-only setup queued nothing: embedded lands Home.
+                    self._embedded_accept_target = "home"
                     try:
                         self.accept()
                     except RuntimeError as _silent_err:
@@ -4090,6 +4092,8 @@ class LibraryActionsMixin:
                     dialog.accept()
                 except RuntimeError as e:
                     logger.debug(f"[Library] Could not close the details dialog: {e}")
+            # Registration queued no downloader job: embedded lands Home.
+            self._embedded_accept_target = "home"
             try:
                 self.accept()
             except RuntimeError as e:
@@ -4102,6 +4106,8 @@ class LibraryActionsMixin:
                 dialog.accept()
             except RuntimeError as e:
                 logger.debug(f"[Library] Could not close the details dialog: {e}")
+        # A job was just queued above: embedded lands on Downloads.
+        self._embedded_accept_target = "downloads"
         try:
             self.accept()
         except RuntimeError as e:

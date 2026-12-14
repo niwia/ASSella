@@ -98,12 +98,25 @@ class MainWindowUpdateAllMixin:
         # Guard: don't allow update check while Update All is actively queueing
         if getattr(self, "_update_all_running", False):
             logger.info("Update All is running — ignoring manual update check request")
+            # Visible feedback instead of a silently inert click.
+            pager = getattr(self, "status_pager", None)
+            if pager is not None and hasattr(pager, "set_status"):
+                try:
+                    pager.set_status("Update All is running — update check skipped")
+                except Exception:
+                    logger.debug("[UpdateAll] Could not show skipped-check notice", exc_info=True)
             return
         if self.game_manager:
             logger.info("Forcing full updates check for all games (bypassing cache)")
-            if hasattr(self, "simplified_terminal") and self.simplified_terminal:
-                if hasattr(self.simplified_terminal, "refresh_updates_btn") and self.simplified_terminal.refresh_updates_btn:
-                    self.simplified_terminal.refresh_updates_btn.set_loading(True)
+            # Feedback starts at the click: the manager may take its
+            # early-exit path (no started signal, AT0-M tail behind
+            # update_checks_finished), which must not look silent.
+            term = getattr(self, "simplified_terminal", None)
+            begin = getattr(term, "_begin_refresh_check", None) if term is not None else None
+            if callable(begin):
+                begin()
+            elif term is not None and getattr(term, "refresh_updates_btn", None):
+                term.refresh_updates_btn.set_loading(True)
             # Reset 'up_to_date' / 'cannot_determine' / 'checking' games to 'checking'
             # so they are re-queried. Games already marked 'update_available' are
             # intentionally left intact so the pending-updates list stays populated

@@ -7,6 +7,7 @@ not collaborators: they share instance state by design, because Qt binds
 the signals, the slots and the event overrides to the single composed
 class.
 
+* :class:`DepotStateMixin` - instance state established at construction, plus saved-selection loading.
 * :class:`BuildUIMixin` - static widget construction for the header, table, action row and bottom bar.
 * :class:`DepotTableMixin` - fills and re-labels the depot table, and owns the hidden-depot expander.
 * :class:`StorageMixin` - the storage-library picker and the selected-storage accessor.
@@ -19,6 +20,7 @@ class.
 * :class:`MigrationMixin` - registration of the checked depots and DLC entitlements into AT0-M mode.
 """
 
+from ui.dialogs.depot_selection._mixins.state import DepotStateMixin
 from ui.dialogs.depot_selection._mixins.build_ui import BuildUIMixin
 from ui.dialogs.depot_selection._mixins.table import DepotTableMixin
 from ui.dialogs.depot_selection._mixins.storage import StorageMixin
@@ -31,6 +33,7 @@ from ui.dialogs.depot_selection._mixins.branch_build import BranchBuildMixin
 from ui.dialogs.depot_selection._mixins.migration import MigrationMixin
 
 __all__ = [
+    "DepotStateMixin",
     "BuildUIMixin",
     "DepotTableMixin",
     "StorageMixin",

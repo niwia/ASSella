@@ -865,6 +865,187 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertNotIn("cap:", mw.downloads_bar_detail.text())
         self.assertNotIn("maa2", mw.downloads_bar_detail.text())
 
+    def test_header_footer_only_real_metrics_activity_under_bar(self):
+        mw = self.window
+        mw.open_downloads_surface()
+        self.app.processEvents()
+        preview = mw.downloads_preview
+        cases = (
+            # speed + narration: header/footer keep the metric only, the
+            # hashing path moves under the full-page progress bar.
+            (
+                "Speed: 10.6 MB/s (cap: 5.00 MB/s) | "
+                "Hashing Replaced_Data/big.pak... | maa2",
+                "10.6 MB/s",
+                "Hashing Replaced_Data/big.pak...",
+            ),
+            # narration only (heartbeat silence): no fake speed anywhere.
+            (
+                "Hashing Replaced_Data/big.pak... (cap: 5 MB/s) | Auto",
+                "",
+                "Hashing Replaced_Data/big.pak...",
+            ),
+            # a zero sample is real; a Calculating ETA is not.
+            ("Speed: 0.00 B/s | ETA: Calculating... | Auto", "0.00 B/s", ""),
+            # validating placeholder: activity, not a metric.
+            (
+                "Validating local files... | ETA: Calculating... | Auto",
+                "",
+                "Validating local files...",
+            ),
+            # finished-file events ride the same raw line into the detail.
+            ("Completed: finished.pak | Auto", "", "Completed: finished.pak"),
+        )
+        for raw, header, detail in cases:
+            mw.task_manager.is_processing = True
+            mw.ui_state.render_download_status(running_state(speed_text=raw))
+            self.app.processEvents()
+            self.assertEqual(mw.downloads_bar_detail.text(), header, raw)
+            self.assertEqual(preview.speed_label.full_text, header, raw)
+            self.assertEqual(preview.speed_label.isVisible(), bool(header), raw)
+            self.assertEqual(preview.speed_arrow_label.isVisible(), bool(header), raw)
+            self.assertEqual(preview.detail_label.text(), detail, raw)
+            self.assertEqual(preview.detail_label.isVisible(), bool(detail), raw)
+            self.assertNotIn("Calculating", preview.speed_label.full_text)
+            self.assertNotIn("cap:", preview.speed_label.full_text)
+        # Detail sits under the main (full-page) progress bar, and the full
+        # raw line still reaches the footer tooltip/accessible text.
+        mw.ui_state.render_download_status(running_state(speed_text=cases[0][0]))
+        self.app.processEvents()
+        self.assertGreater(
+            preview.detail_label.y(),
+            preview.progress_bar.y() + preview.progress_bar.height(),
+        )
+        self.assertIn(cases[0][0], mw.downloads_bar.toolTip())
+        self.assertIn(cases[0][0], mw.downloads_bar.accessibleDescription())
+
+    def test_stealth_prefix_only_for_live_proxied_job(self):
+        from types import SimpleNamespace
+
+        mw = self.window
+        mw.open_downloads_surface()
+        self.app.processEvents()
+        preview = mw.downloads_preview
+        raw = "Speed: 10.6 MB/s | ETA: 15s remaining | Auto"
+        compact = "10.6 MB/s · 15s remaining"
+
+        def render():
+            mw.task_manager.is_processing = True
+            mw.ui_state.render_download_status(running_state(speed_text=raw))
+            self.app.processEvents()
+
+        # Global toggle on + a bare proxy URL on the job: not proxied.
+        mw.settings.setValue("enable_stealth_proxy", True)
+        mw.task_manager.download_task = SimpleNamespace(
+            proxy_url="socks5h://127.0.0.1:1080"
+        )
+        render()
+        self.assertEqual(mw.downloads_bar_detail.text(), compact)
+        self.assertEqual(preview.speed_label.full_text, compact)
+
+        # Live task holding the acquired proxy manager: proxied.
+        mw.task_manager.download_task = SimpleNamespace(_kuroko_manager=object())
+        render()
+        self.assertEqual(mw.downloads_bar_detail.text(), f"[Stealth] {compact}")
+        self.assertEqual(preview.speed_label.full_text, f"[Stealth] {compact}")
+
+        # Resetting the live job drops the prefix (no stale stealth).
+        mw.task_manager.download_task = None
+        render()
+        self.assertEqual(mw.downloads_bar_detail.text(), compact)
+        self.assertEqual(preview.speed_label.full_text, compact)
+
+        # Job metadata/intent alone is not evidence of an actual proxy.
+        mw.task_manager.game_data["_require_proxy"] = True
+        render()
+        self.assertEqual(mw.downloads_bar_detail.text(), compact)
+        self.assertEqual(preview.speed_label.full_text, compact)
+        del mw.task_manager.game_data["_require_proxy"]
+
+        # Omega: the live task's helper holds the acquired proxy fields.
+        mw.task_manager.download_task = SimpleNamespace(
+            _helper=SimpleNamespace(
+                _proxy_info_tag="[via Stealth: WARP (socks5h://127.0.0.1:1080)]"
+            )
+        )
+        render()
+        self.assertEqual(mw.downloads_bar_detail.text(), f"[Stealth] {compact}")
+        self.assertEqual(preview.speed_label.full_text, f"[Stealth] {compact}")
+
+        # Workshop: same real fields on the workshop task itself.
+        mw.task_manager.download_task = None
+        mw.task_manager.workshop_task = SimpleNamespace(_kuroko_manager=object())
+        render()
+        self.assertEqual(mw.downloads_bar_detail.text(), f"[Stealth] {compact}")
+
+        # Clearing the live tasks drops the prefix again.
+        mw.task_manager.workshop_task = None
+        render()
+        self.assertEqual(mw.downloads_bar_detail.text(), compact)
+        self.assertEqual(preview.speed_label.full_text, compact)
+
+    def test_paused_completed_idle_clear_stale_metrics(self):
+        mw = self.window
+        mw.open_downloads_surface()
+        self.app.processEvents()
+        preview = mw.downloads_preview
+
+        mw.task_manager.is_processing = True
+        mw.ui_state.render_download_status(
+            running_state(
+                speed_text="Speed: 10.6 MB/s | Hashing Replaced_Data/big.pak... | Auto"
+            )
+        )
+        self.app.processEvents()
+        self.assertTrue(preview.speed_label.isVisible())
+        self.assertEqual(preview.detail_label.text(), "Hashing Replaced_Data/big.pak...")
+
+        # Paused: header/footer metrics gone, Resume control preserved.
+        mw.ui_state.render_download_status(
+            running_state(
+                phase=PAUSED,
+                speed_text="Paused | waiting to resume... | Auto",
+                speed_visible=True,
+                pause_label="Resume",
+            )
+        )
+        self.app.processEvents()
+        self.assertFalse(preview.speed_label.isVisible())
+        self.assertEqual(mw.downloads_bar_detail.text(), "")
+        self.assertEqual(preview.pause_button.text(), "Resume")
+        self.assertTrue(preview.pause_button.isVisible())
+        self.assertIn("Paused", mw.downloads_bar.toolTip())
+
+        # Completed: a stale speed line in the snapshot shows nowhere.
+        mw.ui_state.render_download_status(
+            running_state(
+                phase=COMPLETED,
+                progress=100,
+                speed_text="Speed: 10.6 MB/s | ETA: 15s remaining | Auto",
+                speed_visible=True,
+                controls_visible=False,
+            )
+        )
+        self.app.processEvents()
+        self.assertFalse(preview.speed_label.isVisible())
+        self.assertEqual(preview.speed_label.full_text, "")
+        self.assertEqual(preview.detail_label.text(), "")
+        self.assertEqual(mw.downloads_bar_detail.text(), "")
+        self.assertEqual(mw.downloads_bar_percent.text(), "100%")
+
+        # Idle reset: bar/card hidden, no stale activity can resurface.
+        mw.ui_state.render_download_status(DownloadStatusState())
+        self.app.processEvents()
+        self.assertFalse(mw.downloads_bar.isVisible())
+        self.assertFalse(preview.speed_label.isVisible())
+        self.assertEqual(preview.detail_label.text(), "")
+
+        mw.ui_state.render_download_status(running_state(speed_text="3.5 MB/s"))
+        self.app.processEvents()
+        self.assertEqual(preview.speed_label.full_text, "3.5 MB/s")
+        self.assertEqual(preview.detail_label.text(), "")
+        self.assertEqual(mw.downloads_bar_detail.text(), "3.5 MB/s")
+
     def test_cached_thumbnail_no_stale_artwork_and_idle_reset(self):
         from pathlib import Path as _Path
 

@@ -41,6 +41,7 @@ tick repaints only the star sky (the static panorama is cached).
 
 import logging
 import math
+import re
 from collections import OrderedDict
 from pathlib import Path
 
@@ -413,6 +414,63 @@ def _strip_leading_arrow(text: str) -> str:
     while cleaned and cleaned[0] in _ARROW_GLYPHS:
         cleaned = cleaned[1:].lstrip()
     return cleaned
+
+
+_SPEED_VALUE_RE = re.compile(r"^\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB)/s$", re.IGNORECASE)
+_ETA_VALUE_RE = re.compile(r"^(?:\d+\s*[hms]\s*)+\s*remaining$", re.IGNORECASE)
+_CAP_SEGMENT_RE = re.compile(r"\(cap:\s*[^)]*\)")
+
+
+def parse_download_speed_text(text) -> tuple[str, str, str]:
+    """Split one raw speed/status line into ``(speed, eta, activity)``.
+
+    Producers reuse the speed label for phase/file narration
+    (``Hashing Replaced_Data/x.pak...``, ``Validating local files...``,
+    finished-file events) and placeholders (``ETA: Calculating...``); only
+    a measured ``<n> <unit>/s`` value and a numeric ``... remaining`` ETA
+    are real metrics.  Cap/region decorations are dropped; every other
+    segment is activity for the detail line under the progress bar.
+    """
+    cleaned = _strip_leading_arrow(str(text or ""))
+    if not cleaned:
+        return "", "", ""
+    segments = [segment.strip() for segment in cleaned.split("|")]
+    segments = [segment for segment in segments if segment]
+    speed = ""
+    eta = ""
+    activity_parts: list[str] = []
+    for index, segment in enumerate(segments):
+        lowered = segment.lower()
+        if lowered.startswith("speed:"):
+            value = _CAP_SEGMENT_RE.sub("", segment[len("speed:"):]).strip()
+            if not speed and _SPEED_VALUE_RE.match(value):
+                speed = value
+            continue
+        if lowered.startswith("eta:"):
+            value = segment[len("eta:"):].strip()
+            if not eta and _ETA_VALUE_RE.match(value):
+                eta = value
+            continue
+        if index == len(segments) - 1 and ElidedLabel._REGION_TAG_RE.match(segment):
+            continue
+        value = _CAP_SEGMENT_RE.sub("", segment).strip()
+        if not value:
+            continue
+        if not speed and _SPEED_VALUE_RE.match(value):
+            speed = value
+            continue
+        activity_parts.append(value)
+    return speed, eta, " | ".join(activity_parts)
+
+
+def format_download_speed_text(text, *, stealth: bool = False) -> str:
+    """Compact header/footer metrics: real speed · ETA, nothing else."""
+    speed, eta, _activity = parse_download_speed_text(text)
+    parts = [part for part in (speed, eta) if part]
+    if not parts:
+        return ""
+    formatted = " · ".join(parts)
+    return f"[Stealth] {formatted}" if stealth else formatted
 
 
 class _GradientThumbnail(QWidget):
@@ -979,6 +1037,8 @@ class DownloadsPreview(QWidget):
         self._progress_value: int | None = None
         self._progress_visible = False
         self._speed_text = ""
+        self._activity_text = ""
+        self._speed_stealth = False
         self._queue_rows: list[tuple[str, str]] = []
         self._queue_appids: list[str | None] = []
         self._queue_thumbnails: list[_GradientThumbnail] = []
@@ -1483,14 +1543,19 @@ class DownloadsPreview(QWidget):
         )
         self.queue_empty_label.setVisible(count == 0)
 
-    def render(self, state: download_status.DownloadStatusState) -> None:
+    def render(
+        self, state: download_status.DownloadStatusState, *, stealth: bool = False
+    ) -> None:
         """Paint one immutable ``DownloadStatusState`` snapshot.
 
         Honours ``controls_visible``/``progress_visible``/``speed_visible``
         and the phase: running/paused show enabled controls (Pause -> Resume
         while paused), cancelling shows them disabled, and completed/failed
         hide them.  An explicit name/subtitle/detail from :meth:`set_active`
-        is never overwritten by the status line.
+        is never overwritten by the status line.  ``stealth`` (live proxied
+        job only, decided by the host) prefixes the header speed; phase/file
+        narration parsed from the raw speed line shows under the progress
+        bar when no explicit detail was set.
         """
         if state is None:
             state = download_status.DownloadStatusState()
@@ -1530,17 +1595,38 @@ class DownloadsPreview(QWidget):
         self.progress_bar.setVisible(self._progress_visible)
         self._apply_progress_style(failed=phase == download_status.FAILED)
 
-        # Speed (accent arrow + elided value), hidden for terminal/idle.
-        speed_text = _strip_leading_arrow(str(getattr(state, "speed_text", "") or ""))
-        self._speed_text = speed_text
+        # Header metrics: only a measured speed / numeric ETA while running
+        # (never stale text on paused/terminal snapshots); narration parsed
+        # from the same raw line is kept as activity for under the bar.
+        raw_speed_text = str(getattr(state, "speed_text", "") or "")
+        activity_text = parse_download_speed_text(raw_speed_text)[2]
+        self._activity_text = (
+            activity_text
+            if phase
+            in (
+                download_status.RUNNING,
+                download_status.PAUSED,
+                download_status.CANCELLING,
+            )
+            else ""
+        )
+        self._speed_stealth = bool(stealth) and phase == download_status.RUNNING
+        # Same shared formatter as the footer (one speed · ETA format).
+        speed_text = format_download_speed_text(
+            raw_speed_text, stealth=self._speed_stealth
+        )
         speed_requested = bool(getattr(state, "speed_visible", bool(speed_text)))
         show_speed = (
             speed_requested
             and bool(speed_text)
-            and phase not in (download_status.IDLE, download_status.COMPLETED, download_status.FAILED)
+            and phase == download_status.RUNNING
         )
+        if phase != download_status.RUNNING:
+            # Never leave stale metrics parked in the hidden header label.
+            speed_text = ""
+        self._speed_text = speed_text
         self.speed_label.setText(speed_text)
-        self.speed_label.setToolTip(f"↓ {speed_text}" if speed_text else "")
+        self.speed_label.setToolTip(f"↓ {speed_text}" if show_speed else "")
         self._set_speed_visible(show_speed)
 
         # Controls: label, visibility and enabled state follow the phase.
@@ -1717,8 +1803,12 @@ class DownloadsPreview(QWidget):
         self.subtitle_label.setVisible(bool(subtitle))
         self.subtitle_label.setAccessibleName(subtitle)
 
-        self.detail_label.setText(self._active_detail)
-        self.detail_label.setVisible(bool(self._active_detail))
+        # Explicit host detail wins; otherwise the activity parsed from the
+        # raw speed line (hashing/file/validating narration) sits here.
+        detail_text = self._active_detail or getattr(self, "_activity_text", "")
+        self.detail_label.setText(detail_text)
+        self.detail_label.setVisible(bool(detail_text))
+        self.detail_label.setAccessibleName(detail_text)
 
         if self._progress_visible and self._progress_value is not None:
             self.percent_label.setText(f"{self._progress_value}%")

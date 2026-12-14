@@ -3,7 +3,7 @@ import math
 from pathlib import Path
 from typing import Optional
 
-from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtCore import QTimer, QSize, Qt
 from PyQt6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -22,6 +22,39 @@ from utils.steam_acf import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Card-grid geometry shared by the widgets and the dialog's responsive
+# QListWidget sizing: a card is a full-width art banner over a compact
+# title/meta body, and the grid fits as many >= CARD_MIN_WIDTH columns
+# as the viewport allows (2 at 800px dialog width, 3+ wider).
+CARD_MIN_WIDTH = 272
+CARD_GAP = 16
+CARD_ART_HEIGHT = 96
+CARD_HEIGHT = 162
+
+_FALLBACK_PALETTE = (
+    "#ffd97a", "#ff9ecb", "#9fc3ff", "#a7e8b0",
+    "#ffb59e", "#d5b8ff", "#ffe29a", "#9be7d8",
+)
+
+
+def _fallback_initials(name) -> str:
+    """Short colourful-art fallback text: digits for numeric titles ("100"),
+    otherwise the first letters of the first two words ("AK")."""
+    words = str(name or "").strip().split()
+    if not words:
+        return "?"
+    if words[0] and words[0][0].isdigit():
+        return words[0][:3].upper()
+    if len(words) >= 2:
+        return (words[0][0] + words[1][0]).upper()
+    return words[0][:2].upper()
+
+
+def _fallback_color(seed) -> str:
+    """Deterministic pastel for the initials banner (dark text sits on it)."""
+    text = str(seed or "")
+    return _FALLBACK_PALETTE[sum(text.encode("utf-8", "ignore")) % len(_FALLBACK_PALETTE)]
 
 
 def game_is_steam_row(game_data, active_tab: str = "") -> bool:
@@ -105,6 +138,34 @@ def search_icon_pixmap(color: str, size: int = 16) -> QPixmap:
     return pixmap
 
 
+_LIGHT_SURFACE_TEXT_COLORS = {
+    "#FF8A80": "#C62828",
+    "#FFB74D": "#E65100",
+    "#FFB84D": "#E65100",
+    "#FFA726": "#E65100",
+    "#81C784": "#2E7D32",
+    "#90A4AE": "#546E7A",
+    "#B0BEC5": "#607D8B",
+    "#CE93D8": "#8E24AA",
+    "#64B5F6": "#1565C0",
+    "#E57373": "#C62828",
+    "#CFD8DC": "#607D8B",
+    "#FFE082": "#B58900",
+    "#FFAB91": "#D84315",
+    "#EF9A9A": "#C62828",
+    "#A5D6A7": "#2E7D32",
+}
+
+
+def _legible_accent_text(color, background_color) -> str:
+    """Dark-theme status/badge hues washed out on light surfaces; swap in
+    their dark variants there (dark surfaces keep the original colour)."""
+    from utils.color_utils import is_light_color
+    if is_light_color(str(background_color or "")):
+        return _LIGHT_SURFACE_TEXT_COLORS.get(str(color).upper(), color)
+    return color
+
+
 def _surface_ink_tokens(background_color) -> dict:
     """Raised-surface ink tokens for tile/compact rows (dark-identical)."""
     from utils.color_utils import get_raised_surface_tokens
@@ -135,10 +196,11 @@ def format_size(size_bytes: int) -> str:
 
 
 class ElidedLabel(QLabel):
-    def __init__(self, text="", parent=None):
+    def __init__(self, text="", parent=None, max_lines=2):
         super().__init__(text, parent)
         self._full_text = text
-        self.setWordWrap(True)
+        self._max_lines = max(1, int(max_lines))
+        self.setWordWrap(self._max_lines > 1)
         self.setToolTip(text)
         
     def setText(self, text):
@@ -154,9 +216,9 @@ class ElidedLabel(QLabel):
         sh = super().sizeHint()
         fm = QFontMetrics(self.font())
         line_height = fm.lineSpacing()
-        # Report height of exactly 2 lines (or 1 if short)
+        # Report height of exactly 2 lines (or 1 if short / single-line cards)
         w = self.width() or 400
-        if fm.horizontalAdvance(self._full_text) <= w:
+        if self._max_lines == 1 or fm.horizontalAdvance(self._full_text) <= w:
             sh.setHeight(line_height)
         else:
             sh.setHeight(line_height * 2)
@@ -178,7 +240,15 @@ class ElidedLabel(QLabel):
             super().setText(text)
             self.setFixedHeight(fm.lineSpacing())
             return
-            
+
+        if self._max_lines == 1:
+            super().setText(
+                text if fm.horizontalAdvance(text) <= width
+                else fm.elidedText(text, Qt.TextElideMode.ElideRight, width)
+            )
+            self.setFixedHeight(fm.lineSpacing())
+            return
+
         if fm.horizontalAdvance(text) <= width:
             super().setText(text)
             self.setFixedHeight(fm.lineSpacing())
@@ -228,8 +298,11 @@ class BlurredHeaderWidget(QWidget):
 
 class GameItemWidget(QWidget):
     """
-    Custom widget for displaying a game item in the library list.
-    Layout: [ Checkbox (select mode) ] [ Image ] [ Name/Size/Status ]
+    Custom card widget for displaying a game in the library grid.
+    Layout: [ Full-width art banner (checkbox overlay) ]
+            [ Title + status pill ]
+            [ Size \\u00b7 Manifest \\u00b7 Proton ]
+            [ Metadata row carries any extra badges ]
     """
 
     def __init__(
@@ -286,6 +359,7 @@ class GameItemWidget(QWidget):
         from utils.atom_pending import pending_label
 
         text, color = pending_label(self.game_data)
+        color = _legible_accent_text(color, self.background_color)
         lbl = getattr(self, "status_label", None)
         if lbl is not None:
             lbl.setText(text)
@@ -307,26 +381,16 @@ class GameItemWidget(QWidget):
                 w.setVisible(False)
 
     def _init_ui(self, size_str: str) -> None:
-        """Initialize the UI components."""
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(1, 1, 16, 1)
-        layout.setSpacing(12)
-
-        # Check setting
-        applist_2_0_enabled = self.applist_2_0_enabled
-
-        # --- Checkbox (select mode only, old style) ---
-        if not applist_2_0_enabled and self._select_mode:
-            self.checkbox = QCheckBox()
-            self.checkbox.setChecked(self._is_selected)
-            self.checkbox.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            self.checkbox.setStyleSheet("QCheckBox::indicator { width: 18px; height: 18px; }")
-            layout.addWidget(self.checkbox)
-
-        # --- Image Section ---
-        self.image_label = QLabel()
-        self.image_label.setFixedSize(260, 128)  # Matches 460x215 header aspect in 130px row height
-        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        """Card layout: full-width rounded art on top, title + compact
+        status pill and a one-line metadata row below (size, manifest,
+        Proton tier), then any extra badges. All badge labels stay
+        parented to this widget."""
+        self._size_str = size_str
+        self._art_source = None
+        self._art_applied_size = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
         name = self.game_data.get("game_name", "Unknown")
         display_name = format_game_display_name(
@@ -334,123 +398,119 @@ class GameItemWidget(QWidget):
             branch_cache=getattr(self.parent_dialog, "_branch_cache", None),
             dlc_cache=getattr(self.parent_dialog, "_dlc_only_cache", None),
         )
-        self.image_label.setText(name[:2].upper())
-        self.image_label.setProperty("cardRole", "cover")
-        layout.addWidget(self.image_label)
-
-        # --- Checkbox Overlay (new style) ---
-        if applist_2_0_enabled:
-            self.checkbox = QCheckBox(self.image_label)
-            self.checkbox.setChecked(self._is_selected)
-            self.checkbox.move(10, 10)
-            self.checkbox.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            chk_icon = _library_check_icon_path(self.accent_color)
-            self.checkbox.setStyleSheet(
-                f"""
-                QCheckBox::indicator {{
-                    width: 20px;
-                    height: 20px;
-                    border: 2px solid rgba(255, 255, 255, 180);
-                    border-radius: 10px;
-                    background-color: rgba(0, 0, 0, 150);
-                }}
-                QCheckBox::indicator:checked {{
-                    background-color: {self.accent_color};
-                    border-color: {self.accent_color};
-                    image: url("{chk_icon}");
-                }}
-                """
-            )
-            self.checkbox.setVisible(self._select_mode)
-
-        # --- Info Section (Vertical) ---
-        info_layout = QVBoxLayout()
-        info_layout.setContentsMargins(0, 8, 0, 8)
-        info_layout.setSpacing(6)
-
         name_only, dlc_mode = split_dlc_mode(display_name)
-        self.name_label = ElidedLabel(name_only)
-        font = self.name_label.font()
-        font.setPointSize(12)
-        font.setBold(True)
-        self.name_label.setFont(font)
-        self.name_label.setProperty("cardRole", "title")
-
-        name_row = QHBoxLayout()
-        name_row.setContentsMargins(0, 0, 0, 0)
-        name_row.setSpacing(6)
-        name_row.addWidget(self.name_label, 1)
-        self.dlc_mode_badge = None
-        info_layout.addLayout(name_row)
-
-        # Size
-        size_label = QLabel(f"Size: {size_str}")
-        size_label.setProperty("cardRole", "size")
-        info_layout.addWidget(size_label)
-
-        # Check if this item belongs to the Steam (Beta) tab
+        self._dlc_mode_flag = dlc_mode
         self._is_steam_tab = game_is_steam_row(
             self.game_data,
             getattr(self.parent_dialog, "_active_tab", "") if self.parent_dialog else "",
         )
-        is_steam_tab = self._is_steam_tab
 
-        # Manifest cache status (skip entirely for Steam tab)
-        self.manifest_label = QLabel()
-        self.manifest_label.setProperty("cardRole", "manifest")
-        if not is_steam_tab:
-            info_layout.addWidget(self.manifest_label)
-            self.update_manifest_label()
-        else:
-            self.manifest_label.setVisible(False)
+        # --- Full-width art banner (posters crop to fill, initials until then) ---
+        self.image_label = QLabel(self)
+        self.image_label.setFixedHeight(CARD_ART_HEIGHT)
+        self.image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_label.setText(_fallback_initials(name))
+        self.image_label.setToolTip(name)
+        _seed = str(self.game_data.get("appid") or name)
+        if _seed in ("", "0", "N/A", "unknown"):
+            _seed = name
+        self.image_label.setStyleSheet(
+            f"QLabel {{ background-color: {_fallback_color(_seed)}; color: #1b1410;"
+            " border-top-left-radius: 15px; border-top-right-radius: 15px;"
+            " font-size: 34px; font-weight: 800; }"
+        )
+        layout.addWidget(self.image_label)
 
-        info_layout.addStretch()
-        layout.addLayout(info_layout, 1)
+        # Select-mode checkbox overlays the art (transparent to mouse).
+        self.checkbox = QCheckBox(self.image_label)
+        self.checkbox.setChecked(self._is_selected)
+        self.checkbox.move(10, 10)
+        self.checkbox.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        chk_icon = _library_check_icon_path(self.accent_color)
+        self.checkbox.setStyleSheet(
+            f"""
+            QCheckBox::indicator {{
+                width: 20px;
+                height: 20px;
+                border: 2px solid rgba(255, 255, 255, 180);
+                border-radius: 10px;
+                background-color: rgba(0, 0, 0, 150);
+            }}
+            QCheckBox::indicator:checked {{
+                background-color: {self.accent_color};
+                border-color: {self.accent_color};
+                image: url("{chk_icon}");
+            }}
+            """
+        )
+        self.checkbox.setVisible(self._select_mode)
 
-        # Right column for Badges (status, denuvo, proton)
-        right_col = QVBoxLayout()
-        right_col.setContentsMargins(0, 8, 0, 8)
-        right_col.setSpacing(4)
+        _toks = _surface_ink_tokens(self.background_color)
 
-        self.status_label = QLabel()
+        body_layout = QVBoxLayout()
+        body_layout.setContentsMargins(14, 8, 14, 8)
+        body_layout.setSpacing(3)
+        self._body_layout = body_layout
+
+        # --- Title + compact status pill ---
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        self.name_label = ElidedLabel(name_only, self, max_lines=1)
+        _nfont = self.name_label.font()
+        _nfont.setPointSize(11)
+        _nfont.setBold(True)
+        self.name_label.setFont(_nfont)
+        self.name_label.setStyleSheet(f"color: {_toks['ink']}; background: transparent;")
+        self.name_label.setProperty("cardRole", "title")
+        title_row.addWidget(self.name_label, 1)
+        self.status_label = QLabel(self)
         self.status_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.status_label.setWordWrap(False)
+        title_row.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        body_layout.addLayout(title_row)
 
-        self.pinned_build_label = QLabel()
-        self.pinned_build_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        self.pinned_build_label.setVisible(False)
-        self.pinned_label = self.pinned_build_label
-
-        self.denuvo_badge = QLabel(self)
-        self.denuvo_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        self.denuvo_badge.hide()
-
+        # --- One-line metadata: size · manifest · Proton tier ---
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(6)
+        self._meta_row = meta_row
+        self.size_label = QLabel(str(size_str), self)
+        self.size_label.setToolTip(f"Size: {size_str}")
+        self.size_label.setStyleSheet(f"color: {_toks['ink_muted']}; font-size: 11px; background: transparent;")
+        self.size_label.setProperty("cardRole", "size")
+        meta_row.addWidget(self.size_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._meta_dot = QLabel("\u00b7", self)
+        self._meta_dot.setStyleSheet(f"color: {_toks['ink_muted']}; font-size: 11px; background: transparent;")
+        meta_row.addWidget(self._meta_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.manifest_label = ElidedLabel("", self, max_lines=1)
+        self.manifest_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.manifest_label.setStyleSheet(f"color: {_toks['ink_muted']}; font-size: 11px; font-style: italic; background: transparent;")
+        self.manifest_label.setProperty("cardRole", "manifest")
+        meta_row.addWidget(self.manifest_label, 1)
         self.proton_badge = QLabel(self)
         self.proton_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.proton_badge.hide()
+        meta_row.addWidget(self.proton_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        body_layout.addLayout(meta_row)
 
-        self.workshop_badge = QLabel()
+        # --- Extra badges (hidden ones collapse; parented to this widget) ---
+        self.dlc_mode_badge = None
+        self.denuvo_badge = QLabel(self)
+        self.denuvo_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.denuvo_badge.hide()
+        self.workshop_badge = QLabel(self)
         self.workshop_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.workshop_badge.hide()
-
-        # A second folder on disk claiming an AppID Steam already tracks is
-        # shown, not hidden: deleting it would throw away a real install, and
-        # ignoring it leaves the user with a folder that never updates. The
-        # badge is the quiet half of that explanation; the details dialog
-        # carries both paths.
-        self.duplicate_badge = QLabel()
-        self.duplicate_badge.setSizePolicy(
-            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
-        )
+        self.duplicate_badge = QLabel(self)
+        self.duplicate_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.duplicate_badge.setText("Duplicate install")
         self.duplicate_badge.setStyleSheet(
-            "color: #FFB74D; "
-            "background-color: rgba(255, 183, 77, 0.15); "
-            "border-radius: 8px; "
-            "padding: 3px 10px; "
-            "font-size: 11px; "
-            "font-weight: bold;"
+            f"color: {_legible_accent_text('#FFB74D', self.background_color)}; background-color: rgba(255, 183, 77, 0.15);"
+            " border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: bold;"
         )
-        if self.game_data.get(TRACKED_INSTALL_KEY) is False:
+        if not self._is_steam_tab and self.game_data.get(TRACKED_INSTALL_KEY) is False:
             self.duplicate_badge.setToolTip(
                 untracked_install_badge_tooltip(
                     str(self.game_data.get("install_path") or ""),
@@ -460,150 +520,35 @@ class GameItemWidget(QWidget):
             self.duplicate_badge.show()
         else:
             self.duplicate_badge.hide()
+        self.pinned_build_label = QLabel(self)
+        self.pinned_build_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.pinned_build_label.setVisible(False)
+        self.pinned_label = self.pinned_build_label
 
-        if not is_steam_tab:
-            # Update status badge
-            from utils.game_modes import is_standalone_game
-            is_standalone = is_standalone_game(self.game_data)
-            update_status = self.game_data.get("update_status", "cannot_determine")
-            if is_standalone:
-                if update_status != "update_available":
-                    update_status = "standalone"
-                is_accela = False
-                is_at0m_game = False
-            else:
-                is_accela = bool(self.game_data.get("accela_marker_path") or self.game_data.get("source") == "ACCELA")
-                is_at0m_game = not is_accela and bool(
-                    self.game_data.get("is_atom")
-                    or self.game_data.get("is_vapor")
-                    or self.game_data.get("is_plugin_game")
-                    or self.game_data.get("source") in ("at0-m", "AT0-M", "Vapor", "plugin_native")
-                    or self.game_data.get("update_status") in ("vapor", "at0m", "at0-m")
-                )
-                if not is_at0m_game and not is_accela:
-                    try:
-                        from utils.plugin_games import is_plugin_game
-                        is_at0m_game = is_plugin_game(self.game_data.get("appid", ""))
-                    except Exception as e:
-                        logger.debug(f"[GameItemWidget] is_plugin_game check: {e}")
+        # Extra badges ride the metadata row (right-hand cluster); hidden
+        # ones take no space, so the card stays compact either way.
+        self._extras_row = meta_row
+        meta_row.addWidget(self.denuvo_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        meta_row.addWidget(self.workshop_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        meta_row.addWidget(self.duplicate_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        meta_row.addWidget(self.pinned_build_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
-                if is_at0m_game and update_status not in ("update_available", "key_pending"):
-                    update_status = "at0m"
+        layout.addLayout(body_layout)
 
-            from utils.workshop_helpers import is_workshop_key_missing
-            ws_key_missing = is_at0m_game and is_workshop_key_missing(
-                str(self.game_data.get("appid", "")),
-                game_data=self.game_data,
-                prewarmed_keys=getattr(self.parent_dialog, "_prewarmed_ws_keys", None),
-            )
-            amber_badge_style = (
-                "color: #FFB74D; "
-                "background-color: rgba(255, 183, 77, 0.15); "
-                "border-radius: 8px; "
-                "padding: 3px 10px; "
-                "font-size: 11px; "
-                "font-weight: bold;"
-            )
-            ws_missing_tooltip = "Steam Workshop is supported, but the root AppKey is missing. Workshop downloads via Steam require this key."
-
-            is_at0m = update_status in ("vapor", "at0m", "at0-m")
-            if self._dlc_mode_applied() and update_status not in ("update_available", "key_pending"):
-                self.status_label.setText("[DLC Only]")
-                self.status_label.setStyleSheet(
-                    f"color: {self.accent_color}; "
-                    f"background-color: rgba(161, 201, 253, 0.15); "
-                    f"border-radius: 8px; "
-                    f"padding: 3px 10px; "
-                    f"font-size: 11px; "
-                    f"font-weight: bold;"
-                )
-                self.workshop_badge.hide()
-            elif is_at0m:
-                if ws_key_missing:
-                    self.status_label.setText("No workshop key")
-                    self.status_label.setStyleSheet(amber_badge_style)
-                    self.status_label.setToolTip(ws_missing_tooltip)
-                else:
-                    self.status_label.setText("[AT0-M]")
-                    self.status_label.setStyleSheet(
-                        "color: #CE93D8; "
-                        "background: transparent; "
-                        "font-size: 11px; "
-                        "font-weight: bold; "
-                        "padding: 2px 2px;"
-                    )
-                self.workshop_badge.hide()
-            else:
-                status_map = {
-                    "update_available": ("New version available", "#FF8A80", "rgba(229, 115, 115, 0.15)"),
-                    "key_pending": ("Keys Pending", "#FFB74D", "rgba(255, 183, 77, 0.15)"),
-                    "up_to_date": ("Up to date", "#81C784", "rgba(129, 199, 132, 0.15)"),
-                    "checking": ("Checking for updates...", "#FFA726", "rgba(255, 167, 38, 0.12)"),
-                    "standalone": ("Standalone install", "#90A4AE", "rgba(144, 164, 174, 0.15)"),
-                }
-                text, color, bg_color = status_map.get(
-                    update_status, ("Unable to check updates", "#B0BEC5", "rgba(176, 190, 197, 0.12)")
-                )
-                if is_at0m_game and update_status == "update_available":
-                    text = "AT0-M: Keys Ready"
-                    self.workshop_badge.hide()
-                elif is_at0m_game and update_status == "key_pending":
-                    text = "AT0-M: Missing Key"
-                    if ws_key_missing:
-                        self.workshop_badge.setText("No workshop key")
-                        self.workshop_badge.setStyleSheet(amber_badge_style)
-                        self.workshop_badge.setToolTip(ws_missing_tooltip)
-                        self.workshop_badge.show()
-                    else:
-                        self.workshop_badge.hide()
-                else:
-                    self.workshop_badge.hide()
-
-                self.status_label.setText(text)
-                self.status_label.setStyleSheet(
-                    f"color: {color}; "
-                    f"background-color: {bg_color}; "
-                    f"border-radius: 8px; "
-                    f"padding: 3px 10px; "
-                    f"font-size: 11px; "
-                    f"font-weight: bold;"
-                )
-            right_col.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignRight)
-            right_col.addWidget(self.workshop_badge, 0, Qt.AlignmentFlag.AlignRight)
-            right_col.addWidget(self.duplicate_badge, 0, Qt.AlignmentFlag.AlignRight)
-
-            # Pinned build label directly below the update status badge
-            right_col.addWidget(self.pinned_build_label, 0, Qt.AlignmentFlag.AlignRight)
-            self.update_pinned_label()
-
-            right_col.addStretch(1)
-
-            # Ratings row: Denuvo badge on LEFT, ProtonDB badge on RIGHT
-            ratings_row = QHBoxLayout()
-            ratings_row.setSpacing(6)
-            ratings_row.setContentsMargins(0, 0, 0, 0)
-            ratings_row.addStretch(1)
-            ratings_row.addWidget(self.denuvo_badge, 0, Qt.AlignmentFlag.AlignVCenter)
-            ratings_row.addWidget(self.proton_badge, 0, Qt.AlignmentFlag.AlignVCenter)
-            right_col.addLayout(ratings_row)
+        if not self._is_steam_tab:
+            self.update_manifest_label()
         else:
-            if self._dlc_mode_applied():
-                self.status_label.setText("[DLC Only]")
-                self.status_label.setStyleSheet(
-                    f"color: {self.accent_color}; "
-                    f"background-color: rgba(161, 201, 253, 0.15); "
-                    f"border-radius: 8px; "
-                    f"padding: 3px 10px; "
-                    f"font-size: 11px; "
-                    f"font-weight: bold;"
-                )
-                self.status_label.setVisible(True)
-                right_col.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignRight)
-            else:
-                self.status_label.setVisible(False)
-            right_col.addStretch(1)
-
-        layout.addLayout(right_col)
+            self.manifest_label.setVisible(False)
+            self._meta_dot.setVisible(False)
+        self.update_pinned_label()
+        if self.game_data.get("atom_pending") or self.game_data.get("assella_pending"):
+            # __init__ applies the pending styling; run the same status path
+            # now so a directly-built card is already correct.
+            self.update_status(self.game_data.get("update_status", "cannot_determine"))
+        elif not self._is_steam_tab or self._dlc_mode_applied():
+            self.update_status(self.game_data.get("update_status", "cannot_determine"))
+        else:
+            self.status_label.setVisible(False)
 
     def update_manifest_label(self) -> None:
         """Update the manifest status label in-place."""
@@ -688,7 +633,7 @@ class GameItemWidget(QWidget):
             bid_str = f"Build: {bid}" if bid else "Pinned"
             lbl.setText(bid_str)
             lbl.setStyleSheet(
-                "color: #FFB84D; "
+                f"color: {_legible_accent_text('#FFB84D', self.background_color)}; "
                 "font-size: 11px; "
                 "font-weight: bold; "
                 "background: transparent; "
@@ -745,7 +690,7 @@ class GameItemWidget(QWidget):
             prewarmed_keys=getattr(self.parent_dialog, "_prewarmed_ws_keys", None),
         )
         amber_badge_style = (
-            "color: #FFB74D; "
+            f"color: {_legible_accent_text('#FFB74D', self.background_color)}; "
             "background-color: rgba(255, 183, 77, 0.15); "
             "border-radius: 8px; "
             "padding: 3px 10px; "
@@ -780,7 +725,7 @@ class GameItemWidget(QWidget):
                     self.status_label.setText("[AT0-M]")
                     self.status_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
                     self.status_label.setStyleSheet(
-                        "color: #CE93D8; "
+                        f"color: {_legible_accent_text('#CE93D8', self.background_color)}; "
                         "background: transparent; "
                         "font-size: 11px; "
                         "font-weight: bold; "
@@ -792,7 +737,7 @@ class GameItemWidget(QWidget):
             status_map = {
                 "update_available": ("New version available", "#FF8A80", "rgba(229, 115, 115, 0.15)"),
                 "key_pending": ("Keys Pending", "#FFB74D", "rgba(255, 183, 77, 0.15)"),
-                "up_to_date": ("Up to date", "#81C784", "rgba(129, 199, 132, 0.15)"),
+                "up_to_date": ("✓ Up to date", "#81C784", "rgba(129, 199, 132, 0.15)"),
                 "checking": ("Checking for updates...", "#FFA726", "rgba(255, 167, 38, 0.12)"),
                 "standalone": ("Standalone install", "#90A4AE", "rgba(144, 164, 174, 0.15)"),
             }
@@ -800,6 +745,7 @@ class GameItemWidget(QWidget):
             text, color, bg_color = status_map.get(
                 update_status, ("Unable to check updates", "#B0BEC5", "rgba(176, 190, 197, 0.12)")
             )
+            color = _legible_accent_text(color, self.background_color)
             if is_at0m_game and update_status == "update_available":
                 text = "AT0-M: Keys Ready"
                 if hasattr(self, "workshop_badge"):
@@ -874,6 +820,7 @@ class GameItemWidget(QWidget):
             bg_color = "rgba(229, 115, 115, 0.12)"
             border_color = "rgba(229, 115, 115, 0.25)"
  
+        color = _legible_accent_text(color, self.background_color)
         self.denuvo_badge.setText(text)
         self.denuvo_badge.setStyleSheet(
             f"color: {color}; "
@@ -924,6 +871,16 @@ class GameItemWidget(QWidget):
             self.proton_badge.setText(text)
             self.proton_badge.setProperty("badgeRole", "proton")
             self.proton_badge.setProperty("protonTier", tier)
+            _tier_color = {
+                "platinum": "#CFD8DC", "gold": "#FFE082", "silver": "#B0BEC5",
+                "bronze": "#FFAB91", "borked": "#EF9A9A", "native": "#A5D6A7",
+            }[tier]
+            _legible = _legible_accent_text(_tier_color, self.background_color)
+            self.proton_badge.setStyleSheet(
+                f"color: {_legible}; background: transparent; border: none;"
+                " padding: 0px; font-size: 10px; font-weight: bold;"
+                if _legible != _tier_color else ""
+            )
             self.proton_badge.style().unpolish(self.proton_badge)
             self.proton_badge.style().polish(self.proton_badge)
             self.proton_badge.show()
@@ -947,39 +904,59 @@ class GameItemWidget(QWidget):
             logger.debug("DLC mode lookup failed for %s: %s", appid, exc)
             return False
 
+    def _apply_art(self) -> None:
+        """Crop the stored artwork to fill the banner and round its corners."""
+        source = getattr(self, "_art_source", None)
+        label = getattr(self, "image_label", None)
+        if source is None or label is None or source.isNull():
+            return
+        target_size = label.size()
+        if target_size.width() < 50 or target_size.height() < 20:
+            target_size = QSize(320, CARD_ART_HEIGHT)
+        if target_size == self._art_applied_size and not label.pixmap() is None and not label.pixmap().isNull():
+            return
+        scaled = source.scaled(
+            target_size,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        rounded = QPixmap(target_size)
+        rounded.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(rounded)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        from PyQt6.QtGui import QPainterPath
+
+        path = QPainterPath()
+        path.addRoundedRect(0, 0, target_size.width(), target_size.height(), 12, 12)
+        painter.setClipPath(path)
+        dx = (target_size.width() - scaled.width()) // 2
+        dy = (target_size.height() - scaled.height()) // 2
+        painter.drawPixmap(dx, dy, scaled)
+        painter.end()
+        self._art_applied_size = target_size
+        label.setPixmap(rounded)
+
     def set_image(self, pixmap: QPixmap) -> None:
-        """Scale left header artwork and fade cleanly to the right with an S-curve mask."""
+        """Fill the full-width top banner with header artwork (grayscale for
+        unmanaged Steam catalogue rows, as before)."""
         if not pixmap or pixmap.isNull():
             return
-
-        from ui.widgets.artwork_fade import build_faded_artwork
-
-        target_size = self.image_label.size()
         source = pixmap
-        if self._is_steam_tab and not self._dlc_mode_applied():
-            # A Steam game that is not tracked in DLC mode is a catalogue
-            # entry, not managed content: keep its artwork muted.
+        if getattr(self, "_is_steam_tab", False) and not self._dlc_mode_applied():
             source = QPixmap.fromImage(
                 pixmap.toImage().convertToFormat(QImage.Format.Format_Grayscale8)
             )
-
-        cropped_faded = build_faded_artwork(
-            source,
-            target_size,
-            direction="fade_out_right",
-            fade_start=0.28,
-            fade_end=0.98,
-            start_alpha=255,
-            end_alpha=0,
-            edge_alpha=215,
-            edge_span=0.12,
-            corner_radius=11.0,
-            round_corners="left",
-        )
-        # Clear placeholder tint once real artwork is loaded so the faded tail
-        # dissolves seamlessly into the row background without a rectangular seam.
+        self._art_source = source
+        self._art_applied_size = None
+        self.image_label.setText("")
         self.image_label.setStyleSheet("background-color: transparent; border: none;")
-        self.image_label.setPixmap(cropped_faded)
+        self._apply_art()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if getattr(self, "_art_source", None) is not None:
+            # The banner's own size settles with the layout after this event.
+            QTimer.singleShot(0, self._apply_art)
 
     def set_selected(self, selected: bool) -> None:
         """Update the checkbox checked state visually."""
@@ -988,19 +965,19 @@ class GameItemWidget(QWidget):
             self.checkbox.setChecked(selected)
 
     def sizeHint(self) -> QSize:
-        """Return size hint that matches the desired row height."""
-        return QSize(400, 130)
+        """Card size hint: minimum grid column width x compact card height."""
+        return QSize(CARD_MIN_WIDTH, CARD_HEIGHT)
 
 
 class GameTileWidget(GameItemWidget):
     """
-    Vertical card widget for displaying a game item in a 3x3 grid (Tiles mode).
+    Vertical card widget for displaying a game item in a grid (Tiles mode).
     Layout:
-    [ Header image ~214x100 ]
-    [ Game Name (bold, white) ]
+    [ Full-width header image banner / colourful initials ]
+    [ Game Name (bold) + compact status pill ]
     [ Subtitle / Publisher or Size ]
     [ App ID: {appid} ]
-    [ Badges (DLC / Status / Proton / Denuvo) ]
+    [ Badges (DLC / Workshop / Proton / Denuvo) ]
     """
 
     def __init__(
@@ -1026,48 +1003,45 @@ class GameTileWidget(GameItemWidget):
         )
 
     def _init_ui(self, size_str: str) -> None:
+        self._art_source = None
+        self._art_applied_size = None
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 8)
-        layout.setSpacing(4)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        # 1. Image Container (460x215 ratio scaled to ~214x100)
-        self.image_label = QLabel()
-        self.image_label.setFixedSize(214, 100)
+        # 1. Full-width art banner with colourful initials fallback
+        self.image_label = QLabel(self)
+        self.image_label.setFixedHeight(CARD_ART_HEIGHT)
+        self.image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         name = self.game_data.get("game_name", "Unknown")
         display_name = format_game_display_name(self.game_data)
-        self.image_label.setText(name[:2].upper())
-
+        self.image_label.setText(_fallback_initials(name))
+        self.image_label.setToolTip(name)
+        _seed = str(self.game_data.get("appid") or name)
+        if _seed in ("", "0", "N/A", "unknown"):
+            _seed = name
         self.image_label.setStyleSheet(
-            f"""
-            QLabel {{
-                border-top-left-radius: 6px;
-                border-top-right-radius: 6px;
-                border-bottom-left-radius: 4px;
-                border-bottom-right-radius: 4px;
-                background-color: {_surface_ink_tokens(self.background_color)['tint']};
-                color: {self.accent_color};
-                font-size: 16px;
-                font-weight: bold;
-            }}
-            """
+            f"QLabel {{ background-color: {_fallback_color(_seed)}; color: #1b1410;"
+            " border-top-left-radius: 15px; border-top-right-radius: 15px;"
+            " font-size: 34px; font-weight: 800; }"
         )
-        layout.addWidget(self.image_label, 0, Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.image_label)
 
         # Multi-select Checkbox overlay
         self.checkbox = QCheckBox(self.image_label)
         self.checkbox.setChecked(self._is_selected)
-        self.checkbox.move(8, 8)
+        self.checkbox.move(10, 10)
         self.checkbox.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         chk_icon = _library_check_icon_path(self.accent_color)
         self.checkbox.setStyleSheet(
             f"""
             QCheckBox::indicator {{
-                width: 18px;
-                height: 18px;
+                width: 20px;
+                height: 20px;
                 border: 2px solid rgba(255, 255, 255, 180);
-                border-radius: 9px;
+                border-radius: 10px;
                 background-color: rgba(0, 0, 0, 160);
             }}
             QCheckBox::indicator:checked {{
@@ -1079,45 +1053,50 @@ class GameTileWidget(GameItemWidget):
         )
         self.checkbox.setVisible(self._select_mode)
 
+        self._is_steam_tab = game_is_steam_row(
+            self.game_data,
+            getattr(self.parent_dialog, "_active_tab", "") if self.parent_dialog else "",
+        )
+        _toks = _surface_ink_tokens(self.background_color)
+
         # 2. Text info container
         info_layout = QVBoxLayout()
-        info_layout.setContentsMargins(4, 2, 4, 0)
-        info_layout.setSpacing(2)
+        info_layout.setContentsMargins(14, 8, 14, 8)
+        info_layout.setSpacing(3)
 
-        # Title
+        # Title + compact status pill
         name_only, dlc_mode = split_dlc_mode(display_name)
-        self.name_label = QLabel(name_only)
-        self.name_label.setWordWrap(False)
-        fm = QFontMetrics(self.name_label.font())
-        elided = fm.elidedText(name_only, Qt.TextElideMode.ElideRight, 206)
-        self.name_label.setText(elided)
-        self.name_label.setToolTip(name_only)
-        _toks = _surface_ink_tokens(self.background_color)
-        self.name_label.setStyleSheet(f"color: {_toks['ink']}; font-size: 10pt; font-weight: bold;")
-        info_layout.addWidget(self.name_label)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        self.name_label = ElidedLabel(name_only, self, max_lines=1)
+        _nfont = self.name_label.font()
+        _nfont.setPointSize(11)
+        _nfont.setBold(True)
+        self.name_label.setFont(_nfont)
+        self.name_label.setStyleSheet(f"color: {_toks['ink']}; background: transparent;")
+        title_row.addWidget(self.name_label, 1)
+        self.status_label = QLabel(self)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.status_label.setWordWrap(False)
+        title_row.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        info_layout.addLayout(title_row)
 
         # Subtitle (Publisher / Developer if present, or size)
         pub = self.game_data.get("publisher") or self.game_data.get("developer")
         if not pub:
             pub = f"Size: {size_str}" if size_str and size_str != "0 B" else (f"Build: {self.game_data.get('buildid')}" if self.game_data.get('buildid') else "Steam App")
-        self.sub_label = QLabel(str(pub))
-        self.sub_label.setToolTip(str(pub))
-        fm_sub = QFontMetrics(self.sub_label.font())
-        self.sub_label.setText(fm_sub.elidedText(str(pub), Qt.TextElideMode.ElideRight, 206))
-        self.sub_label.setStyleSheet(f"color: {_toks['ink_muted']}; font-size: 8.5pt;")
+        self.sub_label = ElidedLabel(str(pub), self, max_lines=1)
+        self.sub_label.setStyleSheet(f"color: {_toks['ink_muted']}; font-size: 8.5pt; background: transparent;")
         info_layout.addWidget(self.sub_label)
 
         # App ID
         appid = str(self.game_data.get("appid", ""))
-        self.appid_label = QLabel(f"App ID: {appid}" if appid and appid not in ("0", "N/A", "unknown") else "")
-        self.appid_label.setStyleSheet(f"color: {_toks['ink_disabled']}; font-size: 8.5pt; font-family: monospace;")
+        _appid_text = f"App ID: {appid}" if appid and appid not in ("0", "N/A", "unknown") else ""
+        self.appid_label = QLabel(_appid_text, self)
+        self.appid_label.setStyleSheet(f"color: {_toks['ink_disabled']}; font-size: 8.5pt; font-family: monospace; background: transparent;")
+        self.appid_label.setVisible(bool(_appid_text))
         info_layout.addWidget(self.appid_label)
-
-        # Check if Steam tab
-        self._is_steam_tab = game_is_steam_row(
-            self.game_data,
-            getattr(self.parent_dialog, "_active_tab", "") if self.parent_dialog else "",
-        )
 
         # Badges row
         badges_row = QHBoxLayout()
@@ -1126,7 +1105,7 @@ class GameTileWidget(GameItemWidget):
 
         self.dlc_mode_badge = None
         if dlc_mode:
-            self.dlc_mode_badge = QLabel("DLC")
+            self.dlc_mode_badge = QLabel("DLC", self)
             self.dlc_mode_badge.setToolTip("DLC-only mode")
             self.dlc_mode_badge.setStyleSheet(
                 f"color: {self.accent_color}; border: 1px solid {self.accent_color}; "
@@ -1134,38 +1113,28 @@ class GameTileWidget(GameItemWidget):
             )
             badges_row.addWidget(self.dlc_mode_badge)
 
-        status_col = QVBoxLayout()
-        status_col.setContentsMargins(0, 0, 0, 0)
-        status_col.setSpacing(2)
-
-        self.status_label = QLabel()
-        self.status_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        status_col.addWidget(self.status_label)
-
-        self.workshop_badge = QLabel()
+        self.workshop_badge = QLabel(self)
         self.workshop_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.workshop_badge.hide()
-        status_col.addWidget(self.workshop_badge)
+        badges_row.addWidget(self.workshop_badge)
 
-        badges_row.addLayout(status_col)
-
-        self.pinned_build_label = QLabel()
+        self.pinned_build_label = QLabel(self)
         self.pinned_build_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.pinned_build_label.setVisible(False)
         self.pinned_label = self.pinned_build_label
         badges_row.addWidget(self.pinned_build_label)
 
-        self.denuvo_badge = QLabel()
+        self.denuvo_badge = QLabel(self)
         self.denuvo_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.denuvo_badge.hide()
         badges_row.addWidget(self.denuvo_badge)
 
-        self.proton_badge = QLabel()
+        self.proton_badge = QLabel(self)
         self.proton_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.proton_badge.hide()
         badges_row.addWidget(self.proton_badge)
 
-        self.manifest_label = QLabel()
+        self.manifest_label = QLabel(self)
         if not self._is_steam_tab:
             badges_row.addWidget(self.manifest_label)
             self.update_manifest_label()
@@ -1177,43 +1146,15 @@ class GameTileWidget(GameItemWidget):
 
         layout.addLayout(info_layout)
         self.update_pinned_label()
-        if not self._is_steam_tab:
+        if not self._is_steam_tab or self._dlc_mode_applied():
             self.update_status(self.game_data.get("update_status", "cannot_determine"))
 
     def set_image(self, pixmap: QPixmap) -> None:
-        """Sets the image on the label with rounded corners."""
-        if not pixmap or pixmap.isNull():
-            return
-        target_size = self.image_label.size()
-        scaled = pixmap.scaled(
-            target_size,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        if self._is_steam_tab and not self._dlc_mode_applied():
-            scaled = QPixmap.fromImage(
-                scaled.toImage().convertToFormat(QImage.Format.Format_Grayscale8)
-            )
-
-        rounded = QPixmap(target_size)
-        rounded.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(rounded)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        from PyQt6.QtGui import QPainterPath
-        path = QPainterPath()
-        path.addRoundedRect(0, 0, target_size.width(), target_size.height(), 6, 6)
-        painter.setClipPath(path)
-
-        dx = (target_size.width() - scaled.width()) // 2
-        dy = (target_size.height() - scaled.height()) // 2
-        painter.drawPixmap(dx, dy, scaled)
-        painter.end()
-
-        self.image_label.setPixmap(rounded)
+        """Fill the full-width top banner (shared card behaviour)."""
+        GameItemWidget.set_image(self, pixmap)
 
     def sizeHint(self) -> QSize:
-        return QSize(226, 195)
-
+        return QSize(CARD_MIN_WIDTH, CARD_HEIGHT + 24)
 
 class GameCompactWidget(GameItemWidget):
     """

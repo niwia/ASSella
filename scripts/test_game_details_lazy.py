@@ -19,10 +19,21 @@ stacked indices, each page builds exactly once on first selection (and a
 failed build retries cleanly), late callbacks are guarded, theme updates
 reach unbuilt pages without building them, close builds nothing, and the
 relocated Tools/Builds pages (and their contents) are actually visible
-with real geometry on selection/re-selection and hidden on Info.
+with real geometry on selection/re-selection and hidden on Info. Also: the
+title bar overlays the hero art (no separate strip, drag/double-click,
+badge clearance, survives theme/logo rebuilds), the cover collapses with
+real Info scrolling and restores at the top without resizing the dialog,
+and the aside action column (branch → Open folder → SteamDB → move →
+uninstall) shares one actual height/width with the SteamDB label exactly
+"SteamDB" (Verify stays in the title row). Also: Denuvo/ProtonDB badges keep
+their full height as one cluster (Denuvo directly left of ProtonDB) through
+collapse and logo rebuilds, the game title shrinks slightly while scrolled
+and restores at the top, the branch selector hides at <=1 real choice
+(initial and after async refreshes, ownership gates preserved), and
+row-mode tiles (SLSonline) show no focus underline while keeping focus.
 
-Set DETAILS_SCREEN_DIR to also save screenshots of the visible Tools and
-Builds tabs there.
+Set DETAILS_SCREEN_DIR to also save screenshots of the populated Info tab
+(and the visible Tools and Builds tabs) there.
 
     PYTHONPATH=src QT_QPA_PLATFORM=offscreen python3 scripts/test_game_details_lazy.py
 """
@@ -104,6 +115,9 @@ def seed_steam_fixture():
     steamapps = lib / "steamapps"
     (steamapps / "common" / "BenchGame").mkdir(parents=True, exist_ok=True)
     (steamapps / "common" / "BenchGame" / "bench.exe").write_bytes(b"fake")
+    # ASSella-managed marker: the main fixture must resolve to the managed
+    # tier so branch/verify/move/uninstall actions are actually offered.
+    (steamapps / "common" / "BenchGame" / ".DepotDownloader").mkdir(parents=True, exist_ok=True)
     (steamapps / "appmanifest_480.acf").write_text(
         '"AppState"\n{\n\t"appid"\t\t"480"\n\t"name"\t\t"Spacewar"\n'
         '\t"installdir"\t\t"BenchGame"\n\t"StateFlags"\t\t"4"\n}\n'
@@ -228,7 +242,9 @@ def install_fakes():
     def _fake_get_builds_with_age(self, appid):
         counters["builds_cache_read"] += 1
         return ([{
-            "buildid": "123456", "title": "Update 123456",
+            # Matches the fixture's current build id (game_data buildid), so
+            # the cache counts as current and no SteamDB fetch is triggered.
+            "buildid": "999999999", "title": "Update 999999999",
             "date": "2024-01-01", "time": "00:00",
         }], 5.0)
 
@@ -363,6 +379,8 @@ def main():
     lib = seed_steam_fixture()
     install_offline_guards()
     g2 = install_fakes()
+    from ui.theme import apply_palette
+    apply_palette(app, "#a1c9fd", "#111318")
 
     from utils.settings import get_settings
 
@@ -384,6 +402,29 @@ def main():
             super().__init__()
             self.main_window = None
             self.fetch_calls = []
+            # Representative offline cover art (gradient + shapes), served
+            # from the image cache so captures show a populated hero.
+            from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+            from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPixmap
+
+            art = QPixmap(920, 460)
+            grad = QLinearGradient(0, 0, 920, 460)
+            grad.setColorAt(0.0, QColor("#20304d"))
+            grad.setColorAt(0.55, QColor("#3b5b8f"))
+            grad.setColorAt(1.0, QColor("#7d5ba6"))
+            painter = QPainter(art)
+            painter.fillRect(art.rect(), grad)
+            painter.setBrush(QColor(255, 255, 255, 36))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(620, 40, 260, 260)
+            painter.drawEllipse(60, 250, 180, 180)
+            painter.end()
+            data = QByteArray()
+            buffer = QBuffer(data)
+            buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+            art.save(buffer, "PNG")
+            buffer.close()
+            self._image_cache = {"480": bytes(buffer.data())}
 
         def _fetch_game_manifest(self, *args, **kwargs):
             self.fetch_calls.append((args, kwargs))
@@ -394,8 +435,11 @@ def main():
         "game_name": "Spacewar Lazy Fixture",
         "install_path": str(lib / "steamapps" / "common" / "BenchGame"),
         "library_path": str(lib),
-        "buildid": "123456",
-        "latest_buildid": "123456",
+        # ASSella-managed tier; build id above any real branch build in the
+        # on-disk DB cache so the fixture reads consistently up to date.
+        "source": "ACCELA",
+        "buildid": "999999999",
+        "latest_buildid": "999999999",
         "size_on_disk": 1024 * 1024,
         "update_status": "up_to_date",
     }
@@ -429,6 +473,535 @@ def main():
     check(dlg.ws_tab_btn.isVisible(), "Workshop tab button shown from local conditions")
     check(hasattr(dlg, "luafix_tab_btn") and dlg.luafix_tab_btn.isVisible(),
           "LuaFix tab button shown when lua.tools is available")
+
+    # ------------------------------------------------------------------
+    print("=== child titlebar X + flat maximize; borderless hero badges ===")
+    from PyQt6.QtCore import Qt
+
+    from ui.assets import CLOSE, POWER_SVG
+    from ui.dialogs.game_details import hero_header as hero_mod
+
+    def _same_pixmap(a, b):
+        ia, ib = a.toImage(), b.toImage()
+        return ia.size() == ib.size() and all(
+            ia.pixelColor(x, y) == ib.pixelColor(x, y)
+            for y in range(ia.height()) for x in range(ia.width())
+        )
+
+    bar = dlg.title_bar
+    close_px = bar.close_btn.icon().pixmap(16, 16)
+    check(_same_pixmap(close_px, bar._build_svg_pixmap(CLOSE, bar._ink))
+          and not _same_pixmap(close_px, bar._build_svg_pixmap(POWER_SVG, bar._ink)),
+          "child titlebar close shows X (not power) on creation")
+    bar.update_style()
+    bar.update_accent_color(QColor(dlg.accent_color))
+    close_px = bar.close_btn.icon().pixmap(16, 16)
+    check(_same_pixmap(close_px, bar._build_svg_pixmap(CLOSE, bar._ink)),
+          "child titlebar close still shows recolored X after style/accent update")
+    check(bar.maximize_btn.isFlat()
+          and not bar.maximize_btn.autoDefault()
+          and not bar.maximize_btn.isDefault(),
+          "maximize is flat and neither default nor autoDefault")
+    _controls = [b for b in (bar.minimize_btn, bar.maximize_btn, bar.close_btn) if b]
+    check(all(b.focusPolicy() == Qt.FocusPolicy.StrongFocus
+              and not b.autoDefault() and not b.isDefault() for b in _controls),
+          "titlebar controls are keyboard-focusable and never the default button")
+    bar.maximize_btn.setFocus()
+    app.processEvents()
+    check(bar.maximize_btn.hasFocus(), "maximize takes keyboard focus")
+    check("border: 1px solid #" not in bar.maximize_btn.styleSheet(), "focused maximize has no colored outline")
+
+    try:
+        import xml.etree.ElementTree as ET
+
+        _svg_text = (REPO_ROOT / "src/res/icons/close.svg").read_text(encoding="utf-8")
+        ET.fromstring(_svg_text)
+        _svg_ok = True
+    except Exception:
+        _svg_ok = False
+        _svg_text = ""
+    check(_svg_ok and _svg_text.count("fill=") == 2,
+          "close.svg is well-formed XML with no duplicate fill attribute")
+
+    _sdb_sheet = dlg._steamdb_btn.styleSheet()
+    check("border: 1px solid" not in _sdb_sheet and "border-color" not in _sdb_sheet
+          and "border: none" in _sdb_sheet
+          and ":hover" in _sdb_sheet and "#232833" in _sdb_sheet
+          and ":pressed" in _sdb_sheet and "#0f1115" in _sdb_sheet
+          and ":focus" in _sdb_sheet,
+          "SteamDB badge has no outline in any state; hover/pressed/focus feedback preserved")
+    check(all("border: 1px solid" not in w.styleSheet() and "border: none" in w.styleSheet()
+              for w in (dlg.size_val_lbl, dlg.build_val_lbl, dlg.date_val_lbl)),
+          "hero snippets have no outline")
+    _build_text, _build_sheet = dlg.build_val_lbl.text(), dlg.build_val_lbl.styleSheet()
+    _status_text = dlg._status_lbl.text()
+    hero_mod.set_build_snippet(dlg, "424242", "update", "Installed build 424242")
+    check("#ffb74d" in dlg.build_val_lbl.styleSheet().lower()
+          and "border: 1px solid" not in dlg.build_val_lbl.styleSheet(),
+          "update snippet keeps orange feedback with no outline")
+    dlg.build_val_lbl.setText(_build_text)
+    dlg.build_val_lbl.setStyleSheet(_build_sheet)
+    dlg._status_lbl.setText(_status_text)
+
+    import core.ratings as ratings_mod
+
+    _orig_tier, _orig_denuvo = ratings_mod.get_protondb_tier, ratings_mod.get_denuvo_status
+    try:
+        ratings_mod.get_protondb_tier = lambda appid: "platinum"
+        ratings_mod.get_denuvo_status = lambda appid: "cracked"
+        hero_mod.update_title(dlg)
+        _p_sheet = dlg._proton_badge_lbl.styleSheet()
+        check("border: 1px solid" not in _p_sheet and "border: none" in _p_sheet
+              and ":hover" in _p_sheet and "#b0bec5" in _p_sheet.lower()
+              and ":pressed" in _p_sheet and ":focus" in _p_sheet,
+              "ProtonDB badge has no outline in any state; hover/pressed/focus feedback preserved")
+        _d_sheet = dlg._denuvo_badge_lbl.styleSheet()
+        check("border: 1px solid" not in _d_sheet and "border: none" in _d_sheet
+              and "#81c784" in _d_sheet.lower(),
+              "Denuvo badge has no outline; status colour feedback preserved")
+        ratings_mod.get_protondb_tier = lambda appid: None
+        ratings_mod.get_denuvo_status = lambda appid: None
+        hero_mod.update_title(dlg)
+        _p_sheet = dlg._proton_badge_lbl.styleSheet()
+        check("border: 1px solid" not in _p_sheet and ":hover" in _p_sheet
+              and "#4b5563" in _p_sheet.lower() and ":pressed" in _p_sheet
+              and ":focus" in _p_sheet,
+              "ProtonDB fetching badge has no outline in any state; feedback preserved")
+    finally:
+        ratings_mod.get_protondb_tier = _orig_tier
+        ratings_mod.get_denuvo_status = _orig_denuvo
+        hero_mod.update_title(dlg)
+
+    # ------------------------------------------------------------------
+    print("=== populated Info: wide cover, title actions, aside, grouped rows ===")
+    pump_until(app, lambda: dlg.validate_btn.text() != "Fetching...", timeout=5.0)
+    pump_for(app, 0.2)
+    capture_details_screenshot(dlg, "info")
+
+    def _anc_is(widget, ancestor):
+        w = widget
+        while w is not None:
+            if w is ancestor:
+                return True
+            w = w.parentWidget()
+        return False
+
+    from PyQt6.QtCore import QPoint
+
+    def _pos(widget):
+        p = widget.mapTo(dlg, QPoint(0, 0))
+        return p.x(), p.y()
+
+    check(dlg.hero.width() >= 700 and dlg.hero.height() >= 140,
+          "wide cover spans the window at the default 800px width")
+    check(widget_visibly_sized(dlg.name_lbl)
+          and "Spacewar Lazy Fixture" in dlg.name_lbl.text(),
+          "big game title visible in the title row")
+    check(dlg._status_lbl.text().startswith("Up to date")
+          and ("MB" in dlg._status_lbl.text() or "MiB" in dlg._status_lbl.text()),
+          f"status line shows real update state and size (got {dlg._status_lbl.text()!r})")
+    check(widget_visibly_sized(dlg.folder_tile) and widget_visibly_sized(dlg.validate_btn)
+          and _anc_is(dlg.folder_tile, dlg._info_aside)
+          and not _anc_is(dlg.folder_tile, dlg._title_bar_widget)
+          and _anc_is(dlg.validate_btn, dlg._title_bar_widget)
+          and _pos(dlg.folder_tile)[0] >= _pos(dlg._info_aside)[0],
+          "existing Open folder is a full-width aside action; Verify remains in the title row")
+    check(dlg.branch_combo.isHidden() and dlg.branch_combo.count() <= 1
+          and widget_visibly_sized(dlg.folder_tile),
+          "branch selector hidden at <=1 choice initially; Open folder stays accessible")
+    check(widget_visibly_sized(dlg._info_aside)
+          and _pos(dlg._info_aside)[0] > _pos(dlg.update_all_tile)[0]
+          and dlg._info_aside.width() >= 230,
+          "rounded aside sits right of the main column at desktop width")
+    check(widget_visibly_sized(dlg.folder_tile)
+          and _pos(dlg.folder_tile)[0] >= _pos(dlg._info_aside)[0]
+          and widget_visibly_sized(dlg._steamdb_btn)
+          and dlg._steamdb_btn.text() == "SteamDB"
+          and _anc_is(dlg._steamdb_btn, dlg._info_aside)
+          and widget_visibly_sized(dlg.uninstall_tile)
+          and _anc_is(dlg.uninstall_tile, dlg._info_aside),
+          "aside holds Open folder, SteamDB button and Uninstall (branch slot above folder)")
+    check(dlg.update_all_tile.width() > 300 and dlg.pin_tile.width() > 300
+          and widget_visibly_sized(dlg.update_all_tile)
+          and widget_visibly_sized(dlg.pin_tile),
+          "Updates settings are full-width grouped rows")
+    check(widget_visibly_sized(dlg.sls_tile) and dlg.sls_tile.width() > 300,
+          "Online settings are full-width grouped rows")
+    _sls_was_enabled = dlg.sls_tile.isEnabled()
+    dlg.sls_tile.setEnabled(True)  # fixture AppID 480 starts disabled; enable to take focus
+    dlg.sls_tile.setFocus()
+    app.processEvents()
+    check(dlg.sls_tile.hasFocus()
+          and dlg.sls_tile.focusPolicy() != Qt.FocusPolicy.NoFocus
+          and ":focus" in dlg.sls_tile.styleSheet()
+          and "border-bottom" not in dlg.sls_tile.styleSheet(),
+          "SLSonline row_mode focus: keyboard focus kept, no stray bottom underline")
+    check(all("border-bottom" not in t.styleSheet() and ":focus" in t.styleSheet()
+              for t in (dlg.pin_tile, dlg.update_all_tile)),
+          "other row_mode tiles: focus rule has no bottom underline")
+    dlg.sls_tile.clearFocus()
+    dlg.sls_tile.setEnabled(_sls_was_enabled)
+    app.processEvents()
+    _headings = {w.text() for w in dlg.findChildren(QLabel) if w.text() in ("Updates", "Online")}
+    check(_headings == {"Updates", "Online"}, "flat Updates / Online section headings present")
+    check(sum(1 for b in dlg.findChildren(QPushButton) if b.text() and b.text() == dlg.validate_btn.text()) == 1
+          and sum(1 for b in dlg.findChildren(QPushButton) if b.text() == "SteamDB") == 1,
+          "title/aside actions are the existing widgets, not duplicates")
+
+    print("=== compact width: aside stacks below the main column ===")
+    dlg.resize(620, dlg.height())
+    pump_for(app, 0.3)
+    capture_details_screenshot(dlg, "info_compact")
+    check(dlg._info_aside.isVisible()
+          and _pos(dlg._info_aside)[1] > _pos(dlg.update_all_tile)[1]
+          and widget_visibly_sized(dlg._info_aside),
+          "aside moves below the main column at compact width")
+    dlg.resize(800, dlg.height())
+    pump_for(app, 0.3)
+    check(_pos(dlg._info_aside)[0] > _pos(dlg.update_all_tile)[0]
+          and _pos(dlg._info_aside)[1] <= _pos(dlg.update_all_tile)[1],
+          "aside returns beside the main column at desktop width")
+    check(getattr(dlg, "_game_tier", None) == "managed"
+          and "ASSella" in dlg._managed_by_lbl.text()
+          and dlg.branch_combo.isHidden() and dlg.branch_combo.count() <= 1
+          and not dlg.validate_btn.isHidden()
+          and widget_visibly_sized(dlg.folder_tile),
+          "main fixture is ASSella-managed: Verify offered, single-choice branch hidden, folder accessible")
+
+    # ------------------------------------------------------------------
+    print("=== titlebar overlay on art + collapsing cover + SteamDB column ===")
+    from PyQt6.QtCore import QEvent, QPointF, QRect
+    from PyQt6.QtGui import QMouseEvent, QWheelEvent
+
+    dlg.resize(800, 560)
+    dlg._switch_tab(0)
+    pump_for(app, 0.3)
+    sb = dlg.uninstall_scroll.verticalScrollBar()
+    check(sb.value() == 0 and dlg.hero.height() >= 140,
+          f"cover starts full height at scroll top (hero={dlg.hero.height()})")
+    bar = dlg.title_bar
+    check(dlg.layout().indexOf(bar) == -1 and bar.parentWidget() is dlg,
+          "no separate title strip: titlebar is not in the root layout (overlay)")
+    check(dlg.windowTitle() == "Spacewar Lazy Fixture — Details"
+          and bar.title_label.text() == dlg.windowTitle()
+          and not bar.title_label.isVisible(),
+          "native window title retained; strip label text kept but not shown")
+    check(bar.isVisible() and widget_visibly_sized(bar.maximize_btn)
+          and widget_visibly_sized(bar.close_btn)
+          and bar.x() + bar.width() <= dlg.width()
+          and bar.y() < dlg.hero.height()
+          and bar.y() + bar.height() <= dlg.hero.height(),
+          "maximize/close overlay the hero's top-right art")
+
+    # Badge clearance: visible badges must not sit under the overlay, must
+    # keep one constant full height, and Denuvo sits directly left of ProtonDB.
+    _full_badge_h = None
+    try:
+        ratings_mod.get_protondb_tier = lambda appid: "platinum"
+        ratings_mod.get_denuvo_status = lambda appid: "cracked"
+        hero_mod.update_title(dlg)
+        app.processEvents()
+        _bp = dlg._proton_badge_lbl.mapTo(dlg, QPoint())
+        _badge_rect = QRect(_bp.x(), _bp.y(), dlg._proton_badge_lbl.width(),
+                            dlg._proton_badge_lbl.height())
+        _maxp = bar.maximize_btn.mapTo(dlg, QPoint())
+        _max_rect = QRect(_maxp.x(), _maxp.y(), bar.maximize_btn.width(), bar.maximize_btn.height())
+        _closep = bar.close_btn.mapTo(dlg, QPoint())
+        _close_rect = QRect(_closep.x(), _closep.y(), bar.close_btn.width(), bar.close_btn.height())
+        check(dlg._proton_badge_lbl.isVisible()
+              and not _badge_rect.intersects(bar.geometry())
+              and not _badge_rect.intersects(_max_rect)
+              and not _badge_rect.intersects(_close_rect),
+              "ProtonDB badge clears the overlay window controls")
+        _dp = dlg._denuvo_badge_lbl.mapTo(dlg, QPoint())
+        _full_badge_h = dlg._proton_badge_lbl.height()
+        check(dlg._denuvo_badge_lbl.isVisible()
+              and dlg._denuvo_badge_lbl.height() == _full_badge_h > 0
+              and _full_badge_h == hero_mod._protondb_badge_size().height(),
+              "Denuvo/ProtonDB badges share one constant full height at full cover")
+        _gap = _bp.x() - (_dp.x() + dlg._denuvo_badge_lbl.width())
+        check(_dp.y() == _bp.y() == bar.y()
+              and 0 <= _gap <= 16,
+              f"Denuvo directly left of ProtonDB, tops aligned with overlay (gap={_gap})")
+        capture_details_screenshot(dlg, "info_badges")
+    finally:
+        ratings_mod.get_protondb_tier = lambda appid: None
+        ratings_mod.get_denuvo_status = lambda appid: None
+        hero_mod.update_title(dlg)
+        app.processEvents()
+
+    bar.update_style()
+    bar.update_accent_color(QColor("#a1c9fd"))
+    app.processEvents()
+    check("#gameDetailsOverlayBar" in bar.styleSheet()
+          and "border:" not in bar.styleSheet()
+          and bar.__class__.__name__ == "DialogTitleBar"
+          and "update_style" not in bar.__dict__
+          and "update_accent_color" not in bar.__dict__
+          and bar.parentWidget() is dlg and bar.isVisible(),
+          "overlay panel styling survives titlebar theme rebuild (subclass, no wrappers)")
+    hero_mod.apply_classic_header(dlg)
+    pump_for(app, 0.2)
+    check(bar.parentWidget() is dlg and bar.isVisible()
+          and widget_visibly_sized(bar.close_btn)
+          and bar.y() + bar.height() <= dlg.hero.height()
+          and dlg.hero.height() >= 140,
+          "overlay survives cover/logo rebuild, cover still full at scroll top")
+
+    def _send_mouse(widget, etype, local_xy, global_xy, buttons):
+        app.sendEvent(widget, QMouseEvent(
+            etype, QPointF(*local_xy), QPointF(*global_xy),
+            Qt.MouseButton.LeftButton, buttons, Qt.KeyboardModifier.NoModifier))
+
+    _start = dlg.pos()
+    _send_mouse(dlg.hero, QEvent.Type.MouseButtonPress, (300, 80),
+                (dlg.mapToGlobal(QPoint(300, 80)).x(), dlg.mapToGlobal(QPoint(300, 80)).y()),
+                Qt.MouseButton.LeftButton)
+    _send_mouse(dlg.hero, QEvent.Type.MouseMove, (330, 85),
+                (_start.x() + 330, _start.y() + 85),
+                Qt.MouseButton.LeftButton)
+    app.processEvents()
+    check(dlg.pos() != _start, "dragging empty hero art moves the window")
+
+    _was_max = dlg.isMaximized()
+    _send_mouse(dlg.hero, QEvent.Type.MouseButtonDblClick, (300, 80),
+                (dlg.mapToGlobal(QPoint(300, 80)).x(), dlg.mapToGlobal(QPoint(300, 80)).y()),
+                Qt.MouseButton.LeftButton)
+    pump_for(app, 0.2)
+    check(dlg.isMaximized() != _was_max, "double-clicking hero art toggles maximize")
+    _send_mouse(dlg.hero, QEvent.Type.MouseButtonDblClick, (300, 80),
+                (dlg.mapToGlobal(QPoint(300, 80)).x(), dlg.mapToGlobal(QPoint(300, 80)).y()),
+                Qt.MouseButton.LeftButton)
+    pump_for(app, 0.2)
+    check(dlg.isMaximized() == _was_max, "second double-click restores the window")
+    _send_mouse(bar, QEvent.Type.MouseButtonDblClick, (4, 16),
+                (bar.mapToGlobal(QPoint(4, 16)).x(), bar.mapToGlobal(QPoint(4, 16)).y()),
+                Qt.MouseButton.LeftButton)
+    pump_for(app, 0.2)
+    check(dlg.isMaximized() != _was_max, "double-clicking the overlay bar toggles maximize")
+    _send_mouse(bar, QEvent.Type.MouseButtonDblClick, (4, 16),
+                (bar.mapToGlobal(QPoint(4, 16)).x(), bar.mapToGlobal(QPoint(4, 16)).y()),
+                Qt.MouseButton.LeftButton)
+    pump_for(app, 0.2)
+    check(dlg.isMaximized() == _was_max, "second overlay double-click restores the window")
+
+    dlg.resize(800, 560)
+    pump_for(app, 0.3)
+    if sb.value():
+        sb.setValue(0)
+        pump_until(app, lambda: dlg.hero.height() >= 140, timeout=3.0)
+    _size0 = (dlg.width(), dlg.height())
+    _full_h = dlg.hero.height()
+    check(sb.maximum() > 0 and _full_h >= 140 and _size0 == (800, 560),
+          f"real Info scrollbar can scroll at 800x560 (max={sb.maximum()}, hero={_full_h})")
+    # Badges visible + a long title for the collapse checks below.
+    _full_badge_h = _full_badge_h or hero_mod._protondb_badge_size().height()
+    _orig_name_text = dlg.name_lbl.text()
+    check("font-size: 20pt" in dlg.name_lbl.styleSheet(),
+          "game title at full size before scrolling")
+    ratings_mod.get_protondb_tier = lambda appid: "platinum"
+    ratings_mod.get_denuvo_status = lambda appid: "cracked"
+    hero_mod.update_title(dlg)
+    _long_title = (
+        "A Very Long Game Title That Keeps Going And Going "
+        "With Director's Cut Ultimate Edition Plus More Words"
+    )
+    dlg.name_lbl.setText(_long_title)
+    app.processEvents()
+    check(dlg._proton_badge_lbl.height() == _full_badge_h
+          and dlg._denuvo_badge_lbl.height() == _full_badge_h,
+          "badges at constant full height before collapse (long title present)")
+    sb.setValue(sb.maximum())
+    _collapsed_ok = pump_until(app, lambda: dlg.hero.height() <= 44, timeout=3.0)
+    pump_for(app, 0.35)
+    _h_settled = dlg.hero.height()
+    pump_for(app, 0.25)
+    check(_collapsed_ok and dlg.hero.height() <= 44
+          and abs(dlg.hero.height() - _h_settled) <= 1,
+          f"scrolling Info down collapses the cover and settles (hero={dlg.hero.height()})")
+    check((dlg.width(), dlg.height()) == _size0,
+          "dialog size unchanged while the cover collapses")
+    check(bar.isVisible() and widget_visibly_sized(bar.maximize_btn)
+          and widget_visibly_sized(bar.close_btn)
+          and bar.y() + bar.height() <= dlg.hero.height() + 2
+          and widget_visibly_sized(dlg.folder_tile)
+          and widget_visibly_sized(dlg.validate_btn)
+          and widget_visibly_sized(dlg.name_lbl),
+          "window controls, Verify and game title stay visible when collapsed")
+    check(dlg._denuvo_badge_lbl.height() == _full_badge_h
+          and dlg._proton_badge_lbl.height() == _full_badge_h
+          and dlg._proton_badge_lbl.isVisible() and dlg._denuvo_badge_lbl.isVisible(),
+          f"badges keep constant full height at 40px collapse (denuvo={dlg._denuvo_badge_lbl.height()}, "
+          f"proton={dlg._proton_badge_lbl.height()}, full={_full_badge_h})")
+    _name_pos = dlg.name_lbl.mapTo(dlg, QPoint(0, 0))
+    _title_pos = dlg._title_bar_widget.mapTo(dlg, QPoint(0, 0))
+    check("font-size: 16pt" in dlg.name_lbl.styleSheet()
+          and "A Very Long Game Title" in dlg.name_lbl.text(),
+          "long game title slightly smaller while scrolled/collapsed")
+    check(not dlg.name_lbl.wordWrap()
+          and dlg.name_lbl.text() != _long_title
+          and dlg.name_lbl.text().endswith("…")
+          and dlg.name_lbl.toolTip() == _long_title
+          and dlg.name_lbl.accessibleName() == _long_title,
+          "collapsed long title is one right-elided line; full title kept as tooltip/accessible name")
+    check(dlg.name_lbl.height() < 48
+          and _name_pos.y() >= _title_pos.y()
+          and _name_pos.y() + dlg.name_lbl.height()
+          <= _title_pos.y() + dlg._title_bar_widget.height(),
+          f"collapsed title actually inside the title row contents (h={dlg.name_lbl.height()}, "
+          f"y={_name_pos.y()}, title_y={_title_pos.y()}, title_h={dlg._title_bar_widget.height()})")
+    # A logo landing while collapsed rebuilds the cover layout: badges must
+    # not be squeezed by the logo row/margins, and the cover stays collapsed.
+    from PyQt6.QtGui import QPixmap as _QPixmap
+
+    _logo_px = _QPixmap(400, 100)
+    _logo_px.fill(QColor("#336699"))
+    hero_mod.apply_logo_header(dlg, _logo_px)
+    pump_for(app, 0.2)
+    _dp2 = dlg._denuvo_badge_lbl.mapTo(dlg, QPoint(0, 0))
+    _pp2 = dlg._proton_badge_lbl.mapTo(dlg, QPoint(0, 0))
+    _gap2 = _pp2.x() - (_dp2.x() + dlg._denuvo_badge_lbl.width())
+    check(dlg.hero.height() <= 44 and dlg._has_title_logo
+          and dlg._denuvo_badge_lbl.height() == _full_badge_h
+          and dlg._proton_badge_lbl.height() == _full_badge_h
+          and _dp2.y() == _pp2.y() == bar.y() and 0 <= _gap2 <= 16
+          and "font-size: 16pt" in dlg.name_lbl.styleSheet()
+          and not dlg.name_lbl.wordWrap() and dlg.name_lbl.text().endswith("…")
+          and dlg.name_lbl.toolTip() == _long_title and dlg.name_lbl.height() < 48,
+          f"logo rebuild while collapsed: badges full height/cluster, cover stays slim (gap={_gap2})")
+    capture_details_screenshot(dlg, "info_collapsed_badges_logo")
+    hero_mod.apply_classic_header(dlg)
+    pump_for(app, 0.2)
+    check(dlg.hero.height() <= 44
+          and dlg._proton_badge_lbl.height() == _full_badge_h
+          and dlg._denuvo_badge_lbl.height() == _full_badge_h
+          and not dlg.name_lbl.wordWrap() and dlg.name_lbl.text().endswith("…")
+          and dlg.name_lbl.height() < 48,
+          "classic rebuild while collapsed also keeps badge full height and elided single-line title")
+    capture_details_screenshot(dlg, "info_collapsed_800x560")
+
+    if sb.value() == 0:  # Already clamped: setValue(0) alone cannot emit a scroll.
+        _vp = dlg.uninstall_scroll.viewport()
+        app.sendEvent(_vp, QWheelEvent(QPointF(100, 100), _vp.mapToGlobal(QPointF(100, 100)),
+            QPoint(0, 0), QPoint(0, 120), Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False))
+    sb.setValue(0)
+    check(pump_until(app, lambda: dlg.hero.height() >= 140, timeout=3.0),
+          "scrolling back to the top restores the full cover")
+    check("font-size: 20pt" in dlg.name_lbl.styleSheet(),
+          "game title restored to full size at scroll top")
+    check(dlg.name_lbl.wordWrap() and dlg.name_lbl.text() == _long_title
+          and dlg.name_lbl.toolTip() != _long_title,
+          "expanded long title restored in full (wrap on, elision tooltip cleared)")
+    ratings_mod.get_protondb_tier = lambda appid: None
+    ratings_mod.get_denuvo_status = lambda appid: None
+    hero_mod.update_title(dlg)  # restores the real name text and badge states
+    app.processEvents()
+    dlg._switch_tab(0)
+    dlg._switch_tab(0)
+    sb.setValue(60)
+    pump_for(app, 0.4)
+    check(44 < dlg.hero.height() < _full_h - 20,
+          f"partial scroll partially collapses the cover (hero={dlg.hero.height()})")
+    # Partial collapse clamps the value to the new bottom (value == maximum),
+    # so setValue(maximum) there would be a Qt no-op; a real wheel-down tick
+    # at the bottom is the genuine "scroll further" signal.
+    check(sb.value() >= sb.maximum(), "partial scroll clamps to the bottom of the shrunk range")
+    _vp = dlg.uninstall_scroll.viewport()
+    _vg = _vp.mapToGlobal(QPoint(100, 100))
+    app.sendEvent(_vp, QWheelEvent(
+        QPointF(100, 100), QPointF(_vg.x(), _vg.y()),
+        QPoint(0, 0), QPoint(0, -120),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase, False))
+    pump_for(app, 0.4)
+    check(dlg.hero.height() <= 44, "wheel-down at bottom after tab re-selection fully collapses (no duplicate binding)")
+    if sb.value() == 0:
+        # Range clamped to 0/0 at full collapse: setValue(0) would be a no-op,
+        # so restore the way a user does -- a wheel-up tick on the viewport.
+        _vg2 = _vp.mapToGlobal(QPoint(100, 100))
+        app.sendEvent(_vp, QWheelEvent(
+            QPointF(100, 100), QPointF(_vg2.x(), _vg2.y()),
+            QPoint(0, 0), QPoint(0, 120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False))
+    else:
+        sb.setValue(0)
+    pump_until(app, lambda: dlg.hero.height() >= 140, timeout=3.0)
+    pump_for(app, 0.2)
+    check(dlg.hero.height() >= 140 and (dlg.width(), dlg.height()) == _size0,
+          f"cover restored at top, dialog size still unchanged (hero={dlg.hero.height()}, "
+          f"size={(dlg.width(), dlg.height())}, expected={_size0}, sb={sb.value()}/{sb.maximum()})")
+
+    _aside_btns = [dlg.folder_tile, dlg._steamdb_btn, dlg.move_to_vapor_btn, dlg.uninstall_tile]
+    check(dlg._steamdb_btn.text() == "SteamDB"
+          and dlg._steamdb_btn.icon().isNull()
+          and sum(1 for b in dlg.findChildren(QPushButton) if b.text() == "SteamDB") == 1,
+          "SteamDB label is exactly 'SteamDB' once, with no wordmark icon")
+    check(len({b.height() for b in _aside_btns}) == 1
+          and len({b.width() for b in _aside_btns}) == 1
+          and all(b.width() > 0 for b in _aside_btns),
+          "folder/SteamDB/move/uninstall share one actual height and width "
+          f"(h={[b.height() for b in _aside_btns]}, w={[b.width() for b in _aside_btns]})")
+
+    print("=== async branches: selector appears >1 choice, hides again at 1 ===")
+    dlg.branches_loaded.emit({"public": {"buildid": "111"}, "beta": {"buildid": "222"}})
+    pump_for(app, 0.2)
+    check(dlg.branch_combo.count() == 2 and dlg.branch_combo.isVisible()
+          and widget_visibly_sized(dlg.branch_combo)
+          and _pos(dlg.folder_tile)[1] > _pos(dlg.branch_combo)[1]
+          and _pos(dlg.folder_tile)[0] >= _pos(dlg._info_aside)[0],
+          "async refresh with 2 choices shows branch selector, folder directly below it")
+    _aside_btns2 = [dlg.branch_combo] + _aside_btns
+    check(len({b.height() for b in _aside_btns2}) == 1
+          and len({b.width() for b in _aside_btns2}) == 1
+          and all(b.width() > 0 for b in _aside_btns2),
+          "branch/folder/SteamDB/move/uninstall share one actual height and width when branch shown "
+          f"(h={[b.height() for b in _aside_btns2]}, w={[b.width() for b in _aside_btns2]})")
+    # Back to a single real choice (current selection is public): whole
+    # selector hides again, folder/Verify stay accessible.
+    dlg.settings.setValue(f"selected_branch/{dlg.appid}", "public")
+    dlg.settings.setValue(f"installed_branch/{dlg.appid}", "public")
+    dlg.branches_loaded.emit({"public": {"buildid": "111"}})
+    pump_for(app, 0.2)
+    check(dlg.branch_combo.count() <= 1 and dlg.branch_combo.isHidden()
+          and widget_visibly_sized(dlg.folder_tile)
+          and not dlg.validate_btn.isHidden(),
+          "async refresh back to 1 choice hides whole branch selector; folder/Verify accessible")
+
+    # ------------------------------------------------------------------
+    print("=== restricted tier: Steam-managed presentation, actions stay gated ===")
+    restricted_data = {k: v for k, v in game_data.items() if k != "source"}
+    rdlg = g2.GameDetailsDialogV2(parent, dict(restricted_data))
+    live.append(rdlg)
+    rdlg.show()
+    app.processEvents()
+    pump_for(app, 0.3)
+    check(getattr(rdlg, "_game_tier", None) == "catalog",
+          "restricted fixture resolves to the catalog (Steam-owned) tier")
+    check(rdlg.branch_combo.isHidden() and rdlg.validate_btn.isHidden(),
+          "branch combo and Verify stay hidden for a Steam-managed install")
+    check(any(w.text().startswith("Steam manages this installation")
+              for w in rdlg.findChildren(QLabel)),
+          "Steam-manages banner shown for the restricted install")
+    check(rdlg._status_lbl.text().startswith("Managed by Steam"),
+          f"status line agrees with the tier (got {rdlg._status_lbl.text()!r})")
+    check(rdlg._managed_by_lbl.text() == "Steam",
+          "Managed by reads Steam for the restricted install (no contradiction)")
+    check(not rdlg.uninstall_tile.isEnabled()
+          and not rdlg.move_to_vapor_btn.isEnabled()
+          and not rdlg.remove_from_vapor_btn.isEnabled(),
+          "uninstall/move stay disabled for the restricted install")
+    check(widget_visibly_sized(rdlg.folder_tile)
+          and _anc_is(rdlg.folder_tile, rdlg._info_aside),
+          "Open folder stays accessible in the aside even with branch hidden (Steam-owned)")
+    rdlg.branches_loaded.emit({"public": {"buildid": "111"}, "beta": {"buildid": "222"}})
+    pump_for(app, 0.2)
+    check(rdlg.branch_combo.count() == 2 and rdlg.branch_combo.isHidden()
+          and rdlg.validate_btn.isHidden() and not rdlg.branch_combo.isEnabled(),
+          "async >1 branches do not unhide branch/Verify for a Steam-owned install (ownership gate)")
+    capture_details_screenshot(rdlg, "info_restricted")
+    rdlg.close()
+    pump_for(app, 0.2)
 
     # ------------------------------------------------------------------
     print("=== theme update before visiting hidden tabs builds nothing ===")
@@ -563,7 +1136,14 @@ def main():
         check(counters["build_luafix"] == 1 and counters["luafix_fetch"] == 1,
               "LuaFix not rebuilt/re-fetched on re-selection")
 
+    dlg._switch_tab(builds_idx)
+    pump_for(app, 0.3)
+    check(getattr(dlg, "_cover_scroll_bar", None) is dlg.builds_scroll.verticalScrollBar(),
+          "cover binds to the Builds page's own scrollbar while Builds is active")
     dlg._switch_tab(0)
+    pump_for(app, 0.2)
+    check(getattr(dlg, "_cover_scroll_bar", None) is dlg.uninstall_scroll.verticalScrollBar(),
+          "cover rebinds to the Info scrollbar on return (single binding)")
     check(dlg.stacked.count() == initial_count
           and all(lazy_state(dlg).values()),
           "all fixture pages built once, stacked count still stable")

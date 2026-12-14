@@ -477,12 +477,12 @@ class MainWindow(
         if screen:
             avail = screen.availableGeometry()
             w = min(800, avail.width())
-            h = min(410, avail.height())
+            h = min(540, avail.height())
             x = max(avail.x(), min(100, avail.x() + (avail.width() - w) // 2))
             y = max(avail.y(), min(100, avail.y() + (avail.height() - h) // 2))
             self.setGeometry(x, y, w, h)
         else:
-            self.setGeometry(100, 100, 800, 410)
+            self.setGeometry(100, 100, 800, 540)
 
         from utils.color_utils import load_assella_app_icon
         app_icon = load_assella_app_icon()
@@ -2257,7 +2257,7 @@ class MainWindow(
         # Replay the current plain-Python snapshot into the fresh preview.
         last_state = getattr(self, "_downloads_last_state", None)
         if last_state is not None:
-            surface.render(last_state)
+            surface.render(last_state, stealth=self._downloads_job_is_proxied())
         name, subtitle, detail, appid = getattr(
             self, "_downloads_active_info", ("", "", "", None)
         )
@@ -2278,6 +2278,8 @@ class MainWindow(
 
     def open_downloads_surface(self):
         """Show the Downloads surface, hiding (not destroying) main content."""
+        if getattr(self, "_shell_shutting_down", False):
+            return getattr(self, "downloads_surface", None)
         if getattr(self, "_downloads_open", False):
             return getattr(self, "downloads_surface", None)
         previous_page = self._shell_current_page()
@@ -2302,7 +2304,7 @@ class MainWindow(
         # Reopen on the current state, never a stale snapshot.
         last_state = getattr(self, "_downloads_last_state", None)
         if last_state is not None:
-            surface.render(last_state)
+            surface.render(last_state, stealth=self._downloads_job_is_proxied())
         name, subtitle, detail, appid = getattr(
             self, "_downloads_active_info", ("", "", "", None)
         )
@@ -2534,36 +2536,43 @@ class MainWindow(
         )
         self._set_downloads_bar_visible(True)
 
-    @staticmethod
-    def _compact_downloads_speed_text(speed_text) -> str:
-        """Compact the shared speed label for the footer's detail line.
+    def _downloads_job_is_proxied(self) -> bool:
+        """True only when the live task itself acquired a Stealth proxy.
 
-        ``"Speed: 10.6 MB/s | ETA: 15s remaining | Auto"`` becomes
-        ``"10.6 MB/s · 15s remaining"``: the ``Speed:``/``ETA:`` prefixes
-        and any ``(cap: …)`` segment are dropped, as is the trailing
-        region tag (``Auto``/``maa2``/``cell 77``/``N/A``) — the full
-        raw line still reaches the tooltip/accessible description.
-        Plain text (``"3.5 MB/s"``) passes through unchanged in shape.
+        Real live fields only: ``download_task``/``workshop_task`` and, for
+        Omega, its ``_helper`` (a DownloadDepotsTask), checked for an actual
+        ``_kuroko_manager``/``_proxy_info_tag``.  Metadata/intent snapshots,
+        the global enable toggle and bare proxy URLs are not evidence.
         """
-        raw = str(speed_text or "").strip()
-        while raw and raw[0] in "↓⬇▼⭣":
-            raw = raw[1:].lstrip()
-        segments = [part.strip() for part in raw.split("|")]
-        out = []
-        for index, segment in enumerate(segments):
-            if not segment:
+        task_manager = getattr(self, "task_manager", None)
+        if task_manager is None:
+            return False
+        for attr in ("download_task", "workshop_task"):
+            task = getattr(task_manager, attr, None)
+            if task is None:
                 continue
-            lowered = segment.lower()
-            if lowered.startswith("speed:"):
-                segment = segment[len("speed:"):].strip()
-                segment = re.sub(r"\(cap:\s*[^)]*\)", "", segment).strip()
-            elif lowered.startswith("eta:"):
-                segment = segment[len("eta:"):].strip()
-            elif index == len(segments) - 1 and ElidedLabel._REGION_TAG_RE.match(segment):
-                continue
-            if segment:
-                out.append(segment)
-        return " · ".join(out)
+            for candidate in (task, getattr(task, "_helper", None)):
+                if candidate is not None and (
+                    getattr(candidate, "_kuroko_manager", None) is not None
+                    or getattr(candidate, "_proxy_info_tag", None)
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _compact_downloads_speed_text(speed_text, stealth=False) -> str:
+        """Footer detail line: only a real measured speed · numeric ETA.
+
+        Delegates to the shared parser in ``downloads_preview`` (also used
+        for the full-page header), so phase/file narration such as
+        ``"Hashing Replaced_Data/x.pak..."`` and placeholders such as
+        ``"ETA: Calculating..."`` never appear as metrics here — the full
+        raw line still reaches the tooltip/accessible description.
+        ``stealth`` prefixes ``[Stealth]`` for a live proxied job only.
+        """
+        from ui.widgets.downloads_preview import format_download_speed_text
+
+        return format_download_speed_text(speed_text, stealth=stealth)
 
     def _update_downloads_footer(self, state, name: str) -> None:
         """Paint one status snapshot onto the bottom download footer."""
@@ -2608,7 +2617,9 @@ class MainWindow(
         speed_text = str(getattr(state, "speed_text", "") or "").strip()
         visible = []
         if speed_text and phase == "running":
-            compact = self._compact_downloads_speed_text(speed_text)
+            compact = self._compact_downloads_speed_text(
+                speed_text, stealth=self._downloads_job_is_proxied()
+            )
             if compact:
                 visible.append(compact)
         full = []
@@ -2648,7 +2659,7 @@ class MainWindow(
         self._update_downloads_footer(state, name)
         surface = getattr(self, "downloads_surface", None)
         if surface is not None:
-            surface.render(state)
+            surface.render(state, stealth=self._downloads_job_is_proxied())
             if name:
                 surface.set_active(name, subtitle, detail, appid=appid)
 
@@ -2763,6 +2774,8 @@ class MainWindow(
 
     def show_home(self) -> None:
         """Navigate back to the Home page (saving/pausing the current page)."""
+        if getattr(self, "_shell_shutting_down", False):
+            return
         if getattr(self, "_shell_transitioning", False):
             return
         current = self._shell_current_page()
@@ -2799,6 +2812,8 @@ class MainWindow(
 
     def open_settings(self, initial_tab: Optional[str] = None):
         """Navigate inline to the (lazily built, reused) Settings page."""
+        if getattr(self, "_shell_shutting_down", False):
+            return getattr(self, "_settings_dialog", None)
         # Health is its own top-level shell page (same embedded dialog,
         # sidebar hidden) — deep links to it land there, never in Settings.
         if initial_tab is not None and str(initial_tab).strip().lower() == "health":
@@ -2875,6 +2890,8 @@ class MainWindow(
         """Navigate inline to Health: the embedded Settings dialog's Health
         page shown full-width with its sidebar hidden (no second dialog,
         no duplicate Health workers — the page is built once, lazily)."""
+        if getattr(self, "_shell_shutting_down", False):
+            return getattr(self, "_settings_dialog", None)
         from ui.dialogs.settings import SettingsDialog
         from utils.font_safety import wait_for_probe
 
@@ -2948,6 +2965,8 @@ class MainWindow(
 
     def open_game_library(self, show_details_for_appid: Optional[str] = None):
         """Navigate inline to the (lazily built, reused) Game Library page."""
+        if getattr(self, "_shell_shutting_down", False):
+            return getattr(self, "_library_dialog", None)
         from ui.dialogs.gamelibrary import GameLibraryDialog
 
         current = self._shell_current_page()

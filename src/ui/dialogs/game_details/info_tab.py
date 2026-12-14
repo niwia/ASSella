@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Optional
 
 from PyQt6 import sip
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QIntValidator, QPalette
+from PyQt6.QtCore import QEvent, QObject, Qt
+from PyQt6.QtGui import QColor, QIcon, QIntValidator, QPalette
 from PyQt6.QtWidgets import (
     QWidget,
     QLabel,
@@ -26,12 +26,13 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QVBoxLayout,
     QScrollArea,
+    QSizePolicy,
 )
 from ui.dialogs.themed_message_box import ThemedMessageBox
 
 from ui.dialogs.game_details.widgets import CenteredComboBox, MaterialTile, SwitchTile
 from utils.build_identity import read_acf_build, read_installed_build, stamp_installed_build
-from ui.dialogs.game_details.hero_header import get_last_checked
+from ui.dialogs.game_details.hero_header import get_last_checked, refresh_status_line
 from ui.progress_button import ProgressButton
 from utils.helpers import get_base_path
 from utils.steam_acf import (
@@ -45,6 +46,61 @@ from utils.yaml_config_manager import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _adopt(layout, widget, stretch=0, alignment=0):
+    """Move ``widget`` into ``layout``, detaching it from any current layout.
+
+    The hero builds the metadata widgets (AppID, snippets, SteamDB) first;
+    the Info tab adopts them into the aside / title row. addWidget alone
+    would leave the old layout holding the item.
+    """
+    parent = widget.parentWidget()
+    if parent is not None and parent.layout() is not None:
+        old = parent.layout()
+        if old.indexOf(widget) >= 0:
+            old.removeWidget(widget)
+    if alignment:
+        layout.addWidget(widget, stretch, alignment)
+    else:
+        layout.addWidget(widget, stretch)
+
+
+class _InfoResponsiveFilter(QObject):
+    """Aside beside the main column when wide, stacked below it when compact."""
+
+    COMPACT_WIDTH = 720
+
+    def __init__(self, dialog, outer_layout, columns_layout, aside):
+        super().__init__(dialog)
+        self._dialog = dialog
+        self._outer = outer_layout
+        self._columns = columns_layout
+        self._aside = aside
+        self._compact = None
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Resize and obj is self._dialog:
+            self._apply(obj.width())
+        return False
+
+    def apply_now(self):
+        self._apply(self._dialog.width())
+
+    def _apply(self, width):
+        compact = width < self.COMPACT_WIDTH
+        if compact == self._compact:
+            return
+        self._compact = compact
+        if compact:
+            if self._columns.indexOf(self._aside) >= 0:
+                self._columns.removeWidget(self._aside)
+            self._outer.addWidget(self._aside)
+        else:
+            if self._outer.indexOf(self._aside) >= 0:
+                self._outer.removeWidget(self._aside)
+            if self._columns.indexOf(self._aside) < 0:
+                self._columns.addWidget(self._aside, 1, Qt.AlignmentFlag.AlignTop)
 
 
 def _ensure_dialog_install_path(dialog) -> Optional[str]:
@@ -121,6 +177,25 @@ def _game_tier(dialog) -> str:
         tier = "catalog"
     dialog._game_tier = tier
     return tier
+
+
+def _refresh_branch_visibility(dialog) -> None:
+    """Show the branch selector only with >1 real choice; ownership always hides it.
+
+    Called at creation (single placeholder item, so hidden until branches
+    arrive) and after every branch load/refresh, so an async refresh that
+    brings (or removes) choices shows/hides the whole selector accordingly.
+    """
+    combo = getattr(dialog, "branch_combo", None)
+    if combo is None:
+        return
+    from utils.game_modes import TIER_MANAGED
+
+    combo.setVisible(
+        combo.count() > 1
+        and _game_tier(dialog) == TIER_MANAGED
+        and not _is_vapor_mode(dialog)
+    )
 
 
 def _require_managed_tier(dialog, action_label: str) -> bool:
@@ -248,11 +323,12 @@ def _build_uninstall_tile(dialog, is_vapor_mode: bool) -> MaterialTile:
 
 
 def init_info_tab(dialog) -> None:
-    """Initialize the Info tab with actions, material tiles, and uninstall drawer."""
+    """Info tab: main column (Updates / Online grouped rows) beside a rounded
+    metadata/action aside; wide screens side-by-side, compact stacked."""
     inner = QWidget()
     inner.setStyleSheet("background: transparent;")
     lay = QVBoxLayout(inner)
-    lay.setContentsMargins(14, 12, 14, 12)
+    lay.setContentsMargins(20, 16, 20, 16)
     lay.setSpacing(0)
 
     _append_duplicate_install_banner(dialog, lay)
@@ -263,9 +339,110 @@ def init_info_tab(dialog) -> None:
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     dialog.uninstall_scroll = scroll
 
-    # ── Actions (Select Branch, Build & Validate) ────────────
-    actions_row = QHBoxLayout()
-    actions_row.setSpacing(8)
+    # ── Columns: main (Updates/Online rows) + aside (metadata/actions) ───
+    columns_widget = QWidget()
+    columns_widget.setStyleSheet("background: transparent;")
+    columns_layout = QHBoxLayout(columns_widget)
+    columns_layout.setContentsMargins(0, 0, 0, 0)
+    columns_layout.setSpacing(24)
+    dialog._info_columns_layout = columns_layout
+
+    main_wrap = QWidget()
+    main_wrap.setStyleSheet("background: transparent;")
+    main_layout = QVBoxLayout(main_wrap)
+    main_layout.setContentsMargins(0, 0, 0, 0)
+    main_layout.setSpacing(8)
+    columns_layout.addWidget(main_wrap, 3)
+
+    aside = QFrame()
+    aside.setObjectName("gameDetailsAside")
+    aside.setMinimumWidth(230)
+    dialog._info_aside = aside
+    aside_layout = QVBoxLayout(aside)
+    aside_layout.setContentsMargins(18, 16, 18, 16)
+    aside_layout.setSpacing(8)
+    columns_layout.addWidget(aside, 1, Qt.AlignmentFlag.AlignTop)
+    dialog._info_aside_layout = aside_layout
+    dialog._info_aside_owns_chrome = True
+
+    from utils.color_utils import get_raised_surface_tokens as _aside_tokens
+
+    _at = _aside_tokens(getattr(dialog, "background_color", "#111318"))
+
+    def _dl_row(key, value_widget):
+        row = QWidget()
+        row.setStyleSheet("background: transparent;")
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 6, 0, 6)
+        row_layout.setSpacing(12)
+        key_lbl = QLabel(key)
+        key_lbl.setObjectName("asideMetaKey")
+        row_layout.addWidget(key_lbl, 0, Qt.AlignmentFlag.AlignLeft)
+        row_layout.addStretch(1)
+        _adopt(row_layout, value_widget, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        aside_layout.addWidget(row)
+        return row
+
+    # Existing hero widgets become the aside's metadata rows (no new data).
+    if hasattr(dialog, "appid_lbl"):
+        if isinstance(dialog.appid_lbl, QPushButton):
+            dialog.appid_lbl.setStyleSheet(
+                "QPushButton { background: transparent; border: none; padding: 0; text-align: right;"
+                f" color: {_at['ink']}; font-size: 9.5pt; font-weight: 600; }}"
+                f"QPushButton:hover {{ color: {dialog.accent_color}; text-decoration: underline; }}"
+            )
+        _dl_row("App ID", dialog.appid_lbl)
+    if hasattr(dialog, "size_val_lbl"):
+        _dl_row("Size", dialog.size_val_lbl)
+    if hasattr(dialog, "build_val_lbl"):
+        _dl_row("Build", dialog.build_val_lbl)
+    if hasattr(dialog, "date_val_lbl"):
+        _date_row = _dl_row("Date", dialog.date_val_lbl)
+        if dialog.date_val_lbl.isHidden():
+            _date_row.setVisible(False)
+    from utils.game_modes import TIER_DLC_ONLY as _TIER_DLC_ONLY, TIER_MANAGED as _TIER_MANAGED
+
+    _tier_now = _game_tier(dialog)
+    if _is_vapor_mode(dialog):
+        _mode_label, _mode_tip = "<b>AT0-M</b>", "Steam handles updates for AT0-M games."
+    elif _tier_now == _TIER_MANAGED:
+        _mode_label, _mode_tip = "<b>ASSella</b>", "Updates come from ASSella."
+    elif _tier_now == _TIER_DLC_ONLY:
+        _mode_label, _mode_tip = "Steam (DLC-Only)", "The base game belongs to Steam; ASSella manages DLC depots only."
+    else:
+        _mode_label, _mode_tip = "Steam", "Steam manages this installation."
+    _mode_text = QLabel(_mode_label)
+    dialog._managed_by_lbl = _mode_text
+    _mode_text.setStyleSheet(f"color: {_at['ink']}; font-size: 9.5pt; font-weight: 600; background: transparent;")
+    _mode_text.setToolTip(_mode_tip)
+    _mode_value = QWidget()
+    _mode_value.setStyleSheet("background: transparent;")
+    _mode_value_layout = QHBoxLayout(_mode_value)
+    _mode_value_layout.setContentsMargins(0, 0, 0, 0)
+    _mode_value_layout.setSpacing(6)
+    if hasattr(dialog, "mode_logo_lbl"):
+        _adopt(_mode_value_layout, dialog.mode_logo_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+    _mode_value_layout.addWidget(_mode_text, 0, Qt.AlignmentFlag.AlignVCenter)
+    _dl_row("Managed by", _mode_value)
+    aside_layout.addSpacing(10)
+
+    # Title-row action (Verify, hero right side); legacy hero falls back to a
+    # row at the top of the main column. Open folder lives in the aside.
+    _title_actions = getattr(dialog, "_title_actions_layout", None)
+    _fallback_actions = QHBoxLayout() if _title_actions is None else None
+    if _fallback_actions is not None:
+        _fallback_actions.setContentsMargins(0, 0, 0, 0)
+        _fallback_actions.setSpacing(8)
+        main_layout.addLayout(_fallback_actions)
+
+    def _add_title_action(widget, insert_first=False):
+        target = _title_actions if _title_actions is not None else _fallback_actions
+        _adopt(target, widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        if insert_first and _title_actions is not None:
+            target.removeWidget(widget)
+            target.insertWidget(0, widget, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    lay.addWidget(columns_widget)
 
     installed_branch = dialog.settings.value(f"installed_branch/{dialog.appid}", "", type=str) if dialog.settings else ""
     if not installed_branch:
@@ -306,7 +483,11 @@ def init_info_tab(dialog) -> None:
 
     dialog.branch_combo = CenteredComboBox()
     dialog.branch_combo.addItem(f"{saved_b} ({installed_bid})" if (installed_bid and not is_vapor_mode) else saved_b, saved_b)
-    dialog.branch_combo.setFixedHeight(32)
+    # Aside action column (branch → SteamDB → move → uninstall) shares one
+    # actual height and width; every member is Expanding/Fixed at 36px.
+    dialog.branch_combo.setFixedHeight(36)
+    dialog.branch_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    dialog.branch_combo.setMinimumWidth(0)
     dialog.branch_combo.setMaxVisibleItems(5)
     if is_vapor_mode or is_steam_owned:
         dialog.branch_combo.setEnabled(False)
@@ -315,10 +496,23 @@ def init_info_tab(dialog) -> None:
             if is_vapor_mode
             else "Branch selection is disabled: Steam manages this installation."
         )
-    actions_row.addWidget(dialog.branch_combo, 1)  # equal halves with the action button
+    aside_layout.addWidget(dialog.branch_combo)
+    _refresh_branch_visibility(dialog)  # one placeholder item yet: hidden
+
+    # The existing SteamDB badge becomes the aside's full-width button.
+    _steamdb_btn = getattr(dialog, "_steamdb_btn", None)
+    if _steamdb_btn is not None:
+        _steamdb_btn.setMinimumSize(0, 36)
+        _steamdb_btn.setMaximumSize(16777215, 16777215)
+        _steamdb_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        _steamdb_btn.setFixedHeight(36)
+        _steamdb_btn.setIcon(QIcon())
+        _steamdb_btn.setText("SteamDB")
+        _adopt(aside_layout, _steamdb_btn)
 
     dialog.validate_btn = ProgressButton("Verify Build" if is_vapor_mode else "Verify Files", dialog)
-    dialog.validate_btn.setFixedHeight(30)
+    dialog.validate_btn.setFixedHeight(36)
+    dialog.validate_btn.setMinimumWidth(150)
     if is_vapor_mode or is_steam_owned:
         dialog.validate_btn.setEnabled(False)
         if tier == TIER_DLC_ONLY:
@@ -339,7 +533,7 @@ def init_info_tab(dialog) -> None:
     else:
         dialog.validate_btn.setEnabled(True)
         dialog.validate_btn.setStyleSheet("font-weight: bold; background: rgba(255, 255, 255, 0.047); color: rgba(255, 255, 255, 0.294); border: none;")
-    actions_row.addWidget(dialog.validate_btn, 1)
+    _add_title_action(dialog.validate_btn)
 
     if is_vapor_mode or is_steam_owned:
         # Steam owns branch, updates and verification for AT0-M, DLC-only and
@@ -362,21 +556,17 @@ def init_info_tab(dialog) -> None:
         note.setWordWrap(True)
         note.setStyleSheet("color: rgba(255,255,255,0.6); font-size: 9pt; border: 1px dashed rgba(255,255,255,0.14);"
                            " border-radius: 8px; padding: 8px 12px; background: transparent;")
-        actions_row.addWidget(note, 1)
-    lay.addLayout(actions_row)
-    lay.addSpacing(14)
+        main_layout.addWidget(note)
+        main_layout.addSpacing(6)
 
-    # ── Tiles: Open folder · Pin build · Uninstall ▾ (left-aligned) ───
-    # The status, DLC-mode and Update-All tiles still exist (their logic and
-    # settings are unchanged) but are not shown: status lives in the header's
-    # build snippet, DLC mode is chosen elsewhere now.
-    top_tiles_widget = QWidget()
-    top_tiles_layout = QHBoxLayout(top_tiles_widget)
-    top_tiles_layout.setContentsMargins(0, 0, 0, 0)
-    top_tiles_layout.setSpacing(8)
+    # ── Tiles: Open folder (aside, below branch) · Updates rows · Uninstall (aside) ───
+    # The status and DLC-mode tiles still exist (their logic and settings are
+    # unchanged) but are not shown: status lives in the hero status line,
+    # DLC mode is chosen elsewhere now.
     hidden_tiles = QWidget()
     hidden_tiles.setVisible(False)
     hidden_layout = QHBoxLayout(hidden_tiles)
+    main_layout.addWidget(hidden_tiles)
 
     dialog.status_tile = MaterialTile("STATUS UNKNOWN", "Click to check", dialog, is_toggle=False)
     dialog.status_tile.clicked.connect(lambda: on_status_btn_clicked(dialog))
@@ -393,7 +583,19 @@ def init_info_tab(dialog) -> None:
             dialog.parent_window._open_folder(p)
 
     dialog.folder_tile.clicked.connect(_open_game_folder)
-    top_tiles_layout.addWidget(dialog.folder_tile, 1)
+    dialog.folder_tile.setFixedHeight(36)
+    dialog.folder_tile.setMinimumWidth(0)
+    dialog.folder_tile.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    dialog.folder_tile.sub_lbl.setVisible(False)
+    # Full-width aside button directly below the branch selector (equal size
+    # to the other aside actions); a direct aside child, so it stays visible
+    # and accessible when the branch selector is hidden. Verify stays in the
+    # title row above.
+    _branch_idx = aside_layout.indexOf(dialog.branch_combo)
+    if _branch_idx >= 0:
+        aside_layout.insertWidget(_branch_idx + 1, dialog.folder_tile)
+    else:
+        aside_layout.addWidget(dialog.folder_tile)
     dialog.folder_tile.setToolTip(str(dialog.game_data.get("install_path") or ""))
 
     dialog.dlc_tile = MaterialTile("DLC Mode", "Inactive", dialog, is_toggle=True)
@@ -402,7 +604,11 @@ def init_info_tab(dialog) -> None:
     dialog.dlc_tile.clicked.connect(lambda: on_dlc_only_toggled(dialog, dialog.dlc_tile.isChecked()))
     hidden_layout.addWidget(dialog.dlc_tile)
 
-    dialog.pin_tile = MaterialTile("Pin Build", "Inactive", dialog, is_toggle=True)
+    _updates_lbl = QLabel("Updates")
+    _updates_lbl.setObjectName("infoSectionTitle")
+    main_layout.addWidget(_updates_lbl)
+
+    dialog.pin_tile = MaterialTile("Pin Build", "Inactive", dialog, is_toggle=True, row_mode=True)
     if is_vapor_mode:
         # A pinned build is a ManifestIds entry in config.yaml; QSettings only
         # remembers builds pinned from the details dialog itself.
@@ -412,10 +618,9 @@ def init_info_tab(dialog) -> None:
         is_pinned = dialog.settings.value(f"pin_build/{dialog.appid}", False, type=bool) if dialog.settings else False
     dialog.pin_tile.update_state(is_pinned, dialog.accent_color)
     dialog.pin_tile.clicked.connect(lambda: on_pin_build_toggled(dialog, dialog.pin_tile.isChecked()))
-    top_tiles_layout.addWidget(dialog.pin_tile, 1)
 
     is_exclude = dialog.settings.value(f"exclude_from_update_all/{dialog.appid}", False, type=bool) if dialog.settings else False
-    dialog.update_all_tile = MaterialTile("Update-All", "Include" if not is_exclude else "Exclude", dialog, is_toggle=True)
+    dialog.update_all_tile = MaterialTile("Update-All", "Include" if not is_exclude else "Exclude", dialog, is_toggle=True, row_mode=True)
     dialog.exclude_tile = dialog.update_all_tile
     dialog.update_all_tile.setChecked(not is_exclude)
     dialog.update_all_tile.update_state(not is_exclude, dialog.accent_color if not is_exclude else "#e05a47", active_sub="Include", inactive_sub="Exclude")
@@ -450,36 +655,43 @@ def init_info_tab(dialog) -> None:
             dialog.settings.setValue(f"exclude_from_update_all/{dialog.appid}", is_exc)
 
     dialog.update_all_tile.clicked.connect(lambda: _update_all_toggled(dialog.update_all_tile.isChecked()))
-    top_tiles_layout.addWidget(dialog.update_all_tile, 1)
+    main_layout.addWidget(dialog.update_all_tile)
+    main_layout.addWidget(dialog.pin_tile)
 
     dialog.uninstall_tile = _build_uninstall_tile(dialog, is_vapor_mode)
-    top_tiles_layout.addWidget(dialog.uninstall_tile, 1)
-
-    lay.addWidget(top_tiles_widget)
-    lay.addWidget(hidden_tiles)
-    lay.addSpacing(14)
+    dialog.uninstall_tile.setFixedHeight(36)
+    dialog.uninstall_tile.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    dialog.uninstall_tile.setMinimumWidth(0)
+    # Added to the aside after the Move buttons below (aside order).
 
 
     # ── Online: SLSonline · Id · Netsock · EOS Proxy · EOS Experimental ───
-    online_lbl = QLabel("ONLINE")
-    online_lbl.setStyleSheet("color: rgba(255,255,255,0.45); font-size: 7.5pt; font-weight: 700; letter-spacing: 1px; background: transparent;")
-    lay.addWidget(online_lbl)
-    lay.addSpacing(6)
+    # Grouped full-width rows: label + state text left, switch right.
+    main_layout.addSpacing(14)
+    online_lbl = QLabel("Online")
+    online_lbl.setObjectName("infoSectionTitle")
+    main_layout.addWidget(online_lbl)
     bottom_tiles_widget = QWidget()
+    bottom_tiles_widget.setStyleSheet("background: transparent;")
     dialog.bottom_tiles_widget = bottom_tiles_widget
     online_col = QVBoxLayout(bottom_tiles_widget)
     online_col.setContentsMargins(0, 0, 0, 0)
     online_col.setSpacing(8)
-    dialog.bottom_tiles_layout = QHBoxLayout()
-    dialog.bottom_tiles_layout.setSpacing(8)
-    eos_row = QHBoxLayout()
-    eos_row.setSpacing(8)
-    online_col.addLayout(dialog.bottom_tiles_layout)
-    online_col.addLayout(eos_row)
+    dialog.bottom_tiles_layout = online_col
+    main_layout.addWidget(bottom_tiles_widget)
+
+    def _online_row(tile):
+        tile.setFixedHeight(52)
+        tile.sub_lbl.setVisible(True)
+        tile_layout = tile.layout()
+        if tile_layout is not None and tile_layout.indexOf(tile.knob) == 0:
+            tile_layout.removeWidget(tile.knob)
+            tile_layout.addWidget(tile.knob, 0, Qt.AlignmentFlag.AlignVCenter)
+        online_col.addWidget(tile)
 
     dialog.sls_container = QFrame()  # kept for older callers
-    dialog.sls_tile = SwitchTile("SLSonline", "Inactive", dialog, is_toggle=True)
-    dialog.bottom_tiles_layout.addWidget(dialog.sls_tile)
+    dialog.sls_tile = SwitchTile("SLSonline", "Inactive", dialog, is_toggle=True, row_mode=True)
+    _online_row(dialog.sls_tile)
 
     dialog.sls_input_container = QFrame()
     dialog.sls_input_container.setFixedHeight(34)
@@ -505,47 +717,40 @@ def init_info_tab(dialog) -> None:
     sls_input_lay.addWidget(fl)
     sls_input_lay.addWidget(dialog.sls_input)
     dialog.sls_input_container.setVisible(False)
-    dialog.bottom_tiles_layout.addWidget(dialog.sls_input_container)
+    sls_input_lay.addStretch(1)
+    online_col.addWidget(dialog.sls_input_container)
 
-    dialog.netsock_tile = SwitchTile("Netsock", "Inactive", dialog, is_toggle=True)
+    dialog.netsock_tile = SwitchTile("Netsock", "Inactive", dialog, is_toggle=True, row_mode=True)
     dialog.netsock_tile.setVisible(False)
-    dialog.bottom_tiles_layout.addWidget(dialog.netsock_tile)
+    _online_row(dialog.netsock_tile)
 
-    dialog.eos_tile = SwitchTile("EOS Proxy", "Inactive", dialog, is_toggle=True)
+    dialog.eos_tile = SwitchTile("EOS Proxy", "Inactive", dialog, is_toggle=True, row_mode=True)
     dialog.eos_tile.setVisible(False)
-    dialog.bottom_tiles_layout.addWidget(dialog.eos_tile)
+    _online_row(dialog.eos_tile)
 
-    dialog.eos_exp_tile = SwitchTile("EOS Experimental", "", dialog, is_toggle=False)
+    dialog.eos_exp_tile = SwitchTile("EOS Experimental", "", dialog, is_toggle=False, row_mode=True)
     dialog.eos_exp_tile.setEnabled(False)
     dialog.eos_exp_tile.setToolTip("Experimental EOS proxy (coming later)")
     dialog.eos_exp_tile.setVisible(False)
-    eos_row.addWidget(dialog.eos_exp_tile)  # not offered yet; stays hidden
-    dialog.bottom_tiles_layout.addStretch(1)
+    _online_row(dialog.eos_exp_tile)  # not offered yet; stays hidden
 
-    dialog.bypass_tile = SwitchTile("Launcher Bypass", "Inactive", dialog, is_toggle=True)
+    dialog.bypass_tile = SwitchTile("Launcher Bypass", "Inactive", dialog, is_toggle=True, row_mode=True)
     dialog.bypass_tile.setVisible(False)
-    dialog.bottom_tiles_layout.addWidget(dialog.bypass_tile)
+    _online_row(dialog.bypass_tile)
     for _t in (dialog.sls_tile, dialog.netsock_tile, dialog.eos_tile, dialog.eos_exp_tile, dialog.bypass_tile):
         _t.update_state(False, dialog.accent_color)
-
-    lay.addWidget(bottom_tiles_widget)
-    lay.addSpacing(14)
     # ── AT0-M Mode Transition Buttons (Move to AT0-M / Move to ASSella) ───
-    vapor_actions_widget = QWidget()
-    vapor_actions_layout = QHBoxLayout(vapor_actions_widget)
-    vapor_actions_widget.setObjectName("modeLine")
-    vapor_actions_widget.setStyleSheet(
-        "QWidget#modeLine { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; }"
-    )
-    vapor_actions_layout.setContentsMargins(12, 6, 6, 6)
-    vapor_actions_layout.setSpacing(10)
-
+    # (The "Managed by" text lives in the aside's metadata rows above.)
     dialog.move_to_vapor_btn = QPushButton("Move to AT0-M")
-    dialog.move_to_vapor_btn.setFixedHeight(30)
+    dialog.move_to_vapor_btn.setFixedHeight(36)
+    dialog.move_to_vapor_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    dialog.move_to_vapor_btn.setMinimumWidth(0)
     dialog.move_to_vapor_btn.setCursor(Qt.CursorShape.PointingHandCursor if not is_vapor_mode else Qt.CursorShape.ArrowCursor)
 
     dialog.remove_from_vapor_btn = QPushButton("Move to ASSella")
-    dialog.remove_from_vapor_btn.setFixedHeight(30)
+    dialog.remove_from_vapor_btn.setFixedHeight(36)
+    dialog.remove_from_vapor_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    dialog.remove_from_vapor_btn.setMinimumWidth(0)
     dialog.remove_from_vapor_btn.setCursor(Qt.CursorShape.PointingHandCursor if is_vapor_mode else Qt.CursorShape.ArrowCursor)
 
     accent_hex = dialog.accent_color or "#C06C84"
@@ -642,20 +847,18 @@ def init_info_tab(dialog) -> None:
     dialog.move_to_vapor_btn.clicked.connect(lambda: on_move_to_vapor_clicked(dialog))
     dialog.remove_from_vapor_btn.clicked.connect(lambda: on_remove_from_vapor_clicked(dialog))
 
-    mode_text = QLabel(
-        "Managed by <b>AT0-M</b> (Steam native)." if is_vapor_mode
-        else "Managed by <b>ASSella</b>. Updates come from ASSella."
-    )
-    mode_text.setStyleSheet("color: rgba(255,255,255,0.6); font-size: 9pt; background: transparent; border: none;")
-    vapor_actions_layout.addWidget(mode_text, 1)
     dialog.move_to_vapor_btn.setVisible(not is_vapor_mode)
     dialog.remove_from_vapor_btn.setVisible(is_vapor_mode)
-    vapor_actions_layout.addWidget(dialog.move_to_vapor_btn, 0)
-    vapor_actions_layout.addWidget(dialog.remove_from_vapor_btn, 0)
+    aside_layout.addWidget(dialog.move_to_vapor_btn)
+    aside_layout.addWidget(dialog.remove_from_vapor_btn)
+    aside_layout.addWidget(dialog.uninstall_tile)
+    aside_layout.addStretch(1)
 
-    lay.addWidget(vapor_actions_widget)
     lay.addStretch(1)
     dialog._info_inner = inner
+    dialog._info_responsive_filter = _InfoResponsiveFilter(dialog, lay, columns_layout, aside)
+    dialog.installEventFilter(dialog._info_responsive_filter)
+    dialog._info_responsive_filter.apply_now()
 
     dialog.validate_btn.clicked.connect(lambda: on_validate_btn_clicked(dialog))
     dialog.branch_combo.currentIndexChanged.connect(lambda: on_branch_combo_changed(dialog))
@@ -827,6 +1030,7 @@ def on_branches_loaded(dialog, branches_dict: dict) -> None:
         dialog.branch_combo.addItem(f"{fallback_branch} ({installed_bid})" if installed_bid else fallback_branch, fallback_branch)
     finally:
         dialog.branch_combo.blockSignals(False)
+        _refresh_branch_visibility(dialog)
         try:
             on_branch_combo_changed(dialog)
         except Exception as e:
@@ -921,7 +1125,7 @@ def update_validate_button(dialog) -> None:
                 color: rgba(255, 255, 255, 0.3);
                 font-weight: bold;
                 border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 8px;
+                border-radius: 18px;
             }
         """)
         return
@@ -1003,7 +1207,7 @@ def update_validate_button(dialog) -> None:
                 color: {text_hex};
                 font-weight: bold;
                 border: none;
-                border-radius: 8px;
+                border-radius: 18px;
             }}
             QPushButton:hover {{ background-color: {hover_qcolor.name()}; }}
             QPushButton:pressed {{ background-color: {pressed_qcolor.name()}; }}
@@ -2046,6 +2250,11 @@ def update_status_ui(dialog, status) -> None:
     from utils.color_utils import get_semantic_colors
     sem_colors = get_semantic_colors(ac)
     is_vm = _is_vapor_mode(dialog, status)
+    _status_line = {
+        "update_available": "Update available",
+        "up_to_date": "Up to date",
+        "checking": "Checking…",
+    }.get(str(status or ""), "Managed by Steam" if is_vm else "")
     if is_vm:
         title = "AT0-M"
         sub = "Updates Managed by Steam"
@@ -2080,6 +2289,7 @@ def update_status_ui(dialog, status) -> None:
             dialog.status_tile.title_lbl.setStyleSheet(f"font-weight: bold; font-size: 8.5pt; color: {purple_text}; background: transparent;")
             dialog.status_tile.sub_lbl.setStyleSheet("font-size: 7.5pt; font-style: italic; color: rgba(225, 190, 231, 0.85); background: transparent;")
         dialog.status_tile.setEnabled(False)
+        refresh_status_line(dialog, _status_line)
         update_validate_button(dialog)
         return
 
@@ -2139,6 +2349,7 @@ def update_status_ui(dialog, status) -> None:
         dialog.status_tile.update_state(False, ac, inactive_sub=sub)
         dialog.status_tile.setEnabled(True)
 
+    refresh_status_line(dialog, _status_line)
     update_validate_button(dialog)
 
 

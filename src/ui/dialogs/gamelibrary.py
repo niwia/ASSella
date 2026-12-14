@@ -3,13 +3,25 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, pyqtSlot, QSize
-from PyQt6.QtGui import QColor, QPalette
+from PyQt6.QtCore import (
+    QEasingCurve,
+    QPropertyAnimation,
+    QRectF,
+    Qt,
+    QTimer,
+    pyqtProperty,
+    pyqtSignal,
+    pyqtSlot,
+    QSize,
+)
+from PyQt6.QtGui import QColor, QPainter, QPalette, QPen
 from PyQt6.QtWidgets import (
+    QApplication,
     QDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QPushButton,
     QSizePolicy,
@@ -17,6 +29,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from ui.widgets.modern_dropdown import ModernComboBox
+from ui.widgets.starfield import prefers_reduced_motion
 
 # Re-exports for 100% backward compatibility
 from ui.dialogs.library.widgets import (
@@ -28,6 +41,9 @@ from ui.dialogs.library.widgets import (
     GameItemWidget,
     GameTileWidget,
     GameCompactWidget,
+    CARD_GAP,
+    CARD_HEIGHT,
+    CARD_MIN_WIDTH,
 )
 from ui.dialogs.library.scanner import LibraryScannerMixin
 from ui.dialogs.library.filter_sort import LibraryFilterSortMixin
@@ -43,6 +59,104 @@ from ui.dialogs.library.steam_tab_cache import load_steam_cache, save_steam_cach
 from ui.dialogs.library.acf_scanner import scan_acf_files
 
 logger = logging.getLogger(__name__)
+
+
+class _LibrarySearchIsland(QWidget):
+    """Search island painting its focus signal over the whole rounded card.
+
+    The inner ``QLineEdit`` keeps keyboard focus and the caret, but a border
+    on the edit itself can only span the edit -- never the icon or clear
+    button beside it. This widget instead cross-fades a tint fill and a
+    full-perimeter ring (inside the existing 1px stylesheet border, so the
+    island geometry and every child stay put) over ~120ms when focus enters
+    or leaves the watched edit. Reduced-motion preferences snap instantly.
+    The animation is a one-shot ``QPropertyAnimation`` driven only by focus
+    changes; typing never touches it, and its setter only repaints this
+    island (``update()``), never the dialog.
+    """
+
+    _RADIUS = 22.0
+
+    def __init__(self, accent_color, parent=None):
+        super().__init__(parent)
+        # Custom-painted styled widget: let the style paint the stylesheet
+        # background/border in paintEvent before our ring overlay draws.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._accent = QColor(str(accent_color))
+        self._focus_mix = 0.0
+        self._focus_anim = QPropertyAnimation(self, b"focus_mix", self)
+        self._focus_anim.setDuration(120)
+        self._focus_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        app = QApplication.instance()
+        if app is not None:
+            app.focusChanged.connect(self._on_focus_changed)
+
+    @pyqtProperty(float)
+    def focus_mix(self) -> float:
+        return self._focus_mix
+
+    @focus_mix.setter
+    def focus_mix(self, value: float) -> None:
+        value = min(1.0, max(0.0, float(value)))
+        if value == self._focus_mix:
+            return
+        self._focus_mix = value
+        self.update()
+
+    def set_accent_color(self, color) -> None:
+        self._accent = QColor(str(color))
+        self.update()
+
+    def _is_focus_carrier(self, widget) -> bool:
+        # The search edit and its internal clear button are both descendants
+        # of the island, so either holding focus lights the whole ring.
+        return widget is not None and (widget is self or self.isAncestorOf(widget))
+
+    def _on_focus_changed(self, _old, now) -> None:
+        self.set_focused(self._is_focus_carrier(now))
+
+    def set_focused(self, focused: bool) -> None:
+        target = 1.0 if focused else 0.0
+        if self._focus_anim.state() != QPropertyAnimation.State.Running and self._focus_mix == target:
+            return
+        self._focus_anim.stop()
+        if prefers_reduced_motion() or not self.isVisible():
+            self._focus_mix = target
+            self.update()
+            return
+        self._focus_anim.setStartValue(self._focus_mix)
+        self._focus_anim.setEndValue(target)
+        self._focus_anim.start()
+
+    def hideEvent(self, event) -> None:
+        # Never leave a half-faded ring animating (or stuck) while hidden.
+        self._focus_anim.stop()
+        carrier = QApplication.focusWidget() if QApplication.instance() is not None else None
+        self._focus_mix = 1.0 if self._is_focus_carrier(carrier) else 0.0
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        mix = self._focus_mix
+        if mix <= 0.0 or not self._accent.isValid():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # Half-pixel inset: the 1px pen covers the stylesheet border exactly
+        # without growing the island or moving any child.
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = self._RADIUS - 0.5
+        tint = QColor(self._accent)
+        tint.setAlphaF(0.07 * mix)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(tint)
+        painter.drawRoundedRect(rect, radius, radius)
+        ring = QColor(self._accent)
+        ring.setAlphaF(mix)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(ring, 1.0))
+        painter.drawRoundedRect(rect, radius, radius)
+        painter.end()
 
 
 class GameLibraryDialog(
@@ -75,6 +189,9 @@ class GameLibraryDialog(
         # chrome / sizing / raiser); standalone dialogs are unchanged.
         self._embedded = bool(embedded)
         self._embedded_paused = False
+        # One-shot destination for the next embedded accept() (set by the
+        # library actions: "downloads" after a job is queued, else Home).
+        self._embedded_accept_target = None
         self._executor_shutdown = False
         self.main_window = main_window
         self.game_manager = getattr(main_window, "game_manager", None)
@@ -212,13 +329,14 @@ class GameLibraryDialog(
             QListWidget {{
                 background-color: {self.background_color};
                 border: none;
-                padding: 10px 0px;
+                padding: 2px 0px;
             }}
             QListWidget::item {{
-                background-color: rgba({_ov}, 0.03);
-                border: 1px solid transparent;
-                border-radius: 12px;
-                margin: 2px 0px;
+                background-color: rgba({_ov}, 0.04);
+                border: 1px solid rgba({_ov}, 0.12);
+                border-radius: 16px;
+                margin: 0px;
+                padding: 0px;
                 color: {_ink};
             }}
             QListWidget::item:hover {{
@@ -255,7 +373,7 @@ class GameLibraryDialog(
 
             QLabel[cardRole="title"] {{
                 color: {_ink};
-                font-size: 12pt;
+                font-size: 11pt;
                 font-weight: bold;
             }}
             QLabel[cardRole="size"] {{
@@ -268,12 +386,12 @@ class GameLibraryDialog(
                 font-style: italic;
             }}
             QLabel[cardRole="cover"] {{
-                border-top-left-radius: 11px;
-                border-bottom-left-radius: 11px;
-                border-top-right-radius: 0px;
+                border-top-left-radius: 15px;
+                border-top-right-radius: 15px;
+                border-bottom-left-radius: 0px;
                 border-bottom-right-radius: 0px;
                 background-color: rgba({_ov}, 0.02);
-                color: {self.accent_color};
+                color: #1b1410;
             }}
             
             QLabel[badgeRole="proton"] {{
@@ -307,11 +425,56 @@ class GameLibraryDialog(
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self._schedule_grid_update()
+
+    def _schedule_grid_update(self) -> None:
+        """Coalesced post-layout grid relayout (viewport settles after resize)."""
+        if getattr(self, "_grid_update_pending", False):
+            return
+        self._grid_update_pending = True
+
+        QTimer.singleShot(0, self._update_library_grid)
+
+    def _update_library_grid(self) -> None:
+        """Fit whole card columns (>= CARD_MIN_WIDTH + gap) to the viewport:
+        2 columns at 800px dialog width, 3+ wider. A scrollbar-width reserve
+        keeps the column count stable when the vertical bar appears."""
+        self._grid_update_pending = False
+        games_list = getattr(self, "games_list", None)
+        if games_list is None:
+            return
+        # Measure the list's outer width (stable whether or not the vertical
+        # scrollbar is showing) and reserve frame + scrollbar + slack: Qt's
+        # wrap fit is tighter than the raw viewport width by that much.
+        outer_w = games_list.width()
+        if outer_w <= 0:
+            try:
+                outer_w = games_list.viewport().width()
+            except Exception:
+                outer_w = 0
+        avail = max(CARD_MIN_WIDTH, outer_w - 36)
+        cols = max(1, (avail + CARD_GAP) // (CARD_MIN_WIDTH + CARD_GAP))
+        # IconMode pitch is the grid size; the item rect (its size hint) is
+        # centred in the cell, so pitch = card width + gap on both axes.
+        pitch_w = max(CARD_MIN_WIDTH + CARD_GAP, avail // cols)
+        cell_w = max(CARD_MIN_WIDTH, pitch_w - CARD_GAP)
+        new_size = QSize(pitch_w, CARD_HEIGHT + CARD_GAP)
+        if games_list.gridSize() != new_size:
+            games_list.setGridSize(new_size)
+        hint = QSize(cell_w, CARD_HEIGHT)
+        for row in range(games_list.count()):
+            item = games_list.item(row)
+            if item is not None and item.sizeHint() != hint:
+                item.setSizeHint(hint)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         if hasattr(self, "settings") and self.settings:
             self.accent_color = self.settings.value("accent_color", getattr(self, "accent_color", "#a1c9fd"))
+            island = getattr(self, "search_island", None)
+            if island is not None:
+                island.set_accent_color(self.accent_color)
+        self._schedule_grid_update()
 
     def update_style(self) -> None:
         """Update colors and icons when theme or accent color changes."""
@@ -366,8 +529,8 @@ class GameLibraryDialog(
 
         content_widget = QWidget()
         layout = QVBoxLayout(content_widget)
-        layout.setContentsMargins(16, 12, 16, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(20, 8, 20, 8)
+        layout.setSpacing(6)
         window_layout.addWidget(content_widget, 1)
 
         # Hidden compatibility controls for the scanner mixin (it sets
@@ -407,19 +570,20 @@ class GameLibraryDialog(
         # detached. It is the only expanding element, so at narrow widths it
         # shrinks first. Row two holds the source buttons (tabs when idle,
         # toggle filters while searching) plus sort/select/overflow.
-        self.search_island = QWidget()
+        self.search_island = _LibrarySearchIsland(self.accent_color)
         self.search_island.setObjectName("LibrarySearchIsland")
         self.search_island.setStyleSheet(
             f"""
             QWidget#LibrarySearchIsland {{
                 background-color: rgba({_ov}, 0.06);
-                border: 1px solid rgba({_ov}, 0.14);
-                border-radius: 10px;
+                border: 1px solid rgba({_ov}, 0.18);
+                border-radius: 22px;
             }}
             """
         )
+        self.search_island.setFixedHeight(44)
         search_layout = QHBoxLayout(self.search_island)
-        search_layout.setContentsMargins(12, 2, 6, 2)
+        search_layout.setContentsMargins(18, 4, 14, 4)
         search_layout.setSpacing(6)
 
         _bg_ink = QColor(self.background_color)
@@ -438,8 +602,8 @@ class GameLibraryDialog(
         search_layout.addWidget(_search_icon)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search all sources...")
-        self.search_input.setFixedHeight(34)
+        self.search_input.setPlaceholderText("Search all sources\u2026")
+        self.search_input.setFixedHeight(36)
         self.search_input.setMinimumWidth(90)
         self.search_input.setClearButtonEnabled(True)
         self.search_input.setAccessibleName("Search games in all sources")
@@ -448,13 +612,15 @@ class GameLibraryDialog(
         _input_palette = self.search_input.palette()
         _input_palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(_muted_ink))
         self.search_input.setPalette(_input_palette)
+        # No border of its own in any state (the :focus rule also overrides
+        # the dialog-level QLineEdit focus border): the island paints the
+        # full rounded focus ring, so focusing/typing can never shift text.
         self.search_input.setStyleSheet(
             f"""
             QLineEdit {{
                 background-color: transparent;
                 color: {_ink};
                 border: none;
-                border-bottom: 2px solid transparent;
                 padding: 0px 4px;
                 font-family: "Segoe UI", "Noto Sans", sans-serif;
                 font-size: 13px;
@@ -462,10 +628,13 @@ class GameLibraryDialog(
                 letter-spacing: 0.3px;
             }}
             QLineEdit:focus {{
-                border-bottom: 2px solid {self.accent_color};
+                border: none;
             }}
             QLineEdit QToolButton {{
                 background: transparent;
+                border: none;
+            }}
+            QLineEdit QToolButton:focus {{
                 border: none;
             }}
             """
@@ -487,38 +656,38 @@ class GameLibraryDialog(
 
         _toolbar_btn_style = f"""
             QPushButton {{
-                background-color: transparent;
+                background-color: rgba({_ov}, 0.06);
                 color: rgba({_ov}, 0.78);
-                border: none;
-                border-bottom: 2px solid transparent;
-                border-radius: 0px;
-                padding: 4px 10px;
+                border: 1px solid rgba({_ov}, 0.18);
+                border-radius: 17px;
+                padding: 0px 14px;
                 font-family: "Segoe UI", "Noto Sans", sans-serif;
                 font-size: 12px;
-                font-weight: 400;
+                font-weight: 600;
                 letter-spacing: 0.3px;
             }}
             QPushButton:hover {{
-                background-color: rgba({_ov}, 0.08);
+                background-color: rgba({_ov}, 0.12);
                 color: {_ink};
             }}
             QPushButton:pressed {{
-                background-color: rgba({_ov}, 0.14);
+                background-color: rgba({_ov}, 0.18);
                 color: {_ink};
             }}
             QPushButton:focus {{
-                border-bottom: 2px solid rgba({_ov}, 0.45);
+                border: 2px solid {self.accent_color};
                 color: {_ink};
             }}
             QPushButton:checked {{
-                background-color: transparent;
-                color: {_ink};
-                border-bottom: 2px solid {self.accent_color};
-                font-weight: 600;
+                background-color: {_ink};
+                color: {self.background_color};
+                border: 1px solid {_ink};
+                font-weight: 700;
             }}
             QPushButton:disabled {{
-                background-color: rgba({_ov}, 0.05);
+                background-color: rgba({_ov}, 0.04);
                 color: rgba({_ov}, 0.38);
+                border-color: rgba({_ov}, 0.10);
             }}
             """
 
@@ -526,7 +695,7 @@ class GameLibraryDialog(
         saved_label = self.sort_combo.currentText() or "Pinned First"
         self.sort_button = QPushButton(f"{saved_label} ▾")
         self.sort_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.sort_button.setFixedHeight(30)
+        self.sort_button.setFixedHeight(34)
         self.sort_button.setToolTip(f"Sort by: {saved_label}")
         self.sort_button.setStyleSheet(_toolbar_btn_style)
         self.sort_button.clicked.connect(self._show_sort_menu)
@@ -535,7 +704,7 @@ class GameLibraryDialog(
         self.select_mode_button = QPushButton("Select")
         self.select_mode_button.setCheckable(True)
         self.select_mode_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.select_mode_button.setFixedHeight(30)
+        self.select_mode_button.setFixedHeight(34)
         self.select_mode_button.setToolTip("Select games for bulk actions")
         self.select_mode_button.setStyleSheet(_toolbar_btn_style)
         self.select_mode_button.clicked.connect(self._toggle_select_mode)
@@ -544,7 +713,7 @@ class GameLibraryDialog(
         self.overflow_button = QPushButton("⋮")
         self.options_button = self.overflow_button
         self.overflow_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.overflow_button.setFixedHeight(30)
+        self.overflow_button.setFixedHeight(34)
         self.overflow_button.setMinimumWidth(34)
         self.overflow_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.overflow_button.setToolTip("More options")
@@ -619,20 +788,33 @@ class GameLibraryDialog(
         self.selection_bar.setVisible(False)
         layout.addWidget(self.selection_bar)
 
-        # --- Games List ---
+        # --- Games List: responsive card grid (2-up at 800px, 3+ wider) ---
         self.games_list = QListWidget()
         self.games_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.games_list.setSpacing(2)
-        layout.addWidget(self.games_list)
+        self.games_list.setViewMode(QListView.ViewMode.IconMode)
+        self.games_list.setMovement(QListView.Movement.Static)
+        self.games_list.setResizeMode(QListView.ResizeMode.Adjust)
+        self.games_list.setWrapping(True)
+        self.games_list.setSpacing(CARD_GAP)
+        self.games_list.setGridSize(QSize(CARD_MIN_WIDTH, CARD_HEIGHT))
+        self.games_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Extra breathing room between the source-chip row (and the
+        # selection bar when shown) and the card grid.
+        layout.addSpacing(10)
+        layout.addWidget(self.games_list, 1)
 
         # The floating options button is gone; kept as None for any caller
         # that still probes for it (all such probes are truthiness-guarded).
         self.selection_fab = None
         self.fab_menu_container = None
 
-        # --- Status Footer (omitted from layout to maximize space for games list) ---
+        # --- Status footer (compact; always visible under the grid) ---
         self.info_label = QLabel("Found 0 installed Steam games")
-        self.info_label.setVisible(False)
+        self.info_label.setObjectName("LibraryFooter")
+        self.info_label.setStyleSheet(
+            f"color: rgba({_ov}, 0.55); font-size: 11px; background: transparent; border: none; padding: 0px;"
+        )
+        layout.addWidget(self.info_label)
 
     def _connect_signals(self) -> None:
         """Connect GameManager and local signals."""
@@ -928,6 +1110,58 @@ class GameLibraryDialog(
             return False
         mw.show_home()
         return True
+
+    def _queued_job_pending(self) -> bool:
+        """True when a just-queued/running job should land on Downloads."""
+        mw = getattr(self, "main_window", None)
+        if mw is None:
+            return False
+        queue = getattr(getattr(mw, "job_queue", None), "job_queue", None)
+        if queue:
+            return True
+        task_manager = getattr(mw, "task_manager", None)
+        return bool(getattr(task_manager, "is_processing", False))
+
+    def _route_embedded_accept(self, target) -> bool:
+        """Shell-route an embedded accept(): Downloads or Home.
+
+        The embedded page is a plain widget, so the inherited
+        QDialog.accept() would only hide it and leave the shell on the
+        (now invisible) Library page -- the blank-window regression.
+        Paused/stale accepts (background completions landing after the
+        user already navigated away) and shutdown keep the default
+        behaviour instead of navigating.
+        """
+        if not getattr(self, "_embedded", False) or getattr(
+            self, "_embedded_paused", False
+        ):
+            return False
+        mw = getattr(self, "main_window", None)
+        if mw is None:
+            return False
+        if getattr(mw, "_shell_transitioning", False) or getattr(
+            mw, "_shell_shutting_down", False
+        ):
+            return False
+        current_page = getattr(mw, "_shell_current_page", None)
+        if callable(current_page) and current_page() != "library":
+            return False
+        if target not in ("downloads", "home"):
+            target = "downloads" if self._queued_job_pending() else "home"
+        elif target == "downloads" and not self._queued_job_pending():
+            target = "home"
+        if target == "downloads" and hasattr(mw, "open_downloads_surface"):
+            mw.open_downloads_surface()
+            return True
+        return self._show_home_from_embedded()
+
+    def accept(self) -> None:
+        """Embedded: route through the shell; standalone: QDialog accept."""
+        target = getattr(self, "_embedded_accept_target", None)
+        self._embedded_accept_target = None
+        if self._route_embedded_accept(target):
+            return
+        super().accept()
 
     def reject(self) -> None:
         """Esc: embedded pages go Home; standalone keeps QDialog behaviour."""

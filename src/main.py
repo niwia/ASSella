@@ -310,6 +310,9 @@ def main():
         # ---------------------------------------------------------------------
         def add_manifest_to_queue(path):
             """Run on the Qt main thread; queues a downloaded manifest ZIP."""
+            if getattr(main_win, "_shell_shutting_down", False):
+                logger.warning("[IPC] Ignoring queued manifest during shutdown")
+                return
             logger.info(f"Adding to queue: {os.path.basename(path)}")
             main_win.job_queue.add_job(path)
 
@@ -334,6 +337,12 @@ def main():
             from utils.single_instance import SingleInstanceIPC
 
             def _handle_ipc_command(payload: dict):
+                # Teardown already ran (logging cleaned up, embedded
+                # pages paused): accepting here would resurrect a
+                # half-torn-down window with show()/raise_() below.
+                if getattr(main_win, "_shell_shutting_down", False):
+                    logger.warning("[IPC] Ignoring command during shutdown")
+                    return
                 p_appid = payload.get("appid")
                 p_zips = payload.get("zips", [])
                 if p_appid:

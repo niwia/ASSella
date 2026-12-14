@@ -24,7 +24,12 @@ from PyQt6.QtCore import QPoint, QSize  # noqa: E402
 from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QLabel  # noqa: E402
 
-from ui.dialogs.library.widgets import GameItemWidget  # noqa: E402
+from ui.dialogs.library.widgets import (  # noqa: E402
+    CARD_ART_HEIGHT,
+    CARD_HEIGHT,
+    CARD_MIN_WIDTH,
+    GameItemWidget,
+)
 from ui.widgets.active_game_card import ActiveGameCard  # noqa: E402
 from ui.widgets.artwork_fade import build_faded_artwork  # noqa: E402
 from ui.widgets.recent_activity_item import ROW_HEIGHT as HISTORY_ROW_HEIGHT  # noqa: E402
@@ -191,26 +196,66 @@ class TestGameLibraryLeftThumbnail(unittest.TestCase):
     def setUpClass(cls):
         _ensure_app()
 
-    def test_widened_260x128_thumbnail_has_smooth_fade_and_grayscale_support(self):
+    def test_responsive_card_art_fills_rounded_banner_and_grayscale_steam(self):
         pm = _make_sample_pixmap(460, 215)
         with mock.patch("utils.dlc_helpers.is_dlc_only_mode", return_value=False):
-            card = GameItemWidget(
-                {"appid": "88888", "game_name": "Library Game", "is_steam_tab": False},
-                "12.3 GB",
-                "#8AB4F8",
-                "#121214",
-                applist_2_0_enabled=True,
-            )
-            self.assertEqual(card.image_label.size(), QSize(260, 128))
-            card.set_image(pm)
-            faded = card.image_label.pixmap()
-            self.assertEqual(faded.size(), QSize(260, 128))
-            img = faded.toImage()
-            self.assertEqual(QColor(img.pixelColor(0, 0)).alpha(), 0)
-            self.assertGreaterEqual(QColor(img.pixelColor(40, 64)).alpha(), 250)
-            self.assertEqual(QColor(img.pixelColor(258, 64)).alpha(), 0)
+            # Lay the card out shown at realistic grid widths: the art
+            # banner spans the card width at the shared banner height
+            # (an unshown widget only reports its default size).
+            for width in (CARD_MIN_WIDTH, CARD_MIN_WIDTH + 128):
+                card = GameItemWidget(
+                    {"appid": "88888", "game_name": "Library Game", "is_steam_tab": False},
+                    "12.3 GB",
+                    "#8AB4F8",
+                    "#121214",
+                    applist_2_0_enabled=True,
+                )
+                card.setFixedSize(width, CARD_HEIGHT)
+                card.show()
+                _ensure_app().processEvents()
+                self.assertEqual(
+                    card.image_label.size(), QSize(width, CARD_ART_HEIGHT)
+                )
+                card.set_image(pm)
+                _ensure_app().processEvents()
+                art = card.image_label.pixmap()
+                self.assertIsNotNone(art)
+                self.assertEqual(art.size(), QSize(width, CARD_ART_HEIGHT))
+                img = art.toImage()
+                mid_y = CARD_ART_HEIGHT // 2
+                # Rounded clipping on all four corners of the banner.
+                for x, y in (
+                    (0, 0),
+                    (width - 1, 0),
+                    (0, CARD_ART_HEIGHT - 1),
+                    (width - 1, CARD_ART_HEIGHT - 1),
+                ):
+                    self.assertEqual(
+                        QColor(img.pixelColor(x, y)).alpha(), 0, (x, y)
+                    )
+                # Cover-crop fills the banner (no fade, no letterbox): the
+                # interior is fully opaque, including near the bottom edge,
+                # and both sample halves survive scaling.
+                left = QColor(img.pixelColor(width // 4, mid_y))
+                right = QColor(img.pixelColor(3 * width // 4, mid_y))
+                self.assertEqual(left.alpha(), 255)
+                self.assertEqual(right.alpha(), 255)
+                self.assertGreater(left.red(), 150)
+                self.assertGreater(left.blue(), 80)
+                self.assertLess(left.green(), 120)
+                self.assertGreater(right.red(), 180)
+                self.assertGreater(right.green(), 150)
+                self.assertLess(right.blue(), 120)
+                self.assertEqual(
+                    QColor(
+                        img.pixelColor(width // 4, CARD_ART_HEIGHT - 6)
+                    ).alpha(),
+                    255,
+                )
+                card.close()
 
-            # Steam catalogue (non-DLC) stays grayscale with the same smooth fade
+            # Steam catalogue (non-DLC) keeps the same banner geometry in
+            # grayscale.
             steam_card = GameItemWidget(
                 {"appid": "88889", "game_name": "Catalogue Game", "is_steam_tab": True},
                 "5.0 GB",
@@ -218,11 +263,29 @@ class TestGameLibraryLeftThumbnail(unittest.TestCase):
                 "#121214",
                 applist_2_0_enabled=True,
             )
+            steam_card.setFixedSize(CARD_MIN_WIDTH, CARD_HEIGHT)
+            steam_card.show()
+            _ensure_app().processEvents()
+            self.assertEqual(
+                steam_card.image_label.size(),
+                QSize(CARD_MIN_WIDTH, CARD_ART_HEIGHT),
+            )
             steam_card.set_image(pm)
-            sg_img = steam_card.image_label.pixmap().toImage()
-            px = sg_img.pixelColor(40, 64)
+            _ensure_app().processEvents()
+            sg_art = steam_card.image_label.pixmap()
+            self.assertIsNotNone(sg_art)
+            self.assertEqual(
+                sg_art.size(), QSize(CARD_MIN_WIDTH, CARD_ART_HEIGHT)
+            )
+            sg_img = sg_art.toImage()
+            px = sg_img.pixelColor(
+                CARD_MIN_WIDTH // 4, CARD_ART_HEIGHT // 2
+            )
+            self.assertEqual(px.alpha(), 255)
             self.assertLessEqual(abs(px.red() - px.green()), 2)
-            self.assertEqual(QColor(sg_img.pixelColor(258, 64)).alpha(), 0)
+            self.assertLessEqual(abs(px.red() - px.blue()), 2)
+            self.assertEqual(QColor(sg_img.pixelColor(0, 0)).alpha(), 0)
+            steam_card.close()
 
 
 class TestUpdateItemWidget(unittest.TestCase):

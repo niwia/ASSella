@@ -8,7 +8,7 @@ import logging
 from typing import List
 
 from PyQt6 import sip
-from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot, QTimer, QSize
+from PyQt6.QtCore import QEvent, Qt, pyqtSignal, pyqtSlot, QTimer, QSize
 from PyQt6.QtGui import QColor, QIcon
 from PyQt6.QtWidgets import (
     QSizePolicy,
@@ -34,15 +34,21 @@ from ui.dialogs.game_details.widgets import (
 )
 
 from ui.dialogs.game_details.window_style import (
+    DialogTitleBar,
     adapt_child_stylesheets,
+    apply_titlebar_overlay,
     build_stylesheet,
     ink_on,
+    position_titlebar_overlay,
 )
 
 from ui.dialogs.game_details.hero_header import (
+    COVER_HEIGHT,
+    COLLAPSED_COVER_HEIGHT,
     load_hero_image,
     init_hero_v2,
     init_hero_legacy,
+    apply_name_title_display,
     update_title,
     thin_line,
     section_title,
@@ -178,6 +184,29 @@ class GameDetailsDialogV2(QDialog):
         self._cached_builds = None
         self._cache_age = -1
         self._builds_fetch_requested = False
+        # Collapsing-cover state (see _on_cover_scroll_value): the cover
+        # shrinks 1:1 with the active page's absolute scroll value down to a
+        # sliver, and restores at scroll top. Absolute (not fraction-of-max)
+        # mapping plus an applying-guard keep the scrollbar from feeding
+        # back into the animation, and the dialog itself never resizes.
+        self._cover_full_height = COVER_HEIGHT if self.USE_V2_HERO else 70
+        self._cover_target_height = self._cover_full_height
+        self._cover_title_fallback = False
+        self._cover_scroll_bar = None
+        self._cover_viewport = None
+        self._cover_anim = None
+        self._cover_applying = False
+        # Async-clamp bookkeeping: Qt emits rangeChanged before the
+        # valueChanged that clamps a now-too-large value when the viewport
+        # grows, possibly a frame after _cover_applying has cleared. The
+        # pending-clamp flag distinguishes that automatic clamp (retain the
+        # target) from a genuine user scroll; _cover_at_bottom latches the
+        # fully-collapsed target while at the bottom through such clamps.
+        self._cover_last_value = 0
+        self._cover_last_max = 0
+        self._cover_expect_clamp = False
+        self._cover_expected_clamp_value = 0
+        self._cover_at_bottom = False
         self.builds_loaded.connect(self._on_builds_loaded)
         self.builds_error.connect(self._on_builds_error)
         self.build_depots_loaded.connect(self._on_build_depots_loaded)
@@ -202,7 +231,7 @@ class GameDetailsDialogV2(QDialog):
         self.setWindowTitle(f"{game_data.get('game_name', 'Game')} — Details")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setMinimumSize(560, 360)
-        self.resize(680, 540)
+        self.resize(800, 560)
         self.setModal(True)
 
         # Workshop tab showability (local settings conditions; refined in _setup_ui)
@@ -246,10 +275,13 @@ class GameDetailsDialogV2(QDialog):
         return False
 
     # ── Per-tab height: Info is short, the other tabs get the full window ──
-    FULL_HEIGHT = 540
+    FULL_HEIGHT = 560
+    COVER_COLLAPSED_HEIGHT = COLLAPSED_COVER_HEIGHT
+    COVER_ANIM_MS = 160
 
     def showEvent(self, event):
         super().showEvent(event)
+        apply_titlebar_overlay(self)
         if not getattr(self, "_logo_scheduled", False):
             # After the page has drawn, so a network lookup never delays opening it.
             self._logo_scheduled = True
@@ -275,6 +307,9 @@ class GameDetailsDialogV2(QDialog):
         if getattr(self, "_fitted_once", False) and not getattr(self, "_auto_resizing", False) \
                 and event.oldSize().height() > 0 and event.size().height() != event.oldSize().height():
             self._user_sized = True
+        if getattr(self, "_cover_title_fallback", False):
+            apply_name_title_display(self)  # re-elide to the new label width
+        position_titlebar_overlay(self)
 
     def _tab_target_height(self, index: int) -> int:
         inner = None
@@ -287,6 +322,11 @@ class GameDetailsDialogV2(QDialog):
             return self._full_height
         content_h = inner.layout().sizeHint().height() if inner.layout() else inner.sizeHint().height()
         chrome = self.height() - self.stacked.height()
+        # A collapsed cover must not shrink the dialog: measure chrome as if
+        # the cover were at full height, so collapsing never feeds _fit.
+        hero = getattr(self, "hero", None)
+        if hero is not None:
+            chrome += max(0, int(getattr(self, "_cover_full_height", hero.height())) - hero.height())
         return max(self.minimumHeight(), min(self._full_height, chrome + content_h + 14))
 
     def _fit_height_for_tab(self, index: int, animate: bool = True) -> None:
@@ -326,6 +366,262 @@ class GameDetailsDialogV2(QDialog):
         anim.valueChanged.connect(_step)
         self._height_anim = anim
         anim.start()
+
+    # ── Collapsing cover: driven by the active page's vertical scroll ──
+    def _active_scroll_area(self):
+        """The active page's primary scroll area (never a hidden page's)."""
+        if not hasattr(self, "stacked"):
+            return None
+        page = self.stacked.currentWidget()
+        if page is None:
+            return None
+        for attr in ("uninstall_scroll", "builds_scroll", "achievements_scroll"):
+            area = getattr(self, attr, None)
+            if area is not None:
+                w = area
+                while w is not None:
+                    if w is page:
+                        return area
+                    w = w.parentWidget()
+        areas = page.findChildren(QScrollArea)
+        return areas[0] if areas else None
+
+    def _disconnect_cover_bar(self, bar):
+        """The single disconnect path for the cover scrollbar binding."""
+        if bar is None:
+            return
+        try:
+            bar.valueChanged.disconnect(self._on_cover_scroll_value)
+            bar.rangeChanged.disconnect(self._on_cover_range_changed)
+        except (RuntimeError, TypeError) as e:
+            logger.debug("[GameDetails] Could not disconnect cover scrollbar: %s", e)
+
+    def _clear_cover_viewport_filter(self):
+        viewport = getattr(self, "_cover_viewport", None)
+        self._cover_viewport = None
+        if viewport is not None:
+            try:
+                viewport.removeEventFilter(self)
+            except (RuntimeError, TypeError) as e:
+                logger.debug("[GameDetails] Could not detach cover viewport filter: %s", e)
+
+    def eventFilter(self, watched, event):
+        # Wheel-up escape for short scroll ranges: when collapsing made the
+        # content fit exactly, the scrollbar clamps to 0 and can emit no
+        # further valueChanged to restore the cover. The first wheel-ups
+        # restore it instead (repeated ticks just retarget the one running
+        # animation — no new animation/timer is created while it runs).
+        if watched is getattr(self, "_cover_viewport", None) and event.type() == QEvent.Type.Wheel:
+            bar = getattr(self, "_cover_scroll_bar", None)
+            hero = getattr(self, "hero", None)
+            full = int(getattr(self, "_cover_full_height", COVER_HEIGHT))
+            if bar is not None and hero is not None:
+                delta_y = event.angleDelta().y()
+                if delta_y > 0 and bar.value() == 0 and hero.height() < full:
+                    self._animate_cover_to(full)
+                    return True
+                # Wheel-down while already at the (clamped) bottom emits no
+                # valueChanged, so latch the bottom here instead: further
+                # wheel-down completes the collapse a clamped partial
+                # scroll left pending. Retargeting only, no new animation.
+                if (delta_y < 0 and bar.value() > 0 and bar.value() >= bar.maximum()
+                        and hero.height() > self._cover_floor_height()):
+                    self._cover_at_bottom = True
+                    self._animate_cover_to(self._cover_floor_height())
+                    return True
+        return super().eventFilter(watched, event)
+
+    def _bind_cover_scroll(self):
+        """Bind collapse to the active page's scrollbar, exactly once.
+
+        The previous page's bar is disconnected first, so switching tabs can
+        never stack duplicate handlers; hidden (unbuilt) pages are untouched.
+        """
+        if not self.USE_V2_HERO:
+            return None
+        area = self._active_scroll_area()
+        bar = area.verticalScrollBar() if area is not None else None
+        if bar is getattr(self, "_cover_scroll_bar", None):
+            return bar
+        self._disconnect_cover_bar(getattr(self, "_cover_scroll_bar", None))
+        self._clear_cover_viewport_filter()
+        self._cover_scroll_bar = bar
+        self._cover_expect_clamp = False
+        self._cover_at_bottom = bool(bar is not None and bar.value() > 0 and bar.value() >= bar.maximum())
+        self._cover_last_value = bar.value() if bar is not None else 0
+        self._cover_last_max = bar.maximum() if bar is not None else 0
+        if bar is not None:
+            bar.valueChanged.connect(self._on_cover_scroll_value)
+            bar.rangeChanged.connect(self._on_cover_range_changed)
+            viewport = area.viewport() if area is not None else None
+            if viewport is not None:
+                viewport.installEventFilter(self)
+                self._cover_viewport = viewport
+        return bar
+
+    def _unbind_cover_scroll(self):
+        self._disconnect_cover_bar(getattr(self, "_cover_scroll_bar", None))
+        self._cover_scroll_bar = None
+        self._cover_expect_clamp = False
+        self._clear_cover_viewport_filter()
+        anim = getattr(self, "_cover_anim", None)
+        if anim is not None:
+            anim.stop()
+            self._cover_anim = None
+
+    def _cover_target_for_value(self, value: int) -> int:
+        full = int(getattr(self, "_cover_full_height", COVER_HEIGHT))
+        floor = min(int(self.COVER_COLLAPSED_HEIGHT), full)
+        return max(floor, min(full, full - max(0, int(value))))
+
+    def _cover_floor_height(self) -> int:
+        full = int(getattr(self, "_cover_full_height", COVER_HEIGHT))
+        return min(int(self.COVER_COLLAPSED_HEIGHT), full)
+
+    def _on_cover_range_changed(self, minimum: int, maximum: int):
+        # Qt emits rangeChanged immediately before any valueChanged that
+        # clamps the value into the new range. If the last known value is
+        # now out of range, the next valueChanged is that automatic clamp —
+        # not a user scroll — whenever it arrives (the viewport resize that
+        # caused it may be applied a frame after _cover_applying clears).
+        self._cover_last_max = int(maximum)
+        if self._cover_last_value > int(maximum):
+            self._cover_expect_clamp = True
+            self._cover_expected_clamp_value = int(maximum)
+        else:
+            self._cover_expect_clamp = False
+
+    def _on_cover_scroll_value(self, value: int):
+        # Consume a pending automatic clamp first (retaining the current
+        # target / bottom latch), then the synchronous applying-guard, and
+        # only then treat the emission as a genuine scroll. Genuine scrolls
+        # that reach the bottom latch the fully-collapsed target; scrolling
+        # away from the bottom (or to the top) unlatches it, so restoring
+        # at the top needs no feedback through the clamped range.
+        value = int(value)
+        clamped = bool(
+            getattr(self, "_cover_expect_clamp", False)
+            and value == getattr(self, "_cover_expected_clamp_value", None)
+        )
+        if clamped:
+            self._cover_expect_clamp = False
+        self._cover_last_value = value
+        if clamped or getattr(self, "_cover_applying", False):
+            return
+        bar = getattr(self, "_cover_scroll_bar", None)
+        maxv = bar.maximum() if bar is not None else 0
+        self._cover_last_max = maxv
+        if value > 0 and value >= maxv:
+            self._cover_at_bottom = True
+        elif value < maxv:
+            self._cover_at_bottom = False
+        if getattr(self, "_cover_at_bottom", False):
+            target = self._cover_floor_height()
+        else:
+            target = self._cover_target_for_value(value)
+        self._animate_cover_to(target)
+
+    def _sync_cover_from_scroll(self, animate: bool = True):
+        if not self.USE_V2_HERO:
+            return
+        bar = getattr(self, "_cover_scroll_bar", None)
+        value = bar.value() if bar is not None else 0
+        if bar is not None:
+            self._cover_at_bottom = bool(value > 0 and value >= bar.maximum())
+        if getattr(self, "_cover_at_bottom", False):
+            target = self._cover_floor_height()
+        else:
+            target = self._cover_target_for_value(value)
+        if animate and self.isVisible():
+            self._animate_cover_to(target)
+        else:
+            # A still-running animation to another page's target must not
+            # fight the direct sync that follows a tab switch.
+            anim = getattr(self, "_cover_anim", None)
+            if anim is not None:
+                anim.stop()
+                self._cover_anim = None
+            self._cover_target_height = target
+            self._apply_cover_height(target)
+
+    def _apply_cover_height(self, height: int):
+        self._cover_applying = True
+        try:
+            hero = getattr(self, "hero", None)
+            if hero is not None and (hero.height() != int(height) or hero.minimumHeight() != int(height)):
+                hero.setFixedHeight(int(height))
+        finally:
+            self._cover_applying = False
+        self._sync_cover_title_text()
+
+    def _animate_cover_to(self, target: int):
+        full = int(getattr(self, "_cover_full_height", COVER_HEIGHT))
+        floor = min(int(self.COVER_COLLAPSED_HEIGHT), full)
+        target = max(floor, min(full, int(target)))
+        self._cover_target_height = target
+        hero = getattr(self, "hero", None)
+        if hero is None:
+            return
+        current = hero.height() or hero.minimumHeight() or target
+        if abs(target - current) < 2:
+            if current != target:
+                self._apply_cover_height(target)
+            else:
+                self._sync_cover_title_text()
+            return
+        anim = getattr(self, "_cover_anim", None)
+        if anim is not None and anim.state() == anim.State.Running:
+            anim.setEndValue(target)  # retarget in place; no per-tick restart
+            return
+        from PyQt6.QtCore import QEasingCurve, QVariantAnimation
+
+        anim = QVariantAnimation(self)
+        anim.setStartValue(current)
+        anim.setEndValue(target)
+        anim.setDuration(int(self.COVER_ANIM_MS))
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.valueChanged.connect(self._on_cover_anim_step)
+        anim.finished.connect(self._on_cover_anim_finished)
+        self._cover_anim = anim
+        anim.start()
+
+    def _on_cover_anim_step(self, value):
+        self._apply_cover_height(int(value))
+
+    def _on_cover_anim_finished(self):
+        anim = getattr(self, "_cover_anim", None)
+        self._cover_anim = None
+        if anim is not None:
+            anim.deleteLater()  # one animation at a time; none accumulate
+        self._sync_cover_title_text()
+        position_titlebar_overlay(self)
+
+    def _sync_cover_title_text(self):
+        """Swap the clipped logo for the text name once the cover is slim."""
+        hero = getattr(self, "hero", None)
+        if hero is None:
+            return
+        full = int(getattr(self, "_cover_full_height", COVER_HEIGHT))
+        current = hero.height() or hero.minimumHeight() or full
+        fallback = current < full * 0.65
+        if fallback == getattr(self, "_cover_title_fallback", False):
+            return
+        self._cover_title_fallback = fallback
+        name_lbl = getattr(self, "name_lbl", None)
+        if name_lbl is not None:
+            name_lbl.setVisible(fallback or not getattr(self, "_has_title_logo", False))
+            # Slightly smaller title while scrolled/collapsed, restored at top.
+            full_style = getattr(self, "_name_lbl_full_style", None)
+            collapsed_style = getattr(self, "_name_lbl_collapsed_style", None)
+            if full_style and collapsed_style:
+                desired_style = collapsed_style if fallback else full_style
+                if name_lbl.styleSheet() != desired_style:
+                    name_lbl.setStyleSheet(desired_style)
+            # Collapsed: one elided line that fits the allocated title-row
+            # height (wrapped multi-line titles overflow and clip through the
+            # cover/tab bar); expanded: full wrapped text restored.
+            name_lbl.setWordWrap(not fallback)
+            apply_name_title_display(self)
 
     def _on_main_progress_changed(self, value):
         try:
@@ -375,28 +671,31 @@ class GameDetailsDialogV2(QDialog):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        from ui.dialog_titlebar import DialogTitleBar
         title_text = f"{self.game_data.get('game_name', 'Game')} — Details"
+        # No separate title strip: the existing bar is overlaid on the hero
+        # art (see window_style.apply_titlebar_overlay) and the native
+        # window title above keeps the accessible name.
         self.title_bar = DialogTitleBar(self, title=title_text, can_minimize=False, can_maximize=True, use_power_close=True)
-        root.addWidget(self.title_bar)
 
         # Hero Banner — v2 or legacy
         if self.USE_V2_HERO:
             self._init_hero_v2(root)
         else:
             self._init_hero_legacy(root)
+        apply_titlebar_overlay(self)
 
-        # Tab Bar
+        # Tab Bar — flat tabs on the window surface (see _switch_tab for the
+        # active underline restyle).
         tab_bar_frame = QFrame()
         tab_bar_frame.setStyleSheet(f"""
             QFrame {{
-                background-color: rgba(0, 0, 0, 0.078);
-                border-bottom: 1px solid {ink_on(self.background_color, 0.039)};
+                background: transparent;
+                border-bottom: 1px solid {ink_on(self.background_color, 0.10)};
             }}
         """)
         tab_bar_layout = QHBoxLayout(tab_bar_frame)
-        tab_bar_layout.setContentsMargins(8, 0, 8, 0)
-        tab_bar_layout.setSpacing(2)
+        tab_bar_layout.setContentsMargins(16, 0, 16, 0)
+        tab_bar_layout.setSpacing(4)
 
         is_atom = self._is_atom_game()
         self._is_atom = is_atom
@@ -435,10 +734,11 @@ class GameDetailsDialogV2(QDialog):
 
         for label, idx in self._pages_info:
             btn = QPushButton(label)
+            btn.setObjectName("gameTabButton")
             btn.setFlat(True)
             btn.setCheckable(True)
-            btn.setFixedHeight(30)
-            btn.setStyleSheet("border: none; border-radius: 0px; padding: 0px 10px; font-size: 9pt;")
+            btn.setFixedHeight(36)
+            btn.setStyleSheet("border: none; border-radius: 0px; padding: 0px 14px; font-size: 10pt;")
             btn.clicked.connect(lambda _c, i=idx: self._switch_tab(i))
             tab_bar_layout.addWidget(btn)
             self._tab_buttons.append(btn)
@@ -468,7 +768,7 @@ class GameDetailsDialogV2(QDialog):
         close_btn.setIconSize(QSize(13, 13))
         self._tab_close_btn = close_btn
         close_btn.setFlat(True)
-        close_btn.setFixedHeight(30)
+        close_btn.setFixedHeight(36)
         close_btn.setStyleSheet(f"""
             QPushButton {{
                 border: none; border-radius: 0;
@@ -525,10 +825,17 @@ class GameDetailsDialogV2(QDialog):
         self._switch_tab(0)
         self._init_slsonline_logic()
         adapt_child_stylesheets(self)
+        # Re-apply after adaptation (it can flip the overlay panel's scrim).
+        apply_titlebar_overlay(self)
 
     def _switch_tab(self, index):
         self._ensure_page_built(index)
         self.stacked.setCurrentIndex(index)
+        # Bind this page's scroll to the collapsing cover (restoring the
+        # height its scroll position implies) before fitting, so the fit
+        # measures chrome at the cover's current height.
+        self._bind_cover_scroll()
+        self._sync_cover_from_scroll(animate=False)
         if getattr(self, "_fitted_once", False):
             self._fit_height_for_tab(index)
         for i, btn in enumerate(self._tab_buttons):
@@ -555,6 +862,7 @@ class GameDetailsDialogV2(QDialog):
                     QPushButton:hover {{ color: {self.accent_color}; }}
                 """)
         adapt_child_stylesheets(self)
+        apply_titlebar_overlay(self)
 
         if hasattr(self, "builds_page_index") and index == self.builds_page_index:
             self._ensure_builds_loaded()
@@ -1098,6 +1406,7 @@ class GameDetailsDialogV2(QDialog):
             self.update_title()
 
     def _cleanup_delegate(self):
+        self._unbind_cover_scroll()
         from core.ratings import unsubscribe_ratings
         unsubscribe_ratings(self._on_rating_updated)
         if getattr(self, "_library_delegate", None):

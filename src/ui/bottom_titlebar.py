@@ -1,4 +1,5 @@
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Callable, Optional
@@ -19,7 +20,7 @@ from PyQt6.QtWidgets import (
 )
 
 from utils.color_utils import render_svg_pixmap
-from utils.helpers import get_base_path
+from utils.helpers import get_base_path, get_data_file_path
 from utils.settings import get_settings
 from utils.version import app_version
 from utils.paths import Paths
@@ -193,10 +194,13 @@ class BottomTitleBar(QFrame):
         self._last_hover_x: Optional[float] = None
         self.setMouseTracking(True)
 
-        # Subtle Milky Way flecks behind the tabs.  The timer runs at ~16 FPS
-        # (smooth drift), only while this bar is visible and motion is
-        # allowed, and the field itself is painted during the normal paint
-        # pass from elapsed seconds -- no settings reads per frame.
+        # Starry navigation background: a real night-sky photograph (or a
+        # user override, see _load_navigation_sky) painted behind the tabs,
+        # with the synthetic flecks kept only as the no-image fallback. The
+        # timer runs at ~16 FPS (smooth drift), only while this bar is
+        # visible and motion is allowed, and the pan is computed during the
+        # normal paint pass from elapsed seconds -- no settings reads and
+        # no file IO per frame (the image is loaded once, here at startup).
         self._star_elapsed = 0.0
         self._star_field = StarField(count=30, seed=13)
         self._star_color = fleck_color(False, 130)
@@ -204,6 +208,11 @@ class BottomTitleBar(QFrame):
         self._star_timer.setInterval(60)
         self._star_timer.timeout.connect(self._tick_stars)
         self._christmas = False
+        self._sky_pixmap, self._sky_is_custom = self._load_navigation_sky()
+        # Theme-surface wash over the photo, refreshed by _apply_style():
+        # it pulls the (dark) sky toward the canvas the tab ink was already
+        # contrast-checked against, in both themes.
+        self._sky_overlay = QColor(7, 11, 24, 168)
 
         self._setup_ui()
         self._apply_style()
@@ -647,6 +656,14 @@ class BottomTitleBar(QFrame):
         surface = self._bar_surface_color(bg_color)
         is_light = surface.lightness() > 128
         self._star_color = fleck_color(is_light, 120 if is_light else 140)
+        # Wash the sky photo toward this surface colour (cached here, never
+        # recomputed per frame): tab/icon ink is contrast-checked against
+        # the surface, so blending the dark photo into it keeps that ink
+        # AA-readable on both light and dark themes while the photo's
+        # detail still shows through.
+        sky_wash = QColor(surface)
+        sky_wash.setAlpha(212 if is_light else 168)
+        self._sky_overlay = sky_wash
         _ov = surface_overlay_rgb(surface.name())
         self.setStyleSheet(
             f"""
@@ -776,19 +793,89 @@ class BottomTitleBar(QFrame):
         self.title_label.setText("")
         self.title_label.setToolTip("")
 
+    def _load_navigation_sky(self):
+        """Load the navigation background once (called from ``__init__``).
+
+        A user image at ``get_data_file_path('navigation-background.jpg')``
+        wins when it exists and decodes -- QPixmap sniffs the content, so
+        PNG bytes in that .jpg-named file load fine. Anything missing or
+        unreadable falls back to the bundled ``res/night-sky.jpg`` (via
+        :meth:`Paths.resource`), and then to an empty pixmap (the
+        synthetic flecks take over in paintEvent). Returns
+        ``(pixmap, is_custom)``; painting never touches the filesystem.
+        """
+        candidates = []
+        try:
+            candidates.append((Path(get_data_file_path("navigation-background.jpg")), True))
+        except Exception as e:
+            logger.debug(f"Navigation background override lookup skipped: {e}")
+        try:
+            candidates.append((Paths.resource("night-sky.jpg"), False))
+        except Exception as e:
+            logger.debug(f"Bundled navigation sky lookup skipped: {e}")
+        for path, is_custom in candidates:
+            try:
+                if not path.exists():
+                    continue
+                pixmap = QPixmap(str(path))
+            except Exception as e:
+                logger.debug(f"Navigation background load skipped for {path}: {e}")
+                continue
+            if not pixmap.isNull():
+                return pixmap, is_custom
+            logger.debug(f"Navigation background unreadable, falling back: {path}")
+        return QPixmap(), False
+
+    def _sky_source_rect(self, pixmap, rect: QRectF) -> QRectF:
+        """Cover-crop rect of the sky for ``rect``, with a slow subtle pan.
+
+        The crop keeps the bar's aspect (no stretching); the free axis
+        (width for wide bars, height for tall images) drifts sinusoidally
+        with the same elapsed clock the flecks used, so reduced-motion
+        (timer stopped, elapsed frozen) holds a still sky.
+        """
+        src_w = float(pixmap.width())
+        src_h = float(pixmap.height())
+        if src_w <= 0 or src_h <= 0 or rect.width() <= 0 or rect.height() <= 0:
+            return QRectF(pixmap.rect())
+        aspect = float(rect.width()) / float(rect.height())
+        if src_w / src_h > aspect:
+            crop_w, crop_h = src_h * aspect, src_h
+            slack_x, slack_y = src_w - crop_w, 0.0
+        else:
+            crop_w, crop_h = src_w, src_w / aspect
+            slack_x, slack_y = 0.0, src_h - crop_h
+        pan = math.sin(float(getattr(self, "_star_elapsed", 0.0)) * 0.25)
+        x = slack_x / 2.0 + pan * slack_x * 0.4
+        y = slack_y / 2.0 + pan * slack_y * 0.4
+        x = min(max(0.0, x), slack_x)
+        y = min(max(0.0, y), slack_y)
+        return QRectF(x, y, crop_w, crop_h)
+
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
         painter = QPainter(self)
         try:
-            # Quiet Milky Way flecks sit behind everything; the holiday snow
-            # (when enabled) is painted over them, exactly as before.
-            self._star_field.draw(
-                painter,
-                float(self.width()),
-                float(self.height()),
-                color=self._star_color,
-                elapsed=self._star_elapsed,
-            )
+            # The real night-sky photo sits behind everything (no synthetic
+            # grey flecks over it -- bundled or custom); the flecks remain
+            # only as the fallback when no image could be loaded. The
+            # holiday snow (when enabled) paints over either, as before.
+            sky = getattr(self, "_sky_pixmap", None)
+            if sky is not None and not sky.isNull() and self.width() > 0 and self.height() > 0:
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                rect = QRectF(self.rect())
+                painter.drawPixmap(rect, sky, self._sky_source_rect(sky, rect))
+                overlay = getattr(self, "_sky_overlay", None)
+                if overlay is not None and overlay.isValid() and overlay.alpha() > 0:
+                    painter.fillRect(rect, overlay)
+            else:
+                self._star_field.draw(
+                    painter,
+                    float(self.width()),
+                    float(self.height()),
+                    color=self._star_color,
+                    elapsed=self._star_elapsed,
+                )
             if self._christmas:
                 from ui.theme import draw_christmas_titlebar
                 occupied = []

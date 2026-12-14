@@ -7,8 +7,8 @@ Covers the screen-level overrides that fought the global theme:
   ink/overlay polarity from the background (no vanishing white on light,
   byte-identical alphas on dark), buttons are 8px/up-to-30px with
   hover/pressed/focus/disabled states.
-* Library tabs: inactive ink follows the surface and the checked tab ink
-  contrasts with the accent fill (was always black).
+* Library tabs: light-surface pill tabs keep legible inactive ink, an
+  accent focus ring, and checked ink that contrasts with its solid fill.
 * Game Details: checked MaterialTile text keeps the ink that contrasts
   with its accent fill under the light-surface sweep (was flipped dark).
 * Dashboard/status pager + terminal titles: headline/title ink is
@@ -82,6 +82,31 @@ class FakeSettings:
 def _hex_color(stylesheet: str, prop: str = "color") -> str | None:
     match = re.search(rf"(?<![-\w]){prop}\s*:\s*(#[0-9a-fA-F]{{6}})\b", stylesheet or "")
     return match.group(1) if match else None
+
+
+def _css_block(stylesheet: str, selector: str) -> str:
+    match = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", stylesheet or "")
+    return match.group(1) if match else ""
+
+
+def _rgba_value(block: str, prop: str) -> tuple[int, int, int, float] | None:
+    match = re.search(
+        rf"(?<![-\w]){re.escape(prop)}\s*:\s*"
+        r"rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9]*\.?[0-9]+)\s*\)",
+        block or "",
+    )
+    if not match:
+        return None
+    r, g, b, a = match.groups()
+    return int(r), int(g), int(b), float(a)
+
+
+def _composite_over(rgba: tuple[int, int, int, float], bg_hex: str) -> str:
+    r, g, b, a = rgba
+    bg = [int(bg_hex[i : i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(
+        f"{round(fg * a + bgc * (1 - a)):02x}" for fg, bgc in zip((r, g, b), bg)
+    )
 
 
 class BalancedScreensTests(unittest.TestCase):
@@ -285,20 +310,64 @@ class BalancedScreensTests(unittest.TestCase):
         self._windows.append(parent)
         bar = LibraryTabBar(accent_color=DARK_ACCENT, parent=parent)
         self._windows.append(bar)
-        plain = bar.btn_atom.styleSheet()
-        self.assertNotIn("rgba(255, 255, 255, 0.7)", plain)
-        self.assertIn("rgba(0, 0, 0, 0.72)", plain)  # light-surface inactive ink
-        checked = plain.split("QPushButton:checked")[1].split("}")[0]
+        sheet = bar.btn_atom.styleSheet()
+
+        # Light-surface pill: inactive ink stays legible where it actually
+        # renders — composited over the pill's own translucent fill on the
+        # light canvas. Checked by resulting contrast, not an exact alpha.
+        base = _css_block(sheet, "QPushButton")
+        self.assertTrue(base, "base QPushButton block")
+        radius = re.search(r"border-radius\s*:\s*(\d+)px", base)
+        self.assertIsNotNone(radius)
+        self.assertGreaterEqual(
+            int(radius.group(1)) * 2, bar.btn_atom.minimumHeight()
+        )
+        base_fill_rgba = _rgba_value(base, "background-color")
+        base_ink_rgba = _rgba_value(base, "color")
+        self.assertIsNotNone(base_fill_rgba)
+        self.assertIsNotNone(base_ink_rgba)
+        base_fill = _composite_over(base_fill_rgba, LIGHT_BG)
+        base_ink = _composite_over(base_ink_rgba, base_fill)
+        self.assertGreaterEqual(get_contrast_ratio(base_ink, base_fill), 4.5)
+
+        # Hover/pressed swap to the solid surface ink on a stronger tint.
+        for state in (":hover", ":pressed"):
+            block = _css_block(sheet, f"QPushButton{state}")
+            self.assertTrue(block, state)
+            fill_rgba = _rgba_value(block, "background-color")
+            ink = _hex_color(block)
+            self.assertIsNotNone(fill_rgba, state)
+            self.assertIsNotNone(ink, state)
+            fill = _composite_over(fill_rgba, LIGHT_BG)
+            self.assertGreaterEqual(get_contrast_ratio(ink, fill), 4.5, state)
+
+        # Focus is the accent ring; its ink keeps the inactive-fill contrast.
+        focus = _css_block(sheet, "QPushButton:focus")
+        self.assertTrue(focus)
+        border = re.search(
+            r"border\s*:\s*(\d+)px\s+solid\s+(#[0-9a-fA-F]{6})", focus
+        )
+        self.assertIsNotNone(border)
+        self.assertGreaterEqual(int(border.group(1)), 2)
+        self.assertEqual(border.group(2).upper(), DARK_ACCENT.upper())
+        focus_ink = _hex_color(focus)
+        self.assertIsNotNone(focus_ink)
+        self.assertGreaterEqual(get_contrast_ratio(focus_ink, base_fill), 4.5)
+
+        # Checked: solid inverted pill — ink contrasts with its own fill,
+        # and the fill itself contrasts with the light canvas behind it.
+        checked = _css_block(sheet, "QPushButton:checked")
+        self.assertTrue(checked)
+        checked_fill = _hex_color(checked, "background-color")
         checked_ink = _hex_color(checked)
+        self.assertIsNotNone(checked_fill)
         self.assertIsNotNone(checked_ink)
-        # Flat Metro tabs: checked has no accent fill — the accent is the
-        # underline, and the label ink must contrast with the light
-        # canvas it actually sits on (not with the accent colour).
-        self.assertIn("background-color: transparent", checked)
-        self.assertIn(f"border-bottom: 2px solid {DARK_ACCENT}", checked)
-        self.assertGreaterEqual(get_contrast_ratio(checked_ink, LIGHT_BG), 4.5)
-        self.assertIn("border-radius: 0px", plain)
-        self.assertIn(":focus", plain)
+        self.assertGreaterEqual(
+            get_contrast_ratio(checked_ink, checked_fill), 4.5
+        )
+        self.assertGreaterEqual(
+            get_contrast_ratio(checked_fill, LIGHT_BG), 4.5
+        )
 
     # -- game details checked tile --------------------------------------------
 

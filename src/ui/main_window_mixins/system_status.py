@@ -5,7 +5,7 @@ import threading
 import time
 
 from PyQt6.QtCore import Q_ARG, QMetaObject, QRectF, Qt, pyqtSlot
-from PyQt6.QtGui import QColor, QPainter
+from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 
 class _StatusDot(QWidget):
-    """Tiny decorative semantic dot beside a Home status name.
+    """Tiny decorative semantic ring beside a Home status name.
 
     Painted rather than styled so it stays a crisp circle at any DPI and
     never participates in clicks or focus: the neighbouring name label
@@ -50,10 +50,20 @@ class _StatusDot(QWidget):
         painter = QPainter(self)
         try:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(self._color)
+            # Small hollow ring in the status colour (never filled): the
+            # centre stays transparent so the dot reads as an outline
+            # marker beside every strip name, whatever the state.
+            pen_width = 1.5
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(self._color, pen_width))
+            inset = pen_width / 2.0
             painter.drawEllipse(
-                QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+                QRectF(
+                    inset,
+                    inset,
+                    float(self.width()) - pen_width,
+                    float(self.height()) - pen_width,
+                )
             )
         finally:
             painter.end()
@@ -770,7 +780,7 @@ class MainWindowSystemStatusMixin:
             try:
                 import utils.assfixer as assfixer
                 from utils.slssteam_integration import check_slssteam_binary_is_latest
-                from utils.visor_health import evaluate_visor_health
+                from utils.visor_health import HealthIssue, evaluate_visor_health
 
                 sls_detected = sls_paths.get("detected", False)
                 # cached_only: this runs on the GUI thread and must never wait
@@ -778,12 +788,29 @@ class MainWindowSystemStatusMixin:
                 ver_res = check_slssteam_binary_is_latest(cached_only=True)
                 ver_status = ver_res.get("status", "error")
                 version_ok = (ver_status == "up_to_date")
+                extra_issues = []
+                if ver_status == "error" or (ver_status == "no_local" and sls_detected):
+                    # Error/offline, or a cached "no_local" for a binary that
+                    # is detected now: freshness is unverifiable, which is a
+                    # terminal Attention — never "Checking..." forever and
+                    # never the evaluator's outdated issue. version_ok=True
+                    # only suppresses that builtin issue; the extra issue
+                    # below carries the finding (and blocks any Good).
+                    version_ok = True
+                    extra_issues.append(HealthIssue(
+                        "sls_version", "SLSsteam version could not be verified",
+                    ))
 
                 cfg_boot_status = getattr(assfixer, "boot_status", None)
                 config_ok = (cfg_boot_status == "optimal")
 
                 sls_api_enabled = self.settings.value("experimental_acf_independent", False, type=bool) if self.settings else False
-                checking = cfg_boot_status in ("checking", None) or ver_status == "checking"
+                # Only a genuinely pending boot/version check reads as
+                # checking; "no_local" with nothing detected is terminal
+                # (binary-not-found), with detection it is unverifiable.
+                checking = cfg_boot_status in ("checking", None) or (
+                    ver_status == "checking" and sls_detected
+                )
                 # Sample the process state once so the badge cannot disagree
                 # with itself if Steam exits between two probe calls.
                 steam_running = is_steam_process_running()
@@ -800,6 +827,7 @@ class MainWindowSystemStatusMixin:
                     watcher_dead=watcher_dead,
                     checking=checking,
                     version_label=ver_res.get("release_tag", ""),
+                    extra_issues=tuple(extra_issues),
                 )
                 self.health_status_value.setText(health.label)
                 self.health_status_value.setStyleSheet(
@@ -812,8 +840,15 @@ class MainWindowSystemStatusMixin:
                 self.health_status_value.setToolTip(health.tooltip)
             except Exception as e:
                 logger.debug(f"Error updating Health visor status: {e}")
-                self.health_status_value.setText("Checking...")
-                self.health_status_value.setStyleSheet(self._get_status_style("neutral"))
+                # A failed evaluation is not "Checking..." forever and
+                # never a false Good: surface it as Attention.
+                self.health_status_value.setText("Attention")
+                self.health_status_value.setStyleSheet(self._get_status_style("warning"))
+                self.health_status_value.setToolTip(
+                    "Health: Attention required\n"
+                    f"• Health check failed: {e}\n\n"
+                    "Click to open Health settings."
+                )
 
         # SteamDB Visor Sync (never probe Byparr HTTP/PID synchronously on GUI thread)
         if hasattr(self, "steamdb_container") and hasattr(self, "steamdb_status_value"):

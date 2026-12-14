@@ -3,9 +3,10 @@ Hero banner, title, badges, and layout helpers for GameDetailsDialogV2.
 """
 
 import logging
+import re
 import time
 from PyQt6.QtCore import Qt, QSize, QUrl
-from PyQt6.QtGui import QPixmap, QDesktopServices, QIcon
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPixmap, QDesktopServices, QIcon
 from PyQt6.sip import delete
 
 logger = logging.getLogger(__name__)
@@ -72,8 +73,8 @@ def _svg_icon(path: str, size: QSize, widget=None) -> QIcon:
 
 
 _PROTONDB_BADGE_QSS = (
-    "QPushButton { border: 1px solid #ECEFF1; border-radius: 8px; padding: 2px 8px;"
-    " font-size: 8.5pt; font-weight: bold; letter-spacing: 0.5px; }"
+    "QPushButton { border: none; border-radius: 8px; padding: 2px 8px;"
+    " font-size: 8.5pt; font-weight: bold; letter-spacing: 0.5px; outline: none; }"
 )
 _badge_size_cache = None
 
@@ -167,9 +168,10 @@ def get_installed_date(dialog) -> str:
 
 
 SNIPPET_BASE = (
-    "QPushButton {{ background: rgba(0,0,0,0.35); border: 1px solid {border}; border-radius: 8px;"
+    "QPushButton {{ background: rgba(0,0,0,0.35); border: none; outline: none; border-radius: 8px;"
     " color: {color}; font-size: 8.5pt; font-weight: 600; padding: 2px 8px; text-align: left; }}"
-    # Information only: no hover change, so nothing looks clickable ({hover} unused).
+    # Information only: no hover change, so nothing looks clickable ({hover} unused);
+    # the update state is still told apart by its orange text.
 )
 
 
@@ -178,7 +180,7 @@ def _snippet(text: str, tip: str = "") -> QPushButton:
     b.setFlat(True)
     b.setToolTip(tip)
     b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-    b.setStyleSheet(SNIPPET_BASE.format(border="rgba(255,255,255,0.14)", color="#E8E8EE", hover="rgba(255,255,255,0.3)"))
+    b.setStyleSheet(SNIPPET_BASE.format(color="#E8E8EE", hover="rgba(255,255,255,0.3)"))
     return b
 
 
@@ -195,11 +197,15 @@ def set_build_snippet(dialog, build: str, state: str, tooltip: str = "") -> None
         state = "ok"  # Steam updates AT0-M games; nothing to flag here
     if state == "update":
         lbl.setText(f"{build}  !")
-        lbl.setStyleSheet(SNIPPET_BASE.format(border="rgba(255,183,77,0.6)", color="#FFB74D", hover="#FFB74D"))
+        lbl.setStyleSheet(SNIPPET_BASE.format(color="#FFB74D", hover="#FFB74D"))
     else:
         lbl.setText(build or "—")
-        lbl.setStyleSheet(SNIPPET_BASE.format(border="rgba(255,255,255,0.14)", color="#E8E8EE", hover="rgba(255,255,255,0.3)"))
+        lbl.setStyleSheet(SNIPPET_BASE.format(color="#E8E8EE", hover="rgba(255,255,255,0.3)"))
     lbl.setToolTip(tooltip or "Installed build")
+    if state == "update":
+        refresh_status_line(dialog, "Update available")
+    elif state == "ok":
+        refresh_status_line(dialog)
 
 
 def _clear_hero_layout(dialog):
@@ -216,53 +222,221 @@ def _clear_hero_layout(dialog):
         delete(l)
 
 
-def apply_classic_header(dialog) -> None:
-    """Classic header layout used when SteamGridDB logos are disabled or unavailable."""
-    _clear_hero_layout(dialog)
-    dialog.hero.setFixedHeight(100)
+COVER_HEIGHT = 150
+# Sliver the cover collapses to on scroll: the window controls stay over art
+# and the title row below is never covered.
+COLLAPSED_COVER_HEIGHT = 40
+# Horizontal room reserved at the cover's top-right for the overlay
+# maximize/close panel, so badges never sit underneath it.
+TITLEBAR_OVERLAY_RESERVE_W = 88
 
+
+def _aside_owns_chrome(dialog) -> bool:
+    """True once the Info tab has adopted the metadata widgets into its aside.
+
+    The hero is built first and the Info tab immediately relocates AppID,
+    size/build/date snippets, the mode logo and the SteamDB button into the
+    aside. Delayed hero rebuilds (a SteamGridDB logo landing after the page
+    is up) must not steal them back into the cover.
+    """
+    return bool(getattr(dialog, "_info_aside_owns_chrome", False))
+
+
+def _dialog_tier(dialog):
+    tier = getattr(dialog, "_game_tier", None)
+    if tier:
+        return tier
+    try:
+        from utils.game_modes import resolve_game_tier
+
+        return resolve_game_tier(dialog.game_data or {})
+    except Exception:
+        return None
+
+
+def refresh_status_line(dialog, status_text=None) -> None:
+    """Hero status line under the title: update state · installed size.
+
+    Steam-owned installs (catalog / DLC-only / AT0-M) always read as Steam
+    managed — an ASSella update state must never contradict the tier banner.
+    """
+    lbl = getattr(dialog, "_status_lbl", None)
+    if lbl is None:
+        return
+    tier = _dialog_tier(dialog)
+    if _is_atom_game(dialog) or tier == "dlc_only":
+        status_text = "Managed by Steam (DLC-Only)" if tier == "dlc_only" and not _is_atom_game(dialog) else "Managed by Steam"
+    elif tier == "catalog":
+        status_text = "Managed by Steam"
+    elif status_text is None:
+        status_text = {
+            "up_to_date": "Up to date",
+            "update_available": "Update available",
+            "checking": "Checking…",
+        }.get(str(dialog.game_data.get("update_status") or ""), "")
+    size = dialog.size_val_lbl.text() if hasattr(dialog, "size_val_lbl") else ""
+    lbl.setText(" · ".join(p for p in (status_text, size) if p))
+
+
+def _fallback_cover_pixmap(dialog) -> QPixmap:
+    """Tasteful gradient cover used until (or unless) real art arrives."""
+    base = QColor(getattr(dialog, "background_color", "#111318"))
+    accent = QColor(getattr(dialog, "accent_color", "#a1c9fd"))
+    eff = accent if accent.isValid() else QColor("#a1c9fd")
+    mix = QColor(
+        (base.red() + eff.red()) // 2,
+        (base.green() + eff.green()) // 2,
+        (base.blue() + eff.blue()) // 2,
+    )
+    px = QPixmap(960, 360)
+    grad = QLinearGradient(0, 0, 960, 360)
+    grad.setColorAt(0.0, base.darker(115))
+    grad.setColorAt(0.55, mix.darker(135))
+    grad.setColorAt(0.8, eff.darker(165))
+    grad.setColorAt(1.0, base.lighter(125))
+    painter = QPainter(px)
+    painter.fillRect(px.rect(), grad)
+    painter.end()
+    return px
+
+
+def _elided_collapsed_title(dialog, text: str) -> str:
+    """Right-elided single-line form of ``text`` fitting the title label width."""
+    lbl = dialog.name_lbl
+    avail = lbl.width()
+    if avail <= 0:
+        bar_widget = getattr(dialog, "_title_bar_widget", None)
+        avail = (bar_widget.width() if bar_widget is not None else dialog.width()) - 240
+    if avail <= 0 or not text:
+        return text
+    # QWidget.font() ignores the stylesheet's font-size, so take size/weight
+    # from the sheet actually in effect (20pt expanded / 16pt collapsed).
+    sheet = lbl.styleSheet() or ""
+    font = QFont(lbl.font())
+    m = re.search(r"font-size:\s*([0-9.]+)pt", sheet)
+    if m:
+        font.setPointSizeF(float(m.group(1)))
+    if "font-weight: bold" in sheet:
+        font.setBold(True)
+    return QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, avail)
+
+
+def apply_name_title_display(dialog) -> None:
+    """Show the full game title, or its elided single-line form while collapsed.
+
+    The canonical full text is tracked in ``_name_title_text``: text set on the
+    label from outside (``update_title``, tests) differs from the last display
+    text we wrote, so it is adopted as the new full text. While collapsed the
+    label does not wrap (a wrapped multi-line title overflows the allocated
+    title-row height and its first/last lines are clipped by the cover/tab
+    bar); the full title stays available as tooltip + accessible name.
+    """
+    lbl = getattr(dialog, "name_lbl", None)
+    if lbl is None:
+        return
+    full = getattr(dialog, "_name_title_text", None)
+    if lbl.text() != getattr(dialog, "_name_title_display_text", None) or full is None:
+        full = lbl.text()
+    dialog._name_title_text = full
+    collapsed = bool(getattr(dialog, "_cover_title_fallback", False))
+    text = _elided_collapsed_title(dialog, full) if collapsed else full
+    lbl.setText(text)
+    dialog._name_title_display_text = text
+    truncated = collapsed and text != full
+    lbl.setToolTip(full if truncated else "")
+    lbl.setAccessibleName(full)
+
+
+def _cover_layout(dialog, logo_pixmap=None) -> None:
+    """Wide cover: badges top, optional title logo bottom-left over the art.
+
+    The game name itself lives in the title row below the cover (see
+    init_hero_v2), so the cover is pure art plus badges. When the Info tab
+    owns the metadata chrome (aside), those widgets are left where they are.
+    """
+    _clear_hero_layout(dialog)
+    # Honour an in-progress collapse: a logo/theme rebuild while scrolled
+    # must not pop the cover back to full height.
+    _target_h = int(getattr(dialog, "_cover_target_height", COVER_HEIGHT) or COVER_HEIGHT)
+    dialog.hero.setFixedHeight(max(COLLAPSED_COVER_HEIGHT, min(COVER_HEIGHT, _target_h)))
+    dialog._has_title_logo = bool(logo_pixmap is not None and not logo_pixmap.isNull())
+
+    # Badges keep their full natural height at every cover height (incl. the
+    # 40px collapse, where the logo row would otherwise squeeze them to slits).
+    _badge_h = _protondb_badge_size().height()
+    for _badge in (
+        getattr(dialog, "_denuvo_badge_lbl", None),
+        getattr(dialog, "_proton_badge_lbl", None),
+    ):
+        if _badge is not None:
+            _badge.setFixedHeight(_badge_h)
+
+    _collapsed_rebuild = _target_h < COVER_HEIGHT * 0.65
     banner_layout = QVBoxLayout(dialog.hero)
-    banner_layout.setContentsMargins(14, 8, 14, 10)
-    banner_layout.setSpacing(3)
+    # Top margin matches the overlay window controls' top, so the badges sit
+    # on the same line as them.
+    banner_layout.setContentsMargins(16, 6, 16, 2 if _collapsed_rebuild else 10)
+    banner_layout.setSpacing(0 if _collapsed_rebuild else 6)
 
     top_row = QHBoxLayout()
     top_row.setContentsMargins(0, 0, 0, 0)
-    top_row.setSpacing(10)
-
-    left_col = QVBoxLayout()
-    left_col.setContentsMargins(0, 0, 0, 0)
-    left_col.setSpacing(0)
-
-    name_row = QHBoxLayout()
-    name_row.setSpacing(8)
-    dialog.name_lbl.show()
-    name_row.addWidget(dialog.name_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
-    dialog.mode_logo_lbl.show()
-    name_row.addWidget(dialog.mode_logo_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
-    name_row.addStretch(1)
-    dialog._ratings_row = name_row
-    left_col.addLayout(name_row)
-
-    dialog.appid_lbl.show()
-    left_col.addWidget(dialog.appid_lbl, 0, Qt.AlignmentFlag.AlignLeft)
-    top_row.addLayout(left_col, 1)
-
-    top_row.addWidget(dialog._proton_badge_lbl, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+    top_row.setSpacing(8)
+    top_row.addStretch(1)
+    # Denuvo directly left of ProtonDB (one right-aligned cluster, no stretch
+    # between them), top-aligned like the overlay buttons.
+    top_row.addWidget(dialog._denuvo_badge_lbl, 0, Qt.AlignmentFlag.AlignTop)
+    top_row.addWidget(dialog._proton_badge_lbl, 0, Qt.AlignmentFlag.AlignTop)
+    if not _aside_owns_chrome(dialog):
+        top_row.addWidget(dialog._steamdb_btn, 0, Qt.AlignmentFlag.AlignTop)
+    # Keep badges clear of the overlay maximize/close panel at the top-right.
+    top_row.addSpacing(TITLEBAR_OVERLAY_RESERVE_W)
     banner_layout.addLayout(top_row)
 
-    # Snippets row: size · build · installed date · denuvo · steamdb
-    snip_row = QHBoxLayout()
-    snip_row.setSpacing(6)
-    snip_row.addWidget(dialog.size_val_lbl)
-    snip_row.addWidget(dialog.build_val_lbl)
-    snip_row.addWidget(dialog.date_val_lbl)
-    snip_row.addWidget(dialog._denuvo_badge_lbl)
-    snip_row.addStretch(1)
-    snip_row.addWidget(dialog._steamdb_btn, 0, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight)
+    banner_layout.addStretch(1)
 
-    banner_layout.addSpacing(6)
-    banner_layout.addLayout(snip_row)
-    dialog.logo_lbl.hide()
+    bottom_row = QHBoxLayout()
+    bottom_row.setContentsMargins(0, 0, 0, 0)
+    bottom_row.setSpacing(6)
+    dialog._ratings_row = bottom_row
+    if logo_pixmap is not None and not logo_pixmap.isNull():
+        dpr = dialog.devicePixelRatioF() if hasattr(dialog, "devicePixelRatioF") else 1.0
+        dialog.logo_lbl.setPixmap(fit_logo(logo_pixmap, dpr))
+        dialog.logo_lbl.setFixedSize(LOGO_BOX_W, LOGO_BOX_H + 8)
+        dialog.logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dialog.logo_lbl.setToolTip(dialog.game_data.get("game_name", ""))
+        dialog.logo_lbl.show()
+        bottom_row.addWidget(dialog.logo_lbl, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
+        # The logo replaces the text name — unless the cover is collapsed
+        # past readability, when the title row takes over (see dialog).
+        dialog.name_lbl.setVisible(bool(getattr(dialog, "_cover_title_fallback", False)))
+    elif not _aside_owns_chrome(dialog):
+        dialog.logo_lbl.hide()
+        dialog.name_lbl.show()
+        dialog.mode_logo_lbl.show()
+        bottom_row.addWidget(dialog.mode_logo_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        dialog.appid_lbl.show()
+        bottom_row.addWidget(dialog.appid_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        bottom_row.addStretch(1)
+        bottom_row.addWidget(dialog.size_val_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        bottom_row.addWidget(dialog.build_val_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        bottom_row.addWidget(dialog.date_val_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+    else:
+        dialog.logo_lbl.hide()
+        dialog.name_lbl.show()
+    banner_layout.addLayout(bottom_row)
+    apply_name_title_display(dialog)
+
+    # A rebuild (logo landing, theme-driven restyle) must not bury or
+    # restyle the overlay window controls that float over the cover.
+    if hasattr(dialog, "title_bar"):
+        from ui.dialogs.game_details.window_style import apply_titlebar_overlay
+
+        apply_titlebar_overlay(dialog)
+
+
+def apply_classic_header(dialog) -> None:
+    """Classic header layout used when SteamGridDB logos are disabled or unavailable."""
+    _cover_layout(dialog)
 
 
 # ── SteamGridDB title logo ───────────────────────────────────────────────
@@ -352,67 +526,10 @@ def _pick_logo_asset(assets: list):
 
 
 def apply_logo_header(dialog, pixmap: QPixmap) -> None:
-    """Refined logo header layout: bounded logo on left, 5-line metadata stack, ProtonDB top-right, SteamDB bottom-right."""
-    _clear_hero_layout(dialog)
-    dialog.hero.setFixedHeight(116)
-
-    banner_layout = QHBoxLayout(dialog.hero)
-    banner_layout.setContentsMargins(16, 8, 16, 8)
-    banner_layout.setSpacing(14)
-
-    # 1. Logo on the left, trimmed and scaled to a similar visual size (fit_logo)
-    dialog.name_lbl.hide()
-    dpr = dialog.devicePixelRatioF() if hasattr(dialog, "devicePixelRatioF") else 1.0
-    dialog.logo_lbl.setPixmap(fit_logo(pixmap, dpr))
-    # Fixed slot so the metadata column does not jump between games.
-    dialog.logo_lbl.setFixedSize(LOGO_BOX_W, LOGO_BOX_H + 8)
-    dialog.logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    dialog.logo_lbl.setToolTip(dialog.game_data.get("game_name", ""))
-    dialog.logo_lbl.show()
-    banner_layout.addWidget(dialog.logo_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
-
-    # 2. Metadata column stacked directly to the right:
-    # Line 1: assella/steam logo
-    # Line 2: appid
-    # Line 3: size
-    # Line 4: buildid  date
-    # Line 5: denuvo (if it has)
-    meta_col = QVBoxLayout()
-    meta_col.setContentsMargins(0, 0, 0, 0)
-    meta_col.setSpacing(2)
-    meta_col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-
-    dialog.mode_logo_lbl.show()
-    meta_col.addWidget(dialog.mode_logo_lbl, 0, Qt.AlignmentFlag.AlignLeft)
-
-    dialog.appid_lbl.show()
-    meta_col.addWidget(dialog.appid_lbl, 0, Qt.AlignmentFlag.AlignLeft)
-
-    dialog.size_val_lbl.show()
-    meta_col.addWidget(dialog.size_val_lbl, 0, Qt.AlignmentFlag.AlignLeft)
-
-    build_date_row = QHBoxLayout()
-    build_date_row.setContentsMargins(0, 0, 0, 0)
-    build_date_row.setSpacing(6)
-    build_date_row.addWidget(dialog.build_val_lbl)
-    build_date_row.addWidget(dialog.date_val_lbl)
-    build_date_row.addStretch(1)
-    meta_col.addLayout(build_date_row)
-
-    meta_col.addWidget(dialog._denuvo_badge_lbl, 0, Qt.AlignmentFlag.AlignLeft)
-
-    banner_layout.addLayout(meta_col, 0)
-    banner_layout.addStretch(1)
-
-    # 3. Right column: ProtonDB on top right, SteamDB on bottom right
-    right_col = QVBoxLayout()
-    right_col.setContentsMargins(0, 0, 0, 0)
-    right_col.setSpacing(0)
-    right_col.addWidget(dialog._proton_badge_lbl, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
-    right_col.addStretch(1)
-    right_col.addWidget(dialog._steamdb_btn, 0, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight)
-
-    banner_layout.addLayout(right_col, 0)
+    """Logo header layout: the SteamGridDB title logo sits over the wide
+    cover (bottom-left, replacing the text name as before); the metadata
+    chrome moves to the Info aside or the cover's bottom row."""
+    _cover_layout(dialog, logo_pixmap=pixmap)
 
 
 def init_hero_v2(dialog, root) -> None:
@@ -427,17 +544,53 @@ def init_hero_v2(dialog, root) -> None:
     dialog.logo_lbl.setStyleSheet("background: transparent;")
     dialog.logo_lbl.hide()
 
+    from utils.color_utils import get_raised_surface_tokens
+
+    _tokens = get_raised_surface_tokens(getattr(dialog, "background_color", "#111318"))
     dialog.name_lbl = QLabel()
-    dialog.name_lbl.setStyleSheet("font-size: 13pt; font-weight: bold; color: #FFFFFF; background: transparent;")
-    dialog.name_lbl.setMaximumHeight(28)
+    _name_style = f"font-size: 20pt; font-weight: bold; color: {_tokens['ink']}; background: transparent;"
+    dialog.name_lbl.setStyleSheet(_name_style)
+    # Slightly smaller while scrolled/collapsed; restored at scroll top (see
+    # GameDetailsDialogV2._sync_cover_title_text).
+    dialog._name_lbl_full_style = _name_style
+    dialog._name_lbl_collapsed_style = _name_style.replace("font-size: 20pt", "font-size: 16pt")
+    dialog.name_lbl.setWordWrap(True)
+
+    # Title row below the wide cover: big name + status line on the left,
+    # the existing Verify action on the right (the Info tab adopts its
+    # validate_btn into _title_actions_layout and folder_tile into the aside).
+    dialog._title_bar_widget = QWidget()
+    dialog._title_bar_widget.setObjectName("gameTitleBar")
+    dialog._title_bar_widget.setStyleSheet("background: transparent;")
+    _title_layout = QHBoxLayout(dialog._title_bar_widget)
+    _title_layout.setContentsMargins(20, 10, 20, 10)
+    _title_layout.setSpacing(16)
+    _title_left = QVBoxLayout()
+    _title_left.setContentsMargins(0, 0, 0, 0)
+    _title_left.setSpacing(2)
+    _title_left.addWidget(dialog.name_lbl, 0, Qt.AlignmentFlag.AlignLeft)
+    dialog._status_lbl = QLabel()
+    dialog._status_lbl.setStyleSheet(
+        f"font-size: 10pt; color: {_tokens['ink_muted']}; background: transparent;"
+    )
+    _title_left.addWidget(dialog._status_lbl, 0, Qt.AlignmentFlag.AlignLeft)
+    _title_layout.addLayout(_title_left, 1)
+    dialog._title_actions_layout = QHBoxLayout()
+    dialog._title_actions_layout.setContentsMargins(0, 0, 0, 0)
+    dialog._title_actions_layout.setSpacing(10)
+    dialog._title_actions_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+    _title_layout.addLayout(dialog._title_actions_layout, 0)
 
     dialog.mode_logo_lbl = QLabel()
     dialog.mode_logo_lbl.setStyleSheet("background: transparent;")
-    px = _mode_logo_pixmap(is_atom, dpr=max(1.0, dialog.devicePixelRatioF()))
+    _steam_logo = is_atom or _dialog_tier(dialog) not in (None, "managed")
+    px = _mode_logo_pixmap(_steam_logo, dpr=max(1.0, dialog.devicePixelRatioF()))
     if not px.isNull():
         dialog.mode_logo_lbl.setPixmap(px)
     dialog.mode_logo_lbl.setToolTip(
-        "AT0-M: installed and updated by the Steam client" if is_atom else "Managed by ASSella"
+        "AT0-M: installed and updated by the Steam client" if is_atom
+        else "Managed by Steam" if _steam_logo
+        else "Managed by ASSella"
     )
 
     dialog.appid_lbl = QPushButton(str(dialog.appid))
@@ -494,12 +647,15 @@ def init_hero_v2(dialog, root) -> None:
     dialog.date_val_lbl.setVisible(bool(date_str))
 
     for w in (dialog.size_val_lbl, dialog.date_val_lbl):
-        w.setStyleSheet(w.styleSheet() + " QPushButton:disabled { color: #E8E8EE; }")
+        w.setStyleSheet(w.styleSheet() + " QPushButton:disabled { color: #E8E8EE; border: none; outline: none; }")
 
+    _badge_h = _protondb_badge_size().height()
     dialog._denuvo_badge_lbl = QLabel()
+    dialog._denuvo_badge_lbl.setFixedHeight(_badge_h)
     dialog._denuvo_badge_lbl.hide()
 
     dialog._proton_badge_lbl = QPushButton()
+    dialog._proton_badge_lbl.setFixedHeight(_badge_h)
     dialog._proton_badge_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
     dialog._proton_badge_lbl.hide()
     dialog._proton_badge_lbl.clicked.connect(
@@ -513,20 +669,14 @@ def init_hero_v2(dialog, root) -> None:
     # Same size as the ProtonDB badge (its "PLATINUM" size), with the white
     # lockup on a solid plate so it stays legible over any hero art.
     dialog._steamdb_btn.setFixedSize(_protondb_badge_size())
-    icon_path = Paths.icon("steamdb-lockup.svg")
-    if not icon_path.exists():
-        icon_path = Paths.resource("steamdb-lockup.svg")
-    if icon_path.exists():
-        icon_size = QSize(60, 12)
-        dialog._steamdb_btn.setIcon(_svg_icon(str(icon_path), icon_size, dialog))
-        dialog._steamdb_btn.setIconSize(icon_size)
-    else:
-        dialog._steamdb_btn.setText("SteamDB")
+    # Plain text label (no wordmark icon): exactly "SteamDB", once.
+    dialog._steamdb_btn.setText("SteamDB")
 
     dialog._steamdb_btn.setStyleSheet("""
         QPushButton {
             background-color: #16191f;
-            border: 1px solid rgba(255, 255, 255, 0.22);
+            border: none;
+            outline: none;
             border-radius: 8px;
             padding: 2px 8px;
             color: #FFFFFF;
@@ -535,13 +685,18 @@ def init_hero_v2(dialog, root) -> None:
         }
         QPushButton:hover {
             background-color: #232833;
-            border-color: rgba(255, 255, 255, 0.45);
+            border: none;
+            outline: none;
         }
         QPushButton:pressed {
             background-color: #0f1115;
+            border: none;
+            outline: none;
         }
         QPushButton:focus {
-            border: 1px solid rgba(255, 255, 255, 0.65);
+            background-color: #232833;
+            border: none;
+            outline: none;
         }
     """)
     dialog._steamdb_btn.clicked.connect(
@@ -560,17 +715,26 @@ def init_hero_v2(dialog, root) -> None:
         apply_classic_header(dialog)
 
     update_title(dialog)
+    refresh_status_line(dialog)
 
     # Kept for older callers; no longer shown.
     dialog.cached_val_lbl = QLabel(get_manifest_age(dialog))
     dialog.lua_val_lbl = QLabel(get_lua_age(dialog))
 
+    dialog.hero.set_pixmap(_fallback_cover_pixmap(dialog))
     load_hero_image(dialog)
     root.addWidget(dialog.hero)
+    root.addWidget(dialog._title_bar_widget)
+    if hasattr(dialog, "title_bar"):
+        from ui.dialogs.game_details.window_style import apply_titlebar_overlay
+
+        apply_titlebar_overlay(dialog)
 
 
 def init_hero_legacy(dialog, root) -> None:
     """Legacy compact 65px header."""
+    dialog._title_actions_layout = None
+    dialog._status_lbl = None
     dialog.hero = HeroBanner(bg_hex=dialog.background_color)
     dialog.hero.setMinimumHeight(70)
     banner_layout = QHBoxLayout(dialog.hero)
@@ -617,6 +781,10 @@ def init_hero_legacy(dialog, root) -> None:
 
     load_hero_image(dialog)
     root.addWidget(dialog.hero)
+    if hasattr(dialog, "title_bar"):
+        from ui.dialogs.game_details.window_style import apply_titlebar_overlay
+
+        apply_titlebar_overlay(dialog)
 
 
 def update_title(dialog) -> None:
@@ -641,6 +809,7 @@ def update_title(dialog) -> None:
 
     if hasattr(dialog, "name_lbl") and dialog.name_lbl:
         dialog.name_lbl.setText(" ".join(display_parts))
+        apply_name_title_display(dialog)
 
     # --- Denuvo badge ---
     if hasattr(dialog, "_denuvo_badge_lbl") and dialog._denuvo_badge_lbl:
@@ -656,10 +825,11 @@ def update_title(dialog) -> None:
             d_color = None
 
         if d_color:
+            dialog._denuvo_badge_lbl.setFixedHeight(_protondb_badge_size().height())
             dialog._denuvo_badge_lbl.setText("Denuvo")
             dialog._denuvo_badge_lbl.setToolTip(d_tip)
             dialog._denuvo_badge_lbl.setStyleSheet(
-                f"color: {d_color}; background: rgba(0,0,0,0.35); border: 1px solid {d_color};"
+                f"color: {d_color}; background: rgba(0,0,0,0.35); border: none;"
                 " border-radius: 8px; padding: 2px 8px; font-size: 8.5pt; font-weight: 600;"
             )
             dialog._denuvo_badge_lbl.show()
@@ -679,13 +849,14 @@ def update_title(dialog) -> None:
             "native":   ("NATIVE",   "#FFFFFF", "#16A34A", "#4ADE80", "#22C55E"),
         }
         if tier and tier in _tier_map:
+            dialog._proton_badge_lbl.setFixedHeight(_protondb_badge_size().height())
             p_text, p_color, p_bg, p_border, p_hover = _tier_map[tier]
             dialog._proton_badge_lbl.setText(p_text)
             dialog._proton_badge_lbl.setStyleSheet(f"""
                 QPushButton {{
                     color: {p_color};
                     background-color: {p_bg};
-                    border: 1px solid {p_border};
+                    border: none;
                     border-radius: 8px;
                     padding: 2px 8px;
                     font-size: 8.5pt;
@@ -695,20 +866,30 @@ def update_title(dialog) -> None:
                 }}
                 QPushButton:hover {{
                     background-color: {p_hover};
+                    border: none;
+                    outline: none;
                 }}
                 QPushButton:pressed {{
                     background-color: {p_bg};
+                    border: none;
+                    outline: none;
+                }}
+                QPushButton:focus {{
+                    background-color: {p_hover};
+                    border: none;
+                    outline: none;
                 }}
             """)
             dialog._proton_badge_lbl.setToolTip(f"Open {p_text} rating on ProtonDB (https://www.protondb.com/app/{dialog.appid})")
             dialog._proton_badge_lbl.show()
         elif tier is None:
+            dialog._proton_badge_lbl.setFixedHeight(_protondb_badge_size().height())
             dialog._proton_badge_lbl.setText("FETCHING...")
             dialog._proton_badge_lbl.setStyleSheet("""
                 QPushButton {
                     color: #D1D5DB;
                     background-color: #374151;
-                    border: 1px solid #4B5563;
+                    border: none;
                     border-radius: 8px;
                     padding: 2px 8px;
                     font-size: 8.5pt;
@@ -718,6 +899,18 @@ def update_title(dialog) -> None:
                 }
                 QPushButton:hover {
                     background-color: #4B5563;
+                    border: none;
+                    outline: none;
+                }
+                QPushButton:pressed {
+                    background-color: #374151;
+                    border: none;
+                    outline: none;
+                }
+                QPushButton:focus {
+                    background-color: #4B5563;
+                    border: none;
+                    outline: none;
                 }
             """)
             dialog._proton_badge_lbl.setToolTip(f"Checking ProtonDB rating for AppID {dialog.appid}...")

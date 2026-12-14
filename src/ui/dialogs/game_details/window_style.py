@@ -24,7 +24,11 @@ from utils.color_utils import (
 )
 import re
 
+from PyQt6.QtCore import QRect
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QWidget
+
+from ui.dialog_titlebar import DialogTitleBar as _BaseDialogTitleBar
 
 
 _WHITE_RGBA = re.compile(
@@ -99,6 +103,105 @@ def ink_on(background: str, alpha: float) -> str:
     label or divider on a small widget still reads on either.
     """
     return f"rgba({surface_overlay_rgb(background)}, {alpha})"
+
+
+OVERLAY_BAR_NAME = "gameDetailsOverlayBar"
+_OVERLAY_MARGIN = 6
+_OVERLAY_TOP = 6
+
+
+def _overlay_is_deleted(widget) -> bool:
+    try:
+        from PyQt6 import sip
+
+        return sip.isdeleted(widget)
+    except Exception:
+        return False
+
+
+def position_titlebar_overlay(dialog) -> None:
+    """Place the Game Details maximize/close bar over the hero's top-right.
+
+    The bar is a child of the dialog itself (never of the hero), so it stays
+    visible and clickable while the cover collapses and whatever paints the
+    hero cannot bury it. Cheap: geometry compare + raise only.
+    """
+    bar = getattr(dialog, "title_bar", None)
+    if bar is None or _overlay_is_deleted(bar) or dialog.width() <= 0:
+        return
+    if bar.parentWidget() is not dialog:
+        bar.setParent(dialog)
+    width = bar.width()
+    if width <= 0:
+        layout = bar.layout()
+        width = layout.sizeHint().width() if layout is not None else 0
+    if width <= 0:
+        width = 70
+    height = bar.height() or 32
+    rect = QRect(max(0, dialog.width() - width - _OVERLAY_MARGIN), _OVERLAY_TOP, width, height)
+    if bar.geometry() != rect:
+        bar.setGeometry(rect)
+    bar.raise_()
+
+
+def apply_titlebar_overlay(dialog) -> None:
+    """Style + mount the existing DialogTitleBar as a hero overlay panel.
+
+    Replaces the separate title strip: the (hidden) label keeps its text for
+    accessibility while the native window title carries the name, and the
+    maximize/close buttons sit on a small contrasting panel over the art.
+    Theme rebuilds re-apply the panel through the scoped ``DialogTitleBar``
+    subclass below (which overrides the two rebuild hooks), not through
+    instance monkeypatching. Idempotent and cheap to re-call after
+    logo/theme rebuilds; not called per scroll frame.
+    """
+    bar = getattr(dialog, "title_bar", None)
+    if bar is None or _overlay_is_deleted(bar) or _overlay_is_deleted(dialog):
+        return
+    if bar.parentWidget() is not dialog:
+        bar.setParent(dialog)
+    bar.setObjectName(OVERLAY_BAR_NAME)
+    label = getattr(bar, "title_label", None)
+    if label is not None and not _overlay_is_deleted(label):
+        label.hide()  # text retained (native windowTitle is the accessible name)
+    if dialog.windowTitle():
+        bar.setAccessibleName(dialog.windowTitle())
+
+    layout = bar.layout()
+    if layout is not None:
+        width = layout.sizeHint().width()
+        if width > 0:
+            bar.setFixedWidth(width)
+    bar.setFixedHeight(32)
+
+    # Panel ink opposite the glyph ink, so the existing themed buttons stay
+    # legible over any hero art/theme polarity.
+    ink = getattr(bar, "_ink", None) or QColor("#f7f8fa")
+    if not isinstance(ink, QColor) or not ink.isValid():
+        ink = QColor("#f7f8fa")
+    lum = (ink.red() * 299 + ink.green() * 587 + ink.blue() * 114) / 1000
+    scrim = "rgba(0, 0, 0, 0.45)" if lum > 128 else "rgba(255, 255, 255, 0.55)"
+    # Compare against the bar's *actual* stylesheet, never a cached scrim:
+    # a theme rebuild rewrites the sheet (and adaptation can flip it), and a
+    # stale cache would skip restoring the panel. No decorative border.
+    desired = f"#{OVERLAY_BAR_NAME} {{ background-color: {scrim}; border-radius: 8px; }}"
+    if bar.styleSheet() != desired:
+        bar._gd_overlay_scrim = scrim
+        bar.setStyleSheet(desired)
+    position_titlebar_overlay(dialog)
+
+
+class DialogTitleBar(_BaseDialogTitleBar):
+    """Game Details title bar: the shared bar, plus overlay re-application
+    after every theme/accent rebuild (the base hooks rewrite its sheet)."""
+
+    def update_style(self) -> None:
+        super().update_style()
+        apply_titlebar_overlay(self.parent_dialog)
+
+    def update_accent_color(self, color) -> None:
+        super().update_accent_color(color)
+        apply_titlebar_overlay(self.parent_dialog)
 
 
 def build_stylesheet(background: str, accent: str) -> str:
@@ -188,6 +291,29 @@ def build_stylesheet(background: str, accent: str) -> str:
             background-color: {accent};
             border: 1.5px solid {accent};
             image: url("{chk_icon}");
+        }}
+        QPushButton#gameTabButton {{
+            background: transparent;
+            border: none;
+            border-radius: 0px;
+        }}
+        QFrame#gameDetailsAside {{
+            background-color: rgba({overlay}, 0.06);
+            border: 1px solid rgba({overlay}, 0.12);
+            border-radius: 16px;
+        }}
+        QLabel#infoSectionTitle {{
+            color: {ink};
+            font-size: 13pt;
+            font-weight: 700;
+            background: transparent;
+            border: none;
+        }}
+        QLabel#asideMetaKey {{
+            color: rgba({overlay}, 0.6);
+            font-size: 9.5pt;
+            background: transparent;
+            border: none;
         }}
         QScrollArea {{ border: none; background: transparent; }}
         QScrollBar:vertical {{

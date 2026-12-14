@@ -43,6 +43,11 @@ class SimplifiedTerminalWidget(QWidget):
         self._history_rows = {}
         self._updates_placeholder = None
         self._history_placeholder = None
+        # A manual/automatic update-check cycle is running.  Set on
+        # update_check_started (or a manual "Check again"), cleared only
+        # by update_checks_finished -- all_updates_checked fires when
+        # the manifest stage ends, with the AT0-M tail still to run.
+        self._refresh_cycle_active = False
 
         self._stats_timer = QTimer(self)
         self._stats_timer.setSingleShot(True)
@@ -62,6 +67,11 @@ class SimplifiedTerminalWidget(QWidget):
             gm.scan_complete.connect(self._on_scan_complete, Qt.ConnectionType.QueuedConnection)
             gm.update_check_started.connect(self._on_update_check_started, Qt.ConnectionType.QueuedConnection)
             gm.all_updates_checked.connect(self._on_update_check_finished, Qt.ConnectionType.QueuedConnection)
+            _finished = getattr(gm, "update_checks_finished", None)
+            if _finished is not None:
+                _finished.connect(
+                    self._on_update_checks_finished, Qt.ConnectionType.QueuedConnection
+                )
 
         self._do_update_stats()
         self.update_history_display()
@@ -82,10 +92,30 @@ class SimplifiedTerminalWidget(QWidget):
 
     @pyqtSlot()
     def _on_update_check_started(self):
+        self._refresh_cycle_active = True
+        self._set_refresh_loading(True)
+
+    def _begin_refresh_check(self) -> None:
+        """Manual "Check again": visible feedback from the click itself.
+
+        The GameManager may take its early-exit path (no started signal,
+        all_updates_checked immediately, AT0-M tail still running), so
+        the click cannot rely on the started signal to show anything.
+        """
+        self._refresh_cycle_active = True
         self._set_refresh_loading(True)
 
     @pyqtSlot()
     def _on_update_check_finished(self):
+        # Manifest stage only: _do_update_stats recomputes the pill
+        # state -- still loading while a check cycle is active (the
+        # AT0-M tail runs until update_checks_finished).
+        self.update_stats(immediate=True)
+
+    @pyqtSlot()
+    def _on_update_checks_finished(self):
+        """The whole update-check cycle (manifest + AT0-M) is over."""
+        self._refresh_cycle_active = False
         self._set_refresh_loading(False)
         self.update_stats(immediate=True)
 
@@ -130,7 +160,11 @@ class SimplifiedTerminalWidget(QWidget):
                 (gm.scan_complete, self._on_scan_complete),
                 (gm.update_check_started, self._on_update_check_started),
                 (gm.all_updates_checked, self._on_update_check_finished),
-            ]:
+            ] + (
+                [(gm.update_checks_finished, self._on_update_checks_finished)]
+                if getattr(gm, "update_checks_finished", None) is not None
+                else []
+            ):
                 try:
                     sig.disconnect(slot)
                 except Exception:
@@ -552,16 +586,24 @@ class SimplifiedTerminalWidget(QWidget):
 
         # Show/Configure the headline "Check again" pill (always visible)
         if hasattr(self, "refresh_updates_btn") and self.refresh_updates_btn:
-            is_checking = False
+            is_checking = bool(getattr(self, "_refresh_cycle_active", False))
             if hasattr(self.main_window, "game_manager") and self.main_window.game_manager:
                 gm = self.main_window.game_manager
-                is_checking = (getattr(gm, "manifest_check_task", None) is not None or getattr(gm, "manifest_check_runner", None) is not None)
+                is_checking = is_checking or (
+                    getattr(gm, "manifest_check_task", None) is not None
+                    or getattr(gm, "manifest_check_runner", None) is not None
+                )
 
             # Spinner colour follows the canvas ink while checking.
+            # ProgressButton.paintEvent expects a QColor (calls
+            # .isValid()); assigning the helper's hex str here made the
+            # loading paint raise and the click look inert.
             refresh_fg = get_best_foreground_color(bg, dark_color="#121214", light_color="#FFFFFF")
             self._set_refresh_loading(is_checking)
 
-            self.refresh_updates_btn._spinner_color = refresh_fg
+            from PyQt6.QtGui import QColor
+
+            self.refresh_updates_btn._spinner_color = QColor(refresh_fg)
             _refresh_key = (accent, bg)
             if getattr(self, "_refresh_style_key", None) != _refresh_key:
                 self._refresh_style_key = _refresh_key
