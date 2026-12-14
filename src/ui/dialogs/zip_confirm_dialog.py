@@ -1711,10 +1711,11 @@ class ZipImportConfirmationDialog(QDialog):
                         raw_bytes, g_err = morrenus_api.generate_single_manifest(d_id, m_id, depot_key=d_key)
                         if raw_bytes and not g_err:
                             fetched_manifests[f"{d_id}_{m_id}.manifest"] = raw_bytes
-                            # Also cache on disk for downstream tasks
+                            # Also cache on disk for downstream tasks: durable
+                            # base manifests only (downstream already reads it);
+                            # never write the fixed shared temp dir.
                             from utils.helpers import get_base_path
                             for s_dir in [
-                                Path(tempfile.gettempdir()) / "mistwalker_manifests",
                                 Path(get_base_path()) / "manifests",
                             ]:
                                 try:

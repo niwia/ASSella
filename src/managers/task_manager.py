@@ -3436,11 +3436,27 @@ class TaskManager(
                     except OSError:
                         pass
 
-            temp_manifest_dir = os.path.join(
-                tempfile.gettempdir(), "mistwalker_manifests"
+            # Per-run manifest dirs only: never rmtree the fixed shared
+            # mistwalker_manifests dir (legacy read-only fallback that other
+            # jobs/processes may still be reading).
+            _fixed_manifest_dir = os.path.normpath(
+                os.path.join(tempfile.gettempdir(), "mistwalker_manifests")
             )
-            if os.path.exists(temp_manifest_dir):
-                shutil.rmtree(temp_manifest_dir)
+            _per_run_dirs = []
+            if isinstance(self.game_data, dict) and self.game_data.get("_manifest_dir"):
+                _per_run_dirs.append(self.game_data["_manifest_dir"])
+            _dl_task = getattr(self, "download_task", None)
+            _prep_dir = getattr(_dl_task, "_prep_manifest_dir", None) if _dl_task is not None else None
+            if _prep_dir:
+                _per_run_dirs.append(_prep_dir)
+            for _cand in _per_run_dirs:
+                _cand_norm = os.path.normpath(_cand)
+                if (
+                    _cand_norm != _fixed_manifest_dir
+                    and os.path.basename(_cand_norm).startswith("mistwalker_manifests_")
+                    and os.path.isdir(_cand_norm)
+                ):
+                    shutil.rmtree(_cand_norm)
 
         except OSError as e:
             logger.error(f"Failed during cancel cleanup: {e}")

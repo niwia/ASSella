@@ -283,9 +283,13 @@ def refresh_via_provider(
             base = Path(get_base_path())
         except Exception:
             base = None
-        manifest_dirs = [Path(tempfile.gettempdir()) / "mistwalker_manifests"]
+        # Durable base cache is the primary write target; the fixed shared
+        # temp dir stays only as the last fallback (explicit caller-provided
+        # manifest_dirs above are unchanged).
+        manifest_dirs = []
         if base is not None:
             manifest_dirs.append(base / "manifests")
+        manifest_dirs.append(Path(tempfile.gettempdir()) / "mistwalker_manifests")
 
     updated: List[str] = []
     failed: List[Tuple[str, str]] = []

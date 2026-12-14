@@ -450,9 +450,11 @@ class DepotSelectionDialog(
         from utils.helpers import get_base_path
 
         items = [(str(did), str(self._recovered_depots_map[did])) for did in needs_gen]
+        # Durable base cache first (primary write target for the generated
+        # manifests); fixed shared temp dir is only a last fallback.
         manifest_dirs = [
-            Path(tempfile.gettempdir()) / "mistwalker_manifests",
             Path(get_base_path()) / "manifests",
+            Path(tempfile.gettempdir()) / "mistwalker_manifests",
         ]
         cancelled = threading.Event()
         self._manifest_generation_cancel = cancelled
