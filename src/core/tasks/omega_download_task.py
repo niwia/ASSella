@@ -2826,8 +2826,8 @@ class OmegaDownloadTask(QObject):
                 if "depots" in ev and ev.get("depots") is not None:
                     try:
                         depots_requested = int(ev["depots"])
-                    except (TypeError, ValueError):
-                        pass
+                    except (TypeError, ValueError) as dep_err:
+                        logger.debug(f"[OmegaTask] Ignoring invalid depots telemetry: {dep_err}")
                 route_val = str(ev.get("server_source") or "").strip().lower()
                 if route_val:
                     requested_route_seen = route_val
