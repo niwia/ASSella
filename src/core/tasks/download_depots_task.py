@@ -947,8 +947,10 @@ class DownloadDepotsTask(QObject):
             return
 
         from core.steam_helpers import find_steam_install
+        _gd = getattr(self, "game_data", None)
         temp_manifest_dir = (
             getattr(self, "_prep_manifest_dir", None)
+            or ((_gd.get("_manifest_dir") if isinstance(_gd, dict) else None))
             or os.path.join(tempfile.gettempdir(), "mistwalker_manifests")
         )
         if not os.path.exists(temp_manifest_dir):
@@ -992,6 +994,20 @@ class DownloadDepotsTask(QObject):
         if _owned_manifest_dir:
             items_to_clean["mistwalker_manifests"] = _owned_manifest_dir
             self._prep_manifest_dir = None
+        # Per-run handoff dir from ProcessZipTask extraction: owned by this
+        # job once it ran, so clean it too when distinct. The fixed legacy
+        # shared dir is never deleted here.
+        _handoff_dir = None
+        _gd = getattr(self, "game_data", None)
+        if isinstance(_gd, dict):
+            _handoff_dir = _gd.get("_manifest_dir")
+        _fixed_manifest_dir = os.path.join(tempfile.gettempdir(), "mistwalker_manifests")
+        if (
+            _handoff_dir
+            and _handoff_dir != _owned_manifest_dir
+            and os.path.normpath(_handoff_dir) != os.path.normpath(_fixed_manifest_dir)
+        ):
+            items_to_clean["mistwalker_manifests_handoff"] = _handoff_dir
 
         for keys_path in getattr(self, "_temp_keys_files", []):
             try:
@@ -1358,6 +1374,9 @@ class DownloadDepotsTask(QObject):
         if for_omega is None:
             for_omega = not require_dotnet
         _require_proxy = bool(require_proxy and for_omega)
+        # Stash for cleanup/copy helpers (run() sets it too; direct prep
+        # callers rely on this so job cleanup removes the handoff dir).
+        self.game_data = game_data
         temp_dir = tempfile.gettempdir()
         # Per-attempt exclusive keys file (mkstemp: O_EXCL, 0600): a fixed
         # shared name let concurrent/leftover processes truncate each
@@ -1598,11 +1617,18 @@ class DownloadDepotsTask(QObject):
             if not os.path.exists(manifest_file_path) or os.path.getsize(manifest_file_path) == 0:
                 from utils.manifest_resolver import is_valid_manifest, manifest_gid_of, sanitize_manifest_file
 
-                local_candidates = [
+                local_candidates = []
+                _handoff_dir = game_data.get("_manifest_dir")
+                if _handoff_dir:
+                    # Per-run dir from ProcessZipTask extraction wins first.
+                    local_candidates.append(
+                        os.path.join(_handoff_dir, f"{depot_id}_{manifest_id}.manifest")
+                    )
+                local_candidates += [
                     os.path.join(dest_path, "depotcache", f"{depot_id}_{manifest_id}.manifest"),
                     os.path.join(download_dir, ".DepotDownloader", f"{depot_id}_{manifest_id}.manifest"),
                     os.path.join(get_base_path(), "manifests", f"{depot_id}_{manifest_id}.manifest"),
-                    # Legacy shared temp workspace: read-only input only.
+                    # Legacy shared temp workspace: read-only input only, last.
                     os.path.join(temp_dir, "mistwalker_manifests", f"{depot_id}_{manifest_id}.manifest"),
                 ]
                 for local_mf_cand in local_candidates:

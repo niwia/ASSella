@@ -2371,7 +2371,12 @@ class PostInstallMixin:
         if not self.game_data or not self.current_dest_path:
             return
 
+        # Per-run handoff dir first; fixed shared dir is a legacy read-only
+        # fallback (last) and is never deleted here.
         temp_manifest_dir = os.path.join(tempfile.gettempdir(), "mistwalker_manifests")
+        owned_manifest_dir = self.game_data.get("_manifest_dir") or ""
+        if os.path.normpath(owned_manifest_dir or temp_manifest_dir) == os.path.normpath(temp_manifest_dir):
+            owned_manifest_dir = ""
         target_depotcache_dir = os.path.join(self.current_dest_path, "depotcache")
 
         # Copy to Steam's central depotcache if Let SLS handle ACF (experimental_acf_independent) is enabled
@@ -2399,14 +2404,14 @@ class PostInstallMixin:
         game_ddm_dir = os.path.join(self.current_dest_path, "steamapps", "common", install_folder, ".DepotDownloader") if install_folder else ""
 
         global_manifests_dir = str(get_base_path() / "manifests")
-        candidate_dirs = [d for d in (temp_manifest_dir, game_ddm_dir, global_manifests_dir) if d and os.path.exists(d)]
+        candidate_dirs = [d for d in (owned_manifest_dir, game_ddm_dir, global_manifests_dir, temp_manifest_dir) if d and os.path.exists(d)]
 
         try:
             os.makedirs(target_depotcache_dir, exist_ok=True)
             manifests_map = self.game_data.get("manifests", {})
             if not manifests_map:
-                if os.path.exists(temp_manifest_dir):
-                    shutil.rmtree(temp_manifest_dir, ignore_errors=True)
+                if owned_manifest_dir and os.path.exists(owned_manifest_dir):
+                    shutil.rmtree(owned_manifest_dir, ignore_errors=True)
                 return
 
             for depot_id, manifest_gid in manifests_map.items():
@@ -2435,8 +2440,8 @@ class PostInstallMixin:
                         except Exception as e:
                             logger.error(f"Failed to copy manifest to target depotcache: {e}")
 
-            if os.path.exists(temp_manifest_dir):
-                shutil.rmtree(temp_manifest_dir, ignore_errors=True)
+            if owned_manifest_dir and os.path.exists(owned_manifest_dir):
+                shutil.rmtree(owned_manifest_dir, ignore_errors=True)
         except OSError as e:
             logger.error(f"Failed to move manifests to depotcache: {e}")
     def _seed_ddm_delta_cache(self):

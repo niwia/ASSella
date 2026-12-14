@@ -1187,8 +1187,10 @@ class ProcessZipTask:
                                     actual_mid, raw_bytes, g_err = fetched_results[str(m_did)]
                                     if raw_bytes and not g_err:
                                         found_manifest = raw_bytes
+                                        # Durable cache only: the fixed shared temp
+                                        # dir is never written (per-run dir below
+                                        # carries this copy to downstream tasks).
                                         for s_dir in [
-                                            Path(tempfile.gettempdir()) / "mistwalker_manifests",
                                             Path(get_base_path()) / "manifests",
                                         ]:
                                             try:
@@ -1510,18 +1512,20 @@ class ProcessZipTask:
                         f"Could not determine game name from Lua or API. Fallback to {_fallback_name}"
                     )
 
-                manifest_dir = os.path.join(
-                    tempfile.gettempdir(), "mistwalker_manifests"
-                )
-                os.makedirs(manifest_dir, exist_ok=True)
-                for name, content in manifest_files.items():
-                    try:
-                        from utils.manifest_resolver import sanitize_manifest_bytes
-                        content = sanitize_manifest_bytes(content)
-                    except Exception as e:
-                        logger.warning(f"[ProcessZipTask] manifest {name} could not be sanitised: {e}")
-                    with open(os.path.join(manifest_dir, name), "wb") as f:
-                        f.write(content)
+                if manifest_files:
+                    # Per-run private dir: the fixed shared mistwalker_manifests
+                    # dir is a read-only legacy fallback for other consumers,
+                    # never written here (concurrent jobs must not collide).
+                    manifest_dir = tempfile.mkdtemp(prefix="mistwalker_manifests_")
+                    for name, content in manifest_files.items():
+                        try:
+                            from utils.manifest_resolver import sanitize_manifest_bytes
+                            content = sanitize_manifest_bytes(content)
+                        except Exception as e:
+                            logger.warning(f"[ProcessZipTask] manifest {name} could not be sanitised: {e}")
+                        with open(os.path.join(manifest_dir, name), "wb") as f:
+                            f.write(content)
+                    game_data["_manifest_dir"] = manifest_dir
 
             if require_proxy:
                 # Retain the boolean job policy (never the URL) so ANY

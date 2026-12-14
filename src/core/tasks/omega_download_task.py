@@ -1839,6 +1839,7 @@ class OmegaDownloadTask(QObject):
                 _add(Path(steam_root) / "depotcache")
         except Exception as err:
             logger.debug(f"[OmegaTask] Steam depotcache lookup skipped: {err}")
+        _add((getattr(self, "game_data", None) or {}).get("_manifest_dir"))
         _add(Path(tempfile.gettempdir()) / "mistwalker_manifests")
         return dirs
 

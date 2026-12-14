@@ -1521,7 +1521,8 @@ def fetch_and_install_manifest_for_update(
 ) -> Tuple[Optional[Path], Optional[str]]:
     """
     Fetches the manifest for updating games, writing it to dest_dir
-    (defaulting to mistwalker_manifests or depotcache), generating the .sha
+    (defaulting to a per-call mistwalker_manifests_ temp dir or depotcache),
+    generating the .sha
     sidecar, and optionally copying into Steam's central depotcache.
 
     ``proxy_url``/``require_proxy`` are forwarded request-scoped to
@@ -1539,8 +1540,10 @@ def fetch_and_install_manifest_for_update(
         return None, err or f"Failed to retrieve manifest for depot {depot_id}"
 
     if dest_dir is None:
+        # Per-call private dir (never the fixed shared mistwalker_manifests):
+        # the returned Path is the contract, so callers find the file there.
         import tempfile
-        dest_dir = Path(tempfile.gettempdir()) / "mistwalker_manifests"
+        dest_dir = Path(tempfile.mkdtemp(prefix="mistwalker_manifests_"))
 
     manifest_file, _ = save_manifest_with_sidecar(depot_id, manifest_id, manifest_bytes, dest_dir)
 

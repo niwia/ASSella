@@ -1178,7 +1178,13 @@ class CLITaskManager:
 
         import tempfile
 
+        # Per-run handoff dir first; fixed shared dir is a legacy read-only
+        # fallback (last) and is never deleted here.
         temp_manifest_dir = os.path.join(tempfile.gettempdir(), "mistwalker_manifests")
+        owned_manifest_dir = self.game_data.get("_manifest_dir") or ""
+        if os.path.normpath(owned_manifest_dir or temp_manifest_dir) == os.path.normpath(temp_manifest_dir):
+            owned_manifest_dir = ""
+        candidate_dirs = [d for d in (owned_manifest_dir, temp_manifest_dir) if d]
         from utils.steam_manifest import get_install_folder_name
 
         install_folder = get_install_folder_name(self.game_data)
@@ -1196,18 +1202,27 @@ class CLITaskManager:
             manifests_map = self.game_data.get("manifests", {})
 
             if not manifests_map:
-                if os.path.exists(temp_manifest_dir):
-                    shutil.rmtree(temp_manifest_dir)
+                if owned_manifest_dir and os.path.exists(owned_manifest_dir):
+                    shutil.rmtree(owned_manifest_dir)
                 return
 
             moved_count = 0
             for depot_id, manifest_gid in manifests_map.items():
                 manifest_filename = f"{depot_id}_{manifest_gid}.manifest"
-                temp_src = os.path.join(temp_manifest_dir, manifest_filename)
                 ddm_src = os.path.join(game_ddm_dir, manifest_filename) if game_ddm_dir else ""
                 dest = os.path.join(target_depotcache_dir, manifest_filename)
-                if os.path.exists(temp_src):
-                    shutil.move(temp_src, dest)
+                temp_src = ""
+                for cand_dir in candidate_dirs:
+                    cand = os.path.join(cand_dir, manifest_filename)
+                    if os.path.exists(cand):
+                        temp_src = cand
+                        break
+                if temp_src:
+                    if owned_manifest_dir and os.path.normpath(os.path.dirname(temp_src)) == os.path.normpath(owned_manifest_dir):
+                        shutil.move(temp_src, dest)
+                    else:
+                        # Legacy fixed-dir file: copy, never move/delete shared state.
+                        shutil.copy2(temp_src, dest)
                     moved_count += 1
                 elif ddm_src and os.path.exists(ddm_src) and not os.path.exists(dest):
                     shutil.copy2(ddm_src, dest)
@@ -1215,8 +1230,8 @@ class CLITaskManager:
 
             if moved_count:
                 self.logger.info(f"Moved {moved_count} manifest files to depotcache.")
-            if os.path.exists(temp_manifest_dir):
-                shutil.rmtree(temp_manifest_dir)
+            if owned_manifest_dir and os.path.exists(owned_manifest_dir):
+                shutil.rmtree(owned_manifest_dir)
         except (OSError, shutil.Error) as e:
             self.logger.error(f"Failed to move manifests to depotcache: {e}")
 

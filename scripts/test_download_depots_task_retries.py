@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
 _RETRY_TEST_ROOT = tempfile.mkdtemp(prefix="ddt-retries-test-")
@@ -708,6 +709,85 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
         self.assertIsNone(manifest_gid_of(b"not a manifest"))
         self.assertIsNone(manifest_gid_of(b""))
         self.assertIsNone(manifest_gid_of("/nonexistent/3302471_8208615362065820089.manifest"))
+
+    def test_16_process_zip_manifest_dir_handoff_preferred(self):
+        """ProcessZipTask extraction records _manifest_dir (per-run dir on
+        disk with the bundle manifests, never the fixed shared dir), and
+        _prepare_downloads prefers it over the legacy fixed-dir fallback."""
+        import zipfile as _zipfile
+        from core.tasks.process_zip_task import ProcessZipTask
+
+        key = "a" * 64
+        appid, depot_id, gid = "4242", "4243", "99999"
+        fname = f"{depot_id}_{gid}.manifest"
+        manifest_bytes = b"\xd0\x17\xf6\x71" + b"per-run-manifest-marker"
+        stale_bytes = b"\xd0\x17\xf6\x71" + b"stale-fixed-dir-marker"
+        lua = (
+            f'addappid({appid},0,"{key}") -- Test Game\n'
+            f'addappid({depot_id},1,"{key}")\n'
+            f'setManifestid({depot_id},"{gid}")\n'
+        )
+
+        fixed_path = os.path.join(tempfile.gettempdir(), "mistwalker_manifests", fname)
+        per_run_dir = None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                bundle = base / f"{appid}.zip"
+                with _zipfile.ZipFile(bundle, "w") as archive:
+                    archive.writestr(f"{appid}.lua", lua)
+                    archive.writestr(fname, manifest_bytes)
+                settings = MagicMock()
+                settings.value.return_value = False
+                with ExitStack() as stack:
+                    stack.enter_context(patch(
+                        "core.tasks.process_zip_task.get_base_path", return_value=base))
+                    stack.enter_context(patch(
+                        "core.tasks.process_zip_task.get_settings", return_value=settings))
+                    stack.enter_context(patch(
+                        "core.tasks.process_zip_task.parse_depots_ini", return_value={}))
+                    stack.enter_context(patch(
+                        "core.tasks.process_zip_task.DepotKeyManager", None))
+                    stack.enter_context(patch.object(
+                        ProcessZipTask, "_extract_app_token", return_value=None))
+                    stack.enter_context(patch("managers.db_manager.DatabaseManager"))
+                    stack.enter_context(patch(
+                        "core.steam_api.get_depot_info_from_api", return_value={}))
+                    # Fixed-dir reads/writes (if any) would land under tmp.
+                    stack.enter_context(patch("tempfile.gettempdir", return_value=tmp))
+                    game_data = ProcessZipTask().run(str(bundle), {})
+
+                # Extraction handoff: per-run dir exists with the manifest;
+                # nothing was written into the fixed shared dir.
+                per_run_dir = game_data.get("_manifest_dir")
+                self.assertTrue(per_run_dir, "ProcessZipTask must record _manifest_dir")
+                self.assertTrue(os.path.basename(per_run_dir).startswith("mistwalker_manifests_"))
+                self.assertNotEqual(os.path.basename(per_run_dir), "mistwalker_manifests")
+                per_run_file = os.path.join(per_run_dir, fname)
+                self.assertTrue(os.path.isfile(per_run_file))
+                self.assertEqual(Path(per_run_file).read_bytes(), manifest_bytes)
+                self.assertFalse((base / "mistwalker_manifests" / fname).exists())
+
+                # Stale copy in the REAL fixed dir must lose to _manifest_dir.
+                os.makedirs(os.path.dirname(fixed_path), exist_ok=True)
+                Path(fixed_path).write_bytes(stale_bytes)
+
+                with patch("core.tasks.download_depots_task.get_dotnet_path", return_value="dotnet"), \
+                     patch("utils.manifest_resolver.is_valid_manifest", return_value=True), \
+                     patch("core.morrenus_api.generate_single_manifest", return_value=(b"dummy", None)) as mock_gen:
+                    commands, _skipped, _sizes = self.task._prepare_downloads(
+                        game_data, [depot_id], "/tmp")
+                self.assertTrue(commands)
+                mock_gen.assert_not_called()
+                mf_path = commands[0][commands[0].index("-manifestfile") + 1]
+                self.assertEqual(Path(mf_path).read_bytes(), manifest_bytes)
+        finally:
+            if os.path.exists(fixed_path):
+                os.remove(fixed_path)
+            if per_run_dir and os.path.isdir(per_run_dir):
+                shutil.rmtree(per_run_dir, ignore_errors=True)
+            if getattr(self.task, "_prep_manifest_dir", None) and os.path.isdir(self.task._prep_manifest_dir):
+                shutil.rmtree(self.task._prep_manifest_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

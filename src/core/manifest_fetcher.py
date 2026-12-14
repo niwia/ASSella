@@ -131,9 +131,11 @@ def verify_or_download_manifest(
                 except Exception:
                     pass
 
+                # Durable cache first; fixed shared temp dir is a legacy
+                # read-only fallback (last), never written by this module.
                 standalone_dirs = [
-                    Path(tempfile.gettempdir()) / "mistwalker_manifests",
                     Path(get_base_path()) / "manifests",
+                    Path(tempfile.gettempdir()) / "mistwalker_manifests",
                 ]
                 for s_dir in standalone_dirs:
                     if s_dir.exists():
@@ -277,7 +279,8 @@ def verify_or_download_manifest(
 
                 if all_stale_ok and updated_manifests:
                     for s_did, (s_mid, s_old_mid, m_bytes) in updated_manifests.items():
-                        for s_dir in [Path(tempfile.gettempdir()) / "mistwalker_manifests", Path(get_base_path()) / "manifests"]:
+                        # Durable cache only; never write the fixed shared temp dir.
+                        for s_dir in [Path(get_base_path()) / "manifests"]:
                             try:
                                 s_dir.mkdir(parents=True, exist_ok=True)
                                 (s_dir / f"{s_did}_{s_mid}.manifest").write_bytes(m_bytes)
@@ -347,7 +350,8 @@ def verify_or_download_manifest(
                         logger.info(f"[ManifestFetcher] Depot {t_did} is in Hubcap bundle! Fetching via generate...")
                         manifest_bytes, gen_err = morrenus_api.generate_single_manifest(t_did, t_mid)
                         if manifest_bytes:
-                            for s_dir in [Path(tempfile.gettempdir()) / "mistwalker_manifests", Path(get_base_path()) / "manifests"]:
+                            # Durable cache only; never write the fixed shared temp dir.
+                            for s_dir in [Path(get_base_path()) / "manifests"]:
                                 try:
                                     s_dir.mkdir(parents=True, exist_ok=True)
                                     (s_dir / f"{t_did}_{t_mid}.manifest").write_bytes(manifest_bytes)
@@ -380,7 +384,8 @@ def verify_or_download_manifest(
                         logger.info(f"[ManifestFetcher] Depot {missing_did} ({depot_name}) exists on Hubcap. Auto-fetching...")
                         manifest_bytes, gen_err = morrenus_api.generate_single_manifest(missing_did, missing_mid)
                         if manifest_bytes:
-                            for s_dir in [Path(tempfile.gettempdir()) / "mistwalker_manifests", Path(get_base_path()) / "manifests"]:
+                            # Durable cache only; never write the fixed shared temp dir.
+                            for s_dir in [Path(get_base_path()) / "manifests"]:
                                 try:
                                     s_dir.mkdir(parents=True, exist_ok=True)
                                     (s_dir / f"{missing_did}_{missing_mid}.manifest").write_bytes(manifest_bytes)
