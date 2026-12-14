@@ -32,6 +32,7 @@ class GameManagerUpdatesMixin:
         runner: TaskRunner,
         worker=None,
         timeout_ms: int = _SINGLE_CHECK_TIMEOUT_MS,
+        appid=None,
     ):
         """
         Register a single-check TaskRunner and return an idempotent unregister callback
@@ -67,6 +68,11 @@ class GameManagerUpdatesMixin:
 
         def _on_timeout() -> None:
             logger.warning("Single-game check runner timed out; stopping and unregistering")
+            try:
+                if appid is not None:
+                    self._restore_pre_check_if_still_checking(appid)
+            except Exception as e:
+                logger.debug(f"Error restoring status after single-check timeout for {appid}: {e}")
             try:
                 runner.stop(wait_ms=0, terminate_on_timeout=False)
             except Exception as e:
@@ -107,6 +113,42 @@ class GameManagerUpdatesMixin:
                 runner.stop(wait_ms=0, terminate_on_timeout=False)
             except Exception as e:
                 logger.debug(f"Error stopping single-check runner: {e}")
+
+    def _remember_pre_check_status(self, appid, game) -> None:
+        current = game.get("update_status")
+        if current != UPDATE_STATUS["CHECKING"]:
+            if not hasattr(self, "_pre_check_status"):
+                self._pre_check_status = {}
+            self._pre_check_status[appid] = current
+
+    def _pop_pre_check_status(self, appid):
+        if not hasattr(self, "_pre_check_status"):
+            return None
+        return self._pre_check_status.pop(appid, None)
+
+    def _restore_pre_check_if_still_checking(self, appid) -> None:
+        """Restore a game stranded in 'checking' by a check that never delivered a result."""
+        game = self._games_by_appid.get(appid)
+        if game is None:
+            for g in self.games:
+                if g.get("appid") == appid:
+                    game = g
+                    break
+        if game is None or game.get("update_status") != UPDATE_STATUS["CHECKING"]:
+            return
+        pre_check = self._pop_pre_check_status(appid)
+        restored_status = (
+            UPDATE_STATUS["UPDATE_AVAILABLE"]
+            if pre_check == UPDATE_STATUS["UPDATE_AVAILABLE"]
+            else UPDATE_STATUS["CANNOT_DETERMINE"]
+        )
+        game["update_status"] = restored_status
+        if restored_status == UPDATE_STATUS["CANNOT_DETERMINE"]:
+            game.pop("update_size_estimate", None)
+        diag_meta = self._build_diag_metadata(appid, restored_status)
+        get_update_cache().set_status(appid, restored_status, diag_meta)
+        get_update_cache().save_async()
+        self.game_update_status_changed.emit(appid, restored_status)
 
     def reset_up_to_date_for_recheck(self) -> None:
         """
@@ -293,6 +335,7 @@ class GameManagerUpdatesMixin:
 
     def _on_at0m_game_checked(self, appid: str, status: str, details: dict):
         """Handle results from At0mUpdateChecker for an AT0-M / DLC game."""
+        self._pop_pre_check_status(appid)
         appid_str = str(appid)
         game = self._games_by_appid.get(appid_str) or self.get_game(appid_str)
         if game:
@@ -337,6 +380,7 @@ class GameManagerUpdatesMixin:
             logger.info(
                 f"check_single_game_update: appid {appid} is AT0-M/Plugin game, running At0mUpdateChecker."
             )
+            self._remember_pre_check_status(appid, game)
             game["update_status"] = UPDATE_STATUS["CHECKING"]
             self.game_update_status_changed.emit(appid, UPDATE_STATUS["CHECKING"])
 
@@ -376,12 +420,14 @@ class GameManagerUpdatesMixin:
             and self.manifest_check_runner is not None
         ):
             logger.info(f"Batch check running — adding {appid} to existing batch")
+            self._remember_pre_check_status(appid, game)
             game["update_status"] = UPDATE_STATUS["CHECKING"]
             self.game_update_status_changed.emit(appid, UPDATE_STATUS["CHECKING"])
             if game not in self._games_to_check:
                 self._games_to_check.append(game)
             return
 
+        self._remember_pre_check_status(appid, game)
         game["update_status"] = UPDATE_STATUS["CHECKING"]
         self.game_update_status_changed.emit(appid, UPDATE_STATUS["CHECKING"])
 
@@ -389,16 +435,29 @@ class GameManagerUpdatesMixin:
 
         task = ManifestCheckTask([game], estimate_patch=True)
         runner = TaskRunner()
-        unregister = self._register_single_check_runner(runner)
+        unregister = self._register_single_check_runner(runner, appid=appid)
+
+        result_delivered = False
 
         def _on_checked(checked_appid, status, patch_size=None):
+            nonlocal result_delivered
+            result_delivered = True
             self._on_game_update_checked(checked_appid, status, patch_size)
 
+        def _restore_if_no_result():
+            if result_delivered:
+                return
+            self._restore_pre_check_if_still_checking(appid)
+
         def _on_done():
-            unregister()
+            try:
+                _restore_if_no_result()
+            finally:
+                unregister()
 
         def _on_error(error_info):
             try:
+                _restore_if_no_result()
                 self._on_update_check_error(error_info)
             finally:
                 unregister()
@@ -418,6 +477,7 @@ class GameManagerUpdatesMixin:
 
     def _on_game_update_checked(self, appid: str, update_status: str, patch_size=None) -> None:
         """Handle individual game update check result — O(1) via _games_by_appid dict."""
+        pre_check = self._pop_pre_check_status(appid)
         game = self._games_by_appid.get(appid)
         if game is None:
             for g in self.games:
@@ -431,12 +491,15 @@ class GameManagerUpdatesMixin:
 
             if (
                 update_status == UPDATE_STATUS["CANNOT_DETERMINE"]
-                and old_status == UPDATE_STATUS["UPDATE_AVAILABLE"]
+                and (pre_check or old_status) == UPDATE_STATUS["UPDATE_AVAILABLE"]
             ):
                 logger.info(
                     f"[UpdateCheck {appid}] ({game_title}): Keeping existing 'update_available' — "
                     "ignoring cannot_determine result (likely a transient network error)"
                 )
+                game["update_status"] = UPDATE_STATUS["UPDATE_AVAILABLE"]
+                game.pop("update_size_estimate", None)
+                self.game_update_status_changed.emit(appid, UPDATE_STATUS["UPDATE_AVAILABLE"])
                 return
 
             game["update_status"] = update_status
@@ -445,12 +508,12 @@ class GameManagerUpdatesMixin:
             else:
                 game.pop("update_size_estimate", None)
             _checking = UPDATE_STATUS["CHECKING"]
-            real_change = (
-                old_status != update_status
-                and old_status != _checking
-                and update_status != _checking
-            )
-            if real_change:
+            was_changed_from_prior = pre_check is not None and pre_check != update_status
+            # Leaving 'checking' is itself a visible change, even when the
+            # resolved status matches the pre-check status.
+            should_emit = old_status != update_status and update_status != _checking
+            prior_changed = was_changed_from_prior or (pre_check is None and should_emit)
+            if prior_changed:
                 if update_status == UPDATE_STATUS["CANNOT_DETERMINE"]:
                     logger.info(
                         f"Updated status for game {appid} ({game_title}): {update_status}"
@@ -458,16 +521,16 @@ class GameManagerUpdatesMixin:
                 else:
                     logger.debug(
                         f"Updated status for game {appid} ({game_title}): "
-                        f"{old_status} -> {update_status}"
+                        f"{pre_check or old_status} -> {update_status}"
                     )
-            if real_change:
+            if should_emit:
                 self.game_update_status_changed.emit(appid, update_status)
 
             diag_meta = self._build_diag_metadata(appid, update_status)
             get_update_cache().set_status(appid, update_status, diag_meta)
             get_update_cache().save_async()
 
-            if update_status == UPDATE_STATUS["UPDATE_AVAILABLE"] and real_change:
+            if update_status == UPDATE_STATUS["UPDATE_AVAILABLE"] and prior_changed:
                 self.settings.setValue(f"manifest_is_fresh/{appid}", False)
                 self.settings.remove(f"manifest_is_fresh_branch/{appid}")
             elif update_status == UPDATE_STATUS["UP_TO_DATE"]:

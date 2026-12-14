@@ -137,6 +137,300 @@ class TestGameManagerMixins(unittest.TestCase):
         unregister(object())
         self.assertNotIn(runner, self.gm._single_check_runners)
 
+    def _capture_status_emits(self):
+        emitted = []
+        self.gm.game_update_status_changed.connect(
+            lambda appid, status: emitted.append((appid, status)))
+        return emitted
+
+    def _setup_game(self, appid="12345", status="up_to_date", **extra):
+        game = {"appid": appid, "name": "Test Game", "update_status": status}
+        game.update(extra)
+        self.gm.games = [game]
+        self.gm._games_by_appid = {appid: game}
+        return game
+
+    def _mock_settings_for_cache(self):
+        self.gm.settings = MagicMock()
+        self.gm.settings.value.return_value = ""
+
+    def _start_single_check(self):
+        """Drive check_single_game_update with mocked task/runner.
+
+        Returns the slots connected on the mock task plus the mock cache
+        instance; patches stay active until test cleanup.
+        """
+        captured = {}
+        cache_patch = patch("managers.game_manager_mixins.updates.get_update_cache")
+        cache_mock = cache_patch.start()
+        self.addCleanup(cache_patch.stop)
+        settings_patch = patch("managers.game_manager_mixins.updates.get_settings")
+        mock_get_settings = settings_patch.start()
+        self.addCleanup(settings_patch.stop)
+        mock_get_settings.return_value.value.return_value = False
+        task_patch = patch("core.tasks.manifest_check_task.ManifestCheckTask")
+        task_cls = task_patch.start()
+        self.addCleanup(task_patch.stop)
+        runner_patch = patch("managers.game_manager_mixins.updates.TaskRunner")
+        runner_patch.start()
+        self.addCleanup(runner_patch.stop)
+        task = task_cls.return_value
+        task.game_update_checked.connect.side_effect = (
+            lambda slot: captured.__setitem__("checked", slot))
+        task.completed.connect.side_effect = (
+            lambda slot: captured.__setitem__("done", slot))
+        task.error.connect.side_effect = (
+            lambda slot: captured.__setitem__("error", slot))
+        self.gm.check_single_game_update("12345")
+        return captured, cache_mock.return_value
+
+    def test_09_checking_to_up_to_date_emits(self):
+        """Leaving 'checking' into up_to_date emits even when prior matches."""
+        game = self._setup_game(status="checking")
+        self.gm._pre_check_status = {"12345": "up_to_date"}
+        emitted = self._capture_status_emits()
+        self._mock_settings_for_cache()
+        with patch("managers.game_manager_mixins.updates.get_update_cache"):
+            self.gm._on_game_update_checked("12345", "up_to_date")
+        self.assertEqual(emitted, [("12345", "up_to_date")])
+        self.assertEqual(game["update_status"], "up_to_date")
+        self.assertNotIn("12345", self.gm._pre_check_status)
+
+    def test_10_checking_to_update_available_emits(self):
+        """checking -> update_available emits and clears the fresh-manifest flag."""
+        game = self._setup_game(status="checking")
+        self.gm._pre_check_status = {"12345": "up_to_date"}
+        emitted = self._capture_status_emits()
+        self._mock_settings_for_cache()
+        with patch("managers.game_manager_mixins.updates.get_update_cache"):
+            self.gm._on_game_update_checked("12345", "update_available", 12345)
+        self.assertEqual(emitted, [("12345", "update_available")])
+        self.assertEqual(game["update_status"], "update_available")
+        self.assertEqual(game.get("update_size_estimate"), 12345)
+        self.assertNotIn("12345", self.gm._pre_check_status)
+        self.gm.settings.setValue.assert_called_once_with(
+            "manifest_is_fresh/12345", False)
+        self.gm.settings.remove.assert_called_once_with(
+            "manifest_is_fresh_branch/12345")
+
+    def test_11_cannot_determine_restores_pre_update_available(self):
+        """cannot_determine after a pre-check of update_available restores it."""
+        game = self._setup_game(
+            status="checking", update_size_estimate=999)
+        self.gm._pre_check_status = {"12345": "update_available"}
+        emitted = self._capture_status_emits()
+        self._mock_settings_for_cache()
+        with patch("managers.game_manager_mixins.updates.get_update_cache") as cache_mock:
+            self.gm._on_game_update_checked("12345", "cannot_determine")
+            cache_mock.return_value.set_status.assert_not_called()
+        self.assertEqual(emitted, [("12345", "update_available")])
+        self.assertEqual(game["update_status"], "update_available")
+        self.assertNotIn("update_size_estimate", game)
+        self.assertNotIn("12345", self.gm._pre_check_status)
+
+    def test_12_done_without_result_restores_pre_update_available(self):
+        """Single-task completion with no result restores update_available."""
+        game = self._setup_game(status="update_available")
+        emitted = self._capture_status_emits()
+        self._mock_settings_for_cache()
+        captured, cache = self._start_single_check()
+        self.assertEqual(game["update_status"], "checking")
+        self.assertEqual(self.gm._pre_check_status, {"12345": "update_available"})
+        captured["done"]()
+        self.assertEqual(game["update_status"], "update_available")
+        self.assertEqual(emitted, [
+            ("12345", "checking"), ("12345", "update_available")])
+        self.assertEqual(cache.set_status.call_args[0][:2],
+                         ("12345", "update_available"))
+        self.assertNotIn("12345", self.gm._pre_check_status)
+
+    def test_13_done_without_result_restores_cannot_determine(self):
+        """Single-task completion with no result and no prior update restores cannot_determine."""
+        game = self._setup_game(status="up_to_date", update_size_estimate=555)
+        emitted = self._capture_status_emits()
+        self._mock_settings_for_cache()
+        captured, cache = self._start_single_check()
+        captured["done"]()
+        self.assertEqual(game["update_status"], "cannot_determine")
+        self.assertNotIn("update_size_estimate", game)
+        self.assertEqual(emitted, [
+            ("12345", "checking"), ("12345", "cannot_determine")])
+        self.assertEqual(cache.set_status.call_args[0][:2],
+                         ("12345", "cannot_determine"))
+        self.assertNotIn("12345", self.gm._pre_check_status)
+
+    def test_14_done_after_result_does_not_restore(self):
+        """A delivered result is final: completion afterwards changes nothing."""
+        game = self._setup_game(status="up_to_date")
+        emitted = self._capture_status_emits()
+        self._mock_settings_for_cache()
+        captured, _cache = self._start_single_check()
+        captured["checked"]("12345", "up_to_date")
+        captured["done"]()
+        self.assertEqual(game["update_status"], "up_to_date")
+        self.assertEqual(emitted, [
+            ("12345", "checking"), ("12345", "up_to_date")])
+
+    def test_15_error_without_result_restores_cannot_determine(self):
+        """Single-task error with no result restores cannot_determine and emits."""
+        game = self._setup_game(status="up_to_date")
+        emitted = self._capture_status_emits()
+        self._mock_settings_for_cache()
+        captured, _cache = self._start_single_check()
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError:
+            error_info = sys.exc_info()
+        captured["error"](error_info)
+        self.assertEqual(game["update_status"], "cannot_determine")
+        self.assertEqual(emitted, [
+            ("12345", "checking"), ("12345", "cannot_determine")])
+        self.assertNotIn("12345", self.gm._pre_check_status)
+
+    def test_16_batch_append_stores_pre_and_result_clears_stale(self):
+        """Batch-append stores the pre-check status; its result clears it."""
+        game = self._setup_game(status="update_available")
+        self.gm.manifest_check_task = MagicMock()
+        self.gm.manifest_check_runner = MagicMock()
+        self.gm._games_to_check = []
+        emitted = self._capture_status_emits()
+        self._mock_settings_for_cache()
+        with patch("managers.game_manager_mixins.updates.get_settings") as mock_gs:
+            mock_gs.return_value.value.return_value = False
+            self.gm.check_single_game_update("12345")
+            self.assertEqual(game["update_status"], "checking")
+            self.assertEqual(
+                self.gm._pre_check_status, {"12345": "update_available"})
+            self.assertEqual(self.gm._games_to_check, [game])
+            with patch("managers.game_manager_mixins.updates.get_update_cache"):
+                self.gm._on_game_update_checked("12345", "up_to_date")
+            self.assertNotIn("12345", self.gm._pre_check_status)
+            self.assertEqual(emitted, [
+                ("12345", "checking"), ("12345", "up_to_date")])
+            # A repeat batch append stores a fresh pre-check, no duplicate.
+            self.gm.check_single_game_update("12345")
+            self.assertEqual(self.gm._games_to_check, [game])
+            self.assertEqual(
+                self.gm._pre_check_status, {"12345": "up_to_date"})
+
+    def test_17_at0m_result_pops_pre_check_status(self):
+        """An AT0-M single-check result clears the stored pre-check status."""
+        game = self._setup_game(
+            status="checking", is_atom=True, source="at0-m")
+        self.gm._pre_check_status = {"12345": "up_to_date"}
+        emitted = self._capture_status_emits()
+        with patch("utils.game_modes.is_accela_managed", return_value=False):
+            self.gm._on_at0m_game_checked("12345", "at0m", {})
+        self.assertNotIn("12345", self.gm._pre_check_status)
+        self.assertEqual(emitted, [("12345", "at0m")])
+        self.assertEqual(game["update_status"], "at0m")
+
+    def _register_with_fake_timer(self, appid="12345"):
+        """Register a single-check runner with a fake QTimer; return its timer.
+
+        Fire the timeout via ``timer.timeout.slot()``. The QTimer patch
+        stays active until test cleanup.
+        """
+        timers = []
+
+        class _FakeSignal:
+            def __init__(self):
+                self.slot = None
+
+            def connect(self, slot):
+                self.slot = slot
+
+        class _FakeTimer:
+            def __init__(self, *args, **kwargs):
+                self.timeout = _FakeSignal()
+                self.interval = None
+                timers.append(self)
+
+            def setSingleShot(self, value):
+                pass
+
+            def start(self, ms):
+                self.interval = ms
+
+            def stop(self):
+                pass
+
+            def deleteLater(self):
+                pass
+
+        timer_patch = patch(
+            "managers.game_manager_mixins.updates.QTimer", _FakeTimer)
+        timer_patch.start()
+        self.addCleanup(timer_patch.stop)
+        runner = MagicMock()
+        self.gm._register_single_check_runner(runner, appid=appid)
+        return timers[-1], runner
+
+    def test_18_timeout_restores_pre_update_available(self):
+        """Timeout with no result restores update_available for that appid only."""
+        game = self._setup_game(status="checking")
+        other = {"appid": "67890", "name": "Other Game",
+                 "update_status": "checking"}
+        self.gm.games.append(other)
+        self.gm._games_by_appid["67890"] = other
+        self.gm._pre_check_status = {
+            "12345": "update_available", "67890": "up_to_date"}
+        emitted = self._capture_status_emits()
+        self._mock_settings_for_cache()
+        with patch("managers.game_manager_mixins.updates.get_update_cache") as cache_mock:
+            timer, runner = self._register_with_fake_timer("12345")
+            _other_timer, other_runner = self._register_with_fake_timer("67890")
+            self.assertIn(runner, self.gm._single_check_runners)
+            timer.timeout.slot()
+            self.assertEqual(
+                cache_mock.return_value.set_status.call_args[0][:2],
+                ("12345", "update_available"))
+        self.assertEqual(game["update_status"], "update_available")
+        self.assertEqual(emitted, [("12345", "update_available")])
+        self.assertNotIn("12345", self.gm._pre_check_status)
+        self.assertNotIn(runner, self.gm._single_check_runners)
+        # The other in-flight check is untouched.
+        self.assertEqual(other["update_status"], "checking")
+        self.assertIn(other_runner, self.gm._single_check_runners)
+        self.assertEqual(self.gm._pre_check_status.get("67890"), "up_to_date")
+
+    def test_19_timeout_without_result_restores_cannot_determine(self):
+        """Timeout with no result and no prior update restores cannot_determine."""
+        game = self._setup_game(
+            status="checking", update_size_estimate=555)
+        self.gm._pre_check_status = {"12345": "up_to_date"}
+        emitted = self._capture_status_emits()
+        self._mock_settings_for_cache()
+        with patch("managers.game_manager_mixins.updates.get_update_cache") as cache_mock:
+            timer, _runner = self._register_with_fake_timer("12345")
+            timer.timeout.slot()
+            self.assertEqual(
+                cache_mock.return_value.set_status.call_args[0][:2],
+                ("12345", "cannot_determine"))
+        self.assertEqual(game["update_status"], "cannot_determine")
+        self.assertNotIn("update_size_estimate", game)
+        self.assertEqual(emitted, [("12345", "cannot_determine")])
+        self.assertNotIn("12345", self.gm._pre_check_status)
+
+    def test_20_timeout_after_result_is_noop(self):
+        """A result delivered before the timeout makes the timeout a no-op."""
+        game = self._setup_game(status="checking")
+        self.gm._pre_check_status = {"12345": "up_to_date"}
+        emitted = self._capture_status_emits()
+        self._mock_settings_for_cache()
+        with patch("managers.game_manager_mixins.updates.get_update_cache") as cache_mock:
+            timer, runner = self._register_with_fake_timer("12345")
+            self.gm._on_game_update_checked("12345", "up_to_date")
+            cache_calls = cache_mock.return_value.set_status.call_count
+            emitted_before = list(emitted)
+            timer.timeout.slot()
+            self.assertEqual(
+                cache_mock.return_value.set_status.call_count, cache_calls)
+        self.assertEqual(game["update_status"], "up_to_date")
+        self.assertEqual(emitted, emitted_before)
+        self.assertNotIn("12345", self.gm._pre_check_status)
+        self.assertNotIn(runner, self.gm._single_check_runners)
+
 
 class TestProcessZipBranchSelection(unittest.TestCase):
     """Offline branch precedence for ProcessZipTask (no network, no DB)."""

@@ -545,9 +545,8 @@ class UpdateItemRightArtworkPaintTests(unittest.TestCase):
 
         source = inspect.getsource(UpdateItemWidget.paintEvent)
         self.assertIn("target_rect = QRect(rect.width() - target_w", source)
-        self.assertIn("KeepAspectRatioByExpanding", source)
-        self.assertIn("setOpacity(0.20)", source)
-        self.assertIn("QLinearGradient", source)
+        self.assertIn("_build_faded_artwork", source)
+        self.assertIn("setOpacity(1.0)", source)
 
     def test_right_artwork_faint_vignetted_and_tile_cache_separate(self):
         from PyQt6.QtCore import QPoint
@@ -562,9 +561,9 @@ class UpdateItemRightArtworkPaintTests(unittest.TestCase):
         self.assertIsNotNone(widget.badge)
         self.assertIsNotNone(widget.action_btn)
         img = widget.grab().toImage()
-        right_px = img.pixelColor(QPoint(385, 26))
+        right_px = img.pixelColor(QPoint(220, 26))  # exposed art; opaque badge/action sit further right
         left_px = img.pixelColor(QPoint(150, 26))
-        # Faint (~0.20) yellow art survives at the right edge...
+        # Faded art survives beside the action cluster...
         self.assertGreater(right_px.red(), left_px.red() + 10)
         self.assertGreater(right_px.red(), right_px.blue() + 10)
         # ...while the vignetted name side of the art rect stays canvas.

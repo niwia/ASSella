@@ -1431,6 +1431,30 @@ def main():
         check(dlg.check_updates_btn.isEnabled()
               and not getattr(dlg, "_check_click_pending", False),
               "failsafe re-enables Check for Updates when idle-stuck (not vapor)")
+        # A resolved status signal (not the 20s failsafe) clears the pending
+        # check flag, stops the failsafe and re-enables the button.
+        dlg.check_updates_btn.click()
+        pump_for(app, 0.15)
+        dlg._on_status_changed(dlg.appid, "up_to_date")
+        pump_for(app, 0.1)
+        check(dlg.check_updates_btn.isEnabled()
+              and not getattr(dlg, "_check_click_pending", False)
+              and dlg.check_updates_btn.toolTip() == "Check Steam for updates"
+              and not _failsafe_timer.isActive(),
+              "resolved status signal re-enables Check, restores tooltip, "
+              "clears pending and stops the failsafe timer")
+        # ...unless a validate click is still pending: the shared failsafe
+        # timer must stay armed for that button.
+        dlg.check_updates_btn.click()
+        pump_for(app, 0.15)
+        dlg._validate_click_pending = True
+        dlg._on_status_changed(dlg.appid, "up_to_date")
+        pump_for(app, 0.1)
+        check(not getattr(dlg, "_check_click_pending", False)
+              and _failsafe_timer.isActive(),
+              "status signal keeps failsafe armed while a validate click is pending")
+        dlg._validate_click_pending = False
+        _failsafe_timer.stop()
     finally:
         try:
             del parent.game_manager

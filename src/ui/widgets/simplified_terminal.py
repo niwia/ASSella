@@ -1033,17 +1033,26 @@ class SimplifiedTerminalWidget(QWidget):
             _scroll = getattr(self, _scroll_attr, None)
             if _scroll is not None:
                 _scroll.verticalScrollBar().setStyleSheet(scrollbar_style)
-        # Softly rounded list containers (reference dashboard): a faint
-        # raised tint + hairline border on the canvas polarity, with the
-        # rows themselves staying transparent inside.
+        # Softly rounded list containers (reference dashboard): updates sits
+        # on the canvas itself so right-edge row art reads as one surface;
+        # history keeps the faint raised tint.
+        updates_list_style = (
+            f"QScrollArea {{ background-color: {bg};"
+            f" border: 1px solid rgba({overlay}, 0.10); border-radius: 12px; }}"
+        )
         list_style = (
             f"QScrollArea {{ background-color: rgba({overlay}, 0.045);"
             f" border: 1px solid rgba({overlay}, 0.14); border-radius: 12px; }}"
         )
-        for _scroll_attr in ("updates_scroll", "history_scroll"):
+        for _scroll_attr, _style in (
+            ("updates_scroll", updates_list_style),
+            ("history_scroll", list_style),
+        ):
             _scroll = getattr(self, _scroll_attr, None)
             if _scroll is not None:
-                _scroll.setStyleSheet(list_style)
+                _scroll.setStyleSheet(_style)
+                if _scroll_attr == "updates_scroll":
+                    _scroll.viewport().setStyleSheet("background: transparent;")
         # A theme change invalidates the cached action-button styles.
         self._refresh_style_key = None
         self._update_all_style_key = None

@@ -18,6 +18,9 @@ TILE_SIZE = 38
 TILE_INSET = 6
 TILE_GAP = 10
 TILE_RESERVE = TILE_INSET + TILE_SIZE + TILE_GAP
+# Rows with right-edge artwork have no leading tile, so text starts at a
+# plain inset instead of reserving the (unpainted) tile slot.
+TEXT_LEFT_INSET = 12
 # Back-compat names for older imports/tests.
 THUMB_HEIGHT = TILE_SIZE
 THUMB_INSET = TILE_INSET
@@ -194,21 +197,22 @@ class UpdatesPanel(QFrame):
                 main_win.position_update_all_btn()
 
 def _build_faded_artwork(pixmap, target_size):
-    """Scale artwork to cover target_size and apply a smooth S-curve left fade."""
+    """Right-edge artwork with an alpha ramp so text always sits on canvas."""
     from ui.widgets.artwork_fade import build_faded_artwork
 
     return build_faded_artwork(
         pixmap,
         target_size,
         direction="fade_in_right",
-        fade_start=0.0,
-        fade_end=0.72,
+        fade_start=0.08,
+        fade_end=0.92,
         start_alpha=0,
-        peak_alpha=225,
-        end_alpha=238,
-        edge_alpha=200,
-        edge_span=0.16,
+        peak_alpha=242,
+        end_alpha=242,
+        edge_alpha=242,
+        edge_span=0.08,
     )
+
 
 
 class UpdateItemWidget(QFrame):
@@ -283,10 +287,8 @@ class UpdateItemWidget(QFrame):
 
         lay = QHBoxLayout(self)
         self._row_layout = lay
-        # Left margin reserves the painted tile slot (its artwork/initial
-        # is drawn in paintEvent); text starts clear of it in every state.
-        lay.setContentsMargins(TILE_RESERVE, 4, 10, 4)
         lay.setSpacing(8)
+        self._sync_row_margins()
 
         from ui.widgets.elided_label import ElidedLabel
 
@@ -327,12 +329,20 @@ class UpdateItemWidget(QFrame):
             _resolve_background(parent, background_color or background), accent_color
         )
 
+    def _sync_row_margins(self) -> None:
+        """Text starts at a plain inset when right-edge art replaces the tile."""
+        lay = getattr(self, "_row_layout", None)
+        if lay is None:
+            return
+        has_art = self.pixmap is not None and not self.pixmap.isNull()
+        lay.setContentsMargins(
+            TEXT_LEFT_INSET if has_art else TILE_RESERVE, 4, 10, 4
+        )
+        self.updateGeometry()
+
     def _apply_thumbnail_reservation(self) -> None:
-        """Back-compat no-op: the tile slot is always reserved now (the
-        pastel initial shows until artwork arrives), so late artwork
-        never shifts the row content. Kept for the async fetch callback.
-        """
-        return
+        """Late artwork flips the row to the right-edge art layout (no tile)."""
+        self._sync_row_margins()
 
     def apply_theme(self, background_color=None, accent_color=None) -> None:
         """Restyle this row for the canvas/accent (cached; cheap to re-call)."""
@@ -388,28 +398,36 @@ class UpdateItemWidget(QFrame):
                 f"color: {muted_hex}; font-size: 8.5pt;"
                 " background: transparent; border: none;"
             )
+        # Opaque canvas-backed tints instead of translucent overlays: the
+        # right-edge artwork paints under these child widgets, so alpha
+        # fills would let bright art bleed through the badge/pill text.
+        def _tint(weight: float) -> str:
+            color = _mix(self._row_bg, QColor(ink), weight)
+            color.setAlpha(255)
+            return color.name()
+
         if getattr(self, "badge", None) is not None:
             badge_color = str(getattr(self, "badge_color", "#CE93D8") or "#CE93D8")
             badge_ink = _readable_on(_valid_qcolor(badge_color), bg, 4.5).name()
             self.badge.setStyleSheet(
                 f"color: {badge_ink}; font-size: 8pt; font-weight: bold;"
-                f"background: rgba({overlay}, 0.08); border: 1px solid {badge_color};"
+                f"background: {_tint(0.08)}; border: 1px solid {badge_color};"
                 "border-radius: 7px; padding: 1px 6px;"
             )
         if getattr(self, "action_btn", None) is not None:
-            # Smooth filled pill (reference row actions): translucent
-            # fills step on hover/press behind a same-width transparent
-            # border; focus fills a step and gains a same-width readable
-            # accent border (radius-following, no jagged dotted rect).
+            # Smooth filled pill (reference row actions): solid tints step
+            # on hover/press behind a same-width transparent border; focus
+            # fills a step and gains a same-width readable accent border
+            # (radius-following, no jagged dotted rect).
             accent_ink = _readable_on(_valid_qcolor(accent), bg, 4.5).name()
             self.action_btn.setStyleSheet(
-                f"QPushButton {{ background-color: rgba({overlay}, 0.05); color: {accent_ink};"
+                f"QPushButton {{ background-color: {_tint(0.05)}; color: {accent_ink};"
                 " border: 1px solid transparent; border-radius: 13px;"
                 " font-weight: 600; font-size: 8.5pt; padding-left: 12px; padding-right: 12px; }"
-                f"QPushButton:hover {{ background-color: rgba({overlay}, 0.12); border: 1px solid transparent; }}"
-                f"QPushButton:pressed {{ background-color: rgba({overlay}, 0.18); border: 1px solid transparent; }}"
-                f"QPushButton:focus {{ background-color: rgba({overlay}, 0.12); border: 1px solid {accent_ink}; outline: none; }}"
-                f"QPushButton:disabled {{ color: {muted_hex}; background-color: rgba({overlay}, 0.04); border: 1px solid transparent; }}"
+                f"QPushButton:hover {{ background-color: {_tint(0.12)}; border: 1px solid transparent; }}"
+                f"QPushButton:pressed {{ background-color: {_tint(0.18)}; border: 1px solid transparent; }}"
+                f"QPushButton:focus {{ background-color: {_tint(0.12)}; border: 1px solid {accent_ink}; outline: none; }}"
+                f"QPushButton:disabled {{ color: {muted_hex}; background-color: {_tint(0.04)}; border: 1px solid transparent; }}"
             )
         self.update()
 
@@ -506,14 +524,10 @@ class UpdateItemWidget(QFrame):
                 or cover.size() != target_rect.size()
                 or getattr(self, "_right_cover_source", None) is not self.pixmap
             ):
-                scaled = self.pixmap.scaled(
-                    target_rect.size(),
-                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                sx = max(0, (scaled.width() - target_rect.width()) // 2)
-                sy = max(0, (scaled.height() - target_rect.height()) // 2)
-                cover = scaled.copy(sx, sy, target_rect.width(), target_rect.height())
+                # Alpha-masked fade: ~95% at the right edge -> 0% toward
+                # the name side, so text sits on pure canvas. Cached per
+                # (size, source) so repaints/resizes don't re-mask.
+                cover = _build_faded_artwork(self.pixmap, target_rect.size())
                 self._right_cover_pixmap = cover
                 self._right_cover_source = self.pixmap
             if cover is not None and not cover.isNull():
@@ -522,23 +536,8 @@ class UpdateItemWidget(QFrame):
                 clip = QPainterPath()
                 clip.addRoundedRect(QRectF(rect).adjusted(2, 2, -2, -2), 10.0, 10.0)
                 painter.setClipPath(clip)
-                painter.setOpacity(0.20)
-                painter.drawPixmap(target_rect, cover)
                 painter.setOpacity(1.0)
-                bg = getattr(self, "_row_bg", QColor("#111318"))
-                vignette = QLinearGradient(
-                    float(target_rect.left()), 0.0, float(target_rect.right()), 0.0
-                )
-                vignette.setColorAt(
-                    0.0, QColor(bg.red(), bg.green(), bg.blue(), 235)
-                )
-                vignette.setColorAt(
-                    0.45, QColor(bg.red(), bg.green(), bg.blue(), 90)
-                )
-                vignette.setColorAt(1.0, QColor(bg.red(), bg.green(), bg.blue(), 0))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(vignette))
-                painter.drawRect(target_rect)
+                painter.drawPixmap(target_rect, cover)
                 painter.restore()
 
         # Leading tile only when there is no right-edge artwork layer

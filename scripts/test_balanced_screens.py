@@ -631,6 +631,16 @@ class BalancedScreensTests(unittest.TestCase):
             _hex_color(mw.simplified_terminal.history_title.styleSheet()), ink
         )
 
+    def test_terminal_updates_list_uses_canvas_background(self):
+        # The updates list sits on the canvas itself (right-edge row art
+        # reads as one surface), not a translucent raised tint.
+        mw = self.make_window()
+        sheet = mw.simplified_terminal.updates_scroll.styleSheet()
+        self.assertIn("background-color: #111318", sheet)
+        self.assertIn("border: 1px solid rgba(", sheet)
+        self.assertIn("border-radius: 12px", sheet)
+        self.assertNotIn("0.045", sheet)
+
     # -- opt-in screenshots ------------------------------------------------------
 
     def test_screenshots_when_enabled(self):

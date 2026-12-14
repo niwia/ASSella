@@ -36,6 +36,7 @@ from ui.widgets.recent_activity_item import ROW_HEIGHT as HISTORY_ROW_HEIGHT  # 
 from ui.widgets.recent_activity_item import RecentActivityItemWidget  # noqa: E402
 from ui.widgets.updates_panel import ROW_HEIGHT as UPDATE_ROW_HEIGHT  # noqa: E402
 from ui.widgets.updates_panel import (  # noqa: E402
+    TEXT_LEFT_INSET,
     TILE_INSET,
     TILE_RESERVE,
     TILE_SIZE,
@@ -312,22 +313,15 @@ class TestUpdateItemWidget(unittest.TestCase):
             img = pm.toImage()
             tile_y = (UPDATE_ROW_HEIGHT - TILE_SIZE) // 2
             mid_y = tile_y + TILE_SIZE // 2
-            # Lead tile is a square cover-crop of the cached artwork; its
-            # right side shows the sample's yellow half strongly.
-            self.assertIsNotNone(w._scaled_pixmap)
-            self.assertEqual(w._scaled_pixmap.size(), QSize(TILE_SIZE, TILE_SIZE))
+            # No leading tile when right-edge artwork paints: the tile
+            # slot shows plain row canvas, matching the pixel above it.
+            self.assertIsNone(w._scaled_pixmap)
             tile_px = img.pixelColor(QPoint(TILE_INSET + TILE_SIZE - 6, mid_y))
-            self.assertGreater(tile_px.red(), 160)
-            self.assertGreater(tile_px.green(), 130)
-            # Rounded tile corner stays canvas (transparent row, no
-            # inherited opaque rectangle behind the row): it must match
-            # the surrounding canvas pixel just above the tile exactly,
-            # whatever the grab's canvas/hover tint happens to be.
-            corner_px = img.pixelColor(QPoint(TILE_INSET + 1, tile_y + 1))
             canvas_px = img.pixelColor(QPoint(TILE_INSET + 2, tile_y - 2))
-            self.assertEqual(corner_px, canvas_px)
-            # Name + muted secondary sit clear of the tile slot.
-            self.assertGreaterEqual(w.lbl.geometry().x(), TILE_RESERVE)
+            self.assertEqual(tile_px, canvas_px)
+            # Right-edge art replaces the leading tile: text starts at the
+            # plain inset instead of reserving the (unpainted) tile slot.
+            self.assertEqual(w._row_layout.contentsMargins().left(), TEXT_LEFT_INSET)
             self.assertEqual(getattr(w.lbl, "full_text", w.lbl.text()), "Enter the Chronosphere")
             self.assertEqual(w.sub_lbl.text(), "Update available")
 
@@ -356,6 +350,12 @@ class TestUpdateItemWidget(unittest.TestCase):
             tile_px = img.pixelColor(QPoint(TILE_INSET + 4, tile_y + 4))
             self.assertGreater(tile_px.red(), 180)
             self.assertGreater(tile_px.green(), 180)
+            # No artwork: the leading tile slot is reserved.
+            self.assertEqual(w._row_layout.contentsMargins().left(), TILE_RESERVE)
+            # Late artwork flips the row to the right-edge art layout.
+            w.pixmap = _make_sample_pixmap()
+            w._apply_thumbnail_reservation()
+            self.assertEqual(w._row_layout.contentsMargins().left(), TEXT_LEFT_INSET)
             w.close()
 
     def test_badge_and_action_button_present_and_clickable(self):
@@ -387,6 +387,12 @@ class TestUpdateItemWidget(unittest.TestCase):
             self.assertIn("outline: none", sheet)
             self.assertNotIn("2px solid", sheet)
             self.assertNotIn("background-color: #CE93D8", sheet)
+            # Fills are opaque canvas tints (bright right-edge art must not
+            # bleed through the pill/badge text).
+            self.assertNotIn("rgba(", sheet)
+            badge_sheet = w.badge.styleSheet()
+            self.assertNotIn("rgba(", badge_sheet)
+            self.assertRegex(badge_sheet, r"background:\s*#[0-9a-fA-F]{6}")
             w.action_btn.click()
             self.assertEqual(clicked, ["99999"])
 

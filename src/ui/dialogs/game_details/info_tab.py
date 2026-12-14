@@ -708,7 +708,7 @@ def init_info_tab(dialog) -> None:
         hover_background=_at["tint_hover"], hover_border=_at["border_hover"],
         disabled_background=_at["tint_disabled"], disabled_color=_at["ink_disabled"],
     )
-    dialog.check_updates_btn.setToolTip("Check Steam for a newer build of this game")
+    dialog.check_updates_btn.setToolTip("Check Steam for updates")
     dialog.check_updates_btn.clicked.connect(lambda: on_status_btn_clicked(dialog))
     if _is_vapor_mode(dialog):
         dialog.check_updates_btn.setEnabled(False)
@@ -2654,6 +2654,8 @@ def update_status_ui(dialog, status) -> None:
 
     if hasattr(dialog, "check_updates_btn") and dialog.check_updates_btn:
         dialog.check_updates_btn.setEnabled(status != "checking")
+        if status != "checking":
+            dialog.check_updates_btn.setToolTip("Check Steam for updates")
     refresh_details_aside(dialog)
     refresh_status_line(dialog, _status_line)
     update_validate_button(dialog)
@@ -2665,6 +2667,13 @@ def on_status_changed(dialog, changed_appid, new_status) -> None:
     if _is_vapor_mode(dialog, new_status):
         new_status = "at0m"
     dialog.game_data["update_status"] = new_status
+    if new_status != "checking":
+        if hasattr(dialog, "_check_click_pending"):
+            dialog._check_click_pending = False
+        if not getattr(dialog, "_validate_click_pending", False):
+            timer = getattr(dialog, "_stuck_header_failsafe_timer", None)
+            if timer is not None:
+                timer.stop()
     update_status_ui(dialog, new_status)
 
 
