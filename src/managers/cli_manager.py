@@ -285,7 +285,7 @@ def run_cli_update_check(logger: logging.Logger, console: Optional[Console] = No
     check_results: Dict[str, str] = {}
     task = ManifestCheckTask(accela_games, trigger="USER_MANUAL")
 
-    def on_checked(aid: str, status: str):
+    def on_checked(aid: str, status: str, patch_size=None):
         check_results[aid] = status
         game_manager._on_game_update_checked(aid, status)
 

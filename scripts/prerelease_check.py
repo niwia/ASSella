@@ -882,7 +882,7 @@ class PreReleaseTester:
 
             try:
                 task = ManifestCheckTask([fake_game])
-                status = ManifestCheckTask._check_game_update_with_batched_data(fake_game, stale_batched)
+                status, _diffs = ManifestCheckTask._check_game_update_with_batched_data(fake_game, stale_batched)
                 assert status == "up_to_date", f"Expected 'up_to_date', got '{status}'"
             finally:
                 if prev_content is not None:

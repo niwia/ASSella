@@ -251,5 +251,57 @@ class TestUnreachableSteamDoesNotPoisonTheCache(unittest.TestCase):
         self.assertIn("at0m_no_depots/12345", written)
 
 
+class TestPatchSizeEstimate(unittest.TestCase):
+    """Single-check patch estimate: sum of files a new manifest changes."""
+
+    @staticmethod
+    def _manifest(files):
+        from steam.core.manifest import ContentManifestPayload, DepotManifest
+
+        man = DepotManifest()
+        man.metadata.depot_id = 1
+        man.metadata.gid_manifest = 1
+        for name, size, sha in files:
+            mapping = man.payload.mappings.add()
+            mapping.filename = name + "\x00"
+            mapping.size = size
+            mapping.sha_content = sha
+        return man.serialize()
+
+    def test_counts_only_changed_and_new_files(self):
+        from core.tasks.manifest_check_task import ManifestCheckTask
+
+        old = self._manifest([
+            ("a.txt", 10, b"a" * 20),
+            ("b.txt", 20, b"b" * 20),
+        ])
+        new = self._manifest([
+            ("a.txt", 10, b"a" * 20),       # unchanged
+            ("b.txt", 30, b"c" * 20),       # changed content + size
+            ("c.txt", 40, b"d" * 20),       # new file
+        ])
+        self.assertEqual(
+            ManifestCheckTask.estimate_patch_size({"1": new}, {"1": old}),
+            30 + 40,
+        )
+
+    def test_identical_manifests_estimate_zero(self):
+        from core.tasks.manifest_check_task import ManifestCheckTask
+
+        man = self._manifest([("a.txt", 10, b"a" * 20)])
+        self.assertEqual(
+            ManifestCheckTask.estimate_patch_size({"1": man}, {"1": man}), 0
+        )
+
+    def test_garbage_manifest_returns_none(self):
+        from core.tasks.manifest_check_task import ManifestCheckTask
+
+        good = self._manifest([("a.txt", 10, b"a" * 20)])
+        self.assertIsNone(
+            ManifestCheckTask.estimate_patch_size({"1": good}, {"1": b"not-a-manifest"})
+        )
+        self.assertIsNone(ManifestCheckTask.estimate_patch_size({"1": b"junk"}, {"1": good}))
+
+
 if __name__ == "__main__":
     unittest.main()

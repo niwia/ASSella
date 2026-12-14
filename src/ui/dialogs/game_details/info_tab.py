@@ -121,8 +121,8 @@ def _task_manager_processing(dialog, appid) -> bool:
             try:
                 if bool(processing() if callable(processing) else processing):
                     return True
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"[GameDetails] Could not read task_manager processing state: {e}")
             continue
         job = getattr(tm, "game_data", None)
         if isinstance(job, dict) and appid and str(job.get("appid")) == appid:
@@ -138,7 +138,8 @@ def _reset_stuck_header_buttons_if_idle(dialog) -> bool:
     active = getattr(parent, "_active_fetches", None) if parent else None
     try:
         has_fetch = bool(active and (appid in active or getattr(dialog, "appid", None) in active))
-    except Exception:
+    except Exception as e:
+        logger.debug(f"[GameDetails] Could not read active fetches: {e}")
         has_fetch = False
     if has_fetch or _task_manager_processing(dialog, appid):
         return False
@@ -159,7 +160,8 @@ def _reset_stuck_header_buttons_if_idle(dialog) -> bool:
             and not check_btn.isEnabled()):
         try:
             vapor = _is_vapor_mode(dialog)
-        except Exception:
+        except Exception as e:
+            logger.debug(f"[GameDetails] Could not read vapor state for failsafe: {e}")
             vapor = False
         if not vapor:
             logger.warning(f"Stuck-button failsafe: re-enabling Check for Updates for AppID {appid} (no fetch/job started)")
@@ -468,9 +470,13 @@ def refresh_details_aside(dialog) -> None:
     if latest_bid == "Unknown":
         latest_bid = ""
     if hasattr(dialog, "_latest_build_lbl"):
-        dialog._latest_build_lbl.setText(
-            (f"{latest_bid} ({sel_branch})" if sel_branch != "public" else latest_bid) or "—"
-        )
+        latest_text = (f"{latest_bid} ({sel_branch})" if sel_branch != "public" else latest_bid) or "—"
+        _size_est = gd.get("update_size_estimate")
+        if status == "update_available" and _size_est:
+            from utils.text_format import format_size
+
+            latest_text += f" \u00b7 ~{format_size(_size_est)} patch"
+        dialog._latest_build_lbl.setText(latest_text)
     if hasattr(dialog, "_installed_branch_lbl"):
         branch_text = installed_branch
         if sel_branch != installed_branch:

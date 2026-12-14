@@ -947,6 +947,23 @@ def main():
           f"aside Details show status/installed/latest/branch "
           f"(status={dlg._install_status_lbl.text()!r} installed={dlg._installed_build_lbl.text()!r} "
           f"latest={dlg._latest_build_lbl.text()!r} branch={dlg._installed_branch_lbl.text()!r})")
+    # Patch estimate rides on the Latest build row only while an update is pending.
+    from ui.dialogs.game_details.info_tab import refresh_details_aside as _refresh_aside
+    _est = 1536 * 1024 * 1024
+    _prev_status = dlg.game_data.get("update_status")
+    dlg.game_data["update_status"] = "update_available"
+    dlg.game_data["update_size_estimate"] = _est
+    _refresh_aside(dlg)
+    check("~1.50 GiB patch" in dlg._latest_build_lbl.text()
+          and dlg._latest_build_lbl.text().split(" ")[0] in ("123456", "999999999"),
+          f"pending update shows patch estimate on Latest build "
+          f"(latest={dlg._latest_build_lbl.text()!r})")
+    dlg.game_data.pop("update_size_estimate", None)
+    _refresh_aside(dlg)
+    check("patch" not in dlg._latest_build_lbl.text(),
+          f"estimate hides when absent (latest={dlg._latest_build_lbl.text()!r})")
+    dlg.game_data["update_status"] = _prev_status
+    _refresh_aside(dlg)
     check(dlg._platform_lbl.text() == "Unknown",
           "platform is Unknown without installed depot data (never guessed from the host OS)")
 

@@ -387,12 +387,12 @@ class GameManagerUpdatesMixin:
 
         from core.tasks.manifest_check_task import ManifestCheckTask
 
-        task = ManifestCheckTask([game])
+        task = ManifestCheckTask([game], estimate_patch=True)
         runner = TaskRunner()
         unregister = self._register_single_check_runner(runner)
 
-        def _on_checked(checked_appid, status):
-            self._on_game_update_checked(checked_appid, status)
+        def _on_checked(checked_appid, status, patch_size=None):
+            self._on_game_update_checked(checked_appid, status, patch_size)
 
         def _on_done():
             unregister()
@@ -416,7 +416,7 @@ class GameManagerUpdatesMixin:
         logger.info(f"Single update check started for appid {appid}")
 
 
-    def _on_game_update_checked(self, appid: str, update_status: str) -> None:
+    def _on_game_update_checked(self, appid: str, update_status: str, patch_size=None) -> None:
         """Handle individual game update check result — O(1) via _games_by_appid dict."""
         game = self._games_by_appid.get(appid)
         if game is None:
@@ -440,6 +440,10 @@ class GameManagerUpdatesMixin:
                 return
 
             game["update_status"] = update_status
+            if patch_size is not None and update_status == UPDATE_STATUS["UPDATE_AVAILABLE"]:
+                game["update_size_estimate"] = patch_size
+            else:
+                game.pop("update_size_estimate", None)
             _checking = UPDATE_STATUS["CHECKING"]
             real_change = (
                 old_status != update_status
