@@ -6,6 +6,8 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout
 
+from ui.widgets.elided_label import ElidedLabel
+
 if TYPE_CHECKING:
     from ui.widgets.simplified_terminal import SimplifiedTerminalWidget
 
@@ -58,6 +60,47 @@ def _resolve_theme(parent_terminal, explicit_bg=None, explicit_accent=None):
         except Exception:
             logging.getLogger(__name__).debug("Could not read activity theme settings", exc_info=True)
     return str(bg or "#111318"), str(accent or "#C06C84")
+
+
+class _StatColorElidedLabel(ElidedLabel):
+    """ElidedLabel that two-tones its stat-word prefix across resizes.
+
+    ``full_text`` stays the plain combined string (accessible text and
+    existing consumers unchanged); only the visible rendering wraps
+    the stat-word prefix in the stat colour, the detail in muted.
+    """
+
+    def __init__(self, text="", parent=None):
+        self._stat_word = ""
+        self._stat_color = None
+        self._detail_color = None
+        super().__init__(text, parent=parent)
+
+    def set_stat_colors(self, word, stat_color, detail_color):
+        self._stat_word = word or ""
+        self._stat_color = stat_color
+        self._detail_color = detail_color
+        self._update_elided()
+
+    def _update_elided(self):
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        super()._update_elided()
+        word = getattr(self, "_stat_word", "")
+        stat = getattr(self, "_stat_color", None)
+        detail = getattr(self, "_detail_color", None)
+        if not word or not stat or not detail:
+            return
+        visible = self.text()
+        if not visible.startswith(word):
+            return
+        from html import escape
+
+        rich = (
+            f'<span style="color: {stat};">{escape(word)}</span>'
+            f'<span style="color: {detail};">{escape(visible[len(word):])}</span>'
+        )
+        self.setTextFormat(Qt.TextFormat.RichText)
+        QLabel.setText(self, rich)
 
 
 class RecentActivityItemWidget(QFrame):
@@ -167,6 +210,12 @@ class RecentActivityItemWidget(QFrame):
         self._display_name = display_name
         self._time_str = time_str
         self._stat_failed = not success
+        raw_kind = self.entry.get("kind")
+        self._kind = (
+            str(raw_kind).strip().lower()
+            if isinstance(raw_kind, str) and str(raw_kind).strip()
+            else None
+        )
 
         from ui.widgets.elided_label import ElidedLabel
 
@@ -183,7 +232,7 @@ class RecentActivityItemWidget(QFrame):
         lbl.setStyleSheet("border: none; background: transparent;")
         text_col.addWidget(lbl)
 
-        self.sub_lbl = ElidedLabel(f"{self._stat_word}{self._stat_detail}")
+        self.sub_lbl = _StatColorElidedLabel(f"{self._stat_word}{self._stat_detail}")
         self.text_label = self.sub_lbl
         self.sub_lbl.setStyleSheet("border: none; background: transparent;")
         text_col.addWidget(self.sub_lbl)
@@ -228,6 +277,31 @@ class RecentActivityItemWidget(QFrame):
             f"color: {muted_hex}; font-size: 8.5pt;"
             " border: none; background: transparent;"
         )
+        # Stat word colour by kind (detail stays muted). Entries without
+        # a kind keep the legacy all-muted rendering (stat == detail).
+        stat_hex = muted_hex
+        kind = getattr(self, "_kind", None)
+        if kind:
+            from utils.color_utils import get_semantic_colors
+
+            sem_key = {
+                "installed": "success",
+                "updated": "success",
+                "verified": "info",
+                "handed_off": "warning",
+                "transferred": "warning",
+                "failed": "error",
+            }.get(kind)
+            if sem_key:
+                stat_hex = _readable_on(
+                    QColor(get_semantic_colors(accent)[sem_key]), bg, 4.5
+                ).name()
+        self._stat_color_hex = stat_hex
+        self._detail_color_hex = muted_hex
+        if hasattr(self.sub_lbl, "set_stat_colors"):
+            self.sub_lbl.set_stat_colors(
+                getattr(self, "_stat_word", ""), stat_hex, muted_hex
+            )
         self.ach_lbl.setStyleSheet(
             f"color: {muted_hex}; font-size: 8pt;"
             " border: none; background: transparent;"

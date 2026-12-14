@@ -1643,8 +1643,8 @@ class MainWindow(
     def _create_downloads_bar(self) -> None:
         """Single-row compact pill footer, visible only while work is active.
 
-        A floating fully-rounded pill (20px side / 12px bottom breathing
-        room in its wrapper, margins unchanged): cached game thumbnail
+        A floating flat bar with square corners (20px side / 12px bottom
+        breathing room in its wrapper, margins unchanged): cached game thumbnail
         (contain-fit, alpha-rounded) + elided name on the left, the
         ``%`` label immediately left of the circular Pause/Resume +
         Stop controls on the right.  The whole pill is the progress
@@ -2116,7 +2116,7 @@ class MainWindow(
             "QPushButton#downloadsBar {"
             f" background: {gradient};"
             f" border: 1px solid rgba({_ov}, 0.24);"
-            " border-radius: 28px;"
+            " border-radius: 0px;"
             " padding: 0px; }"
             f"QPushButton#downloadsBar:hover {{ background: {gradient};"
             f" border: 1px solid rgba({_ov}, 0.36); }}"
@@ -2126,21 +2126,103 @@ class MainWindow(
             f"QPushButton#downloadsBar:focus {{ border: 1px solid {border_hex}; }}"
         )
 
-    def _update_downloads_footer_style(self) -> None:
-        """Style the pill from surface/accent/dominant-colour tokens.
+    def _resolve_downloads_bar_colors(self, dominant_hex, accent_hex, bg_hex):
+        """(fill, track, ink) hex colours for the flat downloads bar.
 
-        With cached artwork the theme follows the thumbnail's dominant
-        colour: the track is that colour darkened
-        (``get_dark_container_color``) and the fill is the dominant
-        colour contrast-adjusted (value stepped until the chosen ink
-        reaches a 3:1 ratio on it, via ``get_contrast_ratio``); the ink
-        itself is the WCAG-best foreground on the track, so text stays
-        readable on both zones.  Without artwork the existing accent
-        fallback applies (tinted track, accent fill, same adjustment).
-        The radius is height/2 (56px pill -> 28px) for fully rounded
-        ends.  The wrapper and every child re-assert transparent
-        backgrounds here: the central widget's cascading QSS would
-        otherwise paint its opaque background over the fill.
+        Per-channel precedence: ``download_bar_fill`` /
+        ``download_bar_track`` / ``download_bar_text`` QSettings string
+        overrides (empty/absent/invalid = auto) win verbatim, then the
+        thumbnail's dominant colour, then the accent fallback (tinted
+        track, accent fill).  Auto ink is the WCAG-best foreground on
+        the (effective) track and an auto fill/track is value-stepped
+        until that ink reaches 3:1 on it, so text stays readable on
+        both zones; explicit overrides are never stepped.
+        """
+        from utils.color_utils import (
+            get_best_foreground_color,
+            get_contrast_ratio,
+            get_dark_container_color,
+        )
+
+        accent = QColor(str(accent_hex or "#a1c9fd"))
+        if not accent.isValid():
+            accent = QColor("#a1c9fd")
+        bg_color = QColor(str(bg_hex or "#111318"))
+        if not bg_color.isValid():
+            bg_color = QColor("#111318")
+        dominant = QColor(str(dominant_hex)) if dominant_hex else None
+        if dominant is not None and not dominant.isValid():
+            dominant = None
+
+        def _override(key):
+            settings = getattr(self, "settings", None)
+            if settings is None:
+                return None
+            try:
+                raw = settings.value(key, "", type=str)
+            except TypeError:
+                raw = settings.value(key, "")
+            text = str(raw or "").strip()
+            if not text:
+                return None
+            color = QColor(text)
+            return color.name() if color.isValid() else None
+
+        def _stepped(base_hex, ink_hex):
+            color = QColor(base_hex)
+            if not color.isValid():
+                return base_hex
+            lighten = QColor(ink_hex).lightness() < 128
+            for _ in range(26):
+                if get_contrast_ratio(color.name(), ink_hex) >= 3.0:
+                    break
+                h, s, v, a = color.getHsv()
+                v = min(255, v + 10) if lighten else max(0, v - 10)
+                color = QColor.fromHsv(h, s, v, a)
+            return color.name()
+
+        if dominant is not None:
+            auto_track = get_dark_container_color(dominant.name())
+            auto_base = dominant.name()
+        else:
+            auto_track = QColor(
+                round(bg_color.red() + (accent.red() - bg_color.red()) * 0.16),
+                round(bg_color.green() + (accent.green() - bg_color.green()) * 0.16),
+                round(bg_color.blue() + (accent.blue() - bg_color.blue()) * 0.16),
+            ).name()
+            auto_base = accent.name()
+
+        track_override = _override("download_bar_track")
+        ink_override = _override("download_bar_text")
+        fill_override = _override("download_bar_fill")
+
+        track_hex = track_override or auto_track
+        if ink_override:
+            ink_hex = ink_override
+            if not track_override:
+                track_hex = _stepped(auto_track, ink_hex)
+        else:
+            ink_hex = get_best_foreground_color(
+                track_hex, dark_color="#121214", light_color="#FFFFFF"
+            )
+        fill_hex = fill_override or _stepped(auto_base, ink_hex)
+        return fill_hex, track_hex, ink_hex
+
+    def _update_downloads_footer_style(self) -> None:
+        """Style the flat bar from surface/accent/dominant-colour tokens.
+
+        Colour precedence per channel (see
+        ``_resolve_downloads_bar_colors``): ``download_bar_*`` QSettings
+        overrides, then the shown thumbnail's dominant colour (track =
+        that colour darkened via ``get_dark_container_color``, fill =
+        the dominant colour contrast-adjusted to readable ink), then
+        the accent fallback.  The bar is flat: square corners
+        (``border-radius: 0``) at the unchanged 56px height, solid
+        fill/track split by a hard-stop gradient in
+        ``_apply_downloads_bar_pill_style``.  The wrapper and every
+        child re-assert transparent backgrounds here: the central
+        widget's cascading QSS would otherwise paint its opaque
+        background over the fill.
         """
         if getattr(self, "_downloads_bar_styling", False):
             return
@@ -2152,53 +2234,17 @@ class MainWindow(
 
     def _update_downloads_footer_style_inner(self) -> None:
         accent = getattr(self, "accent_color", None) or "#a1c9fd"
-        from utils.color_utils import (
-            get_best_foreground_color,
-            get_contrast_ratio,
-            surface_overlay_rgb,
-        )
-
         _bg = str(getattr(self, "background_color", "#111318") or "#111318")
-        _ov = surface_overlay_rgb(_bg)
-        _accent = QColor(str(accent))
-        if not _accent.isValid():
-            _accent = QColor("#a1c9fd")
-        _bg_color = QColor(_bg)
-        if not _bg_color.isValid():
-            _bg_color = QColor("#111318")
-
-        def _tint(amount: float) -> str:
-            return QColor(
-                round(_bg_color.red() + (_accent.red() - _bg_color.red()) * amount),
-                round(_bg_color.green() + (_accent.green() - _bg_color.green()) * amount),
-                round(_bg_color.blue() + (_accent.blue() - _bg_color.blue()) * amount),
-            ).name()
-
-        def _contrast_adjusted_fill(base_hex: str, ink_hex: str) -> str:
-            color = QColor(base_hex)
-            if not color.isValid():
-                return base_hex
-            lighten = ink_hex.upper() != "#FFFFFF"
-            for _ in range(26):
-                if get_contrast_ratio(color.name(), ink_hex) >= 3.0:
-                    break
-                h, s, v, a = color.getHsv()
-                v = min(255, v + 10) if lighten else max(0, v - 10)
-                color = QColor.fromHsv(h, s, v, a)
-            return color.name()
 
         # Theme base: dominant colour of the shown thumbnail, else accent.
-        track_hex = None
-        base_hex = _accent.name()
+        # Per-channel download_bar_* overrides resolve inside the helper.
+        dominant_hex = None
         current = getattr(self, "_downloads_artwork_current", None)
         cache = getattr(self, "_downloads_artwork_cache", None) or {}
         image = cache.get(current) if current else None
         if image is not None:
             try:
-                from utils.color_utils import (
-                    extract_dominant_color,
-                    get_dark_container_color,
-                )
+                from utils.color_utils import extract_dominant_color
 
                 pixmap = self._downloads_artwork_pixmap(image)
                 dominant = (
@@ -2210,14 +2256,10 @@ class MainWindow(
                 logger.debug("Footer dominant colour failed", exc_info=True)
                 dominant = None
             if dominant is not None and dominant.isValid():
-                track_hex = get_dark_container_color(dominant.name())
-                base_hex = dominant.name()
-        if track_hex is None:
-            track_hex = _tint(0.16)
-        ink_hex = get_best_foreground_color(
-            track_hex, dark_color="#121214", light_color="#FFFFFF"
+                dominant_hex = dominant.name()
+        fill_hex, track_hex, ink_hex = self._resolve_downloads_bar_colors(
+            dominant_hex, str(accent), _bg
         )
-        fill_hex = _contrast_adjusted_fill(base_hex, ink_hex)
         self._downloads_bar_track_hex = track_hex
         self._downloads_bar_fill_hex = fill_hex
         self._downloads_bar_ink_hex = ink_hex

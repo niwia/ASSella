@@ -2852,6 +2852,42 @@ class TaskManager(
         if not self.is_cancelling:
             self.job_finished()
 
+    @staticmethod
+    def _history_entry_kind(*, success, is_handoff, game_data=None, metadata=None, pre_existing_install=False):
+        """Kind for a history entry, from flags present at job end.
+
+        Failure overrides every other flag.  No transfer flag exists on
+        either carrier at this point, so a transfer is indistinguishable
+        from a handoff here and maps to ``handed_off`` (never invented
+        plumbing for a distinct ``transferred`` kind).
+        """
+        if not success:
+            return "failed"
+        carriers = [c for c in (game_data, metadata) if isinstance(c, dict)]
+
+        def _flag(*names):
+            return any(carrier.get(name) for carrier in carriers for name in names)
+
+        def _is_verify():
+            if _flag("_is_verify"):
+                return True
+            return any(
+                str(carrier.get("_operation") or carrier.get("job_type") or "").strip().lower()
+                == "verify"
+                for carrier in carriers
+            )
+
+        if _is_verify():
+            return "verified"
+        if is_handoff:
+            return "handed_off"
+        if (
+            _flag("_is_rollback", "is_rollback", "pin_build", "_smart_update")
+            or pre_existing_install
+        ):
+            return "updated"
+        return "installed"
+
     def job_finished(self):
         """Clean up after job completion"""
         if not self.is_processing:
@@ -2952,6 +2988,15 @@ class TaskManager(
                 "timestamp": time.time(),
                 "success": ddm_ok,
                 "handed_off": is_handoff,
+                "kind": self._history_entry_kind(
+                    success=ddm_ok,
+                    is_handoff=is_handoff,
+                    game_data=self.game_data,
+                    metadata=getattr(self, "current_job_metadata", None),
+                    pre_existing_install=bool(
+                        getattr(self, "_pre_existing_install", False)
+                    ),
+                ),
             }
 
             if (

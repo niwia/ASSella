@@ -445,6 +445,9 @@ class BalancedScreensTests(unittest.TestCase):
 
         mw = self.make_window(background=LIGHT_BG)
         mw._update_downloads_footer_style()
+        # Flat bar: square corners, unchanged 56px height.
+        self.assertIn("border-radius: 0px", mw.downloads_bar.styleSheet())
+        self.assertEqual(mw.downloads_bar.height(), 56)
         self.assertNotIn("#FFFFFF", mw.downloads_bar.styleSheet())
         self.assertIn(":focus", mw.downloads_bar.styleSheet())
         self.assertNotIn("#FFFFFF", mw.downloads_bar_name.styleSheet())
@@ -491,6 +494,128 @@ class BalancedScreensTests(unittest.TestCase):
             self.assertEqual(control.accessibleName(), word)
             self.assertGreaterEqual(control.width(), 24)
             self.assertGreaterEqual(control.height(), 24)
+
+    def test_history_kind_mapping(self):
+        import inspect
+
+        from managers.task_manager import TaskManager
+
+        kind = TaskManager._history_entry_kind
+        # Failure overrides every other flag.
+        self.assertEqual(
+            kind(success=False, is_handoff=True, game_data={"_operation": "verify"}),
+            "failed",
+        )
+        self.assertEqual(
+            kind(success=True, is_handoff=False, game_data={"_operation": "verify"}),
+            "verified",
+        )
+        self.assertEqual(
+            kind(success=True, is_handoff=False, metadata={"job_type": "verify"}),
+            "verified",
+        )
+        self.assertEqual(
+            kind(success=True, is_handoff=False, game_data={"_is_verify": True}),
+            "verified",
+        )
+        # No transfer flag exists at job end: handoff covers it.
+        self.assertEqual(
+            kind(success=True, is_handoff=True, game_data={}), "handed_off"
+        )
+        self.assertEqual(
+            kind(success=True, is_handoff=False, game_data={"_is_rollback": True}),
+            "updated",
+        )
+        self.assertEqual(
+            kind(success=True, is_handoff=False, metadata={"pin_build": True}),
+            "updated",
+        )
+        self.assertEqual(
+            kind(
+                success=True,
+                is_handoff=False,
+                game_data={},
+                pre_existing_install=True,
+            ),
+            "updated",
+        )
+        self.assertEqual(
+            kind(success=True, is_handoff=False, game_data={"pin_build": False}),
+            "installed",
+        )
+        self.assertEqual(
+            kind(success=True, is_handoff=False, game_data={}), "installed"
+        )
+        # job_finished stamps the derived kind onto the history entry.
+        source = inspect.getsource(TaskManager.job_finished)
+        self.assertIn('"kind"', source)
+        self.assertIn("_history_entry_kind", source)
+
+    def _activity_widget(self, entry):
+        from ui.widgets.recent_activity_item import RecentActivityItemWidget
+
+        widget = RecentActivityItemWidget(entry, None, "#8AB4F8", "#111318")
+        self._windows.append(widget)
+        widget.resize(520, 52)
+        widget.show()
+        self.app.processEvents()
+        return widget
+
+    def test_recent_activity_stat_color_by_kind(self):
+        from PyQt6.QtGui import QColor
+
+        from ui.theme import _readable_on
+        from utils.color_utils import get_semantic_colors
+
+        sem = get_semantic_colors("#8AB4F8")
+        bg = QColor("#111318")
+
+        def expected(sem_key):
+            return _readable_on(QColor(sem[sem_key]), bg, 4.5).name()
+
+        base = {
+            "appid": "100",
+            "game_name": "Test Game",
+            "success": True,
+            "download_size": 1000,
+            "total_size": 1000,
+            "download_duration": 10,
+            "avg_speed": 100.0,
+            "ach_status": "Skipped",
+            "steamless_status": "Skipped",
+            "timestamp": 1_700_000_000,
+        }
+        for kind_value, sem_key in (
+            ("installed", "success"),
+            ("updated", "success"),
+            ("verified", "info"),
+            ("handed_off", "warning"),
+            ("transferred", "warning"),
+            ("failed", "error"),
+        ):
+            entry = dict(base, kind=kind_value, success=(kind_value != "failed"))
+            widget = self._activity_widget(entry)
+            exp = expected(sem_key)
+            self.assertEqual(widget._stat_color_hex, exp, kind_value)
+            self.assertIn(f"color: {exp}", widget.sub_lbl.text(), kind_value)
+            # Detail span stays muted, distinct from the stat colour.
+            self.assertIn(
+                f"color: {widget._detail_color_hex}", widget.sub_lbl.text(), kind_value
+            )
+            self.assertNotEqual(widget._stat_color_hex, widget._detail_color_hex, kind_value)
+            # Plain text and accessible name are unchanged by colouring.
+            self.assertIn(widget.sub_lbl.full_text, widget.accessibleName(), kind_value)
+            if kind_value == "failed":
+                self.assertEqual(widget.sub_lbl.full_text, "Installation failed")
+            else:
+                self.assertTrue(
+                    widget.sub_lbl.full_text.startswith("Updated · "), kind_value
+                )
+
+        # Legacy entry without kind: heuristic word, all-muted legacy colour.
+        legacy = self._activity_widget(dict(base))
+        self.assertEqual(legacy._stat_color_hex, legacy._detail_color_hex)
+        self.assertTrue(legacy.sub_lbl.full_text.startswith("Updated · "))
 
     def test_terminal_title_ink_readable_on_dark_panel(self):
         # List headings are plain canvas ink now; pin that the ink the

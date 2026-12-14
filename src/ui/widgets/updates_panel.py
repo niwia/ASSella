@@ -471,7 +471,7 @@ class UpdateItemWidget(QFrame):
             self.update()
 
     def paintEvent(self, event):
-        from PyQt6.QtGui import QFont, QPainter, QPainterPath
+        from PyQt6.QtGui import QBrush, QFont, QLinearGradient, QPainter, QPainterPath
         from PyQt6.QtCore import QRect, QRectF
 
         painter = QPainter(self)
@@ -488,25 +488,68 @@ class UpdateItemWidget(QFrame):
                 QRectF(rect).adjusted(2, 2, -2, -2), 10.0, 10.0
             )
 
-        # Leading tile: cached artwork (cover-cropped) or the accent
-        # pastel initial fallback.
-        tile = QRect(
-            TILE_INSET,
-            max(0, (rect.height() - TILE_SIZE) // 2),
-            TILE_SIZE,
-            TILE_SIZE,
-        )
+        # Restored right-edge artwork layer (pre-d654266): cover-scaled
+        # art right-aligned at ~0.20 opacity behind the text (badge and
+        # action button are child widgets and paint above this), with a
+        # horizontal vignette over the art rect darkening its left
+        # (name) side into the canvas.  Separate cache from the leading
+        # tile's square crop so neither clobbers the other.
         if self.pixmap and not self.pixmap.isNull():
-            if self._scaled_pixmap is None or self._scaled_pixmap.size() != tile.size():
-                self._scaled_pixmap = _cover_tile(self.pixmap)
-            if self._scaled_pixmap is not None and not self._scaled_pixmap.isNull():
+            natural_w = int(
+                rect.height() * (self.pixmap.width() / max(self.pixmap.height(), 1))
+            )
+            target_w = min(rect.width(), max(natural_w, int(rect.width() * 0.65)))
+            target_rect = QRect(rect.width() - target_w, 0, target_w, rect.height())
+            cover = getattr(self, "_right_cover_pixmap", None)
+            if (
+                cover is None
+                or cover.size() != target_rect.size()
+                or getattr(self, "_right_cover_source", None) is not self.pixmap
+            ):
+                scaled = self.pixmap.scaled(
+                    target_rect.size(),
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                sx = max(0, (scaled.width() - target_rect.width()) // 2)
+                sy = max(0, (scaled.height() - target_rect.height()) // 2)
+                cover = scaled.copy(sx, sy, target_rect.width(), target_rect.height())
+                self._right_cover_pixmap = cover
+                self._right_cover_source = self.pixmap
+            if cover is not None and not cover.isNull():
                 painter.save()
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
                 clip = QPainterPath()
-                clip.addRoundedRect(QRectF(tile), 10.0, 10.0)
+                clip.addRoundedRect(QRectF(rect).adjusted(2, 2, -2, -2), 10.0, 10.0)
                 painter.setClipPath(clip)
-                painter.drawPixmap(tile, self._scaled_pixmap)
+                painter.setOpacity(0.20)
+                painter.drawPixmap(target_rect, cover)
+                painter.setOpacity(1.0)
+                bg = getattr(self, "_row_bg", QColor("#111318"))
+                vignette = QLinearGradient(
+                    float(target_rect.left()), 0.0, float(target_rect.right()), 0.0
+                )
+                vignette.setColorAt(
+                    0.0, QColor(bg.red(), bg.green(), bg.blue(), 235)
+                )
+                vignette.setColorAt(
+                    0.45, QColor(bg.red(), bg.green(), bg.blue(), 90)
+                )
+                vignette.setColorAt(1.0, QColor(bg.red(), bg.green(), bg.blue(), 0))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(vignette))
+                painter.drawRect(target_rect)
                 painter.restore()
-        else:
+
+        # Leading tile only when there is no right-edge artwork layer
+        # (pre-d654266 style: art right, name left on the vignette).
+        if not (self.pixmap and not self.pixmap.isNull()):
+            tile = QRect(
+                TILE_INSET,
+                max(0, (rect.height() - TILE_SIZE) // 2),
+                TILE_SIZE,
+                TILE_SIZE,
+            )
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(getattr(self, "_tile_bg", QColor("#CE93D8")))
             painter.drawRoundedRect(QRectF(tile), 10.0, 10.0)

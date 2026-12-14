@@ -480,6 +480,118 @@ class DownloadsPreviewArtworkTests(unittest.TestCase):
         self.assert_no_forbidden_calls()
 
 
+class UpdateItemRightArtworkPaintTests(unittest.TestCase):
+    """Pending-update rows: restored right-edge artwork behind the text."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _app()
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._widgets = []
+
+    def tearDown(self):
+        for widget in list(self._widgets):
+            widget.close()
+            widget.deleteLater()
+        self._widgets = []
+        self.app.processEvents()
+
+    def _sample_art(self, appid):
+        from PyQt6.QtGui import QPainter
+
+        path = Path(self._tmp.name) / f"{appid}.jpg"
+        image = QImage(460, 215, QImage.Format.Format_RGB32)
+        painter = QPainter(image)
+        painter.fillRect(0, 0, 230, 215, QColor(230, 60, 140))
+        painter.fillRect(230, 0, 230, 215, QColor(250, 210, 40))
+        painter.end()
+        self.assertTrue(image.save(str(path), "JPG"))
+        return path
+
+    def _make_widget(self, appid, *, with_art=True, **kwargs):
+        from unittest import mock
+
+        from ui.widgets.updates_panel import UpdateItemWidget
+
+        if with_art:
+            art_path = self._sample_art(appid)
+        else:
+            art_path = Path(self._tmp.name) / "missing.jpg"
+        with mock.patch(
+            "utils.image_fetcher.ImageFetcher.get_cache_path", return_value=art_path
+        ), mock.patch.object(
+            __import__("utils.image_fetcher", fromlist=["ImageFetcher"]).ImageFetcher,
+            "start",
+            lambda self: None,
+        ):
+            widget = UpdateItemWidget(
+                str(appid),
+                "Paint Game",
+                "#8AB4F8",
+                background_color="#111318",
+                **kwargs,
+            )
+        self._widgets.append(widget)
+        widget.resize(400, 52)
+        widget.show()
+        self.app.processEvents()
+        return widget
+
+    def test_paint_source_right_aligned_cover_with_vignette(self):
+        from ui.widgets.updates_panel import UpdateItemWidget
+
+        source = inspect.getsource(UpdateItemWidget.paintEvent)
+        self.assertIn("target_rect = QRect(rect.width() - target_w", source)
+        self.assertIn("KeepAspectRatioByExpanding", source)
+        self.assertIn("setOpacity(0.20)", source)
+        self.assertIn("QLinearGradient", source)
+
+    def test_right_artwork_faint_vignetted_and_tile_cache_separate(self):
+        from PyQt6.QtCore import QPoint
+
+        widget = self._make_widget(
+            424242,
+            badge_text="AT0-M",
+            action_text="Sync Keys",
+            action_callback=lambda appid: None,
+        )
+        # Badge/action child widgets paint above the artwork layer.
+        self.assertIsNotNone(widget.badge)
+        self.assertIsNotNone(widget.action_btn)
+        img = widget.grab().toImage()
+        right_px = img.pixelColor(QPoint(385, 26))
+        left_px = img.pixelColor(QPoint(150, 26))
+        # Faint (~0.20) yellow art survives at the right edge...
+        self.assertGreater(right_px.red(), left_px.red() + 10)
+        self.assertGreater(right_px.red(), right_px.blue() + 10)
+        # ...while the vignetted name side of the art rect stays canvas.
+        self.assertLess(left_px.red(), 80)
+        # Right layer has its own cover cache; the tile crop is untouched.
+        self.assertIsNotNone(getattr(widget, "_right_cover_pixmap", None))
+        self.assertEqual(widget._right_cover_pixmap.size().width(), 260)
+        self.assertEqual(widget._right_cover_pixmap.size().height(), 52)
+        # Leading tile suppressed when right-edge artwork paints.
+        _tp = img.pixelColor(QPoint(24, 26))
+        self.assertEqual((_tp.red(), _tp.green(), _tp.blue()), (30, 32, 37))  # row surface, no tile
+
+    def test_no_artwork_keeps_flat_tile_fallback(self):
+        from PyQt6.QtCore import QPoint
+
+        widget = self._make_widget(434343, with_art=False)
+        self.assertTrue(widget.pixmap is None or widget.pixmap.isNull())
+        img = widget.grab().toImage()
+        # Pastel initial tile still paints at the leading slot...
+        tile_px = img.pixelColor(QPoint(12, 26))
+        self.assertGreater(tile_px.red(), 150)
+        # ...and no right-side artwork layer appears (plain row bg only).
+        _rp = img.pixelColor(QPoint(385, 26))
+        _cp = img.pixelColor(QPoint(200, 26))
+        self.assertEqual((_rp.red(), _rp.green(), _rp.blue()), (_cp.red(), _cp.green(), _cp.blue()))
+
+
 class DownloadsBarThumbnailTests(unittest.TestCase):
     """Footer pill thumbnail: contain-fit whole capsule, alpha-rounded."""
 

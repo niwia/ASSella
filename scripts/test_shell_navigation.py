@@ -2091,10 +2091,13 @@ class ShellNavigationTests(unittest.TestCase):
             )
             self.app.processEvents()
             self.assertTrue(mw.downloads_bar.isVisible())
-            # Whole-pill progress: % label + gradient fill at 55%.
+            # Flat-bar progress: % label + hard-stop gradient fill at 55%,
+            # square corners (radius 0) at the unchanged 56px height.
             self.assertEqual(mw.downloads_bar_percent.text(), "55%")
             self.assertEqual(mw._downloads_bar_fill_percent, 55)
             self.assertIn("stop:0.55", mw.downloads_bar.styleSheet())
+            self.assertIn("border-radius: 0px", mw.downloads_bar.styleSheet())
+            self.assertEqual(mw.downloads_bar.height(), 56)
             self.assertTrue(mw.dashboard_widget.isVisible())
             self.assertTrue(terminal.refresh_updates_btn.isVisible())
             grab(mw, "shell_home_active.png")

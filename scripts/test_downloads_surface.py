@@ -772,9 +772,10 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertEqual(mw._downloads_artwork_shown, None)
         self.assertEqual(icon.accessibleName(), "Download")
         self.assertIn("transparent", mw.downloads_bar_wrapper.styleSheet().lower())
-        # Fully rounded pill (height 56 -> radius 28) whose whole
-        # background is the progress gradient on the accent fallback.
-        self.assertIn("border-radius: 28px", mw.downloads_bar.styleSheet().lower())
+        # Flat square-cornered bar (height 56 -> radius 0) whose whole
+        # background is the hard-stop progress gradient on the accent fallback.
+        self.assertIn("border-radius: 0px", mw.downloads_bar.styleSheet().lower())
+        self.assertNotIn("border-radius: 28px", mw.downloads_bar.styleSheet().lower())
         self.assertIn("qlineargradient", mw.downloads_bar.styleSheet().lower())
         self.assertIn(mw._downloads_bar_fill_hex.lower(), mw.downloads_bar.styleSheet().lower())
         self.assertIn(mw._downloads_bar_track_hex.lower(), mw.downloads_bar.styleSheet().lower())
@@ -833,6 +834,64 @@ class DownloadsSurfaceTests(unittest.TestCase):
         mw.close_downloads_surface()
         self.app.processEvents()
 
+    def test_flat_bar_hard_stop_and_override_precedence(self):
+        from PyQt6.QtGui import QColor, QImage
+
+        mw = self.window
+        self._render_running()
+        sheet = mw.downloads_bar.styleSheet().lower()
+        self.assertEqual(mw.downloads_bar.height(), 56)
+        self.assertIn("border-radius: 0px", sheet)
+        self.assertNotIn("border-radius: 28px", sheet)
+        # Hard-stop solid split: same stop carries fill then track.
+        self.assertIn(
+            f"stop:0.42 {mw._downloads_bar_fill_hex.lower()}, "
+            f"stop:0.42 {mw._downloads_bar_track_hex.lower()}",
+            sheet,
+        )
+
+        # Unset overrides + dominant artwork -> dominant beats accent.
+        image = QImage(48, 24, QImage.Format.Format_RGB32)
+        image.fill(QColor("#c02828"))
+        mw._downloads_artwork_cache["987654880"] = image
+        mw._downloads_artwork_current = "987654880"
+        mw._update_downloads_footer_style()
+        self.app.processEvents()
+        dominant_fill = QColor(mw._downloads_bar_fill_hex)
+        self.assertGreater(dominant_fill.red(), dominant_fill.green())
+        self.assertGreater(dominant_fill.red(), dominant_fill.blue())
+
+        # Settings overrides win verbatim over the dominant colour.
+        mw.settings.setValue("download_bar_fill", "#5b2a86")
+        mw.settings.setValue("download_bar_track", "#241335")
+        mw.settings.setValue("download_bar_text", "#f5f7fa")
+        mw._update_downloads_footer_style()
+        self.app.processEvents()
+        self.assertEqual(mw._downloads_bar_fill_hex, "#5b2a86")
+        self.assertEqual(mw._downloads_bar_track_hex, "#241335")
+        self.assertEqual(mw._downloads_bar_ink_hex, "#f5f7fa")
+        sheet = mw.downloads_bar.styleSheet().lower()
+        self.assertIn("border-radius: 0px", sheet)
+        self.assertIn("stop:0.42 #5b2a86, stop:0.42 #241335", sheet)
+        self.assertIn("#f5f7fa", mw.downloads_bar_name.styleSheet().lower())
+
+        # Empty overrides are auto again: the dominant colour returns.
+        for key in ("download_bar_fill", "download_bar_track", "download_bar_text"):
+            mw.settings.setValue(key, "")
+        mw._update_downloads_footer_style()
+        self.app.processEvents()
+        self.assertNotEqual(mw._downloads_bar_fill_hex, "#5b2a86")
+        restored = QColor(mw._downloads_bar_fill_hex)
+        self.assertGreater(restored.red(), restored.green())
+
+        # No artwork and no overrides -> accent fallback.
+        mw._downloads_artwork_cache.pop("987654880", None)
+        mw._downloads_artwork_current = None
+        mw._update_downloads_footer_style()
+        self.app.processEvents()
+        accent_fill = QColor(mw._downloads_bar_fill_hex)
+        self.assertGreater(accent_fill.blue(), accent_fill.red())
+
     def test_footer_geometry_at_800x410(self):
         from PyQt6.QtCore import QPoint
         from PyQt6.QtWidgets import QProgressBar, QWidget
@@ -844,10 +903,10 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.app.processEvents()
         bar = mw.downloads_bar
         self.assertTrue(bar.isVisible())
-        # Fully rounded pill: ~56px tall with wrapper breathing room
-        # (sides >=20px, bottom >=10px) and height/2 radius.
+        # Flat bar: ~56px tall with wrapper breathing room
+        # (sides >=20px, bottom >=10px) and square corners (radius 0).
         self.assertEqual(bar.height(), 56)
-        self.assertIn("border-radius: 28px", bar.styleSheet().lower())
+        self.assertIn("border-radius: 0px", bar.styleSheet().lower())
         self.assertGreaterEqual(bar.x(), 20)
         self.assertGreaterEqual(mw.width() - (bar.x() + bar.width()), 20)
         self.assertGreaterEqual(mw.height() - (bar.y() + bar.height()), 10)
@@ -1266,7 +1325,7 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertEqual(new_preview.title_label.text(), "Game Alpha")
         self.assertEqual(len(new_preview.queue_row_widgets), 1)
         self.assertIn(mw._downloads_bar_fill_hex.lower(), mw.downloads_bar.styleSheet().lower())
-        self.assertIn("border-radius: 28px", mw.downloads_bar.styleSheet().lower())
+        self.assertIn("border-radius: 0px", mw.downloads_bar.styleSheet().lower())
 
         before = mw.task_manager.toggle_calls
         new_preview.pause_button.click()
