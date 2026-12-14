@@ -132,7 +132,22 @@ pub struct InstallIntent {
     pub is_standalone: bool,
 }
 
+pub(crate) fn normalize_filelist_entry(raw: &str) -> std::result::Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(None);
+    }
+    if let Some(pattern) = trimmed.strip_prefix("regex:") {
+        if pattern.is_empty() {
+            return Err("empty regex: pattern in selective filelist".to_owned());
+        }
+        return Ok(Some(trimmed.to_owned()));
+    }
+    Ok(Some(trimmed.replace('\\', "/")))
+}
+
 impl InstallIntent {
+    /// Validate an install intent payload loaded from JSON before applying it.
     /// Structural validation of a staged (or library-constructed) intent.
     pub fn validate(&self) -> std::result::Result<(), String> {
         if self.schema_version != INSTALL_INTENT_SCHEMA {
@@ -213,11 +228,28 @@ impl InstallIntent {
 
     /// Cross-check the intent against the concrete job about to run: same
     /// app, same install dir (when the intent records one), and every
-    /// requested depot/manifest inside the desired installation scope.
-    /// The intent may describe a *fuller* installation than this job's
-    /// execution subset (completed siblings included) — that is expected
-    /// on resumes/recovery and is the point of the binding.
+    /// requested depot/manifest/selective filter inside the desired
+    /// installation scope. The intent may describe a *fuller* installation
+    /// than this job's execution subset (completed siblings included) — that
+    /// is expected on resumes/recovery and is the point of the binding.
     pub fn validate_against(&self, req: &JobRequest) -> std::result::Result<(), String> {
+        let filelist_text = match (&req.filelist, !self.selected_files.is_empty()) {
+            (Some(fl), true) => Some(std::fs::read_to_string(fl).map_err(|e| {
+                format!(
+                    "cannot read job filelist {} to verify against install intent: {e}",
+                    fl.display()
+                )
+            })?),
+            _ => None,
+        };
+        self.validate_against_filelist(req, filelist_text.as_deref())
+    }
+
+    pub(crate) fn validate_against_filelist(
+        &self,
+        req: &JobRequest,
+        filelist_text: Option<&str>,
+    ) -> std::result::Result<(), String> {
         self.validate()?;
         let appid: u32 = self
             .appid
@@ -249,52 +281,38 @@ impl InstallIntent {
             }
         }
         // Selective-filter contract: an intent that records selected
-        // files must run with exactly that filter — never unfiltered.
-        // (Regex-carrying selections only require a filter to be present;
-        // Rust/.NET regex syntax differences make set equality meaningless
-        // there.)
+        // files (literal, `regex:`, or mixed) must run with that exact
+        // normalized filter — never unfiltered and never broadened.
         if !self.selected_files.is_empty() {
-            let Some(fl) = &req.filelist else {
+            let Some(text) = filelist_text else {
                 return Err(
                     "install intent records a selective file filter but this job carries none; refusing to download unfiltered"
                         .to_owned(),
                 );
             };
-            let is_plain = |lines: &[String]| lines.iter().all(|l| !l.starts_with("regex:"));
-            if is_plain(&self.selected_files) {
-                let text = std::fs::read_to_string(fl).map_err(|e| {
-                    format!(
-                        "cannot read job filelist {} to verify against install intent: {e}",
-                        fl.display()
-                    )
-                })?;
-                let lines: Vec<String> = text
-                    .lines()
-                    .map(|l| {
-                        let t = l.trim();
-                        if t.starts_with("regex:") {
-                            t.to_owned()
-                        } else {
-                            t.replace('\\', "/")
-                        }
-                    })
-                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                    .collect();
-                if !is_plain(&lines) {
-                    return Err(
-                        "job filelist contains regex entries that do not match literal install intent selected_files"
-                            .to_owned(),
-                    );
+            let mut want = HashSet::with_capacity(self.selected_files.len());
+            for entry in &self.selected_files {
+                if let Some(norm) = normalize_filelist_entry(entry)? {
+                    want.insert(norm);
                 }
-                let want: HashSet<&str> = self.selected_files.iter().map(|s| s.as_str()).collect();
-                let got: HashSet<&str> = lines.iter().map(|s| s.as_str()).collect();
-                if want != got {
-                    return Err(format!(
-                        "job filelist does not match install intent selected_files (intent {} entries, filter {} entries); refusing to run a different selection",
-                        want.len(),
-                        got.len()
-                    ));
+            }
+            if want.is_empty() {
+                return Err(
+                    "install intent selective file list contains no active entries".to_owned(),
+                );
+            }
+            let mut got = HashSet::new();
+            for line in text.lines() {
+                if let Some(norm) = normalize_filelist_entry(line)? {
+                    got.insert(norm);
                 }
+            }
+            if want != got {
+                return Err(format!(
+                    "job filelist does not match install intent selected_files (intent {} entries, filter {} entries); refusing to run a different selection",
+                    want.len(),
+                    got.len()
+                ));
             }
         }
         for depot in &req.depots {
@@ -689,6 +707,16 @@ pub(crate) fn save_job_spec_in(
     status: &str,
     job_id: Option<String>,
 ) -> io::Result<()> {
+    save_job_spec_in_with_filelist(omega_dir, req, status, job_id, None)
+}
+
+pub(crate) fn save_job_spec_in_with_filelist(
+    omega_dir: &Path,
+    req: &JobRequest,
+    status: &str,
+    job_id: Option<String>,
+    filelist_snapshot: Option<&[u8]>,
+) -> io::Result<()> {
     let path = omega_dir.join("job.json");
     // Snapshot the previous spec before anything is overwritten: loose
     // sidecar retirement (below) is exact-ownership based on the binding
@@ -703,8 +731,15 @@ pub(crate) fn save_job_spec_in(
     spec.request.filelist = match &req.filelist {
         Some(src) if src == &logical_filelist => Some(logical_filelist.clone()),
         Some(src) => {
-            let bytes = std::fs::read(src)?;
-            crate::depot_config::write_atomic(&saved_filelist, &bytes)?;
+            let owned_bytes;
+            let bytes = match filelist_snapshot {
+                Some(b) => b,
+                None => {
+                    owned_bytes = std::fs::read(src)?;
+                    &owned_bytes
+                }
+            };
+            crate::depot_config::write_atomic(&saved_filelist, bytes)?;
             Some(logical_filelist.clone())
         }
         None => {
@@ -1472,11 +1507,19 @@ mod tests {
         std::fs::write(&fl, "bin/game.exe\n").unwrap();
         intent.validate_against(&req).unwrap();
 
-        // Regex selections only require a filter to be present.
-        intent.selected_files = vec!["regex:^bin/.*".to_owned()];
+        // Regex and mixed selections are verified strictly for normalized
+        // equality (unfiltered, broadened regex, and mismatched regexes fail).
+        let fl_path = fl.clone();
+        intent.selected_files = vec!["regex:^bin/.*".to_owned(), "data\\a.txt".to_owned()];
         req.filelist = None;
         assert!(intent.validate_against(&req).is_err());
-        req.filelist = Some(fl);
+
+        std::fs::write(&fl_path, "regex:.*\n").unwrap();
+        req.filelist = Some(fl_path.clone());
+        let err = intent.validate_against(&req).unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+
+        std::fs::write(&fl_path, "regex:^bin/.*\ndata/a.txt\n").unwrap();
         intent.validate_against(&req).unwrap();
     }
 

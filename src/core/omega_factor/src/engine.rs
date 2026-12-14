@@ -40,7 +40,9 @@ use crate::cdn::{
 use crate::error::{OmegaError, Result};
 use crate::fetcher::{build_client, spawn_aimd_controller, Control, FetchError, SmartFetcher};
 use crate::install_root::{ContentPath, Directory, InstallRoot};
-use crate::jobspec::{job_segment, save_job_spec_in, InstallIntent};
+use crate::jobspec::{
+    job_segment, save_job_spec_in, save_job_spec_in_with_filelist, InstallIntent,
+};
 use crate::journal::{
     compact_journal, file_stat_hints, incomplete_completed_files, replay, JournalWriter, Record,
 };
@@ -1264,8 +1266,34 @@ pub async fn run_job(
             Some(_) => {}
         }
     }
+    // Read `-filelist` once under the install lease and share that exact
+    // byte/text snapshot across intent validation, `.omega/filelist.txt`
+    // persistence, and `FileFilter` construction (no TOCTOU window).
+    struct FilelistSnapshot {
+        bytes: Vec<u8>,
+        text: String,
+    }
+    let filelist_snapshot: Option<FilelistSnapshot> = match &req.filelist {
+        Some(path) => {
+            let bytes =
+                std::fs::read(path).map_err(|_| OmegaError::ReadFile { path: path.clone() })?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|e| {
+                    OmegaError::Config(format!(
+                        "filelist {} is not valid UTF-8: {e}",
+                        path.display()
+                    ))
+                })?
+                .to_owned();
+            Some(FilelistSnapshot { bytes, text })
+        }
+        None => None,
+    };
+
     if let Some(intent) = &req.install_intent {
-        intent.validate_against(&req).map_err(OmegaError::Config)?;
+        intent
+            .validate_against_filelist(&req, filelist_snapshot.as_ref().map(|s| s.text.as_str()))
+            .map_err(OmegaError::Config)?;
     }
     // The staged intent's worker_job_id (null/absent on fresh staging, or
     // the previous attempt's when restaged) is never trusted as an
@@ -1295,8 +1323,14 @@ pub async fn run_job(
     // the engine never writes a stale request value back over it.
     req.speed_limit_bps = Some(control.speed_limit());
     let started_speed_limit_bps = req.speed_limit_bps.unwrap_or(0);
-    save_job_spec_in(root.omega(), &req, "running", Some(job_id.clone()))
-        .map_err(OmegaError::Io)?;
+    save_job_spec_in_with_filelist(
+        root.omega(),
+        &req,
+        "running",
+        Some(job_id.clone()),
+        filelist_snapshot.as_ref().map(|s| s.bytes.as_slice()),
+    )
+    .map_err(OmegaError::Io)?;
     // JobStarted follows durable journal start + running spec (including
     // the bound intent): consumers never see a started job whose durable
     // state does not yet exist.
@@ -1322,19 +1356,13 @@ pub async fn run_job(
         })
         .await;
 
-    let filelist_lines: Option<Vec<String>> = match &req.filelist {
-        Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|_| OmegaError::ReadFile { path: path.clone() })?;
-            Some(
-                text.lines()
-                    .map(|l| l.trim().to_owned())
-                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                    .collect(),
-            )
-        }
-        None => None,
-    };
+    let filelist_lines: Option<Vec<String>> = filelist_snapshot.map(|snap| {
+        snap.text
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect()
+    });
 
     // Parse manifests upfront so we can count duplicate chunks across all
     // depots (unique chunks take 0 bytes in the dedup cache). Invalid depots

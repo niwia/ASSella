@@ -212,6 +212,99 @@ class TestFilelistCompatibility(unittest.TestCase):
         self.assertTrue(fl_path and Path(fl_path).is_file())
         self.assertEqual(Path(fl_path).read_text(encoding="utf-8"), "")
 
+    def test_bundled_worker_rejects_broadened_regex_and_accepts_exact_match(self):
+        import subprocess
+        from steam.core.manifest import DepotManifest
+        from core.omega_resume import build_install_intent
+        from core.download_engine import resolve_active_omega_binary
+
+        binary = resolve_active_omega_binary()
+        if not binary or not os.path.isfile(binary):
+            self.fail(f"bundled omega_factor binary missing: {binary!r}")
+
+        dm = DepotManifest()
+        dm.metadata.depot_id = 481
+        dm.metadata.gid_manifest = 999
+        for fname in ("wanted.txt", "extra.bin"):
+            m = dm.payload.mappings.add()
+            m.filename = fname
+            m.size = 0
+            m.flags = 0
+
+        work = Path(self.tmp) / "worker_regex_e2e"
+        work.mkdir()
+        mf_path = work / "481_999.manifest"
+        mf_path.write_bytes(dm.serialize(compress=False))
+        keys_path = work / "keys.txt"
+        keys_path.write_text("481;" + ("42" * 32) + "\n", encoding="utf-8")
+        out_dir = work / "game"
+        out_dir.mkdir()
+
+        intent = build_install_intent(
+            {
+                "appid": "480",
+                "game_name": "Sample",
+                "installdir": str(out_dir),
+                "manifests": {"481": "999"},
+                "buildid": "1",
+                "branch": "public",
+                "selected_files_list": [r"regex:^wanted\.txt$"],
+            },
+            ["481"],
+            output_dir=out_dir,
+        )
+        intent_path = work / "staged_intent.json"
+        intent_path.write_text(json.dumps(intent), encoding="utf-8")
+
+        broad_fl = work / "broad.txt"
+        broad_fl.write_text("regex:.*\n", encoding="utf-8")
+        bad = subprocess.run(
+            [
+                binary,
+                "-app", "480",
+                "-depot", "481",
+                "-manifest", "999",
+                "-manifestfile", str(mf_path),
+                "-depotkeys", str(keys_path),
+                "-dir", str(out_dir),
+                "-cdn-server", "http://127.0.0.1:1",
+                "-intent", str(intent_path),
+                "-filelist", str(broad_fl),
+                "--machine", "--ignore-stdin-eof",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(bad.returncode, 0, bad.stdout + bad.stderr)
+        self.assertIn("does not match", bad.stdout + bad.stderr)
+        self.assertFalse((out_dir / "wanted.txt").exists())
+        self.assertFalse((out_dir / "extra.bin").exists())
+
+        exact_fl = work / "exact.txt"
+        exact_fl.write_text("regex:^wanted\\.txt$\n", encoding="utf-8")
+        good = subprocess.run(
+            [
+                binary,
+                "-app", "480",
+                "-depot", "481",
+                "-manifest", "999",
+                "-manifestfile", str(mf_path),
+                "-depotkeys", str(keys_path),
+                "-dir", str(out_dir),
+                "-cdn-server", "http://127.0.0.1:1",
+                "-intent", str(intent_path),
+                "-filelist", str(exact_fl),
+                "--machine", "--ignore-stdin-eof",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+        self.assertTrue((out_dir / "wanted.txt").is_file())
+        self.assertFalse((out_dir / "extra.bin").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

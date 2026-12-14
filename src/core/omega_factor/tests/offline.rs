@@ -4847,3 +4847,113 @@ async fn cli_resume_preserves_saved_speed_limit_and_explicit_zero_clears_it() {
         "explicit -speed-limit 0 must clear the saved cap"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_regex_intent_rejects_broadened_filter_and_accepts_exact_match() {
+    let wanted = b"wanted content".to_vec();
+    let extra = b"extra unwanted content".to_vec();
+    let (wanted_id, wanted_wire) = make_wire_chunk(&wanted);
+    let (extra_id, extra_wire) = make_wire_chunk(&extra);
+    let manifest_bytes = serialize_manifest(&[
+        TestFile {
+            name: "wanted.txt".into(),
+            content: wanted.clone(),
+            chunks: vec![(
+                wanted_id,
+                SteamAdler32::compute(&wanted).0,
+                wanted.len() as u32,
+                0,
+            )],
+        },
+        TestFile {
+            name: "extra.bin".into(),
+            content: extra.clone(),
+            chunks: vec![(
+                extra_id,
+                SteamAdler32::compute(&extra).0,
+                extra.len() as u32,
+                0,
+            )],
+        },
+    ]);
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/depot/{DEPOT_ID}/chunk/{wanted_id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wanted_wire))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/depot/{DEPOT_ID}/chunk/{extra_id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(extra_wire))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let mut intent = ack_regression_intent("intent-regex-1", MANIFEST_GID);
+    intent.selected_files = vec![r"regex:^wanted\.txt$".to_owned()];
+    let intent_path = dir.path().join("staged_intent.json");
+    std::fs::write(&intent_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+
+    // 1. Broadened regex filter must be rejected BEFORE creating any output or .omega state.
+    let bad_fl = dir.path().join("broad.txt");
+    std::fs::write(&bad_fl, "regex:.*\n").unwrap();
+    let mut bad_args = plain_download_args(&out_dir, MANIFEST_GID, &manifest_path, false);
+    bad_args.extend([
+        "-cdn-server".into(),
+        format!("http://{}", server.address()),
+        "-intent".into(),
+        intent_path.to_str().unwrap().into(),
+        "-filelist".into(),
+        bad_fl.to_str().unwrap().into(),
+    ]);
+    let bad_res = run_worker_args(&bad_args);
+    assert!(
+        !bad_res.status.success(),
+        "broadened regex filter must fail closed: {}",
+        String::from_utf8_lossy(&bad_res.stdout)
+    );
+    let bad_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&bad_res.stdout),
+        String::from_utf8_lossy(&bad_res.stderr)
+    );
+    assert!(bad_out.contains("does not match"), "{bad_out}");
+    assert!(!out_dir.join("wanted.txt").exists());
+    assert!(!out_dir.join("extra.bin").exists());
+    assert!(!out_dir.join(".omega/job.json").exists());
+
+    // 2. Exact matching regex filter succeeds and installs only wanted.txt.
+    let good_fl = dir.path().join("exact.txt");
+    std::fs::write(&good_fl, "regex:^wanted\\.txt$\n").unwrap();
+    let mut good_args = plain_download_args(&out_dir, MANIFEST_GID, &manifest_path, false);
+    good_args.extend([
+        "-cdn-server".into(),
+        format!("http://{}", server.address()),
+        "-intent".into(),
+        intent_path.to_str().unwrap().into(),
+        "-filelist".into(),
+        good_fl.to_str().unwrap().into(),
+    ]);
+    let good_res = run_worker_args(&good_args);
+    assert!(
+        good_res.status.success(),
+        "matching regex filter must succeed: {}\n{}",
+        String::from_utf8_lossy(&good_res.stdout),
+        String::from_utf8_lossy(&good_res.stderr)
+    );
+    assert_eq!(std::fs::read(out_dir.join("wanted.txt")).unwrap(), wanted);
+    assert!(
+        !out_dir.join("extra.bin").exists(),
+        "extra.bin must remain excluded"
+    );
+    let saved_fl = std::fs::read_to_string(out_dir.join(".omega/filelist.txt")).unwrap();
+    assert_eq!(saved_fl, "regex:^wanted\\.txt$\n");
+}
