@@ -582,8 +582,9 @@ async fn fetch_ws_cm_server_via_proxy(
 ) -> std::result::Result<(String, u16), String> {
     let client = crate::fetcher::build_client(Some(proxy_url))
         .map_err(|e| format!("proxied CM directory client failed: {e}"))?;
-    let url =
-        format!("https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cellid={cell_id}");
+    let url = format!(
+        "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cellid={cell_id}"
+    );
     let resp = tokio::time::timeout(Duration::from_secs(15), client.get(&url).send())
         .await
         .map_err(|_| "CM server list timed out".to_owned())?

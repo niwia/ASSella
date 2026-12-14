@@ -286,8 +286,7 @@ impl InstallIntent {
                             .to_owned(),
                     );
                 }
-                let want: HashSet<&str> =
-                    self.selected_files.iter().map(|s| s.as_str()).collect();
+                let want: HashSet<&str> = self.selected_files.iter().map(|s| s.as_str()).collect();
                 let got: HashSet<&str> = lines.iter().map(|s| s.as_str()).collect();
                 if want != got {
                     return Err(format!(

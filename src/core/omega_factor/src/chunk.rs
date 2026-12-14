@@ -160,14 +160,24 @@ fn decompress(data: &[u8], expected_size: u32) -> Result<Vec<u8>, ChunkError> {
             stream.extend_from_slice(&(expected_size as u64).to_le_bytes());
             stream.extend_from_slice(lzma_data);
             let mut output = BoundedWriter::new(expected_size as usize);
-            lzma_rs::lzma_decompress(&mut std::io::Cursor::new(&stream), &mut output)
-                .map_err(|e| output.size_err(expected_size).unwrap_or_else(|| ChunkError::Io(std::io::Error::other(e))))?;
+            lzma_rs::lzma_decompress(&mut std::io::Cursor::new(&stream), &mut output).map_err(
+                |e| {
+                    output
+                        .size_err(expected_size)
+                        .unwrap_or_else(|| ChunkError::Io(std::io::Error::other(e)))
+                },
+            )?;
             Ok(output.into_vec())
         }
         ChunkCompression::Lzma => {
             let mut output = BoundedWriter::new(expected_size as usize);
-            lzma_rs::lzma_decompress(&mut std::io::Cursor::new(data), &mut output)
-                .map_err(|e| output.size_err(expected_size).unwrap_or_else(|| ChunkError::Io(std::io::Error::other(e))))?;
+            lzma_rs::lzma_decompress(&mut std::io::Cursor::new(data), &mut output).map_err(
+                |e| {
+                    output
+                        .size_err(expected_size)
+                        .unwrap_or_else(|| ChunkError::Io(std::io::Error::other(e)))
+                },
+            )?;
             Ok(output.into_vec())
         }
         ChunkCompression::Zip => {
@@ -393,6 +403,9 @@ mod tests {
         }
         let zip_bytes = cursor.into_inner();
         let err = decompress(&zip_bytes, 128).unwrap_err();
-        assert!(matches!(err, ChunkError::SizeMismatch { expected: 128, .. }));
+        assert!(matches!(
+            err,
+            ChunkError::SizeMismatch { expected: 128, .. }
+        ));
     }
 }

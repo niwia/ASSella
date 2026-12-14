@@ -73,11 +73,8 @@ mod tests {
 
     #[test]
     fn regex_matches_case_insensitively_like_legacy_ddm() {
-        let f = FileFilter::from_filelist(&[
-            "regex:^data/.*\\.txt$".into(),
-            "bin/Game.exe".into(),
-        ])
-        .unwrap();
+        let f = FileFilter::from_filelist(&["regex:^data/.*\\.txt$".into(), "bin/Game.exe".into()])
+            .unwrap();
         assert!(f.matches("Data/Example.TXT"));
         assert!(f.matches("Data\\Sub\\Note.Txt"));
         assert!(f.matches("bin\\Game.exe"));
