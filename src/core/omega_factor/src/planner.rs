@@ -491,38 +491,52 @@ fn chunk_matches(f: &File, buf: &mut [u8], off: u64, id: &[u8; 20]) -> bool {
 }
 
 /// True only when `path` is a regular file with exact size + SHA-1 match.
-pub fn file_matches_sha1(path: &Path, expected_size: u64, sha_content: Option<&[u8; 20]>) -> bool {
+/// Also returns the exact number of bytes read and hashed.
+pub fn verify_file_sha1_counted(
+    path: &Path,
+    expected_size: u64,
+    sha_content: Option<&[u8; 20]>,
+) -> (bool, u64) {
     let Some(expected_sha) = sha_content else {
-        return false;
+        return (false, 0);
     };
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
+        return (false, 0);
     };
     if !meta.file_type().is_file() || meta.len() != expected_size {
-        return false;
+        return (false, 0);
     }
     let Some(mut f) = open_regular_readonly(path) else {
-        return false;
+        return (false, 0);
     };
     let mut hasher = Sha1::new();
     let mut buf = vec![0u8; HASH_READ_BUFFER];
+    let mut hashed_bytes = 0u64;
     loop {
         match f.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(_) => return false,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                hashed_bytes = hashed_bytes.saturating_add(n as u64);
+            }
+            Err(_) => return (false, hashed_bytes),
         }
     }
     let actual: [u8; 20] = hasher.finalize().into();
-    actual == *expected_sha
+    (actual == *expected_sha, hashed_bytes)
 }
 
-/// Result of a single-pass file probe: whole-file digest outcome plus, per
-/// manifest chunk (same order as `chunks`), whether the bytes at that
-/// chunk's offset in the existing file hash to the chunk ID.
+/// True only when `path` is a regular file with exact size + SHA-1 match.
+pub fn file_matches_sha1(path: &Path, expected_size: u64, sha_content: Option<&[u8; 20]>) -> bool {
+    verify_file_sha1_counted(path, expected_size, sha_content).0
+}
+
+/// Result of a single-pass file probe: whole-file digest outcome, exact byte
+/// count actually read/hashed, plus per-manifest chunk positional match flags.
 pub struct Sha1Probe {
     pub whole_matches: bool,
     pub positional: Vec<bool>,
+    pub hashed_bytes: u64,
 }
 
 /// One sequential read feeding both the whole-file SHA-1 and every chunk's
@@ -563,6 +577,7 @@ pub fn probe_file_sha1(
             return Some(Sha1Probe {
                 whole_matches: false,
                 positional,
+                hashed_bytes: 0,
             });
         }
     };
@@ -571,12 +586,14 @@ pub fn probe_file_sha1(
         return Some(Sha1Probe {
             whole_matches: false,
             positional,
+            hashed_bytes: 0,
         });
     };
 
     let unidentified = [0u8; 20];
     let mut whole_hasher = Sha1::new();
     let mut buf = vec![0u8; HASH_READ_BUFFER];
+    let mut hashed_bytes = 0u64;
     let mut read_failed = false;
     for (idx, chunk) in chunks.iter().enumerate() {
         if read_failed {
@@ -596,6 +613,7 @@ pub fn probe_file_sha1(
                 Ok(n) => {
                     whole_hasher.update(&buf[..n]);
                     chunk_hasher.update(&buf[..n]);
+                    hashed_bytes = hashed_bytes.saturating_add(n as u64);
                     remaining -= n as u64;
                 }
             }
@@ -612,6 +630,7 @@ pub fn probe_file_sha1(
     Some(Sha1Probe {
         whole_matches,
         positional,
+        hashed_bytes,
     })
 }
 
@@ -1122,21 +1141,24 @@ mod tests {
         let probe = probe_file_sha1(&path, 12, Some(&whole_sha), &chunks, &offsets).unwrap();
         assert!(!probe.whole_matches);
         assert_eq!(probe.positional, vec![true, false, true]);
+        assert_eq!(probe.hashed_bytes, 12);
 
         // Intact file: whole digest and every chunk match.
         std::fs::write(&path, b"aaaabbbbcccc").unwrap();
         let probe = probe_file_sha1(&path, 12, Some(&whole_sha), &chunks, &offsets).unwrap();
         assert!(probe.whole_matches);
         assert_eq!(probe.positional, vec![true, true, true]);
+        assert_eq!(probe.hashed_bytes, 12);
 
         // Non-contiguous layout and missing expected SHA fall back (None).
         assert!(probe_file_sha1(&path, 12, Some(&whole_sha), &chunks, &[0, 8, 16]).is_none());
         assert!(probe_file_sha1(&path, 12, None, &chunks, &offsets).is_none());
-        // Missing file: definitive all-false probe, not a fallback.
+        // Missing file: definitive all-false probe, 0 bytes hashed.
         let missing = dir.path().join("missing.bin");
         let probe = probe_file_sha1(&missing, 12, Some(&whole_sha), &chunks, &offsets).unwrap();
         assert!(!probe.whole_matches);
         assert_eq!(probe.positional, vec![false, false, false]);
+        assert_eq!(probe.hashed_bytes, 0);
     }
 
     #[test]

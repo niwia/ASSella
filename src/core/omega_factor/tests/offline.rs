@@ -308,16 +308,30 @@ async fn downloads_fresh_depot_end_to_end() {
         )),
         "expected a FilePlan with fetch_wire_bytes > 0"
     );
-    let verified = events.iter().find_map(|e| {
+    let verified_first = events.iter().find_map(|e| {
         if let OmegaEvent::Progress { verified_bytes, .. } = e {
             Some(*verified_bytes)
         } else {
             None
         }
     });
-    assert!(
-        verified.unwrap_or(0) > 0,
-        "final assembled-file SHA-1 verification should count as verified_bytes"
+    assert_eq!(
+        verified_first,
+        Some(0),
+        "missing destination must contribute 0 initial verified_bytes"
+    );
+    let verified_final = events.iter().rev().find_map(|e| {
+        if let OmegaEvent::Progress { verified_bytes, .. } = e {
+            Some(*verified_bytes)
+        } else {
+            None
+        }
+    });
+    let expected_verified: u64 = expected.iter().map(|(_, b)| b.len() as u64).sum();
+    assert_eq!(
+        verified_final,
+        Some(expected_verified),
+        "final assembled-file SHA-1 verification should equal exact bytes hashed"
     );
 
     // ASSella/DepotDownloaderMod compat artifacts: flat manifest + .sha.
@@ -5667,4 +5681,143 @@ async fn cli_resume_lancache_under_proxy_converts_to_directory_with_saved_cell()
         saw_steam_dir.load(std::sync::atomic::Ordering::SeqCst),
         "expected proxied directory traffic to hit proxy trap"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn job_plan_cross_depot_ownership_and_accurate_verify_bytes() {
+    let f_a = pattern(11, 24_576);
+    let f_shared = pattern(22, 16_384);
+    let (id_a, w_a) = make_wire_chunk(&f_a);
+    let (id_s, w_s) = make_wire_chunk(&f_shared);
+
+    let m_a = serialize_manifest_for(
+        &[
+            TestFile {
+                name: "a_only.bin".into(),
+                content: f_a.clone(),
+                chunks: vec![(id_a, SteamAdler32::compute(&f_a).0, f_a.len() as u32, 0)],
+            },
+            TestFile {
+                name: "shared.bin".into(),
+                content: f_shared.clone(),
+                chunks: vec![(
+                    id_s,
+                    SteamAdler32::compute(&f_shared).0,
+                    f_shared.len() as u32,
+                    0,
+                )],
+            },
+        ],
+        DEPOT_ID,
+        MANIFEST_GID,
+    );
+    let m_b = serialize_manifest_for(
+        &[TestFile {
+            name: "shared.bin".into(),
+            content: f_shared.clone(),
+            chunks: vec![(
+                id_s,
+                SteamAdler32::compute(&f_shared).0,
+                f_shared.len() as u32,
+                0,
+            )],
+        }],
+        732,
+        424243,
+    );
+
+    let cdn = MockServer::start().await;
+    for (did, cid, wire) in [(DEPOT_ID, &id_a, &w_a), (732, &id_s, &w_s)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/depot/{did}/chunk/{cid}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(wire.clone()))
+            .mount(&cdn)
+            .await;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let p_a = tmp.path().join("731.manifest");
+    let p_b = tmp.path().join("732.manifest");
+    std::fs::write(&p_a, &m_a).unwrap();
+    std::fs::write(&p_b, &m_b).unwrap();
+    let out = tmp.path().join("out");
+
+    // 1. Fresh multi-depot install with overlap: JobPlan counts each owned file once,
+    //    and missing destinations contribute 0 initial verify bytes (1x total).
+    let make_req = |verify: bool| {
+        let mut req = JobRequest::new(480, out.clone());
+        req.depots = vec![
+            DepotSpec {
+                depot_id: DEPOT_ID,
+                manifest_id: MANIFEST_GID,
+                manifest_path: p_a.clone(),
+                key_hex: hex(&KEY),
+            },
+            DepotSpec {
+                depot_id: 732,
+                manifest_id: 424243,
+                manifest_path: p_b.clone(),
+                key_hex: hex(&KEY),
+            },
+        ];
+        req.verify = verify;
+        req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+            "http://{}",
+            cdn.address()
+        ))
+        .unwrap()]);
+        req
+    };
+
+    let expected_total = (f_a.len() + f_shared.len()) as u64;
+    let (tx1, d1) = drain_events();
+    let rep1 = omega_factor::run_job(make_req(false), Control::new(2), tx1)
+        .await
+        .unwrap();
+    assert!(rep1.success());
+    let ev1 = d1.await.unwrap();
+    assert!(ev1.iter().any(|e| matches!(
+        e,
+        OmegaEvent::JobPlan {
+            depots: 2,
+            total_bytes,
+            total_files: 2,
+            ..
+        } if *total_bytes == expected_total
+    )));
+    assert!(ev1.iter().any(|e| matches!(
+        e,
+        OmegaEvent::JobFinished { verified_bytes, .. } if *verified_bytes == expected_total
+    )));
+
+    // 2. Stat-hint clean rerun hashes 0 bytes.
+    let (tx2, d2) = drain_events();
+    let rep2 = omega_factor::run_job(make_req(false), Control::new(2), tx2)
+        .await
+        .unwrap();
+    assert!(rep2.success());
+    let ev2 = d2.await.unwrap();
+    assert!(ev2.iter().any(|e| matches!(
+        e,
+        OmegaEvent::JobFinished {
+            verified_bytes: 0,
+            wire_bytes: 0,
+            ..
+        }
+    )));
+
+    // 3. Tamper one file + verify=true: probe hashes full content (1x),
+    //    repair + post-write verify hashes it again (2x) while intact sibling is 1x.
+    std::fs::write(out.join("a_only.bin"), vec![0xAA; f_a.len()]).unwrap();
+    let (tx3, d3) = drain_events();
+    let rep3 = omega_factor::run_job(make_req(true), Control::new(2), tx3)
+        .await
+        .unwrap();
+    assert!(rep3.success());
+    let ev3 = d3.await.unwrap();
+    let expected_ver3 = (f_a.len() * 2 + f_shared.len()) as u64;
+    assert!(ev3.iter().any(|e| matches!(
+        e,
+        OmegaEvent::JobFinished { verified_bytes, .. } if *verified_bytes == expected_ver3
+    )));
 }

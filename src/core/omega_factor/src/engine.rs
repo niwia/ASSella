@@ -53,11 +53,11 @@ use crate::journal::{
     compact_journal, file_stat_hints, incomplete_completed_files, replay, JournalWriter, Record,
 };
 use crate::planner::{
-    build_cas, chunk_offsets, copy_coalesced_runs, create_symlink_scoped, file_matches_sha1,
-    file_mtime_ns, load_chunk_idx, load_previous_manifest, metadata_mtime_ns, plan_file_reuse_in,
-    probe_file_sha1, prune_removed_files_in, reconcile_executable, remove_stale_symlink,
-    sanitize_rel_path, sync_and_rename, verify_open_file_sha1, Cas, ChunkSource, ReuseRequest,
-    SymlinkOutcome,
+    build_cas, chunk_offsets, copy_coalesced_runs, create_symlink_scoped, file_mtime_ns,
+    load_chunk_idx, load_previous_manifest, metadata_mtime_ns, plan_file_reuse_in, probe_file_sha1,
+    prune_removed_files_in, reconcile_executable, remove_stale_symlink, sanitize_rel_path,
+    sync_and_rename, verify_file_sha1_counted, verify_open_file_sha1, Cas, ChunkSource,
+    ReuseRequest, SymlinkOutcome,
 };
 use crate::session::{AnonymousTokenBroker, TokenBroker};
 
@@ -83,9 +83,9 @@ const PHASE_EVENT_MIN_BYTES: u64 = 32 * 1024 * 1024;
 const PROGRESS_INTERVAL_MS: u64 = 250;
 
 /// Hash-probe outcome: (skipped mtime if the installed file is already
-/// valid, whether the file was hashed, per-chunk positional matches for
-/// the planner when the probe ran but the file differs).
-type ProbeOutcome = std::result::Result<(Option<Option<u128>>, bool, Option<Vec<bool>>), String>;
+/// valid, exact bytes hashed, per-chunk positional matches for the planner
+/// when the probe ran but the file differs).
+type ProbeOutcome = std::result::Result<(Option<Option<u128>>, u64, Option<Vec<bool>>), String>;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -333,6 +333,14 @@ pub enum OmegaEvent {
         /// 0 is ambiguous between those routes.
         server_source: &'static str,
     },
+    /// Authoritative job-wide planned totals emitted once upfront after
+    /// manifest parsing, filtering, and cross-depot ownership resolution.
+    JobPlan {
+        depots: usize,
+        total_bytes: u64,
+        total_compressed_bytes: u64,
+        total_files: u64,
+    },
     DepotStarted {
         depot_id: u32,
         manifest_id: u64,
@@ -376,6 +384,13 @@ pub enum OmegaEvent {
         reused_bytes: u64,
         /// Cumulative planned fetch wire bytes (sum of `FilePlan` so far).
         planned_wire_bytes: u64,
+        /// Cumulative useful planned wire bytes whose chunk writes have
+        /// finished (retries and duplicates excluded), for incremental ETA.
+        #[serde(default)]
+        completed_wire_bytes: u64,
+        /// Files in this depot whose local planning/skip decision is done.
+        #[serde(default)]
+        planned_files: u64,
         /// Configured job-global speed cap in bytes/sec currently in
         /// effect (0 = unlimited), reported verbatim for display.
         speed_limit_bps: u64,
@@ -398,6 +413,8 @@ pub enum OmegaEvent {
         depot_id: u32,
         bytes: u64,
         wire_bytes_total: u64,
+        #[serde(default)]
+        useful_wire_bytes: u64,
     },
     ChunkFailed {
         depot_id: u32,
@@ -420,6 +437,8 @@ pub enum OmegaEvent {
         wire_bytes: u64,
         chunks_fetched: u64,
         retries: u64,
+        #[serde(default)]
+        verified_bytes: u64,
         requested_route: &'static str,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effective_route: Option<&'static str>,
@@ -1876,7 +1895,12 @@ pub async fn run_job(
         }
     }
     let path_owners_map = plan.owners;
+    let mut job_total_bytes = 0u64;
+    let mut job_total_compressed_bytes = 0u64;
+    let mut job_total_files = 0u64;
     for prep in &prepared {
+        job_total_compressed_bytes = job_total_compressed_bytes
+            .saturating_add(prep.manifest.total_compressed_size.unwrap_or(0));
         for f in &prep.manifest.files {
             if !ownership_filter.matches(&f.filename) {
                 continue;
@@ -1886,6 +1910,8 @@ pub async fn run_job(
                     continue;
                 }
             }
+            job_total_bytes = job_total_bytes.saturating_add(f.size);
+            job_total_files = job_total_files.saturating_add(1);
             for c in &f.chunks {
                 if c.id.0 == [0u8; 20] {
                     continue;
@@ -1900,6 +1926,14 @@ pub async fn run_job(
             }
         }
     }
+    let _ = events
+        .send(OmegaEvent::JobPlan {
+            depots: prepared.len(),
+            total_bytes: job_total_bytes,
+            total_compressed_bytes: job_total_compressed_bytes,
+            total_files: job_total_files,
+        })
+        .await;
     // Drop entries with count == 1 so unique chunks occupy zero cache entries.
     chunk_counts.retain(|_, count| *count > 1);
     let path_owners = Arc::new(path_owners_map);
@@ -1920,6 +1954,7 @@ pub async fn run_job(
     let cpu_sem = Arc::new(Semaphore::new(cpu_threads));
     let prior_records = Arc::new(prior_records);
 
+    let job_verified_bytes = Arc::new(AtomicU64::new(0));
     let mut set: JoinSet<DepotRunResult> = JoinSet::new();
     for prep in prepared {
         let install_order = plan.orders[&prep.spec.depot_id];
@@ -1941,6 +1976,7 @@ pub async fn run_job(
             prior_records: prior_records.clone(),
             filelist_lines: filelist_lines.clone(),
             path_owners: path_owners.clone(),
+            job_verified_bytes: job_verified_bytes.clone(),
             verify: req.verify,
             non_atomic: req.non_atomic,
         };
@@ -2155,6 +2191,7 @@ pub async fn run_job(
             wire_bytes: report.wire_bytes,
             chunks_fetched: report.chunks_fetched,
             retries: report.retries,
+            verified_bytes: job_verified_bytes.load(Ordering::Relaxed),
             requested_route: route_st.requested_route,
             effective_route: route_st.effective_route,
             requested_cell_id: route_st.requested_cell_id,
@@ -2186,6 +2223,7 @@ struct DepotCtx {
     prior_records: Arc<Vec<Record>>,
     filelist_lines: Option<Vec<String>>,
     path_owners: Arc<HashMap<PathBuf, u32>>,
+    job_verified_bytes: Arc<AtomicU64>,
     verify: bool,
     non_atomic: bool,
 }
@@ -2386,6 +2424,8 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
     let verified_bytes = Arc::new(AtomicU64::new(0));
     let reused_bytes_total = Arc::new(AtomicU64::new(0));
     let planned_wire_bytes = Arc::new(AtomicU64::new(0));
+    let completed_wire_bytes = Arc::new(AtomicU64::new(0));
+    let planned_files = Arc::new(AtomicU64::new(0));
     let mut files_completed = 0u64;
     let mut files_skipped = 0u64;
     let mut bytes_downloaded = 0u64;
@@ -2463,8 +2503,11 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             let completed_bytes_c = completed_bytes.clone();
             let progress_last_c = progress_last_ms.clone();
             let verified_c = verified_bytes.clone();
+            let job_verified_c = ctx.job_verified_bytes.clone();
             let reused_c = reused_bytes_total.clone();
             let planned_c = planned_wire_bytes.clone();
+            let completed_wire_c = completed_wire_bytes.clone();
+            let planned_files_c = planned_files.clone();
             let depot_cancel_c = depot_cancel.clone();
             let depot_id_u32 = ctx.spec.depot_id;
             let verify = ctx.verify;
@@ -2495,8 +2538,11 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                     completed_bytes: completed_bytes_c,
                     progress_last_ms: progress_last_c,
                     verified_bytes: verified_c,
+                    job_verified_bytes: job_verified_c,
                     reused_bytes_total: reused_c,
                     planned_wire_bytes: planned_c,
+                    completed_wire_bytes: completed_wire_c,
+                    planned_files: planned_files_c,
                     total_bytes,
                     journal_skip_files,
                     stat_hints,
@@ -2595,6 +2641,8 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                         verified_bytes: verified_bytes.load(Ordering::Relaxed),
                         reused_bytes: reused_bytes_total.load(Ordering::Relaxed),
                         planned_wire_bytes: planned_wire_bytes.load(Ordering::Relaxed),
+                        completed_wire_bytes: completed_wire_bytes.load(Ordering::Relaxed),
+                        planned_files: planned_files.load(Ordering::Relaxed),
                         speed_limit_bps: ctx.control.speed_limit(),
                         current_concurrency: ctx.control.limit(),
                     })
@@ -2627,6 +2675,8 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
             verified_bytes: verified_bytes.load(Ordering::Relaxed),
             reused_bytes: reused_bytes_total.load(Ordering::Relaxed),
             planned_wire_bytes: planned_wire_bytes.load(Ordering::Relaxed),
+            completed_wire_bytes: completed_wire_bytes.load(Ordering::Relaxed),
+            planned_files: total_files,
             speed_limit_bps: ctx.control.speed_limit(),
             current_concurrency: ctx.control.limit(),
         })
@@ -2712,8 +2762,11 @@ struct FileTask {
     completed_bytes: Arc<AtomicU64>,
     progress_last_ms: Arc<AtomicU64>,
     verified_bytes: Arc<AtomicU64>,
+    job_verified_bytes: Arc<AtomicU64>,
     reused_bytes_total: Arc<AtomicU64>,
     planned_wire_bytes: Arc<AtomicU64>,
+    completed_wire_bytes: Arc<AtomicU64>,
+    planned_files: Arc<AtomicU64>,
     total_bytes: u64,
     journal_skip_files: Arc<HashSet<String>>,
     stat_hints: Arc<HashMap<String, (u64, u128)>>,
@@ -2743,6 +2796,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         .await
         .map_err(|e| format!("symlink task failed: {e}"))?
         .map_err(|e| format!("symlink {}: {e}", task.norm_name))?;
+        task.planned_files.fetch_add(1, Ordering::Relaxed);
         return Ok(match outcome {
             SymlinkOutcome::Created => FileOutcome::Completed {
                 name: task.norm_name,
@@ -2784,6 +2838,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         .await
         .map_err(|e| format!("empty file task panicked: {e}"))??;
 
+        task.planned_files.fetch_add(1, Ordering::Relaxed);
         return Ok(if already_empty {
             FileOutcome::Skipped {
                 name: task.norm_name,
@@ -2826,7 +2881,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
             .await;
     }
 
-    let (skipped_mtime, hashed_for_verify, dest_positional) = {
+    let (skipped_mtime, initial_hashed_bytes, dest_positional) = {
         let _cpu = task
             .cpu_sem
             .acquire()
@@ -2842,7 +2897,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                     if meta.file_type().is_file() && meta.len() == expected_size {
                         reconcile_executable(&dest_check, flags)
                             .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                        return Ok((Some(file_mtime_ns(&dest_check)), false, None));
+                        return Ok((Some(file_mtime_ns(&dest_check)), 0, None));
                     }
                 }
             }
@@ -2855,12 +2910,11 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                         {
                             reconcile_executable(&dest_check, flags)
                                 .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                            return Ok((Some(file_mtime_ns(&dest_check)), false, None));
+                            return Ok((Some(file_mtime_ns(&dest_check)), 0, None));
                         }
                     }
                 }
             }
-            let hashed = sha_content.is_some();
             // Single-pass probe: one sequential read yields both the
             // whole-file verdict and per-chunk positional matches, so a
             // changed-but-reusable file is not re-read by the planner.
@@ -2874,26 +2928,31 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                 if probe.whole_matches {
                     reconcile_executable(&dest_check, flags)
                         .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                    return Ok((Some(file_mtime_ns(&dest_check)), hashed, None));
+                    return Ok((Some(file_mtime_ns(&dest_check)), probe.hashed_bytes, None));
                 }
-                return Ok((None, hashed, Some(probe.positional)));
+                return Ok((None, probe.hashed_bytes, Some(probe.positional)));
             }
-            if file_matches_sha1(&dest_check, expected_size, sha_content.as_ref()) {
+            let (matched, hashed_bytes) =
+                verify_file_sha1_counted(&dest_check, expected_size, sha_content.as_ref());
+            if matched {
                 reconcile_executable(&dest_check, flags)
                     .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                return Ok((Some(file_mtime_ns(&dest_check)), hashed, None));
+                return Ok((Some(file_mtime_ns(&dest_check)), hashed_bytes, None));
             }
-            Ok((None, hashed, None))
+            Ok((None, hashed_bytes, None))
         })
         .await
         .map_err(|e| format!("verify task panicked: {e}"))??
     };
-    if hashed_for_verify {
+    if initial_hashed_bytes > 0 {
         task.verified_bytes
-            .fetch_add(expected_size, Ordering::Relaxed);
+            .fetch_add(initial_hashed_bytes, Ordering::Relaxed);
+        task.job_verified_bytes
+            .fetch_add(initial_hashed_bytes, Ordering::Relaxed);
     }
 
     if let Some(mtime_ns) = skipped_mtime {
+        task.planned_files.fetch_add(1, Ordering::Relaxed);
         task.completed_bytes
             .fetch_add(expected_size, Ordering::Relaxed);
         return Ok(FileOutcome::Skipped {
@@ -3050,6 +3109,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
     });
     task.planned_wire_bytes
         .fetch_add(fetch_wire_bytes, Ordering::Relaxed);
+    let planned_files_now = task.planned_files.fetch_add(1, Ordering::Relaxed) + 1;
     let _ = task
         .events
         .send(OmegaEvent::FilePlan {
@@ -3073,6 +3133,8 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                 verified_bytes: task.verified_bytes.load(Ordering::Relaxed),
                 reused_bytes: task.reused_bytes_total.load(Ordering::Relaxed),
                 planned_wire_bytes: task.planned_wire_bytes.load(Ordering::Relaxed),
+                completed_wire_bytes: task.completed_wire_bytes.load(Ordering::Relaxed),
+                planned_files: planned_files_now,
                 speed_limit_bps: task.fetcher.speed_limit(),
                 current_concurrency: task.fetcher.current_concurrency(),
             })
@@ -3103,6 +3165,8 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
             let verified_c = task.verified_bytes.clone();
             let reused_c = task.reused_bytes_total.clone();
             let planned_c = task.planned_wire_bytes.clone();
+            let completed_wire_c = task.completed_wire_bytes.clone();
+            let planned_files_c = task.planned_files.clone();
             let depot_cancel = task.depot_cancel.clone();
             let total_bytes = task.total_bytes;
             let scope = task.scope.clone();
@@ -3117,6 +3181,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                     result = dedup.get_or_fetch(depot_id, &key, &c, &fetcher, &cpu_sem, &events) => result?,
                 };
                 let written = plain.len() as u64;
+                let chunk_wire = u64::from(c.compressed_size.unwrap_or(c.uncompressed_size));
                 {
                     let _cpu = cpu_sem
                         .acquire()
@@ -3137,11 +3202,14 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                     .map_err(|e| format!("write chunk: {e}"))?;
                 }
                 let done = completed_bytes.fetch_add(written, Ordering::Relaxed) + written;
+                let done_wire =
+                    completed_wire_c.fetch_add(chunk_wire, Ordering::Relaxed) + chunk_wire;
                 let _ = events
                     .send(OmegaEvent::ChunkCompleted {
                         depot_id,
                         bytes: written,
                         wire_bytes_total: fetcher.wire_bytes(),
+                        useful_wire_bytes: chunk_wire,
                     })
                     .await;
                 // Mid-file Progress (throttled): previously drivers only
@@ -3157,6 +3225,8 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                             verified_bytes: verified_c.load(Ordering::Relaxed),
                             reused_bytes: reused_c.load(Ordering::Relaxed),
                             planned_wire_bytes: planned_c.load(Ordering::Relaxed),
+                            completed_wire_bytes: done_wire,
+                            planned_files: planned_files_c.load(Ordering::Relaxed),
                             speed_limit_bps: fetcher.speed_limit(),
                             current_concurrency: fetcher.current_concurrency(),
                         })
@@ -3187,12 +3257,15 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
     let non_atomic = task.non_atomic;
     let name_for_err = task.norm_name.clone();
     let verified_counter = task.verified_bytes.clone();
+    let job_verified_counter = task.job_verified_bytes.clone();
 
     let mtime_ns =
         tokio::task::spawn_blocking(move || -> std::result::Result<Option<u128>, String> {
             if let Some(expected_sha) = sha_content.as_ref() {
                 let ok = verify_open_file_sha1(&out_file, expected_size, expected_sha)
                     .map_err(|e| format!("verify {name_for_err}: {e}"))?;
+                verified_counter.fetch_add(expected_size, Ordering::Relaxed);
+                job_verified_counter.fetch_add(expected_size, Ordering::Relaxed);
                 if !ok {
                     drop(out_file);
                     let _ = std::fs::remove_file(&out_p);
@@ -3203,7 +3276,6 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                         "assembled file '{name_for_err}' failed SHA-1 verification"
                     ));
                 }
-                verified_counter.fetch_add(expected_size, Ordering::Relaxed);
             }
             drop(out_file);
             let current = scope
@@ -3457,6 +3529,8 @@ mod tests {
             verified_bytes: 0,
             reused_bytes: 0,
             planned_wire_bytes: 100,
+            completed_wire_bytes: 0,
+            planned_files: 1,
             speed_limit_bps: 262_144,
             current_concurrency: 3,
         };
