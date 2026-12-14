@@ -1200,8 +1200,6 @@ def _normalize_store_search_item(item: Dict[str, Any]) -> Dict[str, Any]:
         result["app_type"] = item.get("app_type") or type_value
     if item.get("platforms"):
         result["platforms"] = item.get("platforms")
-    if item.get("controller_support"):
-        result["controller_support"] = item.get("controller_support")
     if item.get("tiny_image"):
         result["tiny_image"] = item.get("tiny_image")
     if item.get("header_image"):

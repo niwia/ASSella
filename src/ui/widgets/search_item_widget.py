@@ -1,7 +1,7 @@
 import logging
 
 from PyQt6.QtCore import Qt, QSize
-from PyQt6.QtGui import QPixmap
+from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtWidgets import (
     QWidget,
     QHBoxLayout,
@@ -21,17 +21,6 @@ _TYPE_PILL_COLORS = {
 }
 
 
-def _make_badge(text: str, *, font_size: str = "9px", padding: str = "1px 6px") -> QLabel:
-    lbl = QLabel(text)
-    lbl.setStyleSheet(
-        f"font-size: {font_size}; font-weight: bold; color: rgba(255,255,255,0.75); "
-        f"background-color: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.18); "
-        f"border-radius: 4px; padding: {padding};"
-    )
-    lbl.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-    return lbl
-
-
 def _make_type_pill(label: str, *, font_size: str = "9px") -> QLabel:
     color, bg, border = _TYPE_PILL_COLORS.get(
         label, ("#FFFFFF", "rgba(255,255,255,0.10)", "rgba(255,255,255,0.25)")
@@ -46,33 +35,87 @@ def _make_type_pill(label: str, *, font_size: str = "9px") -> QLabel:
     return lbl
 
 
-def _platform_chip_labels(meta) -> list:
-    """Linux/Win/Mac labels present in meta platforms (never guessed)."""
+# (label, meta keys, oslist token for get_os_icon, base tint before canvas contrast)
+_OS_PLATFORMS = (
+    ("Linux", ("linux",), "linux", "#A5D6A7"),
+    ("Windows", ("windows", "win"), "windows", "#90CAF9"),
+    ("macOS", ("mac", "macos", "osx"), "macos", "#ECEFF1"),
+)
+
+
+def _platform_labels(meta) -> list:
+    """(label, oslist_token, base_tint) for platforms present in meta (never guessed)."""
     platforms = (meta or {}).get("platforms") if isinstance(meta, dict) else None
     if not platforms:
         return []
-    names = set()
     if isinstance(platforms, dict):
         names = {str(k).strip().lower() for k, v in platforms.items() if v}
     elif isinstance(platforms, (list, tuple, set)):
         names = {str(p).strip().lower() for p in platforms if p}
     elif isinstance(platforms, str):
         names = {p.strip().lower() for p in platforms.replace(",", " ").split() if p.strip()}
-    labels = []
-    for keys, label in ((("linux",), "Linux"), (("windows", "win"), "Win"), (("mac", "macos", "osx"), "Mac")):
-        if any(k in names for k in keys) and label not in labels:
-            labels.append(label)
-    return labels
+    else:
+        return []
+    return [
+        (label, token, tint)
+        for label, keys, token, tint in _OS_PLATFORMS
+        if any(k in names for k in keys)
+    ]
 
 
-def _controller_chip_wanted(meta) -> bool:
-    support = (meta or {}).get("controller_support") if isinstance(meta, dict) else None
-    if support is True:
-        return True
-    if isinstance(support, str):
-        lowered = support.strip().lower()
-        return "full" in lowered or "partial" in lowered
-    return False
+def _canvas_color(widget) -> QColor:
+    """Background the OS logos sit on: nearest ancestor/setting, else palette."""
+    node = widget
+    while node is not None:
+        bg = getattr(node, "background_color", None)
+        if bg:
+            color = QColor(str(bg))
+            if color.isValid():
+                return color
+        node = node.parentWidget() if hasattr(node, "parentWidget") else None
+    try:
+        from utils.settings import get_settings
+
+        settings = get_settings()
+        value = settings.value("background_color", "#111318") if settings else None
+        color = QColor(str(value or "#111318"))
+        if color.isValid():
+            return color
+    except Exception:
+        pass
+    try:
+        from PyQt6.QtGui import QPalette
+
+        return widget.palette().color(QPalette.ColorRole.Window)
+    except Exception:
+        return QColor("#111318")
+
+
+def _make_os_logo(owner, label: str, oslist_token: str, base_tint: str):
+    """14x14 tinted OS logo QLabel (HiDPI-sized), or None when no logo exists."""
+    try:
+        from ui.theme import _readable_on
+        from utils.depot_tag_helpers import get_os_icon
+
+        tint = _readable_on(QColor(base_tint), _canvas_color(owner), 3.0)
+        icon = get_os_icon(oslist_token, tint_color=tint)
+        if icon is None:
+            return None
+        dpr = max(1.0, float(owner.devicePixelRatioF())) if owner is not None else 1.0
+        pixmap = icon.pixmap(int(round(14 * dpr)), int(round(14 * dpr)))
+        if pixmap.isNull():
+            return None
+        pixmap.setDevicePixelRatio(dpr)
+        lbl = QLabel()
+        lbl.setPixmap(pixmap)
+        lbl.setFixedSize(14, 14)
+        lbl.setToolTip(label)
+        lbl.setAccessibleName(label)
+        lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        return lbl
+    except Exception as e:
+        logger.debug(f"[SearchWidgets] OS logo for {label} unavailable: {e}")
+        return None
 
 
 def _content_type_label(name: str, meta):
@@ -81,8 +124,8 @@ def _content_type_label(name: str, meta):
     return classify_content_type(meta or {}, name)
 
 
-def _add_badges(row, widget_owner, name: str, meta, *, include_platforms: bool, font_size: str = "9px") -> int:
-    """Add type pill / platform chips / controller chip to ``row``; return count added."""
+def _add_badges(row, widget_owner, name: str, meta, *, font_size: str = "9px") -> int:
+    """Add type pill / OS logos to ``row``; return count added."""
     meta = meta if isinstance(meta, dict) else {}
     count = 0
 
@@ -111,24 +154,26 @@ def _add_badges(row, widget_owner, name: str, meta, *, include_platforms: bool, 
 
     widget_owner.platform_chips = {}
     widget_owner.controller_lbl = None
-    if include_platforms:
-        for plat in _platform_chip_labels(meta):
-            chip = _make_badge(plat, font_size=font_size)
-            if plat == "Linux":
-                chip.setStyleSheet(
-                    f"font-size: {font_size}; font-weight: bold; color: #A5D6A7; "
-                    "background-color: rgba(76,175,80,0.22); border: 1px solid rgba(165,214,167,0.45); "
-                    "border-radius: 4px; padding: 1px 6px;"
-                )
-            row.addWidget(chip, 0, Qt.AlignmentFlag.AlignVCenter)
-            widget_owner.platform_chips[plat] = chip
-            count += 1
-        if _controller_chip_wanted(meta):
-            chip = _make_badge("Controller", font_size=font_size)
-            row.addWidget(chip, 0, Qt.AlignmentFlag.AlignVCenter)
-            widget_owner.controller_lbl = chip
-            widget_owner.controller_chip = chip
-            count += 1
+    for plat, token, tint in _platform_labels(meta):
+        logo = _make_os_logo(widget_owner, plat, token, tint)
+        if logo is None:
+            continue
+        if plat == "Linux":
+            pill = QWidget()
+            pill.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            pill.setStyleSheet(
+                "background-color: rgba(76,175,80,0.22); "
+                "border: 1px solid rgba(165,214,167,0.45); border-radius: 4px;"
+            )
+            pill_layout = QHBoxLayout(pill)
+            pill_layout.setContentsMargins(2, 1, 2, 1)
+            pill_layout.setSpacing(0)
+            pill_layout.addWidget(logo)
+            row.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        else:
+            row.addWidget(logo, 0, Qt.AlignmentFlag.AlignVCenter)
+        widget_owner.platform_chips[plat] = logo
+        count += 1
     widget_owner.platform_lbls = widget_owner.platform_chips
     return count
 
@@ -218,18 +263,18 @@ class SearchItemWidget(QWidget):
         self.badges_widget = None
         if compact:
             # Top-bar rows are height-fixed: tiny inline pill only, no extra row.
-            _add_badges(name_row, self, name, self.meta, include_platforms=False, font_size="8px")
+            _add_badges(name_row, self, name, self.meta, font_size="8px")
 
         name_row.addStretch()
         info_col.addLayout(name_row)
 
         if not compact:
-            # Dedicated badge slot: content-type pill + platform/controller chips.
+            # Dedicated badge slot: content-type pill + OS logos.
             badges_widget = QWidget()
             badges_row = QHBoxLayout(badges_widget)
             badges_row.setContentsMargins(0, 0, 0, 0)
             badges_row.setSpacing(6)
-            badge_count = _add_badges(badges_row, self, name, self.meta, include_platforms=True)
+            badge_count = _add_badges(badges_row, self, name, self.meta)
             badges_row.addStretch()
             badges_widget.setVisible(badge_count > 0)
             self.badges_widget = badges_widget
@@ -441,7 +486,7 @@ class SearchTileWidget(QWidget):
         self.name_lbl.setWordWrap(False)
         content_layout.addWidget(self.name_lbl)
 
-        # Dedicated badge slot: content-type pill + platform/controller chips.
+        # Dedicated badge slot: content-type pill + OS logos.
         self.type_lbl = QLabel()
         self.type_lbl.hide()
         self.content_type_lbl = self.type_lbl
@@ -451,7 +496,7 @@ class SearchTileWidget(QWidget):
         badges_row = QHBoxLayout(badges_widget)
         badges_row.setContentsMargins(0, 0, 0, 0)
         badges_row.setSpacing(4)
-        badge_count = _add_badges(badges_row, self, name, self.meta, include_platforms=True)
+        badge_count = _add_badges(badges_row, self, name, self.meta)
         badges_row.addStretch()
         badges_widget.setVisible(badge_count > 0)
         self.badges_widget = badges_widget
@@ -549,13 +594,13 @@ class SearchCompactWidget(QWidget):
         self.name_lbl.setWordWrap(False)
         layout.addWidget(self.name_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
 
-        # Tiny inline content-type tag only (no platform/controller chips).
+        # Tiny inline content-type tag + OS logos (no text chips).
         self.type_lbl = QLabel()
         self.type_lbl.hide()
         self.content_type_lbl = self.type_lbl
         self.platform_chips = {}
         self.controller_lbl = None
-        _add_badges(layout, self, name, self.meta, include_platforms=False, font_size="8px")
+        _add_badges(layout, self, name, self.meta, font_size="8px")
 
         # App ID
         self.appid_lbl = QLabel(f"App ID: {app_id}")

@@ -207,8 +207,6 @@ def build_search_item_meta(item: Dict[str, Any]) -> Dict[str, Any]:
     platforms = item.get("platforms")
     if platforms:
         meta["platforms"] = dict(platforms) if isinstance(platforms, dict) else platforms
-    if item.get("controller_support"):
-        meta["controller_support"] = item.get("controller_support")
     if item.get("header_image"):
         meta["header_image"] = item.get("header_image")
     if item.get("tiny_image"):

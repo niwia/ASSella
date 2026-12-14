@@ -112,7 +112,7 @@ def main():
     search._on_item_clicked(item)
     check(window.fetch_requests == ["10"], "selected AppID starts the existing fetch path")
 
-    print("=== search widgets show type/platform badges only from meta ===")
+    print("=== search widgets show type pill / OS logos only from meta ===")
     from ui.widgets.search_item_widget import SearchItemWidget, SearchTileWidget, SearchCompactWidget
 
     base_game = SearchItemWidget(
@@ -121,8 +121,8 @@ def main():
         parent=window,
     )
     check(base_game.type_lbl.text() == "" and base_game.type_lbl.isHidden(), "base game has no content-type pill")
-    check(not base_game.platform_chips, "platforms absent -> no platform chips guessed")
-    check(base_game.controller_lbl is None, "no controller_support -> no controller chip")
+    check(not base_game.platform_chips, "platforms absent -> no OS logos guessed")
+    check(base_game.controller_lbl is None, "no controller chip without controller_support")
 
     dlc_game = SearchItemWidget(
         "Cool Game DLC Pack", "20", False,
@@ -133,10 +133,18 @@ def main():
         parent=window,
     )
     check(dlc_game.type_lbl.text() == "DLC" and not dlc_game.type_lbl.isHidden(), "dlc meta shows the DLC pill")
-    check(set(dlc_game.platform_chips) == {"Linux", "Win"}, "platform chips shown only for supported platforms")
-    check("#A5D6A7" in dlc_game.platform_chips["Linux"].styleSheet(), "Linux chip is highlighted")
-    check(dlc_game.controller_lbl is not None and dlc_game.controller_lbl.text() == "Controller",
-          "full controller_support shows the Controller chip")
+    check(set(dlc_game.platform_chips) == {"Linux", "Windows"}, "OS logos shown only for supported platforms")
+    check(dlc_game.platform_chips["Linux"].toolTip() == "Linux"
+          and dlc_game.platform_chips["Linux"].accessibleName() == "Linux", "Linux logo tooltip/accessible name")
+    check(dlc_game.platform_chips["Windows"].toolTip() == "Windows"
+          and dlc_game.platform_chips["Windows"].accessibleName() == "Windows", "Windows logo tooltip/accessible name")
+    check(all(not w.text() and w.pixmap() is not None and not w.pixmap().isNull()
+              for w in dlc_game.platform_chips.values()),
+          "platform logos are icons, not text chips")
+    check("76,175,80" in dlc_game.platform_chips["Linux"].parentWidget().styleSheet(),
+          "Linux logo sits on the green highlight pill")
+    check(dlc_game.controller_lbl is None and not hasattr(dlc_game, "controller_chip"),
+          "no Controller chip even with full controller_support")
 
     soundtrack = SearchItemWidget("Cool Game Soundtrack", "30", False, parent=window)
     check(soundtrack.type_lbl.text() == "Soundtrack", "title marker shows the Soundtrack pill without meta")
@@ -147,7 +155,9 @@ def main():
         parent=window,
     )
     check(tile.type_lbl.text() == "Demo", "tile shows the Demo pill from meta type")
-    check(set(tile.platform_chips) == {"Linux"}, "tile shows the Linux chip from meta platforms")
+    check(set(tile.platform_chips) == {"Linux"}, "tile shows the Linux logo from meta platforms")
+    check(tile.platform_chips["Linux"].toolTip() == "Linux"
+          and not tile.platform_chips["Linux"].text(), "tile Linux logo is an icon with a tooltip")
 
     compact_row = SearchCompactWidget(
         "Cool Game Demo", "50", False,
@@ -156,10 +166,14 @@ def main():
     )
     check(compact_row.type_lbl.text() == "Demo" and not compact_row.type_lbl.isHidden(),
           "compact widget shows a tiny type tag")
-    check(not compact_row.platform_chips and compact_row.controller_lbl is None,
-          "compact widget shows no platform/controller chips")
+    check(set(compact_row.platform_chips) == {"Linux"}
+          and compact_row.platform_chips["Linux"].toolTip() == "Linux"
+          and not compact_row.platform_chips["Linux"].text(),
+          "compact widget shows the tiny Linux logo (no text chip)")
+    check(compact_row.controller_lbl is None, "compact widget shows no controller chip")
     plain_row = SearchCompactWidget("Cool Game", "10", False, parent=window)
     check(plain_row.type_lbl.text() == "" and plain_row.type_lbl.isHidden(), "compact base game has no type tag")
+    check(not plain_row.platform_chips, "compact widget without platforms shows no OS logo")
 
     print("=== top-bar results forward meta to the widget ===")
     fetched = []
@@ -180,6 +194,9 @@ def main():
           "top-bar widget receives the result header_image in meta")
     check(top_widget is not None and top_widget.meta.get("type") == "dlc" and top_widget.type_lbl.text() == "DLC",
           "top-bar widget receives type meta and shows the pill")
+    check(top_widget is not None and set(top_widget.platform_chips) == {"Linux"}
+          and top_widget.platform_chips["Linux"].toolTip() == "Linux",
+          "top-bar widget receives platform meta and shows the tiny Linux logo")
     for w in (base_game, dlc_game, soundtrack, tile, compact_row, plain_row):
         w.deleteLater()
 

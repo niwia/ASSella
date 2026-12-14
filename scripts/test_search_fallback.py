@@ -3,7 +3,7 @@
 
 ``core.manifest_provider._search_steam_community`` queries the Store
 search first and falls back to the Community SearchApps endpoint.
-The Store payload's badge metadata (type/platforms/controller/images)
+The Store payload's badge metadata (type/platforms/images)
 must survive normalization with no extra HTTP requests. Failure modes
 that matter:
 
@@ -109,7 +109,7 @@ def main() -> int:
         first = results[0] if results else {}
         check(first.get("type") == "game" and first.get("app_type") == "game", "type/app_type preserved")
         check(first.get("platforms") == {"windows": True, "mac": False, "linux": True}, "platforms preserved")
-        check(first.get("controller_support") == "full", "controller_support preserved")
+        check("controller_support" not in first, "controller_support is dropped during normalization")
         check(first.get("tiny_image") == "https://example.test/tiny.jpg", "tiny_image preserved")
         check(first.get("header_image") == "https://example.test/header.jpg", "header_image preserved")
         check(first.get("capsule") == "https://example.test/capsule.jpg", "capsule preserved")
@@ -189,7 +189,7 @@ def main() -> int:
     })
     check(meta.get("type") == "dlc" and meta.get("app_type") == "dlc", "meta carries type/app_type")
     check(meta.get("platforms") == {"linux": True, "windows": True}, "meta carries platforms")
-    check(meta.get("controller_support") == "partial", "meta carries controller_support")
+    check("controller_support" not in meta, "meta drops controller_support")
     check(meta.get("header_image") == "h.jpg" and meta.get("tiny_image") == "t.jpg", "meta carries images")
     check(meta.get("is_dlc") is True and meta.get("is_demo") is False, "meta derives is_dlc/is_demo from type")
     bare = build_search_item_meta({"game_id": "10", "game_name": "Cool Game"})
