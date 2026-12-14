@@ -270,6 +270,10 @@ def test_backward_compatibility_classes():
 
 
 def main():
+    # Interactive menus auto-select when stdin is not a TTY (CI/pipes);
+    # force a TTY so the mocked Prompt.ask paths below actually run.
+    import types as _types
+    sys.stdin = _types.SimpleNamespace(isatty=lambda: True)
     test_sorting_and_formatting()
     test_numeric_selection_parser()
     test_select_depots()

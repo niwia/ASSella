@@ -162,6 +162,7 @@ def get_steam_recommended_depots(
         _depot_is_android,
         is_bonus_or_media_depot,
     )
+    from utils.depot_platforms import depot_matches_platform
 
     if not depots:
         return []
@@ -195,6 +196,8 @@ def get_steam_recommended_depots(
             if not isinstance(d_data, dict):
                 continue
             if _depot_is_macos(d_data) or _depot_is_android(d_data):
+                continue
+            if not depot_matches_platform(d_data, target_platform):
                 continue
             if is_bonus_or_media_depot(d_data):
                 continue

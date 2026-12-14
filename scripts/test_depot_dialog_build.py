@@ -1202,8 +1202,182 @@ def main() -> int:
           "initial highlight reflects a custom preselection, not a preset")
     cd6._refresh_timer.stop()
     cd6.close()
+    # --------------------------------------- auto-selection guards
+    print("\n=== install auto-selects by default platform; CONFIGURE never does ===")
+    from ui.dialogs.depot_selection.operations import DepotOperation
+
+    def _win_linux_depots():
+        return {
+            "990001": {"name": "Windows Content", "desc": "[Windows] Windows Content",
+                       "size": 2_000_000, "oslist": "windows"},
+            "990002": {"name": "Linux Content", "desc": "[Linux] Linux Content",
+                       "size": 2_000_000, "oslist": "linux"},
+            "990003": {"name": "Shared Content", "desc": "Shared Content",
+                       "size": 1_000_000, "oslist": ""},
+        }
+
+    # selected_depots=None (what an empty saved selection now forwards as)
+    # triggers auto-select, resolved through the seeded win-only platforms.
+    cd_win = ContentDepotSelectionDialog(
+        "990000", "Win Only Game", _win_linux_depots(),
+        selected_depots=None,
+        supported_platforms=["windows"],
+        show_storage=True, is_single_depot=False,
+        branch="public", branches={"public": {}}, require_proxy=True,
+        operation=DepotOperation.INSTALL_GAME,
+    )
+    cd_win.show()
+    app.processEvents()
+    cd_win._refresh_view()
+    app.processEvents()
+    check(getattr(cd_win, "_default_platform", "") == "windows",
+          f"win-only supported platforms resolve a windows default ({getattr(cd_win, '_default_platform', '')!r})")
+    check({str(x) for x in cd_win.get_selected_depots()} == {"990001", "990003"},
+          f"install auto-selects windows+shared depots ({sorted(cd_win.get_selected_depots())})")
+    check(cd_win._platform_buttons["windows"].isChecked()
+          and not cd_win._platform_buttons["linux"].isChecked(),
+          "the windows preset pill is highlighted for the windows default")
+    cd_win._refresh_timer.stop()
+    cd_win.close()
+
+    # CONFIGURE: the saved selection stands even when Steam defaults differ.
+    cd_conf = ContentDepotSelectionDialog(
+        "990000", "Configure Game", _win_linux_depots(),
+        selected_depots=["990002"],
+        supported_platforms=["windows"],
+        show_storage=True, is_single_depot=False,
+        branch="public", branches={"public": {}}, require_proxy=True,
+        operation=DepotOperation.CONFIGURE,
+    )
+    cd_conf.show()
+    app.processEvents()
+    cd_conf._refresh_view()
+    app.processEvents()
+    check({str(x) for x in cd_conf.get_selected_depots()} == {"990002"},
+          f"CONFIGURE preserves the saved selection ({sorted(cd_conf.get_selected_depots())})")
+    check(not cd_conf._platform_buttons["windows"].isChecked(),
+          "CONFIGURE does not highlight the Steam-default preset over a saved selection")
+    cd_conf._refresh_timer.stop()
+    cd_conf.close()
+
+    # CONFIGURE with no saved selection auto-selects nothing.
+    cd_conf_none = ContentDepotSelectionDialog(
+        "990000", "Configure Game", _win_linux_depots(),
+        show_storage=True, is_single_depot=False,
+        branch="public", branches={"public": {}}, require_proxy=True,
+        operation=DepotOperation.CONFIGURE,
+    )
+    cd_conf_none.show()
+    app.processEvents()
+    check(cd_conf_none.get_selected_depots() == [],
+          f"CONFIGURE without a saved selection auto-selects nothing ({cd_conf_none.get_selected_depots()})")
+    cd_conf_none._refresh_timer.stop()
+    cd_conf_none.close()
+
     cd3._refresh_timer.stop()
     cd3.close()
+
+    # --------------------------------- collapsing cover hero (both pages)
+    print("\n=== content view collapsing cover hero follows the active page scroll ===")
+    import time as _time
+
+    def _cover_pump_until(cond, timeout=3.0):
+        deadline = _time.monotonic() + timeout
+        while _time.monotonic() < deadline:
+            app.processEvents()
+            if cond():
+                return True
+            _time.sleep(0.01)
+        app.processEvents()
+        return bool(cond())
+
+    def _cover_pump_for(seconds):
+        deadline = _time.monotonic() + seconds
+        while _time.monotonic() < deadline:
+            app.processEvents()
+            _time.sleep(0.01)
+        app.processEvents()
+
+    cd_cover = ContentDepotSelectionDialog(
+        "2185060", "Scroll Cover Game", make_depots(30),
+        header_url="",
+        show_storage=True, is_single_depot=False,
+        branch="public", branches={"public": {}}, require_proxy=True,
+    )
+    cd_cover.show()
+    cd_cover.resize(800, 560)
+    app.processEvents()
+    cd_cover._refresh_view()
+    app.processEvents()
+    _group_bar = cd_cover._group_list.verticalScrollBar()
+    _group_bar.setValue(0)
+    _cover_pump_until(lambda: cd_cover.header_label.height() >= cd_cover.HERO_H)
+    _size_cover0 = (cd_cover.width(), cd_cover.height())
+    check(cd_cover._cover_scroll_bar is _group_bar and _group_bar.maximum() > 0
+          and cd_cover.header_label.height() == 132,
+          f"cover starts at the 132px banner, bound to the group list "
+          f"(hero={cd_cover.header_label.height()}, max={_group_bar.maximum()})")
+
+    _group_bar.setValue(_group_bar.maximum())
+    _collapsed_ok = _cover_pump_until(lambda: cd_cover.header_label.height() <= 44)
+    _cover_pump_for(0.3)
+    check(_collapsed_ok and cd_cover.header_label.height() <= 44,
+          f"scrolling the group list down collapses the hero toward 40px "
+          f"(hero={cd_cover.header_label.height()})")
+    check((cd_cover.width(), cd_cover.height()) == _size_cover0,
+          "dialog size unchanged while the hero collapses on the group page")
+
+    if _group_bar.value() == 0:
+        # Range clamped to 0 at full collapse: setValue(0) cannot emit, so a
+        # wheel-up tick on the viewport is the restore path (see cover mixin).
+        from PyQt6.QtCore import QPointF
+        from PyQt6.QtGui import QWheelEvent
+
+        _vp = cd_cover._group_list.viewport()
+        _vg = _vp.mapToGlobal(QPoint(100, 100))
+        app.sendEvent(_vp, QWheelEvent(
+            QPointF(100, 100), QPointF(_vg.x(), _vg.y()),
+            QPoint(0, 0), QPoint(0, 120), Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    else:
+        _group_bar.setValue(0)
+    _restored_ok = _cover_pump_until(
+        lambda: cd_cover.header_label.height() >= cd_cover.HERO_H)
+    _cover_pump_for(0.2)
+    check(_restored_ok and cd_cover.header_label.height() == 132,
+          f"scrolling back to the top restores the 132px hero "
+          f"(hero={cd_cover.header_label.height()})")
+
+    cd_cover._advanced_btn.setChecked(True)
+    _cover_pump_for(0.3)
+    _raw_bar = cd_cover._depot_table.verticalScrollBar()
+    _size_raw0 = (cd_cover.width(), cd_cover.height())
+    check(cd_cover._content_stack.currentIndex() == 1
+          and cd_cover._cover_scroll_bar is _raw_bar and _raw_bar.maximum() > 0
+          and cd_cover.header_label.height() == 132,
+          f"raw page rebinds the cover to the depot table, hero full at its top "
+          f"(hero={cd_cover.header_label.height()}, max={_raw_bar.maximum()})")
+    _raw_bar.setValue(_raw_bar.maximum())
+    _raw_collapsed_ok = _cover_pump_until(lambda: cd_cover.header_label.height() <= 44)
+    _cover_pump_for(0.3)
+    check(_raw_collapsed_ok and cd_cover.header_label.height() <= 44
+          and (cd_cover.width(), cd_cover.height()) == _size_raw0,
+          f"scrolling the raw depot list collapses the hero too, size unchanged "
+          f"(hero={cd_cover.header_label.height()})")
+
+    _hero_at_close = cd_cover.header_label.height()
+    cd_cover._refresh_timer.stop()
+    cd_cover.close()
+    _cover_pump_for(0.2)
+    check(getattr(cd_cover, "_cover_scroll_bar", None) is None
+          and getattr(cd_cover, "_cover_viewport", None) is None
+          and getattr(cd_cover, "_cover_anim", None) is None,
+          "close unbinds the cover scrollbar and viewport filter")
+    _group_bar.setValue(0)
+    _raw_bar.setValue(0)
+    _cover_pump_for(0.2)
+    check(cd_cover.header_label.height() == _hero_at_close,
+          "scrolling after close is inert (no bound cover handler left)")
 
     cd2._refresh_timer.stop()
     cd2.close()

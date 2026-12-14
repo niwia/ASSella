@@ -106,6 +106,26 @@ _API_STATS_CACHE_DURATION = 300  # seconds (5 minutes)
 _api_stats_cache = {"data": None, "timestamp": 0.0}
 
 
+def _supported_platforms_from_meta(value):
+    """Canonical platform names from search-item meta (Steam dict/list/str), or None."""
+    if not value:
+        return None
+    from utils.depot_platforms import normalize_platform
+
+    if isinstance(value, dict):
+        tokens = [k for k, v in value.items() if v]
+    elif isinstance(value, (list, tuple, set)):
+        tokens = list(value)
+    else:
+        tokens = re.split(r"[^A-Za-z0-9_+-]+", str(value))
+    out = []
+    for tok in tokens:
+        plat = normalize_platform(tok)
+        if plat and plat not in out:
+            out.append(plat)
+    return out or None
+
+
 
 def _get_cached_stats():
     """Returns cached stats if still valid, otherwise None."""
@@ -2125,10 +2145,26 @@ class FetchManifestDialog(QDialog):
 
             if open_dialog:
                 saved_selection = (
-                    list(load_depot_selection(appid, settings).selected)
+                    (list(load_depot_selection(appid, settings).selected) or None)
                     if appid
                     else None
                 )
+
+                supported_platforms = _supported_platforms_from_meta(
+                    parsed_data.get("supported_platforms")
+                    or parsed_data.get("platforms")
+                    or metadata.get("supported_platforms")
+                    or metadata.get("platforms")
+                )
+                if not supported_platforms:
+                    for _idx in range(self.results_list.count()):
+                        _item = self.results_list.item(_idx)
+                        if _item is not None and str(_item.data(Qt.ItemDataRole.UserRole)) == str(appid):
+                            _meta = getattr(self.results_list.itemWidget(_item), "meta", None) or {}
+                            supported_platforms = _supported_platforms_from_meta(
+                                _meta.get("platforms") or _meta.get("supported_platforms")
+                            )
+                            break
 
                 combined_missing_info = dict(parsed_data.get("missing_depots_info") or {})
                 if hasattr(self, "_last_missing_depots_info_patch") and self._last_missing_depots_info_patch:
@@ -2159,6 +2195,7 @@ class FetchManifestDialog(QDialog):
                     branches=branches_dict,
                     current_build_id=current_bid,
                     editions=parsed_data.get("editions"),
+                    supported_platforms=supported_platforms,
                     is_bundle_stale=is_bundle_stale,
                     stale_depots=parsed_data.get("stale_depots", []),
                     operation=(

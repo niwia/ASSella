@@ -533,6 +533,42 @@ def main() -> int:
     else:
         print("  [skip] real worker reconnect test needs steam[client] + gevent")
 
+    print("=== get_default_platform: Proton-forced and win-only support win ===")
+    import core.native_steam.compat_tool as compat_tool
+
+    _mixed_depots = {
+        "1": {"oslist": "linux", "desc": "Linux content"},
+        "2": {"oslist": "windows", "desc": "Windows content"},
+    }
+    _saved_proton = compat_tool.is_proton_forced
+    try:
+        compat_tool.is_proton_forced = lambda _aid: True
+        check(
+            edition_helpers.get_default_platform(_mixed_depots, "703080") == "windows",
+            "a Proton-forced app defaults to Windows even with a Linux depot",
+        )
+        compat_tool.is_proton_forced = lambda _aid: False
+        check(
+            edition_helpers.get_default_platform(
+                _mixed_depots, "703080", supported_platforms=["windows"]
+            ) == "windows",
+            "explicit win-only support defaults to Windows even with a Linux depot",
+        )
+        check(
+            edition_helpers.get_default_platform(
+                _mixed_depots, "703080", supported_platforms={"windows": True, "linux": False}
+            ) == "windows",
+            "a Steam-style platform dict is read the same way",
+        )
+        check(
+            edition_helpers.get_default_platform(
+                _mixed_depots, "703080", supported_platforms=["windows", "linux"]
+            ) == "linux",
+            "linux support keeps the native Linux default",
+        )
+    finally:
+        compat_tool.is_proton_forced = _saved_proton
+
     print()
     if _failures:
         print(f"FAILED ({len(_failures)}):")

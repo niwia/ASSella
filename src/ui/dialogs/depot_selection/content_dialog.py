@@ -57,6 +57,7 @@ from ui.dialogs.depot_selection.content_groups import (
     ordered_groups,
 )
 from ui.dialogs.depot_selection.dialog import DepotSelectionDialog
+from ui.dialogs.game_details.cover_scroll import CoverScrollMixin
 from utils.depot_platforms import ALL_PLATFORMS, depot_matches_platform, is_steamdeck_depot, platforms_for_depot
 
 logger = logging.getLogger(__name__)
@@ -130,14 +131,69 @@ def _tag(text: str, surface: Optional[str] = None, key: Optional[str] = None) ->
     return lbl
 
 
-class ContentDepotSelectionDialog(DepotSelectionDialog):
+class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
     """DepotSelectionDialog presented as content groups + depots."""
+
+    # Collapsing cover-scroll hero (see ui.dialogs.game_details.cover_scroll).
+    # Not GameDetailsDialogV2's 150px cover: the depot hero is the existing
+    # 132px header_label banner, and the title block already sits below it,
+    # so there is no clipped-title swap to drive.
+    USE_V2_HERO = True
+
+    def _cover_hero(self):
+        return getattr(self, "header_label", None)
+
+    def _sync_cover_title_text(self):
+        return None  # title block lives below the hero; nothing to clip/swap
+
+    def _apply_cover_height(self, height: int):
+        # Web-width art scaled once, then cropped per frame: scaling the source
+        # 1:1 on every animation step is what this mixin must never do.
+        hero = self._cover_hero()
+        if hero is None:
+            return
+        h = int(height)
+        if hero.height() == h and hero.minimumHeight() == h:
+            return
+        src = getattr(self, "_hero_source_pixmap", None)
+        if src is None or src.isNull() or hero.width() <= 0:
+            hero.setFixedHeight(h)  # empty label (no artwork): still reclaim space
+            return
+        cache = getattr(self, "_cover_crop_cache", None)
+        key = (hero.width(), id(src))
+        if cache is None or cache[0] != key or cache[1].height() < h:
+            from PyQt6.QtCore import Qt as _Qt
+
+            wide = src.scaled(
+                hero.width(), max(int(self.HERO_H), h),
+                _Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                _Qt.TransformationMode.SmoothTransformation,
+            )
+            self._cover_crop_cache = cache = (key, wide)
+        sy = max(0, (cache[1].height() - h) // 2)
+        hero.setPixmap(cache[1].copy(0, sy, hero.width(), h))
+        hero.setScaledContents(False)  # the crop is already the target size
+        hero.setFixedHeight(h)
+
+    def _active_scroll_area(self):
+        # Both pages are plain scroll areas (QListWidget / QTableWidget); the
+        # hidden page's bar must never drive the hero.
+        group_list = getattr(self, "_group_list", None)
+        if group_list is None:
+            return None
+        return group_list if self._content_stack.currentIndex() == 0 else self._depot_table
 
     def __init__(self, *args, **kwargs):
         # Before super(): the classic table reads this while populating and
         # always carries hidden-depot rows for this view (see table mixin).
         self._modern_content_view = True
+        # Seeded by the caller (search meta); the table's default-platform
+        # resolution reads it before DepotSelectionDialog would store kwargs.
+        self._supported_platforms = kwargs.pop("supported_platforms", None)
         super().__init__(*args, **kwargs)
+        self._cover_full_height = self.HERO_H
+        self._cover_target_height = self.HERO_H
+        self._cover_at_top = True
         self._groups: Dict[str, Group] = {}
         self._current_group: Optional[str] = None
         self._group_filter = ""
@@ -146,6 +202,15 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
 
         self._cs_build_shell()
         self.setMinimumHeight(self.MIN_H)  # parent sets 480; small games may be shorter
+        # Collapse the hero at scroll top only, once the list is on screen.
+        self._init_cover_state()
+        # _init_cover_state seeds the GameDetails 150px cover; this dialog's
+        # hero is the 132px banner, and the extra 18px would eat the summary
+        # panel's breathing-room stretch in _fit_height.
+        self._cover_full_height = self.HERO_H
+        self._cover_target_height = self.HERO_H
+        self._cover_ready = True  # the page hook is inert until the stack exists
+        self._content_stack.currentChanged.connect(self._on_content_page_changed)
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
@@ -284,9 +349,12 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         cover = getattr(self, "header_label", None)
         if cover is not None:
             # Full-bleed hero banner: square corners where it meets the top edge.
-            cover.setStyleSheet(
-                f"background: {t['tint']}; border-radius: 0px; color: {t['muted']}; font-size: 8.5pt;"
-            )
+            sheet = f"background: {t['tint']}; border-radius: 0px; color: {t['muted']}; font-size: 8.5pt;"
+            if cover.styleSheet() != sheet:
+                cover.setStyleSheet(sheet)
+                if getattr(self, "_hero_source_pixmap", None) is not None:
+                    self._cover_crop_cache = None  # collapsed crop no longer paints
+                    self._sync_cover_from_scroll(animate=False)
 
         pill = self._pill_style(t)
         for attr in ("edition_button", "branch_btn", "builds_btn"):
@@ -507,6 +575,11 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
             return
         w = hero.width() or self.width() or 800
         h = hero.height() or self.HERO_H
+        # Collapsed: the cover mixin's crop is the banner, never a stretched
+        # 40px scale; it re-applies from this scale once the hero restores.
+        if getattr(self, "_cover_ready", False) and h < self.HERO_H:
+            self._hero_applied_size = None
+            return
         if getattr(self, "_hero_applied_size", None) == (w, h):
             return
         scaled = src.scaled(
@@ -517,11 +590,13 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         hero.setScaledContents(False)
         hero.setPixmap(scaled)
         self._hero_applied_size = (w, h)
+        self._cover_crop_cache = None
 
     def _show_no_image(self):
         super()._show_no_image()
         self._hero_source_pixmap = None
         self._hero_applied_size = None
+        self._cover_crop_cache = None
         cover = getattr(self, "header_label", None)
         if cover is not None:
             cover.setPixmap(QPixmap())
@@ -706,9 +781,14 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
                 try:
                     from ui.dialogs.depot_selection import selection_policy
 
+                    _op = getattr(self, "_operation", None)
+                    _use_steam = not (
+                        str(getattr(_op, "value", _op) or "").strip().lower() == "configure"
+                        or str(getattr(_op, "name", "") or "").strip().lower() == "configure"
+                    )
                     wanted = {
                         str(x) for x in selection_policy.recommended_depots(
-                            self.app_id, self.depots, platform=plat, use_steam=False)
+                            self.app_id, self.depots, platform=plat, use_steam=_use_steam)
                     }
                 except Exception as err:
                     logger.warning("[DepotSelection] platform preset recompute failed for %s: %s", plat, err)
@@ -1398,12 +1478,30 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
     MAX_H = 640
     MIN_H = 520
 
+    def _on_content_page_changed(self, _index: int) -> None:
+        """Follow the visible page's scrollbar with the collapsing hero."""
+        if not getattr(self, "_cover_ready", False):
+            return
+        self._bind_cover_scroll()
+        self._sync_cover_from_scroll(animate=False)
+        self._reposition_titlebar_overlay()
+        QTimer.singleShot(0, self._fit_height)
+
+    def closeEvent(self, event):
+        self._unbind_cover_scroll()
+        super().closeEvent(event)
+
     def _fit_height(self) -> None:
         """Size the window to its content, bounded to a compact 800x560-ish dialog.
 
         Stops adapting once the user resizes the window themselves.
         """
         if getattr(self, "_user_resized", False) or self.isMaximized() or not hasattr(self, "_body"):
+            return
+        # A collapsed hero reports a smaller chrome than the layout the window
+        # was last sized for: re-fitting would shave 92px off the dialog itself
+        # and only the hero should move on scroll. Never fit while collapsed.
+        if getattr(self, "_cover_applying", False) or self.header_label.height() < self.HERO_H:
             return
         lst = self._group_list
         rows = sum(max(lst.sizeHintForRow(i), 1) for i in range(lst.count()))
@@ -1425,7 +1523,13 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
         if hasattr(self, "_aside"):
             self._aside.setFixedWidth(max(272, min(340, int(self.width() * 0.34))))
         if getattr(self, "_hero_source_pixmap", None) is not None:
+            # Width-dependent: both the rested banner and the collapsed crop
+            # key on it, and a stale wide-scale/geometry would mis-crop.
+            self._hero_applied_size = None
+            self._cover_crop_cache = None
             QTimer.singleShot(0, self._cs_refresh_hero_pixmap)
+            if getattr(self, "_cover_ready", False) and not getattr(self, "_cover_applying", False):
+                QTimer.singleShot(0, lambda: self._sync_cover_from_scroll(animate=False))
         if (getattr(self, "_shown_once", False) and not getattr(self, "_fitting", False)
                 and event.oldSize().height() > 0 and event.size().height() != event.oldSize().height()):
             self._user_resized = True
@@ -1475,6 +1579,10 @@ class ContentDepotSelectionDialog(DepotSelectionDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        # Bind the collapsing hero to the visible page once the widgets have
+        # their real width/geometry (available=False while still hidden).
+        self._bind_cover_scroll()
+        self._sync_cover_from_scroll(animate=False)
         if not getattr(self, "_shown_once", False):
             self._shown_once = True
             QTimer.singleShot(0, self._fit_height)

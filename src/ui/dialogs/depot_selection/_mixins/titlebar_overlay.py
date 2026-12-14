@@ -44,6 +44,8 @@ def position_titlebar_overlay(dialog) -> None:
     rect = QRect(max(0, dialog.width() - width - _OVERLAY_MARGIN), _OVERLAY_TOP, width, height)
     if bar.geometry() != rect:
         bar.setGeometry(rect)
+    # Sits over the hero, so a collapsing hero can slide the controls under
+    # the title block below it: raise only, never detach from the dialog.
     bar.raise_()
 
 

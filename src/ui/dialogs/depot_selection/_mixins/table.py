@@ -264,6 +264,22 @@ class DepotTableMixin:
         if self.selected_depots is not None:
             pre_selected_set = set(str(d) for d in self.selected_depots)
         else:
+            _op = getattr(self, "_operation", None)
+            _is_configure = (
+                str(getattr(_op, "value", _op) or "").strip().lower() == "configure"
+                or str(getattr(_op, "name", "") or "").strip().lower() == "configure"
+            )
+            _supported = getattr(self, "_supported_platforms", None)
+
+            def _dlc_only_set():
+                out = set()
+                for did, d_data in self.depots.items():
+                    d_data = d_data if isinstance(d_data, dict) else {}
+                    desc = str(d_data.get("desc") or d_data.get("name") or "")
+                    if is_dlc_depot(did, desc=desc, base_appid=str(self.app_id), depot_meta=d_data) and not is_base_game_main_depot(did, desc, str(self.app_id)):
+                        out.add(str(did))
+                return out
+
             try:
                 from utils.edition_helpers import (
                     get_available_platforms,
@@ -271,49 +287,63 @@ class DepotTableMixin:
                     resolve_multi_platform_editions,
                 )
                 self._available_platforms = get_available_platforms(self.depots, self.app_id, allow_network=False)
-                self._default_platform = get_default_platform(self.depots, self.app_id, allow_network=False)
+                self._default_platform = get_default_platform(
+                    self.depots, self.app_id, allow_network=False,
+                    supported_platforms=_supported,
+                )
                 self._multi_platform_editions = resolve_multi_platform_editions(
                     self.app_id, self.depots, include_store=False, allow_network=False
                 )
 
                 default_eds = self._multi_platform_editions.get(self._default_platform, [])
                 highest_ed = default_eds[0] if default_eds else None
-                if highest_ed and highest_ed.get("depot_ids"):
-                    if getattr(self, "_dlc_only_mode", False):
-                        pre_selected_set = set()
-                        for did, d_data in self.depots.items():
-                            d_data = d_data if isinstance(d_data, dict) else {}
-                            desc = str(d_data.get("desc") or d_data.get("name") or "")
-                            if is_dlc_depot(did, desc=desc, base_appid=str(self.app_id), depot_meta=d_data) and not is_base_game_main_depot(did, desc, str(self.app_id)):
-                                pre_selected_set.add(str(did))
-                    else:
+                if getattr(self, "_dlc_only_mode", False):
+                    pre_selected_set = _dlc_only_set()
+                elif _is_configure:
+                    # Tools > Configure: a saved selection was already handled
+                    # above (selected_depots is None here means none is saved);
+                    # never overwrite it with Steam defaults.
+                    pre_selected_set = set()
+                elif getattr(self, "_is_atom_mode", False):
+                    if highest_ed and highest_ed.get("depot_ids"):
                         pre_selected_set = set(highest_ed["depot_ids"])
-                    if hasattr(self, "edition_button"):
-                        short = highest_ed.get("short_name", "Edition")
-                        if len(self._available_platforms) > 1:
-                            plat_prefix = "Linux: " if self._default_platform == "linux" else "Win: "
-                            self.edition_button.setText(f"{plat_prefix}{short} ▾")
-                        else:
-                            self.edition_button.setText(f"{short} ▾")
-                else:
-                    if getattr(self, "_dlc_only_mode", False):
-                        pre_selected_set = set()
-                        for did, d_data in self.depots.items():
-                            d_data = d_data if isinstance(d_data, dict) else {}
-                            desc = str(d_data.get("desc") or d_data.get("name") or "")
-                            if is_dlc_depot(did, desc=desc, base_appid=str(self.app_id), depot_meta=d_data) and not is_base_game_main_depot(did, desc, str(self.app_id)):
-                                pre_selected_set.add(str(did))
                     else:
                         pre_selected_set = set(get_smart_default_depots(self.depots, target_platform=self._default_platform))
+                else:
+                    _rec = []
+                    try:
+                        from ui.dialogs.depot_selection import selection_policy
+
+                        _rec = selection_policy.recommended_depots(
+                            self.app_id, self.depots,
+                            platform=self._default_platform, use_steam=True,
+                        )
+                    except Exception as _rec_err:
+                        logger.debug(f"[DepotSelection] Steam recommended lookup failed: {_rec_err}")
+                    if _rec:
+                        pre_selected_set = {str(d) for d in _rec}
+                    elif highest_ed and highest_ed.get("depot_ids"):
+                        pre_selected_set = set(highest_ed["depot_ids"])
+                    else:
+                        pre_selected_set = set(get_smart_default_depots(self.depots, target_platform=self._default_platform))
+
+                if (
+                    not _is_configure
+                    and highest_ed and highest_ed.get("depot_ids")
+                    and hasattr(self, "edition_button")
+                ):
+                    short = highest_ed.get("short_name", "Edition")
+                    if len(self._available_platforms) > 1:
+                        plat_prefix = "Linux: " if self._default_platform == "linux" else "Win: "
+                        self.edition_button.setText(f"{plat_prefix}{short} ▾")
+                    else:
+                        self.edition_button.setText(f"{short} ▾")
             except Exception as _e:
                 logger.debug(f"[DepotSelection] Complete edition initial lookup failed: {_e}")
                 if getattr(self, "_dlc_only_mode", False):
+                    pre_selected_set = _dlc_only_set()
+                elif _is_configure:
                     pre_selected_set = set()
-                    for did, d_data in self.depots.items():
-                        d_data = d_data if isinstance(d_data, dict) else {}
-                        desc = str(d_data.get("desc") or d_data.get("name") or "")
-                        if is_dlc_depot(did, desc=desc, base_appid=str(self.app_id), depot_meta=d_data) and not is_base_game_main_depot(did, desc, str(self.app_id)):
-                            pre_selected_set.add(str(did))
                 else:
                     # Smart defaults for this game's platforms: reuse the
                     # resolved default platform when the failure came later
@@ -325,7 +355,8 @@ class DepotTableMixin:
                             from utils.edition_helpers import get_default_platform
 
                             _target = get_default_platform(
-                                self.depots, self.app_id, allow_network=False
+                                self.depots, self.app_id, allow_network=False,
+                                supported_platforms=_supported,
                             )
                         except (KeyboardInterrupt, SystemExit):
                             raise

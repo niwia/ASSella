@@ -59,6 +59,28 @@ def main() -> int:
         again = get_subs_for_app_from_packageinfo("228980")
         check(again == subs, "the second call answers from the cache")
 
+    print("=== package depots are filtered by target platform ===")
+    import os as _os
+
+    _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import core.steam_package_info as spi
+
+    _depots = {
+        "101": {"oslist": "windows", "desc": "Win content", "size": 1000},
+        "102": {"oslist": "linux", "desc": "Linux content", "size": 1000},
+        "103": {"oslist": "macosx", "desc": "Mac content", "size": 1000},
+        "104": {"oslist": "", "desc": "Shared content", "size": 1000},
+    }
+    _saved_lookup = spi.get_depots_for_app_from_packageinfo
+    spi.get_depots_for_app_from_packageinfo = lambda _aid: {"101", "102", "103", "104"}
+    try:
+        check(spi.get_steam_recommended_depots("400", _depots, target_platform="windows") == ["101", "104"],
+              "windows target keeps windows+shared, drops linux/macos package depots")
+        check(spi.get_steam_recommended_depots("400", _depots, target_platform="linux") == ["102", "104"],
+              "linux target keeps linux+shared, drops windows/macos package depots")
+    finally:
+        spi.get_depots_for_app_from_packageinfo = _saved_lookup
+
     print()
     if _failures:
         print(f"{len(_failures)} check(s) FAILED:")

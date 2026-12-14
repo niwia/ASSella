@@ -186,14 +186,64 @@ def get_available_platforms(
     return platforms if platforms else ["windows"]
 
 
+def _normalize_supported_platforms(value: Any) -> Set[str]:
+    """Canonical platform names from a Steam-style dict/list/str, else empty."""
+    if not value:
+        return set()
+    from utils.depot_platforms import normalize_platform
+
+    if isinstance(value, dict):
+        tokens = [k for k, v in value.items() if v]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        tokens = list(value)
+    elif isinstance(value, str):
+        tokens = re.split(r"[^A-Za-z0-9_+-]+", value)
+    else:
+        tokens = [value]
+    out: Set[str] = set()
+    for tok in tokens:
+        plat = normalize_platform(tok)
+        if plat:
+            out.add(plat)
+    return out
+
+
 def get_default_platform(
     depots: Dict[Any, Any],
     appid: Optional[str] = None,
     *,
     allow_network: bool = False,
     timeout: float = 2.0,
+    supported_platforms: Any = None,
 ) -> str:
-    """Determine the default target platform respecting OS availability and user settings."""
+    """Determine the default target platform respecting OS availability and user settings.
+
+    A Proton-forced app (config.vdf) always defaults to Windows. Explicitly
+    supported platforms listing Windows without Linux do the same, even when
+    a Linux depot exists in the lua data.
+    """
+    if appid:
+        try:
+            from core.native_steam.compat_tool import is_proton_forced
+
+            if is_proton_forced(appid):
+                return "windows"
+        except Exception as _proton_err:
+            logger.debug("[EditionHelpers] Proton check failed for %s: %s", appid, _proton_err)
+
+    supported = _normalize_supported_platforms(supported_platforms)
+    if not supported and appid:
+        try:
+            supported = _normalize_supported_platforms(
+                edition_catalog.get_supported_platforms(
+                    appid, allow_network=allow_network, timeout=timeout
+                )
+            )
+        except Exception as _supported_err:
+            logger.debug("[EditionHelpers] Supported-platforms lookup failed for %s: %s", appid, _supported_err)
+    if "windows" in supported and "linux" not in supported:
+        return "windows"
+
     platforms = get_available_platforms(
         depots, appid, allow_network=allow_network, timeout=timeout
     )

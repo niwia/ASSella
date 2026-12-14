@@ -54,6 +54,10 @@ class CoverScrollMixin:
         self._cover_at_bottom = False
 
     # ── Collapsing cover: driven by the active page's vertical scroll ──
+    def _cover_hero(self):
+        """The widget whose height the cover drives (dialog owns the hero)."""
+        return getattr(self, "hero", None)
+
     def _active_scroll_area(self):
         """The active page's primary scroll area (never a hidden page's)."""
         if not hasattr(self, "stacked"):
@@ -99,7 +103,7 @@ class CoverScrollMixin:
         # animation — no new animation/timer is created while it runs).
         if watched is getattr(self, "_cover_viewport", None) and event.type() == QEvent.Type.Wheel:
             bar = getattr(self, "_cover_scroll_bar", None)
-            hero = getattr(self, "hero", None)
+            hero = self._cover_hero()
             full = int(getattr(self, "_cover_full_height", COVER_HEIGHT))
             if bar is not None and hero is not None:
                 delta_y = event.angleDelta().y()
@@ -233,7 +237,7 @@ class CoverScrollMixin:
     def _apply_cover_height(self, height: int):
         self._cover_applying = True
         try:
-            hero = getattr(self, "hero", None)
+            hero = self._cover_hero()
             if hero is not None and (hero.height() != int(height) or hero.minimumHeight() != int(height)):
                 hero.setFixedHeight(int(height))
         finally:
@@ -245,7 +249,7 @@ class CoverScrollMixin:
         floor = min(int(self.COVER_COLLAPSED_HEIGHT), full)
         target = max(floor, min(full, int(target)))
         self._cover_target_height = target
-        hero = getattr(self, "hero", None)
+        hero = self._cover_hero()
         if hero is None:
             return
         current = hero.height() or hero.minimumHeight() or target
@@ -284,7 +288,7 @@ class CoverScrollMixin:
 
     def _sync_cover_title_text(self):
         """Swap the clipped logo for the text name once the cover is slim."""
-        hero = getattr(self, "hero", None)
+        hero = self._cover_hero()
         if hero is None:
             return
         full = int(getattr(self, "_cover_full_height", COVER_HEIGHT))
