@@ -25,6 +25,7 @@ import logging
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -32,7 +33,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
@@ -182,6 +183,112 @@ def _fmt_eta(seconds: float) -> str:
     if s < 3600:
         return f"{s // 60}m {s % 60}s remaining"
     return f"{s // 3600}h {(s % 3600) // 60}m remaining"
+
+
+_HEX64_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
+_TOKEN_PARAM_RE = re.compile(r"(__token__=)[^&\s\"']+")
+_AUTH_HEADER_RE = re.compile(r"(?i)(authorization:\s*bearer\s+)\S+")
+
+
+def redact_diagnostic_text(text: Any) -> str:
+    """Redact proxy URLs, 64-hex depot keys, and auth tokens from log lines."""
+    raw = _redact_proxy_text(str(text or ""))
+    raw = _HEX64_RE.sub("<key-redacted>", raw)
+    raw = _TOKEN_PARAM_RE.sub(r"\1<redacted>", raw)
+    raw = _AUTH_HEADER_RE.sub(r"\1<redacted>", raw)
+    return raw
+
+
+def format_omega_summary(stats: Dict[str, Any]) -> str:
+    """Format one concise, credential-free ``[OmegaSummary]`` log line."""
+    engine = stats.get("engine") or "omega_factor"
+    appid = stats.get("appid") or "unknown"
+    attempt = stats.get("attempt", 1)
+    outcome = stats.get("outcome") or "failed"
+
+    dep_done = stats.get("depots_completed")
+    dep_req = stats.get("depots_requested")
+    depots_str = (
+        f"{dep_done}/{dep_req}"
+        if dep_done is not None and dep_req is not None
+        else (f"{dep_done}/?" if dep_done is not None else "unavailable")
+    )
+
+    files_completed = stats.get("files_completed")
+    files_skipped = stats.get("files_skipped")
+    files_comp_str = str(files_completed) if files_completed is not None else "unavailable"
+    files_skip_str = str(files_skipped) if files_skipped is not None else "unavailable"
+
+    wire_bytes = stats.get("wire_bytes")
+    stats_complete = bool(stats.get("stats_complete", False))
+    verified_bytes = stats.get("verified_bytes")
+    reused_bytes = stats.get("reused_bytes")
+
+    if wire_bytes is None:
+        wire_str = "unavailable"
+    elif wire_bytes == 0 and verified_bytes:
+        wire_str = "0 (local_verify)" if stats_complete else "0 (partial,local_verify)"
+    else:
+        wire_str = str(wire_bytes) if stats_complete else f"{wire_bytes} (partial)"
+
+    chunks_fetched = stats.get("chunks_fetched")
+    chunks_str = str(chunks_fetched) if chunks_fetched is not None else "unavailable"
+    retries = stats.get("retries")
+    retries_str = str(retries) if retries is not None else "unavailable"
+
+    elapsed_s = stats.get("elapsed_s")
+    elapsed_str = f"{float(elapsed_s):.3f}s" if elapsed_s is not None else "unavailable"
+
+    bps = stats.get("speed_limit_bps")
+    if bps is None:
+        limit_str = "unavailable"
+    elif int(bps) <= 0:
+        limit_str = "unlimited"
+    else:
+        limit_str = f"{int(bps)}B/s"
+
+    route = stats.get("requested_route") or "unavailable"
+    region = stats.get("requested_region") or "unavailable"
+
+    parts = [
+        f"[OmegaSummary] engine={engine}",
+        f"appid={appid}",
+        f"attempt={attempt}",
+        f"worker_outcome={outcome}",
+        f"depots={depots_str}",
+        f"files_completed={files_comp_str}",
+        f"files_skipped={files_skip_str}",
+        f"wire_bytes={wire_str}",
+        f"chunks_fetched={chunks_str}",
+        f"retries={retries_str}",
+        f"elapsed={elapsed_str}",
+        f"speed_limit={limit_str}",
+        f"requested_route={route}",
+        f"requested_region={region}",
+    ]
+    if reused_bytes is not None:
+        parts.append(f"reused_bytes={reused_bytes}")
+    if verified_bytes is not None:
+        parts.append(f"verified_bytes={verified_bytes}")
+    return " ".join(parts)
+
+
+def emit_nonfatal_omega_warnings(stderr_lines: Any, target_logger: logging.Logger) -> None:
+    """Surface bounded, redacted nonfatal worker warnings even on success."""
+    seen = []
+    for raw_line in list(stderr_lines or []):
+        line = str(raw_line or "").strip()
+        if not line:
+            continue
+        low = line.lower()
+        if "pruning deferred" in low or low.startswith("warning:") or " warning:" in low:
+            cleaned = redact_diagnostic_text(line)
+            if cleaned not in seen:
+                seen.append(cleaned)
+            if len(seen) >= 5:
+                break
+    for w in seen:
+        target_logger.warning(f"[OmegaWarning] {w}")
 
 
 _MAX_STEALTH_ROTATIONS = 2
@@ -856,6 +963,8 @@ class OmegaDownloadTask(QObject):
     def _run_worker(self, argv, stderr_tail: deque) -> bool:
         """Spawn one omega_factor worker invocation and consume its NDJSON events."""
         self._emit_progress(f"[omega] Starting worker: {' '.join(map(str, argv[:2]))} …")
+        attempt_start_mono = time.monotonic()
+        self._last_worker_stats = None
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         # Owned POSIX session/group for bounded group reaping (a worker
         # descendant can never outlive shutdown holding our pipes).
@@ -885,13 +994,43 @@ class OmegaDownloadTask(QObject):
             target=self._heartbeat_loop, args=(hb_stop,), daemon=True
         )
         hb_thread.start()
+        worker_ok = False
         try:
-            return self._read_events()
+            worker_ok = bool(self._read_events())
+            return worker_ok
         finally:
             hb_stop.set()
             hb_thread.join(timeout=2.0)
             self._shutdown_process()
             stderr_thread.join(timeout=1.0)
+            emit_nonfatal_omega_warnings(stderr_tail, logger)
+            elapsed_s = max(0.0, time.monotonic() - attempt_start_mono)
+            stats = dict(self._last_worker_stats or {})
+            stats.setdefault("engine", "omega_factor")
+            stats.setdefault("appid", str((getattr(self, "game_data", None) or {}).get("appid") or "unknown"))
+            stats.setdefault("attempt", getattr(self, "_worker_attempt_count", 1))
+            if not self._is_running:
+                stats["outcome"] = "cancelled"
+            elif worker_ok:
+                stats["outcome"] = "success"
+            else:
+                stats["outcome"] = "failed"
+            stats["elapsed_s"] = elapsed_s
+            stats.setdefault("speed_limit_bps", getattr(self, "_speed_limit_bps", 0))
+            if not stats.get("requested_route"):
+                stats["requested_route"] = (
+                    "unavailable"
+                    if getattr(self, "_launch_region_not_applicable", False)
+                    else "directory"
+                )
+            if not stats.get("requested_region"):
+                if getattr(self, "_launch_region_not_applicable", False):
+                    stats["requested_region"] = "N/A"
+                else:
+                    c_id = int(getattr(self, "_launch_cell_id", 0) or 0)
+                    stats["requested_region"] = "auto" if c_id <= 0 else f"cell_{c_id}"
+            self._last_worker_stats = stats
+            logger.info(format_omega_summary(stats))
 
     def _heartbeat_loop(self, stop: threading.Event):
         """Repaint the speed label during event silence (>=2s).
@@ -1365,15 +1504,43 @@ class OmegaDownloadTask(QObject):
                 return
 
             rotations = 0
+            self._worker_attempt_count = 0
             cumulative_wire_bytes = 0
+            cumulative_chunks = 0
+            cumulative_retries = 0
+            chunks_known = True
+            retries_known = True
             while True:
                 stderr_tail.clear()
+                self._worker_attempt_count += 1
                 finished_ok = self._run_worker(argv, stderr_tail)
-                cumulative_wire_bytes += self.actual_download_bytes_for_this_job
+                w_stats = getattr(self, "_last_worker_stats", None) or {}
+                if w_stats.get("wire_bytes") is not None:
+                    attempt_wire = int(w_stats["wire_bytes"])
+                else:
+                    attempt_wire = int(self.actual_download_bytes_for_this_job or 0)
+                cumulative_wire_bytes += attempt_wire
+                if w_stats.get("chunks_fetched") is not None:
+                    cumulative_chunks += int(w_stats["chunks_fetched"])
+                else:
+                    chunks_known = False
+                if w_stats.get("retries") is not None:
+                    cumulative_retries += int(w_stats["retries"])
+                else:
+                    retries_known = False
                 self.actual_download_bytes_for_this_job = cumulative_wire_bytes
                 if finished_ok:
                     break
                 if not self._is_running:
+                    if self._worker_attempt_count > 1:
+                        logger.info(
+                            f"[OmegaSummary] job_totals appid={game_data.get('appid', 'unknown')} "
+                            f"attempts={self._worker_attempt_count} worker_outcome=cancelled "
+                            f"cumulative_wire_bytes={cumulative_wire_bytes} "
+                            f"cumulative_chunks={cumulative_chunks if chunks_known else 'unavailable'} "
+                            f"cumulative_retries={cumulative_retries if retries_known else 'unavailable'} "
+                            f"finalization=not_run"
+                        )
                     self._emit_completed()
                     return
 
@@ -1486,6 +1653,16 @@ class OmegaDownloadTask(QObject):
                 self._emit_progress(f"ERROR: {err_msg}")
                 self._emit_error((RuntimeError, err_msg, None))
                 return
+
+            if getattr(self, "_worker_attempt_count", 1) > 1:
+                logger.info(
+                    f"[OmegaSummary] job_totals appid={game_data.get('appid', 'unknown')} "
+                    f"attempts={self._worker_attempt_count} worker_outcome=success "
+                    f"cumulative_wire_bytes={cumulative_wire_bytes} "
+                    f"cumulative_chunks={cumulative_chunks if chunks_known else 'unavailable'} "
+                    f"cumulative_retries={cumulative_retries if retries_known else 'unavailable'} "
+                    f"finalization=pending"
+                )
 
             # Passive speed-range observation: persist only now that the
             # job is a verified success (all mismatch/skipped returns
@@ -2249,12 +2426,28 @@ class OmegaDownloadTask(QObject):
         engine_completed: dict = {}    # depot_id -> latest authoritative Progress bytes
         fallback_completed: dict = {}  # depot_id -> raw reused+chunk bytes (never overwritten)
         verified_by_depot: dict = {}   # depot_id -> latest verified_bytes
+        reused_by_depot: dict = {}     # depot_id -> latest reused_bytes
         finished_uncompressed: dict = {}  # depot_id -> bytes_downloaded
         compressed_totals: dict = {}   # depot_id -> total_compressed_bytes
         engine_planned: dict = {}      # depot_id -> authoritative Progress planned_wire_bytes
         fallback_planned: dict = {}    # depot_id -> summed FilePlan fetch_wire_bytes
         planned_wire: dict = {}        # depot_id -> max(engine_planned, fallback_planned)
         active_phases: dict = {}       # (depot_id, filename) -> active large-file phase
+        depots_requested: Optional[int] = None
+        completed_depots: set = set()
+        failed_depots: set = set()
+        depot_files_completed: dict = {}
+        depot_files_skipped: dict = {}
+        seen_files_completed = 0
+        seen_files_skipped = 0
+        seen_chunks_completed = 0
+        max_wire_seen = 0
+        job_finished_seen = False
+        job_wire_bytes: Optional[int] = None
+        job_chunks_fetched: Optional[int] = None
+        job_retries: Optional[int] = None
+        requested_route_seen: Optional[str] = None
+        requested_region_seen: Optional[str] = None
         last_pct = self._highest_pct_emitted
         wire_prev = 0
         wire_time = time.time()
@@ -2425,10 +2618,44 @@ class OmegaDownloadTask(QObject):
             wire_time = now
             last_speed_emit = now
 
+        def publish_stats():
+            self._last_worker_stats = {
+                "engine": "omega_factor",
+                "appid": str((getattr(self, "game_data", None) or {}).get("appid") or "unknown"),
+                "attempt": getattr(self, "_worker_attempt_count", 1),
+                "depots_requested": depots_requested,
+                "depots_completed": len(completed_depots),
+                "depots_failed": len(failed_depots),
+                "files_completed": (
+                    sum(depot_files_completed.values())
+                    if depot_files_completed
+                    else seen_files_completed
+                ),
+                "files_skipped": (
+                    sum(depot_files_skipped.values())
+                    if depot_files_skipped
+                    else seen_files_skipped
+                ),
+                "wire_bytes": job_wire_bytes if job_finished_seen else max_wire_seen,
+                "stats_complete": job_finished_seen,
+                "chunks_fetched": (
+                    job_chunks_fetched
+                    if job_finished_seen
+                    else (seen_chunks_completed if seen_chunks_completed > 0 else None)
+                ),
+                "retries": job_retries if job_finished_seen else None,
+                "speed_limit_bps": getattr(self, "_speed_limit_bps", 0),
+                "requested_route": requested_route_seen,
+                "requested_region": requested_region_seen,
+                "reused_bytes": sum(reused_by_depot.values()) if reused_by_depot else None,
+                "verified_bytes": sum(verified_by_depot.values()) if verified_by_depot else None,
+            }
+
         for raw in proc.stdout:
             if not self._is_running:
                 flush_flood(force=True)
                 flush_skipped(force=True)
+                publish_stats()
                 return False
             line = raw.decode("utf-8", errors="replace").strip()
             if not line:
@@ -2456,19 +2683,24 @@ class OmegaDownloadTask(QObject):
                 did = ev.get("depot_id")
                 completed = ev.get("completed_bytes", 0) or 0
                 total = ev.get("total_bytes", 0) or totals.get(did, 0)
+                ev_wire = ev.get("wire_bytes_total", 0) or 0
+                if ev_wire > max_wire_seen:
+                    max_wire_seen = int(ev_wire)
                 if did is not None:
                     if total > 0 and not totals.get(did):
                         totals[did] = total
                     engine_completed[did] = max(engine_completed.get(did, 0), completed)
                     sync_depot_completed(did)
                     verified_by_depot[did] = ev.get("verified_bytes", 0) or 0
+                    if "reused_bytes" in ev:
+                        reused_by_depot[did] = ev.get("reused_bytes", 0) or 0
                     ev_planned = ev.get("planned_wire_bytes", 0) or 0
                     if ev_planned:
                         engine_planned[did] = max(engine_planned.get(did, 0), ev_planned)
                         planned_wire[did] = max(engine_planned[did], fallback_planned.get(did, 0))
                 emit_pct(fallback_total=total)
                 sample_speed(
-                    ev.get("wire_bytes_total", 0) or 0,
+                    ev_wire,
                     sum(verified_by_depot.values()),
                 )
             elif etype == "phase":
@@ -2496,6 +2728,10 @@ class OmegaDownloadTask(QObject):
                 refresh_phase_detail(f"downloading {fname}" if fname else None)
                 emit_pct()
             elif etype == "chunk_completed":
+                seen_chunks_completed += 1
+                cw = ev.get("wire_bytes_total", 0) or 0
+                if cw > max_wire_seen:
+                    max_wire_seen = int(cw)
                 did = ev.get("depot_id")
                 if did is not None:
                     fallback_completed[did] = fallback_completed.get(did, 0) + (
@@ -2504,11 +2740,11 @@ class OmegaDownloadTask(QObject):
                     sync_depot_completed(did)
                 emit_pct()
                 sample_speed(
-                    ev.get("wire_bytes_total", 0)
-                    or self.actual_download_bytes_for_this_job,
+                    cw or self.actual_download_bytes_for_this_job,
                     sum(verified_by_depot.values()),
                 )
             elif etype == "file_completed":
+                seen_files_completed += 1
                 did = ev.get("depot_id")
                 fname = str(ev.get("filename", "") or "")
                 active_phases.pop((did, fname), None)
@@ -2516,6 +2752,7 @@ class OmegaDownloadTask(QObject):
                 flush_skipped()
                 self._emit_progress(f"Completed: {fname}")
             elif etype == "file_skipped":
+                seen_files_skipped += 1
                 did = ev.get("depot_id")
                 fname = str(ev.get("filename", "") or "")
                 active_phases.pop((did, fname), None)
@@ -2531,6 +2768,9 @@ class OmegaDownloadTask(QObject):
                 self._last_error_detail = flood_last
                 flush_flood()
             elif etype == "depot_failed":
+                did = ev.get("depot_id")
+                if did is not None:
+                    failed_depots.add(did)
                 self._last_error_detail = str(ev.get("message", ""))
                 self._emit_progress(
                     f"ERROR: depot {ev.get('depot_id')} failed: {self._last_error_detail}"
@@ -2540,7 +2780,10 @@ class OmegaDownloadTask(QObject):
                 did = ev.get("depot_id")
                 b_dl = ev.get("bytes_downloaded", 0) or 0
                 if did is not None:
+                    completed_depots.add(did)
                     finished_uncompressed[did] = b_dl
+                    depot_files_completed[did] = int(ev.get("files_completed", 0) or 0)
+                    depot_files_skipped[did] = int(ev.get("files_skipped", 0) or 0)
                 self._emit_progress(
                     f"Depot {did} done "
                     f"({ev.get('files_completed', 0)} files)"
@@ -2548,8 +2791,12 @@ class OmegaDownloadTask(QObject):
             elif etype == "job_finished":
                 flush_flood(force=True)
                 flush_skipped(force=True)
-                self._last_retries = ev.get("retries", 0) or 0
-                wire_total = ev.get("wire_bytes", 0) or 0
+                job_finished_seen = True
+                job_retries = int(ev.get("retries", 0) or 0)
+                job_chunks_fetched = int(ev.get("chunks_fetched", 0) or 0)
+                job_wire_bytes = int(ev.get("wire_bytes", 0) or 0)
+                self._last_retries = job_retries
+                wire_total = job_wire_bytes
                 if wire_total > self.actual_download_bytes_for_this_job:
                     self.actual_download_bytes_for_this_job = wire_total
                 uncomp_total = sum(finished_uncompressed.values()) or sum(
@@ -2571,9 +2818,24 @@ class OmegaDownloadTask(QObject):
                         f"worker job_finished for '{finished_job or '<missing>'}' does not match "
                         f"current worker job '{current_job}'"
                     )
+                    publish_stats()
                     return False
+                publish_stats()
                 return bool(ev.get("success"))
             elif etype == "job_started":
+                if "depots" in ev and ev.get("depots") is not None:
+                    try:
+                        depots_requested = int(ev["depots"])
+                    except (TypeError, ValueError):
+                        pass
+                route_val = str(ev.get("server_source") or "").strip().lower()
+                if route_val:
+                    requested_route_seen = route_val
+                    if route_val in ("explicit", "lancache"):
+                        requested_region_seen = "N/A"
+                    elif route_val == "directory":
+                        rcell = int(ev.get("requested_cell_id", 0) or 0)
+                        requested_region_seen = "auto" if rcell <= 0 else f"cell_{rcell}"
                 # Bind this execution's Rust job id for the pending marker.
                 if ev.get("job_id"):
                     self._omega_worker_job_id = str(ev["job_id"])
@@ -2593,4 +2855,5 @@ class OmegaDownloadTask(QObject):
 
         flush_flood(force=True)
         flush_skipped(force=True)
+        publish_stats()
         return False

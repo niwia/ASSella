@@ -704,6 +704,21 @@ class DownloadWorkshopTask(QObject):
                     self._ws_flood_last = 0.0
                     self._ws_flood_last_line = ""
                     omega_failed = False
+                    ws_start_mono = time.monotonic()
+                    ws_depots_req = None
+                    ws_depots_done = set()
+                    ws_files_comp = 0
+                    ws_files_skip = 0
+                    ws_wire_max = 0
+                    ws_chunks_seen = 0
+                    ws_job_fin = False
+                    ws_job_wire = None
+                    ws_job_chunks = None
+                    ws_job_retries = None
+                    ws_reused = None
+                    ws_verified = None
+                    ws_route = None
+                    ws_region = None
                     for line in proc.stdout:
                         if not self._is_running:
                             if omega_bin and proc.stdin is not None and proc.poll() is None:
@@ -727,10 +742,26 @@ class DownloadWorkshopTask(QObject):
                                 self._note_worker_telemetry(ev)
                                 etype = ev.get("type", "")
                                 if etype == "job_started":
+                                    if ev.get("depots") is not None:
+                                        ws_depots_req = int(ev.get("depots") or 0)
+                                    r_val = str(ev.get("server_source") or "").strip().lower()
+                                    if r_val:
+                                        ws_route = r_val
+                                        if r_val in ("explicit", "lancache"):
+                                            ws_region = "N/A"
+                                        elif r_val == "directory":
+                                            rc = int(ev.get("requested_cell_id", 0) or 0)
+                                            ws_region = "auto" if rc <= 0 else f"cell_{rc}"
                                     self._emit_status_label(phase_text="Downloading...")
                                 elif etype == "progress":
                                     comp = ev.get("completed_bytes", 0) or 0
                                     tot = ev.get("total_bytes", 0) or 0
+                                    if ev.get("wire_bytes_total") is not None:
+                                        ws_wire_max = max(ws_wire_max, int(ev.get("wire_bytes_total") or 0))
+                                    if "reused_bytes" in ev:
+                                        ws_reused = int(ev.get("reused_bytes") or 0)
+                                    if "verified_bytes" in ev:
+                                        ws_verified = int(ev.get("verified_bytes") or 0)
                                     if tot > 0:
                                         item_percent = (comp / tot) * 100.0
                                         total_percent = int(((idx + (item_percent / 100.0)) / total_items) * 100)
@@ -777,7 +808,19 @@ class DownloadWorkshopTask(QObject):
                                         _phase_detail = _phase_detail[0].upper() + _phase_detail[1:]
                                         self._emit_status_label(phase_text=f"{_phase_detail}...")
                                 elif etype == "file_completed":
+                                    ws_files_comp += 1
                                     self.log(f"    Completed: {ev.get('filename', '')}")
+                                elif etype == "file_skipped":
+                                    ws_files_skip += 1
+                                elif etype == "chunk_completed":
+                                    ws_chunks_seen += 1
+                                    if ev.get("wire_bytes_total") is not None:
+                                        ws_wire_max = max(ws_wire_max, int(ev.get("wire_bytes_total") or 0))
+                                elif etype == "depot_finished":
+                                    if ev.get("depot_id") is not None:
+                                        ws_depots_done.add(ev.get("depot_id"))
+                                    ws_files_comp = int(ev.get("files_completed", ws_files_comp) or ws_files_comp)
+                                    ws_files_skip = int(ev.get("files_skipped", ws_files_skip) or ws_files_skip)
                                 elif etype == "chunk_failed":
                                     self._ws_flood += 1
                                     self._ws_flood_last_line = str(ev.get("message", ""))
@@ -786,8 +829,13 @@ class DownloadWorkshopTask(QObject):
                                 elif etype == "depot_failed":
                                     omega_failed = True
                                     self.log(f"    [Error] {ev.get('message', '')}")
-                                elif etype == "job_finished" and not ev.get("success"):
-                                    omega_failed = True
+                                elif etype == "job_finished":
+                                    ws_job_fin = True
+                                    ws_job_wire = int(ev.get("wire_bytes", 0) or 0)
+                                    ws_job_chunks = int(ev.get("chunks_fetched", 0) or 0)
+                                    ws_job_retries = int(ev.get("retries", 0) or 0)
+                                    if not ev.get("success"):
+                                        omega_failed = True
                                 continue
                         _ll = line_str.lower()
                         if "chunk" in _ll and ("error" in _ll or "timeout" in _ll or "failed" in _ll):
@@ -843,6 +891,42 @@ class DownloadWorkshopTask(QObject):
                     )
                     self.process = None
                     self._owned_pgid = None
+
+                    if omega_bin:
+                        from core.tasks.omega_download_task import format_omega_summary
+                        ws_outcome = (
+                            "cancelled"
+                            if not self._is_running
+                            else ("success" if (proc.returncode == 0 and not omega_failed) else "failed")
+                        )
+                        logger.info(
+                            format_omega_summary(
+                                {
+                                    "engine": "omega_factor",
+                                    "appid": str(appid),
+                                    "attempt": 1,
+                                    "outcome": ws_outcome,
+                                    "depots_requested": ws_depots_req,
+                                    "depots_completed": len(ws_depots_done),
+                                    "files_completed": ws_files_comp,
+                                    "files_skipped": ws_files_skip,
+                                    "wire_bytes": ws_job_wire if ws_job_fin else ws_wire_max,
+                                    "stats_complete": ws_job_fin,
+                                    "chunks_fetched": (
+                                        ws_job_chunks
+                                        if ws_job_fin
+                                        else (ws_chunks_seen if ws_chunks_seen > 0 else None)
+                                    ),
+                                    "retries": ws_job_retries if ws_job_fin else None,
+                                    "elapsed_s": max(0.0, time.monotonic() - ws_start_mono),
+                                    "speed_limit_bps": getattr(self, "_speed_limit_bps", 0),
+                                    "requested_route": ws_route,
+                                    "requested_region": ws_region,
+                                    "reused_bytes": ws_reused,
+                                    "verified_bytes": ws_verified,
+                                }
+                            )
+                        )
 
                     if proc.returncode == 0 and not omega_failed:
                         self.log(f"  [OK] Download complete -> {out_dir}")
