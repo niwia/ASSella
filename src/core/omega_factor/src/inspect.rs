@@ -23,8 +23,8 @@ use crate::install_root::InstallRoot;
 use crate::manifest::{DepotManifest, ManifestFile};
 use crate::planner::{
     build_cas, candidate_removals, chunk_offsets, load_previous_manifest, max_open_reuse_handles,
-    metadata_mtime_ns, plan_file_reuse, plan_file_reuse_in, probe_file_sha1, sanitize_rel_path,
-    verify_file_sha1_counted, Cas, ChunkSource, ReuseRequest,
+    metadata_mtime_ns, plan_file_reuse, plan_file_reuse_in, probe_file_sha1_cancellable,
+    sanitize_rel_path, verify_file_sha1_counted_cancellable, Cas, ChunkSource, ReuseRequest,
 };
 use crate::types::{DepotFileFlags, DepotId, DepotKey, ManifestId};
 
@@ -502,20 +502,30 @@ pub async fn plan_install(
                 }
             }
             if !whole_skipped {
-                match probe_file_sha1(
+                match probe_file_sha1_cancellable(
                     &dest,
                     file.size,
                     file.sha_content.as_ref(),
                     &file.chunks,
                     &offsets,
+                    Some(&cancel),
                 ) {
-                    Some(probe) if probe.whole_matches => whole_skipped = true,
-                    Some(probe) => positional = Some(probe.positional),
-                    None => {
-                        let (matched, _) =
-                            verify_file_sha1_counted(&dest, file.size, file.sha_content.as_ref());
-                        if matched {
-                            whole_skipped = true;
+                    Err(()) => return Err("cancelled".to_owned()),
+                    Ok(Some(probe)) if probe.whole_matches => whole_skipped = true,
+                    Ok(Some(probe)) => positional = Some(probe.positional),
+                    Ok(None) => {
+                        match verify_file_sha1_counted_cancellable(
+                            &dest,
+                            file.size,
+                            file.sha_content.as_ref(),
+                            Some(&cancel),
+                        ) {
+                            Err(()) => return Err("cancelled".to_owned()),
+                            Ok((matched, _)) => {
+                                if matched {
+                                    whole_skipped = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -546,8 +556,17 @@ pub async fn plan_install(
             // opens CAS sources by absolute path directly — acceptable
             // here because CAS rel paths are sanitize_rel_path'd output
             // of build_cas joined onto install_dir, and planning only reads.
+            // The rootless pub entry point has no cancel parameter; the
+            // per-file cancel check at the top of this loop already bounds
+            // the stall to one file's planning reads.
             let reuse = match &ownership.root {
-                Some(root) => plan_file_reuse_in(&req, root),
+                Some(root) => match plan_file_reuse_in(&req, root, Some(&cancel)) {
+                    Ok(reuse) => reuse,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        return Err("cancelled".to_owned());
+                    }
+                    Err(e) => return Err(e.to_string()),
+                },
                 None => plan_file_reuse(&req),
             };
             for (idx, source) in reuse.plan.iter().enumerate() {
@@ -634,25 +653,28 @@ pub struct VerifyReport {
     pub symlink_mismatch: Vec<String>,
 }
 
-fn hash_file(path: &Path) -> (Option<[u8; 20]>, u64) {
+fn hash_file(path: &Path, cancel: &CancellationToken) -> Result<(Option<[u8; 20]>, u64), String> {
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
-        Err(_) => return (None, 0),
+        Err(_) => return Ok((None, 0)),
     };
     let mut hasher = Sha1::new();
     let mut buf = [0u8; 64 * 1024];
     let mut read_total: u64 = 0;
     loop {
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
         match f.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 hasher.update(&buf[..n]);
                 read_total = read_total.saturating_add(n as u64);
             }
-            Err(_) => return (None, read_total),
+            Err(_) => return Ok((None, read_total)),
         }
     }
-    (Some(hasher.finalize().into()), read_total)
+    Ok((Some(hasher.finalize().into()), read_total))
 }
 
 /// Read-only verification of the installed tree against the given manifests:
@@ -759,7 +781,7 @@ pub async fn verify_install(
                     // Documented: verified_bytes stays 0 for such files.
                     None => report.ok_files += 1,
                     Some(expected_sha) => {
-                        let (digest, read_bytes) = hash_file(&dest);
+                        let (digest, read_bytes) = hash_file(&dest, &cancel)?;
                         report.verified_bytes = report.verified_bytes.saturating_add(read_bytes);
                         match digest {
                             Some(digest) if &digest == expected_sha => {

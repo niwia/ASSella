@@ -9,6 +9,7 @@ use crate::depot_config::DepotConfig;
 use crate::manifest::{DepotManifest, ManifestChunk, ManifestFile};
 use crate::types::{ChunkId, DepotFileFlags, DepotId, DepotKey, ManifestId};
 use sha1::{Digest, Sha1};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{OmegaError, Result};
 
@@ -517,21 +518,32 @@ pub struct ReuseRequest<'a> {
     pub max_open_sources: Option<usize>,
 }
 
+fn cancel_requested(cancel: Option<&CancellationToken>) -> bool {
+    cancel.is_some_and(|t| t.is_cancelled())
+}
+
+fn cancelled_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "cancelled")
+}
+
 pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
-    plan_file_reuse_with(req, None)
+    plan_file_reuse_with(req, None, None)
+        .expect("uncancellable reuse planning cannot fail: cancel is None")
 }
 
 pub(crate) fn plan_file_reuse_in(
     req: &ReuseRequest<'_>,
     root: &crate::install_root::InstallRoot,
-) -> ReusePlan {
-    plan_file_reuse_with(req, Some(root))
+    cancel: Option<&CancellationToken>,
+) -> io::Result<ReusePlan> {
+    plan_file_reuse_with(req, Some(root), cancel)
 }
 
 fn plan_file_reuse_with(
     req: &ReuseRequest<'_>,
     root: Option<&crate::install_root::InstallRoot>,
-) -> ReusePlan {
+    cancel: Option<&CancellationToken>,
+) -> io::Result<ReusePlan> {
     let ReuseRequest {
         out,
         out_len,
@@ -567,6 +579,9 @@ fn plan_file_reuse_with(
     };
 
     for (chunk_idx, (chunk_meta, &offset)) in chunks.iter().zip(offsets.iter()).enumerate() {
+        if cancel_requested(cancel) {
+            return Err(cancelled_error());
+        }
         let size = chunk_meta.uncompressed_size as usize;
         if size == 0 || size > cap || chunk_meta.id.0 == unidentified {
             plan.push(ChunkSource::Fetch);
@@ -646,7 +661,7 @@ fn plan_file_reuse_with(
         plan.push(ChunkSource::Fetch);
     }
 
-    ReusePlan { plan, sources }
+    Ok(ReusePlan { plan, sources })
 }
 
 /// Coalesce contiguous `CopyFrom` chunks from the same source file into larger
@@ -657,7 +672,7 @@ pub fn copy_coalesced_runs(
     chunks: &[ManifestChunk],
     offsets: &[u64],
 ) -> io::Result<u64> {
-    copy_coalesced_runs_in(reuse, out, chunks, offsets, None)
+    copy_coalesced_runs_in(reuse, out, chunks, offsets, None, None)
 }
 
 pub(crate) fn copy_coalesced_runs_in(
@@ -666,6 +681,7 @@ pub(crate) fn copy_coalesced_runs_in(
     chunks: &[ManifestChunk],
     offsets: &[u64],
     root: Option<&crate::install_root::InstallRoot>,
+    cancel: Option<&CancellationToken>,
 ) -> io::Result<u64> {
     struct Run {
         src_idx: usize,
@@ -706,6 +722,9 @@ pub(crate) fn copy_coalesced_runs_in(
     let mut buf = vec![0u8; max_len];
     let mut copied_bytes = 0u64;
     for r in runs {
+        if cancel_requested(cancel) {
+            return Err(cancelled_error());
+        }
         reuse
             .sources
             .with_file(r.src_idx, root, |src| {
@@ -753,33 +772,48 @@ pub fn verify_file_sha1_counted(
     expected_size: u64,
     sha_content: Option<&[u8; 20]>,
 ) -> (bool, u64) {
+    // Err is unreachable: no token supplied.
+    verify_file_sha1_counted_cancellable(path, expected_size, sha_content, None).unwrap_or_default()
+}
+
+/// Cancellable core of [`verify_file_sha1_counted`]: checks `cancel`
+/// before every buffer read; `Err(())` means cancelled.
+pub(crate) fn verify_file_sha1_counted_cancellable(
+    path: &Path,
+    expected_size: u64,
+    sha_content: Option<&[u8; 20]>,
+    cancel: Option<&CancellationToken>,
+) -> std::result::Result<(bool, u64), ()> {
     let Some(expected_sha) = sha_content else {
-        return (false, 0);
+        return Ok((false, 0));
     };
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return (false, 0);
+        return Ok((false, 0));
     };
     if !meta.file_type().is_file() || meta.len() != expected_size {
-        return (false, 0);
+        return Ok((false, 0));
     }
     let Some(mut f) = open_regular_readonly(path) else {
-        return (false, 0);
+        return Ok((false, 0));
     };
     let mut hasher = Sha1::new();
     let mut buf = vec![0u8; HASH_READ_BUFFER];
     let mut hashed_bytes = 0u64;
     loop {
+        if cancel_requested(cancel) {
+            return Err(());
+        }
         match f.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 hasher.update(&buf[..n]);
                 hashed_bytes = hashed_bytes.saturating_add(n as u64);
             }
-            Err(_) => return (false, hashed_bytes),
+            Err(_) => return Ok((false, hashed_bytes)),
         }
     }
     let actual: [u8; 20] = hasher.finalize().into();
-    (actual == *expected_sha, hashed_bytes)
+    Ok((actual == *expected_sha, hashed_bytes))
 }
 
 /// True only when `path` is a regular file with exact size + SHA-1 match.
@@ -813,14 +847,31 @@ pub fn probe_file_sha1(
     chunks: &[ManifestChunk],
     offsets: &[u64],
 ) -> Option<Sha1Probe> {
-    let expected_sha = sha_content?;
+    // Err is unreachable: no token supplied.
+    probe_file_sha1_cancellable(path, expected_size, sha_content, chunks, offsets, None)
+        .unwrap_or_default()
+}
+
+/// Cancellable core of [`probe_file_sha1`]: checks `cancel` before every
+/// buffer read; `Err(())` means cancelled. `None` conditions unchanged.
+pub(crate) fn probe_file_sha1_cancellable(
+    path: &Path,
+    expected_size: u64,
+    sha_content: Option<&[u8; 20]>,
+    chunks: &[ManifestChunk],
+    offsets: &[u64],
+    cancel: Option<&CancellationToken>,
+) -> std::result::Result<Option<Sha1Probe>, ()> {
+    let Some(expected_sha) = sha_content else {
+        return Ok(None);
+    };
     if chunks.len() != offsets.len() {
-        return None;
+        return Ok(None);
     }
     let mut running = 0u64;
     for (chunk, &offset) in chunks.iter().zip(offsets.iter()) {
         if offset != running {
-            return None;
+            return Ok(None);
         }
         running = running.saturating_add(u64::from(chunk.uncompressed_size));
     }
@@ -830,20 +881,20 @@ pub fn probe_file_sha1(
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => meta,
         _ => {
-            return Some(Sha1Probe {
+            return Ok(Some(Sha1Probe {
                 whole_matches: false,
                 positional,
                 hashed_bytes: 0,
-            });
+            }));
         }
     };
     let file_len = meta.len();
     let Some(mut f) = open_regular_readonly(path) else {
-        return Some(Sha1Probe {
+        return Ok(Some(Sha1Probe {
             whole_matches: false,
             positional,
             hashed_bytes: 0,
-        });
+        }));
     };
 
     let unidentified = [0u8; 20];
@@ -859,6 +910,9 @@ pub fn probe_file_sha1(
         let mut remaining = u64::from(chunk.uncompressed_size);
         let mut chunk_ok = true;
         while remaining > 0 {
+            if cancel_requested(cancel) {
+                return Err(());
+            }
             let want = remaining.min(buf.len() as u64) as usize;
             match f.read(&mut buf[..want]) {
                 Ok(0) | Err(_) => {
@@ -883,11 +937,11 @@ pub fn probe_file_sha1(
         && file_len == expected_size
         && total_planned == expected_size
         && <[u8; 20]>::from(whole_hasher.finalize()) == *expected_sha;
-    Some(Sha1Probe {
+    Ok(Some(Sha1Probe {
         whole_matches,
         positional,
         hashed_bytes,
-    })
+    }))
 }
 
 /// Stream-verify an open output file `[0..file_size)` against `expected_sha`.
@@ -896,10 +950,24 @@ pub fn verify_open_file_sha1(
     file_size: u64,
     expected_sha: &[u8; 20],
 ) -> io::Result<bool> {
+    verify_open_file_sha1_cancellable(file, file_size, expected_sha, None)
+}
+
+/// Cancellable core of [`verify_open_file_sha1`]: checks `cancel` before
+/// every `pread_exact`; cancellation yields `ErrorKind::Interrupted`.
+pub(crate) fn verify_open_file_sha1_cancellable(
+    file: &File,
+    file_size: u64,
+    expected_sha: &[u8; 20],
+    cancel: Option<&CancellationToken>,
+) -> io::Result<bool> {
     let mut hasher = Sha1::new();
     let mut buf = vec![0u8; HASH_READ_BUFFER];
     let mut pos = 0u64;
     while pos < file_size {
+        if cancel_requested(cancel) {
+            return Err(cancelled_error());
+        }
         let want = (file_size - pos).min(buf.len() as u64) as usize;
         pread_exact(file, &mut buf[..want], pos)?;
         hasher.update(&buf[..want]);
@@ -1522,6 +1590,93 @@ mod tests {
         assert!(matches!(plan.plan[0], ChunkSource::CopyFrom { .. }));
         assert!(matches!(plan.plan[1], ChunkSource::CopyFrom { .. }));
         assert!(!staging.exists());
+    }
+
+    #[test]
+    fn cancellable_cores_honor_pre_cancelled_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        std::fs::write(&dest, b"aaaabbbb").unwrap();
+        let chunks = vec![chunk_for(b"aaaa"), chunk_for(b"bbbb")];
+        let offsets = vec![0, 4];
+        let whole_sha: [u8; 20] = Sha1::digest(b"aaaabbbb").into();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        assert!(probe_file_sha1_cancellable(
+            &dest,
+            8,
+            Some(&whole_sha),
+            &chunks,
+            &offsets,
+            Some(&cancel)
+        )
+        .is_err());
+        assert!(
+            verify_file_sha1_counted_cancellable(&dest, 8, Some(&whole_sha), Some(&cancel))
+                .is_err()
+        );
+        let f = File::open(&dest).unwrap();
+        let err = verify_open_file_sha1_cancellable(&f, 8, &whole_sha, Some(&cancel)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+
+        let root = crate::install_root::InstallRoot::open(dir.path()).unwrap();
+        let cas = Cas::new();
+        let req = ReuseRequest {
+            out: None,
+            out_len: 0,
+            dest_path: &dest,
+            output_path: &dest,
+            install_dir: dir.path(),
+            cas: &cas,
+            chunks: &chunks,
+            offsets: &offsets,
+            in_place_hint: None,
+            dest_positional_hint: None,
+            max_open_sources: None,
+        };
+        match plan_file_reuse_in(&req, &root, Some(&cancel)) {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::Interrupted),
+            Ok(_) => panic!("pre-cancelled planning must fail"),
+        }
+    }
+
+    #[test]
+    fn copy_coalesced_runs_pre_cancelled_leaves_dest_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        std::fs::write(&dest, b"aaaa").unwrap();
+        let staging = dir.path().join("f.part");
+        std::fs::write(&staging, b"ZZZZ").unwrap();
+        let out = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&staging)
+            .unwrap();
+        let chunks = vec![chunk_for(b"aaaa")];
+        let offsets = vec![0];
+        let cas = Cas::new();
+        let mut reuse = plan_file_reuse(&ReuseRequest {
+            out: Some(&out),
+            out_len: 4,
+            dest_path: &dest,
+            output_path: &staging,
+            install_dir: dir.path(),
+            cas: &cas,
+            chunks: &chunks,
+            offsets: &offsets,
+            in_place_hint: None,
+            dest_positional_hint: Some(&[true]),
+            max_open_sources: None,
+        });
+        assert!(matches!(reuse.plan[0], ChunkSource::CopyFrom { .. }));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = copy_coalesced_runs_in(&mut reuse, &out, &chunks, &offsets, None, Some(&cancel))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        drop(out);
+        assert_eq!(std::fs::read(&staging).unwrap(), b"ZZZZ");
     }
 
     #[test]

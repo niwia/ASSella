@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use sha1::{Digest, Sha1};
-use tokio::sync::{mpsc, OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use crate::chunk;
@@ -39,6 +39,31 @@ const DEDUP_LRU_BYTES: usize = 32 * 1024 * 1024;
 pub(super) struct PayloadBudget {
     sem: Arc<Semaphore>,
     capacity: usize,
+}
+
+/// Cancel-raced CPU-pool acquire (borrowed permit).
+pub(super) async fn acquire_cpu_permit<'a>(
+    sem: &'a Semaphore,
+    cancel: &CancellationToken,
+) -> Result<SemaphorePermit<'a>, String> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("cancelled".to_owned()),
+        res = sem.acquire() => res.map_err(|_| "cpu pool closed".to_owned()),
+    }
+}
+
+/// Cancel-raced CPU-pool acquire (owned permit).
+pub(super) async fn acquire_cpu_permit_owned(
+    sem: &Arc<Semaphore>,
+    cancel: &CancellationToken,
+) -> Result<OwnedSemaphorePermit, String> {
+    let sem = sem.clone();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("cancelled".to_owned()),
+        res = sem.acquire_owned() => res.map_err(|_| "cpu pool closed".to_owned()),
+    }
 }
 
 #[derive(Clone)]
@@ -355,11 +380,7 @@ async fn fetch_decrypt_verify(
             }
         };
 
-        let cpu_permit = cpu_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| "cpu pool closed".to_owned())?;
+        let cpu_permit = acquire_cpu_permit_owned(cpu_sem, &cancel).await?;
         let key_clone = depot_key.clone();
         let expected_size = chunk_meta.uncompressed_size;
         let expected_checksum = chunk_meta.checksum;
@@ -592,6 +613,24 @@ mod tests {
         drop(b3);
         assert_eq!(cache3.cache_bytes.available_permits(), DEDUP_LRU_BYTES);
         fetcher.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn acquire_cpu_permit_cancelled_while_blocked() {
+        let sem = Arc::new(Semaphore::new(1));
+        let _held = sem.clone().acquire_owned().await.unwrap();
+        let cancel = CancellationToken::new();
+        let canceller = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            canceller.cancel();
+        });
+        let res =
+            tokio::time::timeout(Duration::from_secs(2), acquire_cpu_permit(&sem, &cancel)).await;
+        match res {
+            Ok(Err(e)) => assert_eq!(e, "cancelled"),
+            other => panic!("expected prompt Err(cancelled), got {other:?}"),
+        }
     }
 
     #[tokio::test]

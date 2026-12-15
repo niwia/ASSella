@@ -11,12 +11,13 @@ use crate::install_root::{ContentPath, Directory, InstallRoot};
 use crate::manifest::ManifestFile;
 use crate::planner::{
     chunk_offsets, copy_coalesced_runs_in, create_symlink_scoped, file_mtime_ns, load_chunk_idx,
-    metadata_mtime_ns, plan_file_reuse_in, probe_file_sha1, reconcile_executable,
-    remove_stale_symlink, sync_and_rename, verify_file_sha1_counted, verify_open_file_sha1,
-    ChunkSource, ReuseRequest, SymlinkOutcome,
+    metadata_mtime_ns, plan_file_reuse_in, probe_file_sha1_cancellable, reconcile_executable,
+    remove_stale_symlink, sync_and_rename, verify_file_sha1_counted_cancellable,
+    verify_open_file_sha1_cancellable, ChunkSource, ReuseRequest, SymlinkOutcome,
 };
 use crate::types::DepotFileFlags;
 
+use super::chunk_cache::acquire_cpu_permit;
 use super::depot::DepotShared;
 use super::types::OmegaEvent;
 
@@ -253,15 +254,11 @@ async fn probe_existing_file(
     }
 
     let (skipped_mtime, initial_hashed_bytes, dest_positional) = {
-        let _cpu = task
-            .shared
-            .cpu_sem
-            .acquire()
-            .await
-            .map_err(|_| "cpu pool closed".to_owned())?;
+        let _cpu = acquire_cpu_permit(&task.shared.cpu_sem, &task.shared.depot_cancel).await?;
         let probe_chunks = task.file.chunks.clone();
         let probe_offsets = offsets.to_vec();
         let scope = task.scope.clone();
+        let depot_cancel = task.shared.depot_cancel.clone();
         tokio::task::spawn_blocking(move || -> ProbeOutcome {
             let _scope = scope;
             if can_journal_skip {
@@ -290,22 +287,34 @@ async fn probe_existing_file(
             // Single-pass probe: one sequential read yields both the
             // whole-file verdict and per-chunk positional matches, so a
             // changed-but-reusable file is not re-read by the planner.
-            if let Some(probe) = probe_file_sha1(
+            match probe_file_sha1_cancellable(
                 &dest_check,
                 expected_size,
                 sha_content.as_ref(),
                 &probe_chunks,
                 &probe_offsets,
+                Some(&depot_cancel),
             ) {
-                if probe.whole_matches {
-                    reconcile_executable(&dest_check, flags)
-                        .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
-                    return Ok((Some(file_mtime_ns(&dest_check)), probe.hashed_bytes, None));
+                Err(()) => return Err("cancelled".to_owned()),
+                Ok(Some(probe)) => {
+                    if probe.whole_matches {
+                        reconcile_executable(&dest_check, flags)
+                            .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
+                        return Ok((Some(file_mtime_ns(&dest_check)), probe.hashed_bytes, None));
+                    }
+                    return Ok((None, probe.hashed_bytes, Some(probe.positional)));
                 }
-                return Ok((None, probe.hashed_bytes, Some(probe.positional)));
+                Ok(None) => {}
             }
-            let (matched, hashed_bytes) =
-                verify_file_sha1_counted(&dest_check, expected_size, sha_content.as_ref());
+            let (matched, hashed_bytes) = match verify_file_sha1_counted_cancellable(
+                &dest_check,
+                expected_size,
+                sha_content.as_ref(),
+                Some(&depot_cancel),
+            ) {
+                Err(()) => return Err("cancelled".to_owned()),
+                Ok(result) => result,
+            };
             if matched {
                 reconcile_executable(&dest_check, flags)
                     .map_err(|e| format!("chmod {}: {e}", dest_check.display()))?;
@@ -347,12 +356,7 @@ async fn prepare_staging_and_reuse(
     }
 
     let prepared = {
-        let _cpu = task
-            .shared
-            .cpu_sem
-            .acquire()
-            .await
-            .map_err(|_| "cpu pool closed".to_owned())?;
+        let _cpu = acquire_cpu_permit(&task.shared.cpu_sem, &task.shared.depot_cancel).await?;
         let out_p = output_path.to_path_buf();
         let idx_p = idx_path.to_path_buf();
         let dest_p = task.dest_path.clone();
@@ -365,6 +369,7 @@ async fn prepare_staging_and_reuse(
         let max_open_sources = task.shared.max_open_reuse_sources;
         let norm_name_space = task.norm_name.clone();
         let scope = task.scope.clone();
+        let cancel = task.shared.depot_cancel.clone();
 
         tokio::task::spawn_blocking(move || -> std::result::Result<PreparedFilePlan, String> {
             let _scope = scope;
@@ -419,7 +424,7 @@ async fn prepare_staging_and_reuse(
                 None
             };
 
-            let mut reuse = plan_file_reuse_in(
+            let mut reuse = match plan_file_reuse_in(
                 &ReuseRequest {
                     out: Some(&f),
                     out_len: orig_len,
@@ -434,9 +439,28 @@ async fn prepare_staging_and_reuse(
                     max_open_sources: Some(max_open_sources),
                 },
                 &_scope._root,
-            );
-            copy_coalesced_runs_in(&mut reuse, &f, &chunks, &offsets_c, Some(&_scope._root))
-                .map_err(|e| format!("copy reuse {}: {e}", out_p.display()))?;
+                Some(&cancel),
+            ) {
+                Ok(reuse) => reuse,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    return Err("cancelled".to_owned());
+                }
+                Err(e) => return Err(format!("plan reuse {}: {e}", out_p.display())),
+            };
+            match copy_coalesced_runs_in(
+                &mut reuse,
+                &f,
+                &chunks,
+                &offsets_c,
+                Some(&_scope._root),
+                Some(&cancel),
+            ) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    return Err("cancelled".to_owned());
+                }
+                Err(e) => return Err(format!("copy reuse {}: {e}", out_p.display())),
+            }
 
             let idxf = crate::install_root::open_private(
                 &idx_p,
@@ -552,10 +576,7 @@ async fn fetch_and_write_chunks(
                 let written = plain.len() as u64;
                 let chunk_wire = u64::from(c.compressed_size.unwrap_or(c.uncompressed_size));
                 {
-                    let _cpu = cpu_sem
-                        .acquire()
-                        .await
-                        .map_err(|_| "cpu pool closed".to_owned())?;
+                    let _cpu = acquire_cpu_permit(&cpu_sem, &depot_cancel).await?;
                     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                         let _scope = scope;
                         crate::planner::pwrite_all(&out_file, plain.as_ref(), off)?;
@@ -615,12 +636,7 @@ async fn verify_and_commit(
     let expected_size = task.file.size;
     let sha_content = task.file.sha_content;
     // Verify assembled file SHA-1, promote from staging, and reconcile flags.
-    let _cpu = task
-        .shared
-        .cpu_sem
-        .acquire()
-        .await
-        .map_err(|_| "cpu pool closed".to_owned())?;
+    let _cpu = acquire_cpu_permit(&task.shared.cpu_sem, &task.shared.depot_cancel).await?;
     let out_p = output_path.to_path_buf();
     let idx_p = idx_path.to_path_buf();
     let scope = task.scope.clone();
@@ -628,12 +644,24 @@ async fn verify_and_commit(
     let rel_commit = task.rel_path.clone();
     let name_for_err = task.norm_name.clone();
     let shared = task.shared.clone();
+    let cancel = task.shared.depot_cancel.clone();
 
     let mtime_ns =
         tokio::task::spawn_blocking(move || -> std::result::Result<Option<u128>, String> {
             if let Some(expected_sha) = sha_content.as_ref() {
-                let ok = verify_open_file_sha1(&out_file, expected_size, expected_sha)
-                    .map_err(|e| format!("verify {name_for_err}: {e}"))?;
+                let ok = match verify_open_file_sha1_cancellable(
+                    &out_file,
+                    expected_size,
+                    expected_sha,
+                    Some(&cancel),
+                ) {
+                    Ok(ok) => ok,
+                    // Cancelled mid-verify: staging .part/.idx survive for resume.
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        return Err("cancelled".to_owned());
+                    }
+                    Err(e) => return Err(format!("verify {name_for_err}: {e}")),
+                };
                 shared.metrics.record_verified(expected_size);
                 if !ok {
                     drop(out_file);
