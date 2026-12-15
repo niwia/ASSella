@@ -27,7 +27,7 @@ use steamroom::transport::Transport;
 use steamroom_client::login::PreparedLoginBuilder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
@@ -512,12 +512,11 @@ const CM_CONNECT_BUDGET: Duration = Duration::from_secs(30);
 const CM_ENDPOINT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BROKER_RPC_ATTEMPTS: usize = 3;
 
-/// Lazy, single-flight anonymous CM token broker backed by `steamroom`.
-///
-/// Serializes CM RPC calls under a single `Mutex` because `steamroom`'s
-/// `call_service_method` drives `recv_raw()` directly without a background
-/// demultiplexer task.
-pub struct AnonymousTokenBroker {
+/// Anonymous Steam CM session: owns the CM connection lifecycle (proxy /
+/// directory configuration, cancellation, lazy connect/reconnect, and the
+/// single-flight client slot) underneath CDN auth-token minting. Token
+/// caching and recovery accounting live in [`AnonymousTokenBroker`].
+pub struct AnonymousCmSession {
     cell_id: u32,
     login_id: Option<u32>,
     /// Optional proxy URL (`socks5://`, `socks5h://`, `http://`) for the CM
@@ -527,12 +526,16 @@ pub struct AnonymousTokenBroker {
     cm_directory_url: Option<String>,
     cancel: CancellationToken,
     client: Mutex<Option<SteamClient<LoggedIn>>>,
-    cache: Mutex<HashMap<(u32, String), CachedToken>>,
-    auth_needed: AtomicBool,
-    recovery_count: AtomicU64,
 }
 
-impl AnonymousTokenBroker {
+/// Outcome of a CM RPC attempted via
+/// [`AnonymousCmSession::call_with_reconnect`].
+pub(crate) enum RpcOutcome<T> {
+    Success(T),
+    DefinitiveNegative,
+}
+
+impl AnonymousCmSession {
     pub fn new(cell_id: u32, login_id: Option<u32>) -> Self {
         Self {
             cell_id,
@@ -541,33 +544,51 @@ impl AnonymousTokenBroker {
             cm_directory_url: None,
             cancel: CancellationToken::new(),
             client: Mutex::new(None),
-            cache: Mutex::new(HashMap::new()),
-            auth_needed: AtomicBool::new(false),
-            recovery_count: AtomicU64::new(0),
         }
     }
 
-    pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
+    pub fn with_proxy(&mut self, proxy: Option<String>) -> &mut Self {
         self.proxy = proxy;
         self
     }
 
-    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+    pub fn with_cancel(&mut self, cancel: CancellationToken) -> &mut Self {
         self.cancel = cancel;
         self
     }
 
-    pub fn with_cm_directory_url(mut self, url: Option<String>) -> Self {
+    pub fn with_cm_directory_url(&mut self, url: Option<String>) -> &mut Self {
         self.cm_directory_url = url;
         self
     }
 
-    pub fn auth_needed(&self) -> bool {
-        self.auth_needed.load(Ordering::Relaxed)
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
     }
 
-    pub fn recovery_count(&self) -> u64 {
-        self.recovery_count.load(Ordering::Relaxed)
+    pub fn cell_id(&self) -> u32 {
+        self.cell_id
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub(crate) fn validate_proxy_config(&self) -> Result<(), String> {
+        if let Some(p) = &self.proxy {
+            validate_proxy_url(p, true)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn lock_client(
+        &self,
+    ) -> Result<MutexGuard<'_, Option<SteamClient<LoggedIn>>>, String> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err("cancelled".to_owned()),
+            g = self.client.lock() => Ok(g),
+        }
     }
 
     async fn connect_anonymous(&self) -> std::result::Result<SteamClient<LoggedIn>, String> {
@@ -622,19 +643,6 @@ impl AnonymousTokenBroker {
         .await
     }
 
-    /// Cache a negative answer (`None`) briefly: Steam answered cleanly but
-    /// issued no token for this `(depot, host)` (tokenless region/depot, or
-    /// a SteamCache `Fail`). Re-asking per chunk would be an RPC per chunk.
-    async fn remember_negative(&self, cache_key: (u32, String)) {
-        self.cache.lock().await.insert(
-            cache_key,
-            CachedToken {
-                token_suffix: None,
-                expires_at: Some(SystemTime::now() + Duration::from_secs(180)),
-            },
-        );
-    }
-
     async fn cancellable_backoff(&self, delay: Duration) -> std::result::Result<(), String> {
         tokio::select! {
             biased;
@@ -643,72 +651,36 @@ impl AnonymousTokenBroker {
         }
     }
 
-    async fn get_or_refresh_token(
+    pub(crate) async fn call_with_reconnect<T, F>(
         &self,
-        app_id: u32,
-        depot_id: u32,
-        host: &str,
-        rejected_suffix: Option<&str>,
-    ) -> std::result::Result<Option<String>, String> {
-        self.auth_needed.store(true, Ordering::Relaxed);
-        if self.cancel.is_cancelled() {
-            return Err("cancelled".to_owned());
-        }
-        let host_owned = host.to_owned();
-        let cache_key = (depot_id, host_owned.clone());
-
-        {
-            let cache = self.cache.lock().await;
-            if let Some(entry) = cache.get(&cache_key) {
-                let stale_rejected =
-                    rejected_suffix.is_some_and(|rej| entry.token_suffix.as_deref() == Some(rej));
-                if entry.is_valid() && !stale_rejected {
-                    return Ok(entry.token_suffix.clone());
-                }
-            }
-        }
-
-        let mut client_guard = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => return Err("cancelled".to_owned()),
-            g = self.client.lock() => g,
+        label: &str,
+        overall_deadline: Instant,
+        exhausted_msg: &str,
+        guard: Option<MutexGuard<'_, Option<SteamClient<LoggedIn>>>>,
+        mut op: F,
+    ) -> Result<(RpcOutcome<T>, bool), String>
+    where
+        F: for<'a> FnMut(
+            &'a SteamClient<LoggedIn>,
+        )
+            -> Pin<Box<dyn Future<Output = Result<T, SteamError>> + Send + 'a>>,
+    {
+        let mut client_guard = match guard {
+            Some(g) => g,
+            None => self.lock_client().await?,
         };
-
-        // Re-check cache after acquiring the single-flight lock: concurrent
-        // rejections of token A must reuse replacement token B instead of
-        // invalidating B or causing a refresh storm.
-        {
-            let mut cache = self.cache.lock().await;
-            if let Some(entry) = cache.get(&cache_key) {
-                let stale_rejected =
-                    rejected_suffix.is_some_and(|rej| entry.token_suffix.as_deref() == Some(rej));
-                if entry.is_valid() && !stale_rejected {
-                    return Ok(entry.token_suffix.clone());
-                }
-                if stale_rejected {
-                    cache.remove(&cache_key);
-                }
-            }
-        }
-
-        // Validate proxy configuration before any recovery/reconnect attempts.
-        if let Some(proxy_url) = &self.proxy {
-            validate_proxy_url(proxy_url, true)?;
-        }
-
-        let overall_deadline = Instant::now() + Duration::from_secs(45);
         let mut last_err: Option<String> = None;
-        let mut recovered_this_call = rejected_suffix.is_some();
+        let mut recovered = false;
 
         for attempt in 0..MAX_BROKER_RPC_ATTEMPTS {
-            if self.cancel.is_cancelled() {
+            if self.is_cancelled() {
                 return Err("cancelled".to_owned());
             }
             if Instant::now() >= overall_deadline {
                 break;
             }
             if attempt > 0 {
-                recovered_this_call = true;
+                recovered = true;
                 let backoff = Duration::from_millis(250 * (1u64 << (attempt - 1)));
                 self.cancellable_backoff(backoff).await?;
             }
@@ -736,19 +708,15 @@ impl AnonymousTokenBroker {
             let res = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return Err("cancelled".to_owned()),
-                r = tokio::time::timeout(
-                    rpc_timeout,
-                    c.get_cdn_auth_token(AppId(app_id), DepotId(depot_id), &host_owned),
-                ) => r,
+                r = tokio::time::timeout(rpc_timeout, op(c)) => r,
             };
 
-            let auth = match res {
-                Ok(Ok(tok)) => tok,
+            match res {
+                Ok(Ok(v)) => return Ok((RpcOutcome::Success(v), recovered)),
                 Ok(Err(SteamError::Connection(ConnectionError::ServiceMethodFailed(code)))) => {
                     match classify_service_failure(code) {
                         ServiceFailureClass::DefinitiveNegative => {
-                            self.remember_negative(cache_key).await;
-                            return Ok(None);
+                            return Ok((RpcOutcome::DefinitiveNegative, recovered));
                         }
                         ServiceFailureClass::InvalidSession => {
                             *client_guard = None;
@@ -758,51 +726,191 @@ impl AnonymousTokenBroker {
                             continue;
                         }
                         ServiceFailureClass::Transient => {
-                            last_err = Some(format!(
-                                "CM get_cdn_auth_token failed: service method failed: {code}"
-                            ));
+                            last_err =
+                                Some(format!("CM {label} failed: service method failed: {code}"));
                             continue;
                         }
                     }
                 }
                 Ok(Err(e)) => {
                     *client_guard = None;
-                    last_err = Some(format!("CM get_cdn_auth_token failed: {e}"));
+                    last_err = Some(format!("CM {label} failed: {e}"));
                     continue;
                 }
                 Err(_) => {
                     *client_guard = None;
-                    last_err = Some("CM get_cdn_auth_token timed out".to_owned());
+                    last_err = Some(format!("CM {label} timed out"));
                     continue;
                 }
-            };
+            }
+        }
 
-            let raw_tok = auth.token.unwrap_or_default();
-            let suffix = normalize_token_suffix(&raw_tok);
-            let expires_at = auth
-                .expiration_time
-                .map(|ts| SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64))
-                .or_else(|| Some(SystemTime::now() + Duration::from_secs(300)));
+        Err(last_err.unwrap_or_else(|| exhausted_msg.to_owned()))
+    }
+}
 
-            if suffix.is_empty() {
+/// Lazy, single-flight anonymous CM token broker backed by `steamroom`.
+///
+/// Serializes CM RPC calls under a single `Mutex` because `steamroom`'s
+/// `call_service_method` drives `recv_raw()` directly without a background
+/// demultiplexer task. The CM connection lifecycle (connect, reconnect,
+/// cancellation, proxy/directory configuration) lives in
+/// [`AnonymousCmSession`]; this broker owns token caching, negative caching,
+/// and recovery accounting on top of it.
+pub struct AnonymousTokenBroker {
+    session: AnonymousCmSession,
+    cache: Mutex<HashMap<(u32, String), CachedToken>>,
+    auth_needed: AtomicBool,
+    recovery_count: AtomicU64,
+}
+
+impl AnonymousTokenBroker {
+    pub fn new(cell_id: u32, login_id: Option<u32>) -> Self {
+        Self {
+            session: AnonymousCmSession::new(cell_id, login_id),
+            cache: Mutex::new(HashMap::new()),
+            auth_needed: AtomicBool::new(false),
+            recovery_count: AtomicU64::new(0),
+        }
+    }
+
+    pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
+        self.session.with_proxy(proxy);
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.session.with_cancel(cancel);
+        self
+    }
+
+    pub fn with_cm_directory_url(mut self, url: Option<String>) -> Self {
+        self.session.with_cm_directory_url(url);
+        self
+    }
+
+    pub fn auth_needed(&self) -> bool {
+        self.auth_needed.load(Ordering::Relaxed)
+    }
+
+    pub fn recovery_count(&self) -> u64 {
+        self.recovery_count.load(Ordering::Relaxed)
+    }
+
+    /// Cache a negative answer (`None`) briefly: Steam answered cleanly but
+    /// issued no token for this `(depot, host)` (tokenless region/depot, or
+    /// a SteamCache `Fail`). Re-asking per chunk would be an RPC per chunk.
+    async fn remember_negative(&self, cache_key: (u32, String)) {
+        self.cache.lock().await.insert(
+            cache_key,
+            CachedToken {
+                token_suffix: None,
+                expires_at: Some(SystemTime::now() + Duration::from_secs(180)),
+            },
+        );
+    }
+
+    async fn get_or_refresh_token(
+        &self,
+        app_id: u32,
+        depot_id: u32,
+        host: &str,
+        rejected_suffix: Option<&str>,
+    ) -> std::result::Result<Option<String>, String> {
+        self.auth_needed.store(true, Ordering::Relaxed);
+        if self.session.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        let host_owned = host.to_owned();
+        let cache_key = (depot_id, host_owned.clone());
+
+        {
+            let cache = self.cache.lock().await;
+            if let Some(entry) = cache.get(&cache_key) {
+                let stale_rejected =
+                    rejected_suffix.is_some_and(|rej| entry.token_suffix.as_deref() == Some(rej));
+                if entry.is_valid() && !stale_rejected {
+                    return Ok(entry.token_suffix.clone());
+                }
+            }
+        }
+
+        let client_guard = self.session.lock_client().await?;
+
+        // Re-check cache after acquiring the single-flight lock: concurrent
+        // rejections of token A must reuse replacement token B instead of
+        // invalidating B or causing a refresh storm.
+        {
+            let mut cache = self.cache.lock().await;
+            if let Some(entry) = cache.get(&cache_key) {
+                let stale_rejected =
+                    rejected_suffix.is_some_and(|rej| entry.token_suffix.as_deref() == Some(rej));
+                if entry.is_valid() && !stale_rejected {
+                    return Ok(entry.token_suffix.clone());
+                }
+                if stale_rejected {
+                    cache.remove(&cache_key);
+                }
+            }
+        }
+
+        // Validate proxy configuration before any recovery/reconnect attempts.
+        self.session.validate_proxy_config()?;
+
+        let overall_deadline = Instant::now() + Duration::from_secs(45);
+        let recovered_this_call = rejected_suffix.is_some();
+
+        let (outcome, recovered_from_helper) = match self
+            .session
+            .call_with_reconnect(
+                "get_cdn_auth_token",
+                overall_deadline,
+                "CM token minting failed after bounded retries",
+                Some(client_guard),
+                |c| {
+                    let host = host_owned.clone();
+                    Box::pin(async move {
+                        c.get_cdn_auth_token(AppId(app_id), DepotId(depot_id), &host)
+                            .await
+                    })
+                },
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let auth = match outcome {
+            RpcOutcome::DefinitiveNegative => {
                 self.remember_negative(cache_key).await;
                 return Ok(None);
             }
+            RpcOutcome::Success(auth) => auth,
+        };
 
-            self.cache.lock().await.insert(
-                cache_key,
-                CachedToken {
-                    token_suffix: Some(suffix.clone()),
-                    expires_at,
-                },
-            );
-            if recovered_this_call {
-                self.recovery_count.fetch_add(1, Ordering::Relaxed);
-            }
-            return Ok(Some(suffix));
+        let raw_tok = auth.token.unwrap_or_default();
+        let suffix = normalize_token_suffix(&raw_tok);
+        let expires_at = auth
+            .expiration_time
+            .map(|ts| SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64))
+            .or_else(|| Some(SystemTime::now() + Duration::from_secs(300)));
+
+        if suffix.is_empty() {
+            self.remember_negative(cache_key).await;
+            return Ok(None);
         }
 
-        Err(last_err.unwrap_or_else(|| "CM token minting failed after bounded retries".to_owned()))
+        self.cache.lock().await.insert(
+            cache_key,
+            CachedToken {
+                token_suffix: Some(suffix.clone()),
+                expires_at,
+            },
+        );
+        if recovered_this_call || recovered_from_helper {
+            self.recovery_count.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Some(suffix))
     }
 }
 
