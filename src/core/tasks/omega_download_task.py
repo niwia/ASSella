@@ -2652,13 +2652,34 @@ class OmegaDownloadTask(QObject):
                 if depots_requested is not None and depots_requested > 0 and len(totals) < depots_requested:
                     return
                 agg_total = sum(totals.values()) or fallback_total
+            # Hash credit: verified_bytes is a cumulative work counter
+            # (probe + commit lumps, up to 2x); credit only the part not
+            # yet accounted by completed/reused, capped by the remaining
+            # uncompleted work minus planned reuse — so reuse landing via
+            # FilePlan hands over to completed without double-counting,
+            # and pct>last_pct + the 99 cap keep the bar monotonic and
+            # never falsely complete. Residual: one giant partially-
+            # corrupt file can saturate the credit during its probe
+            # before FilePlan reveals the reuse fraction; the guard then
+            # holds the bar until completed catches up.
+            completed_sum = sum(completed_by_depot.values())
+            verified_sum = sum(verified_by_depot.values())
+            reused_sum = sum(reused_by_depot.values())
+            hash_credit = max(
+                0,
+                min(
+                    verified_sum - reused_sum,
+                    agg_total - completed_sum - reused_sum,
+                ),
+            )
+            effective = completed_sum + hash_credit
             # 0% would only restate the bar's initial state (TaskManager
             # resets it at job start); emit from the first real byte on.
-            if agg_total > 0 and sum(completed_by_depot.values()) > 0:
+            if agg_total > 0 and effective > 0:
                 pct = max(
                     0,
                     # Assembly can still fail verification or commit.
-                    min(100 if worker_success else 99, sum(completed_by_depot.values()) * 100 // agg_total),
+                    min(100 if worker_success else 99, effective * 100 // agg_total),
                 )
                 if pct > last_pct:
                     last_pct = pct

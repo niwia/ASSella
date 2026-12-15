@@ -982,6 +982,83 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertEqual(pcts, [25, 50, 75, 99, 100])
         self.assertEqual(task.actual_download_bytes_for_this_job, 500)
 
+    def _pct_harness(self, lines):
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        pcts = []
+        task.progress_percentage.connect(pcts.append)
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(
+            ("\n".join(json.dumps(x) for x in lines) + "\n").encode()
+        )
+        task._read_events()  # success=False endings return False by design
+        return task, pcts
+
+    def test_intact_verify_gradual_hash_pct(self):
+        lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 10000, "total_compressed_bytes": 10000, "total_files": 1},
+        ]
+        for verified in (2000, 5000, 8000):
+            lines.append(
+                {"type": "progress", "depot_id": 481, "completed_bytes": 0,
+                 "total_bytes": 10000, "wire_bytes_total": 0,
+                 "verified_bytes": verified, "reused_bytes": 0,
+                 "planned_wire_bytes": 0}
+            )
+        lines.append(
+            {"type": "job_finished", "job_id": "j1", "success": False, "wire_bytes": 0, "chunks_fetched": 0, "retries": 0}
+        )
+        _task, pcts = self._pct_harness(lines)
+        self.assertEqual(pcts, [20, 50, 80])
+        self.assertNotIn(100, pcts)
+
+    def test_corrupt_handover_no_snap_back(self):
+        lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 10000, "total_compressed_bytes": 4000, "total_files": 1},
+            {"type": "phase", "depot_id": 481, "filename": "big.bin", "phase": "hashing"},
+            {"type": "progress", "depot_id": 481, "completed_bytes": 0,
+             "total_bytes": 10000, "wire_bytes_total": 0,
+             "verified_bytes": 9000, "reused_bytes": 0, "planned_wire_bytes": 4000},
+            {"type": "file_plan", "depot_id": 481, "filename": "big.bin", "fetch_chunks": 2, "fetch_wire_bytes": 4000, "reused_bytes": 6000},
+            {"type": "progress", "depot_id": 481, "completed_bytes": 6000,
+             "total_bytes": 10000, "wire_bytes_total": 0,
+             "verified_bytes": 10000, "reused_bytes": 6000, "planned_wire_bytes": 4000},
+            {"type": "chunk_completed", "depot_id": 481, "bytes": 2000, "wire_bytes_total": 1000},
+            {"type": "chunk_completed", "depot_id": 481, "bytes": 2000, "wire_bytes_total": 2000},
+            {"type": "depot_finished", "depot_id": 481, "files_completed": 1, "files_skipped": 0, "files_removed": 0, "bytes_downloaded": 4000},
+            {"type": "job_finished", "job_id": "j1", "success": True, "wire_bytes": 2000, "chunks_fetched": 2, "retries": 0},
+        ]
+        _task, pcts = self._pct_harness(lines)
+        self.assertEqual(pcts, sorted(pcts), "pct sequence must be monotonic")
+        self.assertEqual(pcts[0], 90)
+        self.assertEqual(pcts[-1], 100)
+        self.assertEqual(pcts.count(100), 1)
+
+    def test_multi_depot_hash_ticks_before_any_completed(self):
+        lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 2},
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 1, "total_bytes": 5000, "total_compressed_bytes": 5000, "total_files": 1},
+            {"type": "depot_started", "depot_id": 482, "manifest_id": 2, "total_bytes": 5000, "total_compressed_bytes": 5000, "total_files": 1},
+        ]
+        for did, verified in ((481, 2500), (482, 2500), (481, 5000)):
+            lines.append(
+                {"type": "progress", "depot_id": did, "completed_bytes": 0,
+                 "total_bytes": 5000, "wire_bytes_total": 0,
+                 "verified_bytes": verified, "reused_bytes": 0,
+                 "planned_wire_bytes": 0}
+            )
+        lines.append(
+            {"type": "job_finished", "job_id": "j1", "success": False, "wire_bytes": 0, "chunks_fetched": 0, "retries": 0}
+        )
+        _task, pcts = self._pct_harness(lines)
+        self.assertEqual(pcts[:3], [25, 50, 75])
+        self.assertTrue(all(p < 100 for p in pcts))
+
     def test_file_skipped_is_batched_into_summary(self):
         # Verify sweeps emit thousands of file_skipped events; each used to
         # become a progress log line + queued Qt signal (GUI stalls).
