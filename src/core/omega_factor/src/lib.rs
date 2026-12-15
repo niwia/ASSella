@@ -29,6 +29,7 @@ pub mod pics;
 pub mod planner;
 pub mod session;
 pub mod types;
+pub mod workshop;
 
 pub use engine::{
     list_manifest, parse_depot_key, run_job, DepotReport, DepotSpec, FileInfo, JobReport,
@@ -42,5 +43,6 @@ pub use jobspec::{
 };
 pub use pics::{fetch_pics, PicsOptions};
 pub use session::{AnonymousTokenBroker, TokenBroker};
+pub use workshop::{fetch_workshop_info, WorkshopOptions};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

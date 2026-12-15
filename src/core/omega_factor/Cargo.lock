@@ -1455,6 +1455,7 @@ dependencies = [
  "cipher 0.5.2",
  "futures-util",
  "lzma-rs",
+ "prost",
  "regex",
  "reqwest",
  "rustix",

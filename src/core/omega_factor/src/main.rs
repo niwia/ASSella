@@ -21,6 +21,7 @@ use omega_factor::cdn::Server;
 use omega_factor::engine::{DepotSpec, JobRequest, OmegaEvent, ServerSource, NON_ATOMIC_REJECTED};
 use omega_factor::fetcher::Control;
 use omega_factor::pics::{fetch_pics, parse_app_ids, PicsOptions};
+use omega_factor::workshop::{fetch_workshop_info, parse_pubfile_ids, WorkshopOptions};
 use omega_factor::{list_manifest, run_job};
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +34,7 @@ USAGE:
                -depotkeys <file> -dir <outdir> [options]
   omega_factor list -depot <id> -manifestfile <file> -depotkeys <file> [--json]
   omega_factor pics -app <id>[,<id> ...] [-proxy <url>] [-cellid <n>] [-loginid <n>] [--machine] [--ignore-stdin-eof] [-no-depotfromapp]
+  omega_factor workshop-info -pubfile <id>[,<id> ...] [-pubfile <id> ...] [-proxy <url>] [-cellid <n>] [-loginid <n>] [--machine] [--ignore-stdin-eof]
   omega_factor servers [-cellid <n>]
   omega_factor resume -dir <outdir> [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-validate] [-speed-limit <bytes/sec>] [-cdn-server <addr>] [--machine] [-intent <file>] [-expected-intent <id>] [-expected-job <id>] [-remaining-only] [--resume-manifest <depot>=<path> ...]
   omega_factor ack-finalized -dir <outdir> -intent <intent_id> -job <worker_job_id>
@@ -60,6 +62,7 @@ DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
   -proxy <url>           SOCKS5/HTTP proxy for CDN + directory traffic (use socks5h:// for remote DNS)
   -validate              Verify every chunk/file by SHA-1 on disk (bypasses journal size/mtime fast-skip)
   -no-depotfromapp       `pics` only: do not follow depots' depotfromapp refs (one hop, max 16 follow-ups, otherwise on)
+  -pubfile <id>          Published file ID for workshop-info (repeatable/comma-separated)
   -filelist <path>       Only download files listed (supports `regex:` prefixes)
   -manifest-only         List manifest files instead of downloading (DDM format, or --json)
   --machine              NDJSON events on stdout; JSON commands on stdin:
@@ -88,6 +91,9 @@ struct Cli {
     /// all of them, download keeps using the single `app` above.
     apps: Vec<u32>,
     no_depotfromapp: bool,
+    /// Every parsed `-pubfile` id (repeatable/comma-separated) for
+    /// `workshop-info`.
+    pubfiles: Vec<u64>,
     depots: Vec<u32>,
     manifests: Vec<u64>,
     manifestfiles: Vec<PathBuf>,
@@ -257,6 +263,9 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.app = parsed.first().copied();
                 cli.apps.extend(parsed);
             }
+            "pubfile" => cli
+                .pubfiles
+                .extend(parse_pubfile_ids(&take_value(&mut i)?)?),
             "depot" => {
                 let v = take_value(&mut i)?;
                 for part in v.split(',') {
@@ -300,7 +309,14 @@ fn parse_cli() -> Result<Cli, String> {
 fn is_subcommand(s: &str) -> bool {
     matches!(
         s,
-        "download" | "list" | "servers" | "pics" | "resume" | "incomplete" | "ack-finalized"
+        "download"
+            | "list"
+            | "servers"
+            | "pics"
+            | "workshop-info"
+            | "resume"
+            | "incomplete"
+            | "ack-finalized"
     )
 }
 
@@ -546,25 +562,12 @@ async fn cmd_list(cli: &Cli) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn cmd_pics(cli: &Cli) -> ExitCode {
-    if cli.apps.is_empty() {
-        eprintln!("error: pics requires -app <id> (comma-separated ids allowed)");
-        return ExitCode::from(1);
-    }
-    let login_id = match &cli.loginid {
-        Some(s) => match s.parse::<u32>() {
-            Ok(v) => Some(v),
-            Err(e) => {
-                eprintln!("error: invalid value for -loginid: '{s}' ({e})");
-                return ExitCode::from(1);
-            }
-        },
-        None => None,
-    };
-    // In --machine mode a stdin `{"cmd":"cancel"}` (or EOF, unless
-    // --ignore-stdin-eof) cancels the token; otherwise the token is never
-    // cancelled and the fetch runs to completion.
-    let cancel = if cli.machine {
+/// Cancellation token for read-only CM fetches (`pics`, `workshop-info`).
+/// In `--machine` mode a stdin thread watches for `{"cmd":"cancel"}` (always
+/// cancels) and EOF (cancels unless `--ignore-stdin-eof`); without `--machine`
+/// the token is never cancelled and the fetch runs to completion.
+fn machine_cancel_token(cli: &Cli) -> CancellationToken {
+    if cli.machine {
         let token = CancellationToken::new();
         let stdin_token = token.clone();
         let ignore_eof = cli.ignore_stdin_eof;
@@ -589,7 +592,25 @@ async fn cmd_pics(cli: &Cli) -> ExitCode {
         token
     } else {
         CancellationToken::new()
+    }
+}
+
+async fn cmd_pics(cli: &Cli) -> ExitCode {
+    if cli.apps.is_empty() {
+        eprintln!("error: pics requires -app <id> (comma-separated ids allowed)");
+        return ExitCode::from(1);
+    }
+    let login_id = match &cli.loginid {
+        Some(s) => match s.parse::<u32>() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("error: invalid value for -loginid: '{s}' ({e})");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
     };
+    let cancel = machine_cancel_token(cli);
     let opts = PicsOptions {
         proxy: cli.proxy.clone(),
         cell_id: cli.cell_id,
@@ -598,6 +619,39 @@ async fn cmd_pics(cli: &Cli) -> ExitCode {
         cancel,
     };
     match fetch_pics(&cli.apps, &opts).await {
+        Ok(v) => {
+            println!("{}", serde_json::to_string(&v).unwrap());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn cmd_workshop_info(cli: &Cli) -> ExitCode {
+    if cli.pubfiles.is_empty() {
+        eprintln!("error: workshop-info requires -pubfile <id> (comma-separated ids allowed)");
+        return ExitCode::from(1);
+    }
+    let login_id = match &cli.loginid {
+        Some(s) => match s.parse::<u32>() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("error: invalid value for -loginid: '{s}' ({e})");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    let opts = WorkshopOptions {
+        proxy: cli.proxy.clone(),
+        cell_id: cli.cell_id,
+        login_id,
+        cancel: machine_cancel_token(cli),
+    };
+    match fetch_workshop_info(&cli.pubfiles, &opts).await {
         Ok(v) => {
             println!("{}", serde_json::to_string(&v).unwrap());
             ExitCode::SUCCESS
@@ -1214,6 +1268,7 @@ async fn main() -> ExitCode {
     match cli.subcommand.as_str() {
         "servers" => cmd_servers(&cli).await,
         "pics" => cmd_pics(&cli).await,
+        "workshop-info" => cmd_workshop_info(&cli).await,
         "list" => cmd_list(&cli).await,
         "incomplete" => cmd_incomplete(&cli).await,
         "ack-finalized" => cmd_ack_finalized(&cli).await,
