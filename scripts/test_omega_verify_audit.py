@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Tests for the read-only verify audit (VerifyAuditResult + session pre-check).
+
+run_readonly_verify_audit is exercised with a fake omega_verify (manifest and
+depotkeys files are real temp files); VerifySession is driven with a
+synchronous fake host and fake auditor, mirroring test_verify_session.py.
+No network, no Qt beyond offscreen import safety.
+
+    QT_QPA_PLATFORM=offscreen python3 scripts/test_omega_verify_audit.py
+"""
+
+import os
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+sys.path.insert(
+    0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+)
+
+from core.omega_query import OmegaQueryResult  # noqa: E402
+from core.verify_flow import (  # noqa: E402
+    LOCAL,
+    VerifyAuditResult,
+    VerifyOutcome,
+    VerifySession,
+    run_readonly_verify_audit,
+)
+
+BUNDLE_KEY = "aa" * 32
+DKM_KEY_481 = "bb" * 32
+DKM_KEY_229006 = "cc" * 32
+
+
+def _write_bundle(path: Path, members: dict) -> str:
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+    return str(path)
+
+
+def _fake_dkm(keys):
+    cls = MagicMock()
+    cls.return_value.get_depot_keys.return_value = keys
+    return patch("managers.depot_key_manager.DepotKeyManager", cls)
+
+
+class RunReadonlyAuditTests(unittest.TestCase):
+    def _fixture(self, tmp: Path):
+        install = tmp / "install"
+        (install / ".DepotDownloader").mkdir(parents=True)
+        (install / ".DepotDownloader" / "229006_555.manifest").write_bytes(
+            b"FALLBACK229006"
+        )
+        bundle = tmp / "bundle.zip"
+        _write_bundle(
+            bundle,
+            {
+                "481_222.manifest": b"MANIFEST481",
+                "480.lua": f'addappid(481, 1, "{BUNDLE_KEY}")\n'.encode(),
+            },
+        )
+        return str(install), str(bundle)
+
+    def test_intact_parse_and_keys_merge(self):
+        captured = {}
+
+        def fake_omega(out_dir, depots, *, manifest_files, depotkeys_file=None, **kw):
+            captured["out_dir"] = out_dir
+            captured["depots"] = list(depots)
+            captured["manifest_bytes"] = [
+                Path(p).read_bytes() for p in manifest_files
+            ]
+            captured["cancel_event"] = kw.get("cancel_event")
+            captured["timeout"] = kw.get("timeout")
+            if depotkeys_file is not None:
+                captured["keys_text"] = Path(depotkeys_file).read_text()
+                captured["keys_mode"] = stat.S_IMODE(
+                    os.stat(depotkeys_file).st_mode
+                )
+            return OmegaQueryResult(
+                ok=True,
+                data={
+                    "intact": True,
+                    "total_files": 9,
+                    "ok_files": 9,
+                    "verified_bytes": 123456,
+                    "missing": [],
+                    "size_mismatch": [],
+                    "corrupt": [],
+                    "symlink_mismatch": [],
+                },
+                returncode=0,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            install, bundle = self._fixture(Path(tmp))
+            event = threading.Event()
+            with _fake_dkm({"481": DKM_KEY_481, "229006": DKM_KEY_229006}), patch(
+                "core.omega_query.omega_verify", fake_omega
+            ):
+                result = run_readonly_verify_audit(
+                    "480",
+                    install,
+                    bundle,
+                    {"481": "222", "229006": "555"},
+                    cancel_event=event,
+                )
+
+        self.assertIsNotNone(result)
+        self.assertTrue(result.intact)
+        self.assertEqual(result.total_files, 9)
+        self.assertEqual(result.ok_files, 9)
+        self.assertEqual(result.verified_bytes, 123456)
+        self.assertEqual(result.missing, ())
+        # Zip member extracted for 481; .DepotDownloader fallback for 229006.
+        self.assertEqual(
+            captured["manifest_bytes"], [b"MANIFEST481", b"FALLBACK229006"]
+        )
+        self.assertEqual(captured["depots"], ["481", "229006"])
+        self.assertIs(captured["cancel_event"], event)
+        self.assertEqual(captured["timeout"], 600)
+        # Keys merged: DKM overrides bundle lua for 481, adds 229006.
+        self.assertEqual(
+            captured["keys_text"],
+            f"481;{DKM_KEY_481}\n229006;{DKM_KEY_229006}\n",
+        )
+        self.assertEqual(captured["keys_mode"], 0o600)
+
+    def test_findings_parse_and_dedup_properties(self):
+        def fake_omega(*_a, **_kw):
+            return OmegaQueryResult(
+                ok=True,
+                data={
+                    "intact": False,
+                    "total_files": 9,
+                    "ok_files": 4,
+                    "verified_bytes": 999,
+                    "missing": ["a.txt"],
+                    "size_mismatch": ["b.txt"],
+                    "corrupt": ["b.txt", "c.txt"],
+                    "symlink_mismatch": ["d.txt"],
+                },
+                returncode=0,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            install, bundle = self._fixture(Path(tmp))
+            with _fake_dkm({}), patch("core.omega_query.omega_verify", fake_omega):
+                result = run_readonly_verify_audit(
+                    "480", install, bundle, {"481": "222"}
+                )
+        self.assertIsNotNone(result)
+        self.assertFalse(result.intact)
+        self.assertEqual(result.modified_or_corrupt, ("b.txt", "c.txt", "d.txt"))
+        self.assertEqual(result.all_affected, ("a.txt", "b.txt", "c.txt", "d.txt"))
+
+    def test_binary_missing_returns_none(self):
+        miss = OmegaQueryResult(
+            ok=False, error_kind="binary_missing", detail="not found"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            install, bundle = self._fixture(Path(tmp))
+            with _fake_dkm({}), patch(
+                "core.omega_query.omega_verify", return_value=miss
+            ):
+                result = run_readonly_verify_audit(
+                    "480", install, bundle, {"481": "222"}
+                )
+        self.assertIsNone(result)
+
+    def test_missing_manifest_everywhere_returns_none_without_calling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            install, bundle = self._fixture(Path(tmp))
+            with _fake_dkm({}), patch(
+                "core.omega_query.omega_verify"
+            ) as mock_omega:
+                result = run_readonly_verify_audit(
+                    "480", install, bundle, {"999": "1"}
+                )
+        self.assertIsNone(result)
+        mock_omega.assert_not_called()
+
+    def test_missing_zip_path_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            install = Path(tmp) / "install"
+            install.mkdir()
+            result = run_readonly_verify_audit(
+                "480", str(install), str(Path(tmp) / "nope.zip"), {"481": "222"}
+            )
+        self.assertIsNone(result)
+
+
+class FakeHost:
+    def __init__(self, answers=None):
+        self.answers = list(answers or [])
+        self.asked = []
+        self.submitted = []
+        self.downloads = []
+        self.cancelled = 0
+        self.warnings = []
+        self.async_calls = 0
+
+    def ask(self, prompt):
+        self.asked.append(prompt)
+        if not self.answers:
+            raise AssertionError(f"unexpected prompt: {prompt.kind}")
+        return self.answers.pop(0)
+
+    def submit_local(self, local_zip, game_data):
+        self.submitted.append((local_zip, game_data))
+
+    def download_full(self, game_data):
+        self.downloads.append(game_data)
+
+    def cancel(self):
+        self.cancelled += 1
+
+    def warn(self, title, message):
+        self.warnings.append((title, message))
+
+    def run_async(self, work, done):
+        self.async_calls += 1
+        done(work())
+
+
+class FakeResolver:
+    def __init__(self, outcome):
+        self.outcome = outcome
+
+    def __call__(self, app_id, branch, local_zip, install_path=None):
+        return self.outcome
+
+
+def _local_outcome(local_zip="bundle.zip"):
+    return VerifyOutcome(
+        LOCAL,
+        local_zip=local_zip,
+        live_gids={"481": "222"},
+        target_gids={"481": "222"},
+    )
+
+
+class VerifySessionAuditTests(unittest.TestCase):
+    def _session(self, host, auditor, game_data=None):
+        gd = game_data if game_data is not None else {
+            "appid": "480",
+            "install_path": "/tmp/install",
+            "branch": "public",
+        }
+        session = VerifySession(
+            "480",
+            "public",
+            "Test Game",
+            gd,
+            "bundle.zip",
+            host=host,
+            resolver=FakeResolver(_local_outcome()),
+            auditor=auditor,
+        )
+        return session, gd
+
+    def test_no_auditor_submits_immediately(self):
+        host = FakeHost()
+        session, _gd = self._session(host, auditor=None)
+        session.start()
+        self.assertEqual(len(host.submitted), 1)
+        self.assertEqual(host.asked, [])
+        self.assertEqual(host.async_calls, 1)  # resolver only
+
+    def test_audit_none_falls_through_to_submit(self):
+        host = FakeHost()
+        seen = {}
+
+        def auditor(app_id, install_path, local_zip, target_gids, cancel_event=None):
+            seen["args"] = (app_id, install_path, local_zip, dict(target_gids))
+            seen["event"] = cancel_event
+            return None
+
+        session, _gd = self._session(host, auditor=auditor)
+        session.start()
+        self.assertEqual(len(host.submitted), 1)
+        self.assertEqual(host.asked, [])
+        self.assertEqual(seen["args"][3], {"481": "222"})
+        self.assertIsInstance(seen["event"], threading.Event)
+
+    def test_intact_done_finishes_without_submit(self):
+        host = FakeHost(answers=["done"])
+        audit = VerifyAuditResult(
+            intact=True, total_files=3, ok_files=3, verified_bytes=2048
+        )
+        session, _gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(host.submitted, [])
+        self.assertEqual(host.cancelled, 1)
+        self.assertTrue(session._finished)
+        self.assertEqual(host.asked[0].kind, "audit_intact")
+        self.assertIn("3 of 3", host.asked[0].message)
+        self.assertEqual(
+            [v for _label, v in host.asked[0].choices], ["done", "full"]
+        )
+
+    def test_intact_full_clears_stale_filelist_and_submits(self):
+        host = FakeHost(answers=["full"])
+        audit = VerifyAuditResult(
+            intact=True, total_files=1, ok_files=1, verified_bytes=10
+        )
+        gd = {
+            "appid": "480",
+            "install_path": "/tmp/install",
+            "selected_files_list": ["stale.txt"],
+        }
+        session, gd = self._session(host, auditor=lambda *a, **k: audit, game_data=gd)
+        session.start()
+        self.assertEqual(len(host.submitted), 1)
+        self.assertNotIn("selected_files_list", gd)
+
+    def test_mixed_findings_repair_missing_only(self):
+        host = FakeHost(answers=["repair_missing"])
+        audit = VerifyAuditResult(
+            intact=False,
+            total_files=5,
+            ok_files=2,
+            verified_bytes=100,
+            missing=("gone.txt",),
+            size_mismatch=("size.bin",),
+            corrupt=("bad.bin",),
+        )
+        session, gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(len(host.submitted), 1)
+        self.assertEqual(gd["selected_files_list"], ["gone.txt"])
+        values = [v for _label, v in host.asked[0].choices]
+        self.assertEqual(values, ["repair_missing", "repair_all", "cancel"])
+        self.assertEqual(host.asked[0].kind, "audit_findings")
+
+    def test_mixed_findings_repair_all_uses_all_affected(self):
+        host = FakeHost(answers=["repair_all"])
+        audit = VerifyAuditResult(
+            intact=False,
+            total_files=5,
+            ok_files=1,
+            verified_bytes=0,
+            missing=("gone.txt",),
+            corrupt=("bad.bin", "gone.txt"),
+        )
+        session, gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(gd["selected_files_list"], ["gone.txt", "bad.bin"])
+
+    def test_corrupt_only_choices_and_cancel(self):
+        host = FakeHost(answers=["cancel"])
+        audit = VerifyAuditResult(
+            intact=False,
+            total_files=2,
+            ok_files=1,
+            verified_bytes=0,
+            corrupt=("bad.bin",),
+        )
+        session, gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(host.submitted, [])
+        self.assertEqual(host.cancelled, 1)
+        self.assertNotIn("selected_files_list", gd)
+        values = [v for _label, v in host.asked[0].choices]
+        self.assertEqual(values, ["repair_all", "full", "cancel"])
+
+
+class AuditResultDedupTests(unittest.TestCase):
+    def test_dedup_preserves_order(self):
+        result = VerifyAuditResult(
+            intact=False,
+            total_files=0,
+            ok_files=0,
+            verified_bytes=0,
+            missing=("b.txt", "a.txt"),
+            size_mismatch=("c.txt", "a.txt"),
+            corrupt=("c.txt", "d.txt"),
+            symlink_mismatch=("b.txt", "e.txt"),
+        )
+        self.assertEqual(
+            result.modified_or_corrupt,
+            ("c.txt", "a.txt", "d.txt", "b.txt", "e.txt"),
+        )
+        self.assertEqual(
+            result.all_affected,
+            ("b.txt", "a.txt", "c.txt", "d.txt", "e.txt"),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

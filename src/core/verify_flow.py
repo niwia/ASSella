@@ -26,6 +26,7 @@ import inspect
 import logging
 import os
 import tempfile
+import threading
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -531,6 +532,40 @@ class VerifyPrompt:
     severity: str = "information"
 
 
+def _dedup_preserve_order(items) -> Tuple[str, ...]:
+    seen = set()
+    out = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class VerifyAuditResult:
+    """Read-only audit findings from ``omega_verify`` (no files touched)."""
+
+    intact: bool
+    total_files: int
+    ok_files: int
+    verified_bytes: int
+    missing: Tuple[str, ...] = ()
+    size_mismatch: Tuple[str, ...] = ()
+    corrupt: Tuple[str, ...] = ()
+    symlink_mismatch: Tuple[str, ...] = ()
+
+    @property
+    def modified_or_corrupt(self) -> Tuple[str, ...]:
+        return _dedup_preserve_order(
+            (*self.size_mismatch, *self.corrupt, *self.symlink_mismatch)
+        )
+
+    @property
+    def all_affected(self) -> Tuple[str, ...]:
+        return _dedup_preserve_order((*self.missing, *self.modified_or_corrupt))
+
+
 @dataclass
 class VerifyOutcome:
     """Background-safe result of resolving a Verify request."""
@@ -734,6 +769,128 @@ def resolve_verify_outcome(
     )
 
 
+def _audit_int(value) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _audit_strs(value) -> Tuple[str, ...]:
+    if isinstance(value, (list, tuple)):
+        return tuple(str(v) for v in value)
+    return ()
+
+
+def run_readonly_verify_audit(
+    app_id,
+    install_path,
+    local_zip,
+    target_gids,
+    *,
+    cancel_event=None,
+) -> Optional[VerifyAuditResult]:
+    """Run the Rust read-only verify audit; ``None`` when unavailable.
+
+    Never raises for expected failures (missing state/manifests, binary
+    or proxy problems, unexpected errors): every failure path logs at
+    debug level and returns ``None`` so callers fall through to the
+    normal verify launch. ``target_gids`` is a Mapping depot_id -> gid
+    (as on ``VerifyOutcome.target_gids``).
+    """
+    try:
+        if not install_path or not Path(install_path).is_dir():
+            logger.debug(f"[VerifyFlow] Audit skipped for AppID {app_id}: no install dir")
+            return None
+        if not local_zip or not Path(local_zip).is_file():
+            logger.debug(f"[VerifyFlow] Audit skipped for AppID {app_id}: no local bundle")
+            return None
+        if not target_gids:
+            logger.debug(f"[VerifyFlow] Audit skipped for AppID {app_id}: no target depots")
+            return None
+
+        from core.omega_query import omega_verify
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            targets = [(str(did), str(gid)) for did, gid in target_gids.items()]
+            manifest_files = []
+            with zipfile.ZipFile(local_zip) as zf:
+                names = set(zf.namelist())
+                for did, gid in targets:
+                    member = f"{did}_{gid}.manifest"
+                    data = zf.read(member) if member in names else None
+                    if data is None:
+                        fallback = Path(install_path) / ".DepotDownloader" / member
+                        if fallback.is_file():
+                            data = fallback.read_bytes()
+                    if data is None:
+                        logger.debug(
+                            f"[VerifyFlow] Audit unavailable for AppID {app_id}: "
+                            f"manifest {member} not in bundle or .DepotDownloader"
+                        )
+                        return None
+                    dest = tmp / member
+                    dest.write_bytes(data)
+                    manifest_files.append(str(dest))
+
+            keys: Dict[str, str] = {}
+            keys.update(read_bundle_keys(local_zip))
+            try:
+                from managers.depot_key_manager import DepotKeyManager
+
+                keys.update(DepotKeyManager().get_depot_keys(str(app_id)) or {})
+            except Exception as e:
+                logger.debug(f"[VerifyFlow] Audit depot-key load failed for AppID {app_id}: {e}")
+
+            kw = {}
+            key_lines = [
+                f"{did};{keys[did]}\n" for did, _gid in targets if keys.get(did)
+            ]
+            if key_lines:
+                depotkeys_path = tmp / "depotkeys.txt"
+                fd = os.open(
+                    str(depotkeys_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+                )
+                try:
+                    os.write(fd, "".join(key_lines).encode("utf-8"))
+                finally:
+                    os.close(fd)
+                kw["depotkeys_file"] = str(depotkeys_path)
+
+            res = omega_verify(
+                install_path,
+                [did for did, _gid in targets],
+                manifest_files=manifest_files,
+                cancel_event=cancel_event,
+                timeout=600,
+                **kw,
+            )
+            if not (res.ok and isinstance(res.data, dict) and "intact" in res.data):
+                logger.debug(
+                    f"[VerifyFlow] Audit miss for AppID {app_id} "
+                    f"kind={getattr(res, 'error_kind', None)} "
+                    f"detail={getattr(res, 'detail', '')}"
+                )
+                return None
+            data = res.data
+            return VerifyAuditResult(
+                intact=bool(data["intact"]),
+                total_files=_audit_int(data.get("total_files")),
+                ok_files=_audit_int(data.get("ok_files")),
+                verified_bytes=_audit_int(data.get("verified_bytes")),
+                missing=_audit_strs(data.get("missing")),
+                size_mismatch=_audit_strs(data.get("size_mismatch")),
+                corrupt=_audit_strs(data.get("corrupt")),
+                symlink_mismatch=_audit_strs(data.get("symlink_mismatch")),
+            )
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] Read-only verify audit failed for AppID {app_id}: {e}")
+        return None
+
+
 class VerifySession:
     """One Verify request, from its local bundle to job submission.
 
@@ -759,6 +916,7 @@ class VerifySession:
         host: VerifySessionHost,
         *,
         resolver: Optional[Callable[[str, str, str, Optional[str]], VerifyOutcome]] = None,
+        auditor: Optional[Callable[..., Optional[VerifyAuditResult]]] = None,
     ) -> None:
         self._app_id = str(app_id)
         self._branch = branch or "public"
@@ -767,6 +925,8 @@ class VerifySession:
         self._local_zip = str(fpath)
         self._host = host
         self._resolver = resolver or resolve_verify_outcome
+        self._auditor = auditor
+        self._audit_cancel_event: Optional[threading.Event] = None
         self._outcome: Optional[VerifyOutcome] = None
         self._finished = False
 
@@ -877,7 +1037,7 @@ class VerifySession:
             self._game_data["_verify_target_gids"] = targets
             self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
             self._game_data["_manifest_source_label"] = outcome.source_label or "the local bundle"
-            self._submit_local(outcome.local_zip)
+            self._submit_or_audit(outcome)
         elif kind == REFRESHED:
             if not outcome.failed:
                 targets = self._require_targets(outcome)
@@ -886,7 +1046,7 @@ class VerifySession:
                 self._game_data["_verify_target_gids"] = targets
                 self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
                 self._game_data["_manifest_source_label"] = outcome.source_label or _generator_source_label()
-                self._submit_local(outcome.local_zip)
+                self._submit_or_audit(outcome)
             else:
                 self._ask_refresh_failed()
         elif kind == KEY_BUNDLE:
@@ -969,10 +1129,152 @@ class VerifySession:
             )
             self._cancel()
 
+    def _submit_or_audit(self, outcome: VerifyOutcome) -> None:
+        """Submit directly, or run the opt-in read-only audit first.
+
+        With no auditor configured (the default) behavior is exactly the
+        pre-audit submit. Otherwise the auditor runs off the GUI thread
+        via the same ``host.run_async`` marshaling the resolver uses; a
+        ``None``/unexpected audit result falls through to submit.
+        """
+        if self._auditor is None:
+            self._submit_local(outcome.local_zip)
+            return
+        install_path = self._game_data.get("install_path")
+        targets = {
+            str(did): str(gid) for did, gid in (outcome.target_gids or {}).items()
+        }
+        event = threading.Event()
+        self._audit_cancel_event = event
+        auditor = self._auditor
+
+        def work():
+            return auditor(
+                self._app_id,
+                install_path,
+                outcome.local_zip,
+                targets,
+                cancel_event=event,
+            )
+
+        try:
+            self._host.run_async(work, self._on_audit_result)
+        except Exception as e:
+            logger.error(
+                f"[VerifyFlow] Could not dispatch verify audit for AppID {self._app_id}: {e}",
+                exc_info=True,
+            )
+            self._cancel()
+
+    def _on_audit_result(self, result) -> None:
+        if self._finished:
+            return
+        try:
+            if not isinstance(result, VerifyAuditResult):
+                logger.debug(
+                    f"[VerifyFlow] Verify audit unavailable for AppID {self._app_id}; "
+                    "submitting without pre-check."
+                )
+                outcome = self._outcome
+                self._submit_local(outcome.local_zip if outcome else self._local_zip)
+                return
+            self._ask_audit(result)
+        except Exception as e:
+            # The dialog may have closed while auditing; never strand the fetch.
+            logger.debug(f"[VerifyFlow] Verify audit continuation failed: {e}")
+            self._cancel()
+
+    def _ask_audit(self, audit: VerifyAuditResult) -> None:
+        outcome = self._outcome
+        local_zip = outcome.local_zip if outcome else self._local_zip
+        if audit.intact:
+            prompt = VerifyPrompt(
+                kind="audit_intact",
+                title="Files Intact",
+                message=(
+                    f"All {audit.ok_files} of {audit.total_files} file(s) match the "
+                    f"installed manifests ({audit.verified_bytes:,} bytes verified)."
+                ),
+                choices=(("Done", "done"), ("Force Full Verify", "full")),
+                default="done",
+                severity="information",
+            )
+            choice = self._host.ask(prompt)
+            if choice == "full":
+                logger.info(
+                    f"[VerifyFlow] User forced full verify after intact audit for AppID {self._app_id}"
+                )
+                self._game_data.pop("selected_files_list", None)
+                self._submit_local(local_zip)
+            else:
+                logger.info(
+                    f"[VerifyFlow] User accepted intact audit for AppID {self._app_id}; verify done"
+                )
+                self._cancel()
+            return
+
+        affected = audit.all_affected
+        modified = audit.modified_or_corrupt
+        preview = ", ".join(affected[:5])
+        if len(affected) > 5:
+            preview += f" … and {len(affected) - 5} more"
+        message = (
+            f"Verify found problems: {len(audit.missing)} missing, "
+            f"{len(modified)} modified/corrupt ({len(affected)} affected total).\n\n"
+            f"Affected: {preview}\n\n"
+            "Repair only the affected files, or run a full verify?"
+        )
+        if audit.missing and modified:
+            choices = (
+                (f"Repair Missing Only ({len(audit.missing)})", "repair_missing"),
+                (f"Repair All Affected ({len(affected)})", "repair_all"),
+                ("Cancel", "cancel"),
+            )
+        else:
+            choices = (
+                (f"Repair Affected ({len(affected)})", "repair_all"),
+                ("Full Verify", "full"),
+                ("Cancel", "cancel"),
+            )
+        prompt = VerifyPrompt(
+            kind="audit_findings",
+            title="Verify Found Problems",
+            message=message,
+            choices=choices,
+            default=choices[0][1],
+            severity="question",
+        )
+        choice = self._host.ask(prompt)
+        if choice == "repair_missing":
+            logger.info(
+                f"[VerifyFlow] Repairing {len(audit.missing)} missing file(s) for AppID {self._app_id}"
+            )
+            self._game_data["selected_files_list"] = list(audit.missing)
+            self._submit_local(local_zip)
+        elif choice == "repair_all":
+            logger.info(
+                f"[VerifyFlow] Repairing {len(affected)} affected file(s) for AppID {self._app_id}"
+            )
+            self._game_data["selected_files_list"] = list(affected)
+            self._submit_local(local_zip)
+        elif choice == "full":
+            logger.info(
+                f"[VerifyFlow] User chose full verify after audit findings for AppID {self._app_id}"
+            )
+            self._game_data.pop("selected_files_list", None)
+            self._submit_local(local_zip)
+        else:
+            logger.info(
+                f"[VerifyFlow] User cancelled verify after audit findings for AppID {self._app_id}"
+            )
+            self._cancel()
+
     def _cancel(self) -> None:
         if self._finished:
             return
         self._finished = True
+        if self._audit_cancel_event is not None:
+            self._audit_cancel_event.set()
         try:
             self._host.cancel()
         except Exception as e:
