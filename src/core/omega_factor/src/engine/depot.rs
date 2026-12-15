@@ -379,6 +379,23 @@ impl LoopState {
     }
 }
 
+/// Largest-files-first dispatch order: directories first (cheap local
+/// mkdirs unblock nothing but cost no window time), then descending size
+/// so long-tail files start early, ties keep manifest order. Original
+/// manifest indices are preserved (staging `.part`/`.idx` naming depends
+/// on them). Symlinks sort as regular files by size.
+fn order_manifest_files(files: &[ManifestFile]) -> Vec<(usize, &ManifestFile)> {
+    let mut ordered: Vec<(usize, &ManifestFile)> = files.iter().enumerate().collect();
+    ordered.sort_by(|(ia, a), (ib, b)| {
+        let da = DepotFileFlags::from_bits_retain(a.flags).is_directory();
+        let db = DepotFileFlags::from_bits_retain(b.flags).is_directory();
+        db.cmp(&da)
+            .then_with(|| b.size.cmp(&a.size))
+            .then_with(|| ia.cmp(ib))
+    });
+    ordered
+}
+
 pub(super) async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
     let depot_id = DepotId(ctx.spec.depot_id);
     let manifest_id = ManifestId(ctx.spec.manifest_id);
@@ -540,7 +557,8 @@ pub(super) async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
 
     // Dropping a job/depot aborts its file tasks instead of detaching writers.
     let mut active = JoinSet::new();
-    let mut file_iter = manifest.files.iter().enumerate().peekable();
+    let ordered_files = order_manifest_files(&manifest.files);
+    let mut file_iter = ordered_files.into_iter().peekable();
 
     let staging_dir = Arc::new(staging_dir);
     let mut pending_file: Option<(usize, &ManifestFile, PathBuf, String)> = None;
@@ -741,6 +759,37 @@ pub(super) async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn order_manifest_files_dirs_first_largest_first_stable() {
+        let small = ManifestFile::new("small.bin".into(), 10);
+        let big = ManifestFile::new("big.bin".into(), 10_000);
+        let mut dir_a = ManifestFile::new("dir_a".into(), 0);
+        dir_a.flags = DepotFileFlags::DIRECTORY;
+        let mid = ManifestFile::new("mid.bin".into(), 500);
+        let mut link = ManifestFile::new("link.bin".into(), 500);
+        link.flags = DepotFileFlags::SYMLINK;
+        let mut dir_b = ManifestFile::new("dir_b".into(), 0);
+        dir_b.flags = DepotFileFlags::DIRECTORY;
+        let files = vec![
+            small.clone(),
+            big.clone(),
+            dir_a.clone(),
+            mid.clone(),
+            link.clone(),
+            dir_b.clone(),
+            small.clone(),
+        ];
+        // small & dup-small share size 10 (indices 0 and 6, stable);
+        // mid/link tie at 500 (indices 3,4, stable).
+        let ordered = order_manifest_files(&files);
+        let indices: Vec<usize> = ordered.iter().map(|(i, _)| *i).collect();
+        assert_eq!(indices, vec![2, 5, 1, 3, 4, 0, 6]);
+        // Every original index preserved exactly once.
+        let mut sorted = indices.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1, 2, 3, 4, 5, 6]);
+    }
 
     #[test]
     fn progress_slot_throttles_to_interval() {

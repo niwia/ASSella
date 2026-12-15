@@ -719,7 +719,14 @@ pub(crate) fn copy_coalesced_runs_in(
     runs.sort_by_key(|r| (r.src_idx, r.src_off, r.dst_off));
 
     let max_len = runs.iter().map(|r| r.len).max().unwrap_or(0);
-    let mut buf = vec![0u8; max_len];
+    // Fallback buffer is allocated lazily on first fallback use; the
+    // copy_file_range fast path (Linux/Android) needs no buffer at all.
+    let mut buf: Option<Vec<u8>> = None;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let mut use_cfr = true;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(unused_mut)]
+    let mut use_cfr = false;
     let mut copied_bytes = 0u64;
     for r in runs {
         if cancel_requested(cancel) {
@@ -728,13 +735,117 @@ pub(crate) fn copy_coalesced_runs_in(
         reuse
             .sources
             .with_file(r.src_idx, root, |src| {
-                pread_exact(src, &mut buf[..r.len], r.src_off)
+                copy_one_run(
+                    src,
+                    r.src_off,
+                    out,
+                    r.dst_off,
+                    r.len,
+                    &mut buf,
+                    max_len,
+                    cancel,
+                    &mut use_cfr,
+                )
             })
             .and_then(|res| res)?;
-        pwrite_all(out, &buf[..r.len], r.dst_off)?;
         copied_bytes += r.len as u64;
     }
     Ok(copied_bytes)
+}
+
+/// Copy one coalesced run: `copy_file_range` fast path where available
+/// (Linux/Android), falling back to pread/pwrite per run. `use_cfr` is
+/// latched off for the rest of the call after the first
+/// fallback-eligible error (cross-filesystem, unsupported, …).
+#[allow(clippy::too_many_arguments)]
+fn copy_one_run(
+    src: &File,
+    src_off: u64,
+    out: &File,
+    dst_off: u64,
+    len: usize,
+    buf: &mut Option<Vec<u8>>,
+    max_len: usize,
+    cancel: Option<&CancellationToken>,
+    use_cfr: &mut bool,
+) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if *use_cfr {
+        // The kernel advances *off_in/*off_out in place (rustix passes the
+        // pointers through to copy_file_range(2)), so track only the
+        // not-yet-copied remainder and never advance offsets manually.
+        let mut cur_src = src_off;
+        let mut cur_dst = dst_off;
+        let mut remaining = len;
+        while remaining > 0 {
+            if cancel_requested(cancel) {
+                return Err(cancelled_error());
+            }
+            match rustix::fs::copy_file_range(
+                src,
+                Some(&mut cur_src),
+                out,
+                Some(&mut cur_dst),
+                remaining,
+            ) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short copy_file_range",
+                    ));
+                }
+                Ok(n) => remaining -= n,
+                Err(e) => {
+                    let e = io::Error::from(e);
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if copy_range_fallback_eligible(&e) {
+                        *use_cfr = false;
+                        break;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if remaining == 0 {
+            return Ok(());
+        }
+        // Fallback-eligible error part-way through: finish the remaining
+        // slice (cur_src/cur_dst already advanced by completed bytes).
+        return copy_run_fallback(src, cur_src, out, cur_dst, remaining, buf, max_len, cancel);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = use_cfr;
+    copy_run_fallback(src, src_off, out, dst_off, len, buf, max_len, cancel)
+}
+
+/// Errors after which pread/pwrite fallback is preferable to failing:
+/// cross-filesystem (EXDEV), syscall unavailable (ENOSYS), unsupported
+/// operation (EOPNOTSUPP), and invalid argument (EINVAL, e.g. ranges the
+/// kernel rejects for copy_file_range).
+fn copy_range_fallback_eligible(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported
+        || matches!(error.raw_os_error(), Some(18 | 38 | 95 | 22))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_run_fallback(
+    src: &File,
+    src_off: u64,
+    out: &File,
+    dst_off: u64,
+    len: usize,
+    buf: &mut Option<Vec<u8>>,
+    max_len: usize,
+    cancel: Option<&CancellationToken>,
+) -> io::Result<()> {
+    if cancel_requested(cancel) {
+        return Err(cancelled_error());
+    }
+    let buffer = buf.get_or_insert_with(|| vec![0u8; max_len]);
+    pread_exact(src, &mut buffer[..len], src_off)?;
+    pwrite_all(out, &buffer[..len], dst_off)
 }
 
 fn open_regular_readonly_io(path: &Path) -> io::Result<File> {
@@ -1639,6 +1750,130 @@ mod tests {
             Err(e) => assert_eq!(e.kind(), io::ErrorKind::Interrupted),
             Ok(_) => panic!("pre-cancelled planning must fail"),
         }
+    }
+
+    fn multi_run_fixture(dir: &Path) -> (Vec<ManifestChunk>, Vec<u64>, Vec<u8>, PathBuf, PathBuf) {
+        let src_a = dir.join("a.bin");
+        let src_b = dir.join("b.bin");
+        std::fs::write(&src_a, b"0123456789ABCDEF").unwrap();
+        std::fs::write(&src_b, b"wxyz").unwrap();
+        // Interleaved chunks: A[2..6], B[1..4] (whole file), A[6..10].
+        let chunks = vec![chunk_for(b"2345"), chunk_for(b"xyz"), chunk_for(b"6789")];
+        let offsets = vec![0, 4, 7];
+        let expected = b"2345xyz6789".to_vec();
+        (chunks, offsets, expected, src_a, src_b)
+    }
+
+    fn multi_run_plan(src_a: &Path, src_b: &Path) -> ReusePlan {
+        let mut sources = ReuseSourcePool::new(4);
+        let ia = sources.register_direct(src_a.to_path_buf());
+        let ib = sources.register_direct(src_b.to_path_buf());
+        ReusePlan {
+            plan: vec![
+                ChunkSource::CopyFrom {
+                    source: ia,
+                    src_offset: 2,
+                },
+                ChunkSource::CopyFrom {
+                    source: ib,
+                    src_offset: 1,
+                },
+                ChunkSource::CopyFrom {
+                    source: ia,
+                    src_offset: 6,
+                },
+            ],
+            sources,
+        }
+    }
+
+    #[test]
+    fn copy_coalesced_multi_run_assembles_expected_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (chunks, offsets, expected, src_a, src_b) = multi_run_fixture(dir.path());
+        let out_path = dir.path().join("out.bin");
+        let out = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&out_path)
+            .unwrap();
+        out.set_len(expected.len() as u64).unwrap();
+        let mut reuse = multi_run_plan(&src_a, &src_b);
+        let copied = copy_coalesced_runs(&mut reuse, &out, &chunks, &offsets).unwrap();
+        assert_eq!(copied, expected.len() as u64);
+        drop(out);
+        assert_eq!(std::fs::read(&out_path).unwrap(), expected);
+    }
+
+    #[test]
+    fn copy_run_fallback_parity_with_coalesced_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (chunks, offsets, expected, src_a, src_b) = multi_run_fixture(dir.path());
+        // Fast path (copy_file_range on Linux) via the pub wrapper.
+        let out_fast_path = dir.path().join("out_fast.bin");
+        let out_fast = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&out_fast_path)
+            .unwrap();
+        out_fast.set_len(expected.len() as u64).unwrap();
+        let mut reuse = multi_run_plan(&src_a, &src_b);
+        copy_coalesced_runs(&mut reuse, &out_fast, &chunks, &offsets).unwrap();
+        drop(out_fast);
+
+        // Direct fallback helper, one chunk slice at a time.
+        let out_fb_path = dir.path().join("out_fb.bin");
+        let out_fb = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&out_fb_path)
+            .unwrap();
+        out_fb.set_len(expected.len() as u64).unwrap();
+        let file_a = File::open(&src_a).unwrap();
+        let file_b = File::open(&src_b).unwrap();
+        let mut buf: Option<Vec<u8>> = None;
+        copy_run_fallback(&file_a, 2, &out_fb, 0, 4, &mut buf, 8, None).unwrap();
+        copy_run_fallback(&file_b, 1, &out_fb, 4, 3, &mut buf, 8, None).unwrap();
+        copy_run_fallback(&file_a, 6, &out_fb, 7, 4, &mut buf, 8, None).unwrap();
+        drop(out_fb);
+
+        assert_eq!(std::fs::read(&out_fast_path).unwrap(), expected);
+        assert_eq!(std::fs::read(&out_fb_path).unwrap(), expected);
+    }
+
+    #[test]
+    fn copy_beyond_source_eof_is_unexpected_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("short.bin");
+        std::fs::write(&src, b"tiny").unwrap();
+        let out_path = dir.path().join("out.bin");
+        let out = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&out_path)
+            .unwrap();
+        out.set_len(10).unwrap();
+        let chunks = vec![chunk_for(b"0123456789")];
+        let offsets = vec![0];
+        let mut sources = ReuseSourcePool::new(2);
+        let idx = sources.register_direct(src.clone());
+        let mut reuse = ReusePlan {
+            plan: vec![ChunkSource::CopyFrom {
+                source: idx,
+                src_offset: 0,
+            }],
+            sources,
+        };
+        let err = copy_coalesced_runs(&mut reuse, &out, &chunks, &offsets).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
