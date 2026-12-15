@@ -270,6 +270,7 @@ async fn probe_existing_file(
         let depot_id_cb = task.shared.depot_id;
         let progress_cb = move |delta: u64| {
             reported_cb.fetch_add(delta, Ordering::Relaxed);
+            shared_cb.metrics.add_hashing_bytes(delta);
             shared_cb.metrics.record_verified_progress(
                 depot_id_cb,
                 delta,
@@ -277,7 +278,7 @@ async fn probe_existing_file(
                 &shared_cb.events,
             );
         };
-        tokio::task::spawn_blocking(move || -> ProbeOutcome {
+        let outcome = tokio::task::spawn_blocking(move || -> ProbeOutcome {
             let _scope = scope;
             if can_journal_skip {
                 if let Ok(meta) = std::fs::symlink_metadata(&dest_check) {
@@ -343,7 +344,14 @@ async fn probe_existing_file(
             Ok((None, hashed_bytes, None))
         })
         .await
-        .map_err(|e| format!("verify task panicked: {e}"))??
+        .map_err(|e| format!("verify task panicked: {e}"));
+        // Return this probe's in-flight hashing bytes on EVERY exit (Ok,
+        // cancel, panic) before propagating any error, so the depot
+        // counter ends at 0 and journal/stat skips (reported == 0) are
+        // unaffected. The verified remainder below is Ok-path only.
+        let probe_reported = reported.load(Ordering::Relaxed);
+        task.shared.metrics.sub_hashing_bytes(probe_reported);
+        outcome??
     };
     // Callback already recorded every hashed buffer incrementally; only
     // the unreported remainder (e.g. journal/stat skips return 0 here)
@@ -690,6 +698,9 @@ async fn verify_and_commit(
                     }
                     Err(e) => return Err(format!("verify {name_for_err}: {e}")),
                 };
+                // Probe-only hashing counter: commit verify deliberately
+                // does NOT increment hashing_bytes — completed_bytes
+                // already counts these written bytes.
                 shared.metrics.record_verified(expected_size);
                 if !ok {
                     drop(out_file);

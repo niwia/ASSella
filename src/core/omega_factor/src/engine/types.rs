@@ -295,6 +295,12 @@ pub enum OmegaEvent {
         /// disk work, *not* download progress — speed consumers must not
         /// fold it into network rate.
         verified_bytes: u64,
+        /// Bytes being hashed by in-flight probes right now (not
+        /// cumulative): rises during a probe hash, returns to 0 when it
+        /// ends. Lets drivers credit probe work without the cumulative
+        /// verified_bytes counter saturating the bar.
+        #[serde(default)]
+        hashing_bytes: u64,
         /// Bytes satisfied from local reuse (in-place/copy) for this depot.
         reused_bytes: u64,
         /// Cumulative planned fetch wire bytes (sum of `FilePlan` so far).
@@ -539,6 +545,7 @@ mod tests {
             total_bytes: 100,
             wire_bytes_total: 10,
             verified_bytes: 0,
+            hashing_bytes: 0,
             reused_bytes: 0,
             planned_wire_bytes: 100,
             completed_wire_bytes: 0,

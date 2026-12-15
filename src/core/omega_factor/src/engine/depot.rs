@@ -89,6 +89,9 @@ pub(super) struct DepotMetrics {
     // Shared throttle slot for mid-file Progress events from chunk tasks.
     progress_last_ms: AtomicU64,
     pub(super) verified_bytes: AtomicU64,
+    // In-flight probe-hash bytes right now (not cumulative); probes add
+    // per buffer and subtract their total on every exit path.
+    pub(super) hashing_bytes: AtomicU64,
     job_verified_bytes: Arc<AtomicU64>,
     pub(super) reused_bytes_total: AtomicU64,
     pub(super) planned_wire_bytes: AtomicU64,
@@ -104,6 +107,7 @@ impl DepotMetrics {
             completed_bytes: AtomicU64::new(0),
             progress_last_ms: AtomicU64::new(0),
             verified_bytes: AtomicU64::new(0),
+            hashing_bytes: AtomicU64::new(0),
             job_verified_bytes,
             reused_bytes_total: AtomicU64::new(0),
             planned_wire_bytes: AtomicU64::new(0),
@@ -116,6 +120,24 @@ impl DepotMetrics {
         if bytes > 0 {
             self.verified_bytes.fetch_add(bytes, Ordering::Relaxed);
             self.job_verified_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn add_hashing_bytes(&self, bytes: u64) {
+        if bytes > 0 {
+            self.hashing_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn sub_hashing_bytes(&self, bytes: u64) {
+        if bytes > 0 {
+            // Saturating: a probe must never underflow the counter even
+            // if adds/subtracts race across concurrent file tasks.
+            let _ = self
+                .hashing_bytes
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(bytes))
+                });
         }
     }
 
@@ -132,6 +154,7 @@ impl DepotMetrics {
             total_bytes: self.total_bytes,
             wire_bytes_total,
             verified_bytes: self.verified_bytes.load(Ordering::Relaxed),
+            hashing_bytes: self.hashing_bytes.load(Ordering::Relaxed),
             reused_bytes: self.reused_bytes_total.load(Ordering::Relaxed),
             planned_wire_bytes: self.planned_wire_bytes.load(Ordering::Relaxed),
             completed_wire_bytes: self.completed_wire_bytes.load(Ordering::Relaxed),
@@ -154,6 +177,7 @@ impl DepotMetrics {
             total_bytes: self.total_bytes,
             wire_bytes_total,
             verified_bytes: self.verified_bytes.load(Ordering::Relaxed),
+            hashing_bytes: self.hashing_bytes.load(Ordering::Relaxed),
             reused_bytes: self.reused_bytes_total.load(Ordering::Relaxed),
             planned_wire_bytes: self.planned_wire_bytes.load(Ordering::Relaxed),
             completed_wire_bytes: self.completed_wire_bytes.load(Ordering::Relaxed),

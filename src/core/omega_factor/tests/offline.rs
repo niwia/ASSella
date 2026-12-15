@@ -6887,4 +6887,33 @@ async fn probe_hash_emits_gradual_verified_progress() {
         gradual_idx.is_some() && skipped_idx.is_some() && gradual_idx < skipped_idx,
         "expected a gradual Progress before FileSkipped (gradual={gradual_idx:?} skipped={skipped_idx:?})"
     );
+
+    // In-flight hashing counter: positive while the probe runs, back to
+    // 0 after it (FileSkipped), and 0 in the final Progress snapshot.
+    let hashing_at_gradual = match &events[gradual_idx.unwrap()] {
+        OmegaEvent::Progress { hashing_bytes, .. } => *hashing_bytes,
+        other => panic!("gradual event must be Progress, got {other:?}"),
+    };
+    assert!(
+        hashing_at_gradual > 0,
+        "intermediate Progress must carry hashing_bytes > 0, got {hashing_at_gradual}"
+    );
+    let post_skip_zero = events[skipped_idx.unwrap()..].iter().any(|e| {
+        matches!(
+            e,
+            OmegaEvent::Progress {
+                hashing_bytes: 0,
+                ..
+            }
+        )
+    });
+    assert!(
+        post_skip_zero,
+        "expected a post-probe Progress with hashing_bytes == 0"
+    );
+    let final_hashing = events.iter().rev().find_map(|e| match e {
+        OmegaEvent::Progress { hashing_bytes, .. } => Some(*hashing_bytes),
+        _ => None,
+    });
+    assert_eq!(final_hashing, Some(0));
 }

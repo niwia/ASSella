@@ -2051,6 +2051,45 @@ mod tests {
     }
 
     #[test]
+    fn probe_progress_callback_fires_before_cancel_abort() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        let data = vec![0xCDu8; 3 * 1024 * 1024];
+        std::fs::write(&dest, &data).unwrap();
+        let sha: [u8; 20] = Sha1::digest(&data).into();
+        let chunks = vec![ManifestChunk::new(ChunkId(sha), 0, data.len() as u32)];
+        let offsets = vec![0];
+
+        // The callback cancels the token on its first invocation: the
+        // probe must abort with Err on the next buffer check, having
+        // already fired at least once (no panic, no hang).
+        let cancel = CancellationToken::new();
+        let calls = std::sync::Arc::new(AtomicU64::new(0));
+        let cancel_cb = cancel.clone();
+        let calls_cb = calls.clone();
+        let cb = move |_delta: u64| {
+            calls_cb.fetch_add(1, Ordering::Relaxed);
+            cancel_cb.cancel();
+        };
+        let result = probe_file_sha1_cancellable(
+            &dest,
+            data.len() as u64,
+            Some(&sha),
+            &chunks,
+            &offsets,
+            Some(&cancel),
+            Some(&cb),
+        );
+        assert!(result.is_err(), "probe must abort once callback cancels");
+        assert!(
+            calls.load(Ordering::Relaxed) >= 1,
+            "callback must fire at least once before the abort"
+        );
+    }
+
+    #[test]
     fn probe_progress_callback_sums_to_hashed_bytes() {
         use std::sync::atomic::{AtomicU64, Ordering};
 
