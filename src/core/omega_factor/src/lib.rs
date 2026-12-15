@@ -25,6 +25,7 @@ mod install_root;
 pub mod jobspec;
 pub mod journal;
 pub mod manifest;
+pub mod pics;
 pub mod planner;
 pub mod session;
 pub mod types;
@@ -39,6 +40,7 @@ pub use jobspec::{
     ack_finalized, find_incomplete_jobs, load_job_spec, load_staged_intent_file, save_job_spec,
     IncompleteDepot, InstallIntent, JobSpecFile,
 };
+pub use pics::{fetch_pics, PicsOptions};
 pub use session::{AnonymousTokenBroker, TokenBroker};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

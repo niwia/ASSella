@@ -20,7 +20,9 @@ use std::sync::Arc;
 use omega_factor::cdn::Server;
 use omega_factor::engine::{DepotSpec, JobRequest, OmegaEvent, ServerSource, NON_ATOMIC_REJECTED};
 use omega_factor::fetcher::Control;
+use omega_factor::pics::{fetch_pics, parse_app_ids, PicsOptions};
 use omega_factor::{list_manifest, run_job};
+use tokio_util::sync::CancellationToken;
 
 const USAGE: &str = "\
 omega_factor — modern Steam depot download engine
@@ -30,13 +32,14 @@ USAGE:
                -manifestfile <file> [-manifestfile <file> ...]
                -depotkeys <file> -dir <outdir> [options]
   omega_factor list -depot <id> -manifestfile <file> -depotkeys <file> [--json]
+  omega_factor pics -app <id>[,<id> ...] [-proxy <url>] [-cellid <n>] [-loginid <n>] [--machine] [--ignore-stdin-eof] [-no-depotfromapp]
   omega_factor servers [-cellid <n>]
   omega_factor resume -dir <outdir> [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-validate] [-speed-limit <bytes/sec>] [-cdn-server <addr>] [--machine] [-intent <file>] [-expected-intent <id>] [-expected-job <id>] [-remaining-only] [--resume-manifest <depot>=<path> ...]
   omega_factor ack-finalized -dir <outdir> -intent <intent_id> -job <worker_job_id>
   omega_factor incomplete -dir <outdir>
 
 DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
-  -app <id>              App ID (required; used for CDN server filtering)
+  -app <id>              App ID (required; used for CDN server filtering; comma-separated list allowed, `pics` fetches every listed app)
   -depot <id>            Depot ID (repeatable/comma-separated)
   -manifest <gid>        Manifest GID per depot, in -depot order
                          (optional when the manifest filename is <depot>_<gid>.manifest)
@@ -56,6 +59,7 @@ DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
   -cdn-server <addr>     Explicit CDN server http(s)://host[:port] (repeatable; overrides discovery)
   -proxy <url>           SOCKS5/HTTP proxy for CDN + directory traffic (use socks5h:// for remote DNS)
   -validate              Verify every chunk/file by SHA-1 on disk (bypasses journal size/mtime fast-skip)
+  -no-depotfromapp       `pics` only: do not follow depots' depotfromapp refs (one hop, max 16 follow-ups, otherwise on)
   -filelist <path>       Only download files listed (supports `regex:` prefixes)
   -manifest-only         List manifest files instead of downloading (DDM format, or --json)
   --machine              NDJSON events on stdout; JSON commands on stdin:
@@ -80,6 +84,10 @@ EXAMPLE:
 struct Cli {
     subcommand: String,
     app: Option<u32>,
+    /// Every parsed `-app` id (comma-separated lists split); `pics` fetches
+    /// all of them, download keeps using the single `app` above.
+    apps: Vec<u32>,
+    no_depotfromapp: bool,
     depots: Vec<u32>,
     manifests: Vec<u64>,
     manifestfiles: Vec<PathBuf>,
@@ -192,6 +200,7 @@ fn parse_cli() -> Result<Cli, String> {
             "verify",
             "manifest-only",
             "manifest_only",
+            "no-depotfromapp",
         ];
         if BOOL_FLAGS.contains(&name) {
             if let Some(v) = &inline_val {
@@ -242,7 +251,12 @@ fn parse_cli() -> Result<Cli, String> {
                     cli.subcommand = "list".to_owned()
                 }
             }
-            "app" => cli.app = Some(parse_num(&take_value(&mut i)?, "-app")?),
+            "no-depotfromapp" => cli.no_depotfromapp = true,
+            "app" => {
+                let parsed = parse_app_ids(&take_value(&mut i)?)?;
+                cli.app = parsed.first().copied();
+                cli.apps.extend(parsed);
+            }
             "depot" => {
                 let v = take_value(&mut i)?;
                 for part in v.split(',') {
@@ -286,7 +300,7 @@ fn parse_cli() -> Result<Cli, String> {
 fn is_subcommand(s: &str) -> bool {
     matches!(
         s,
-        "download" | "list" | "servers" | "resume" | "incomplete" | "ack-finalized"
+        "download" | "list" | "servers" | "pics" | "resume" | "incomplete" | "ack-finalized"
     )
 }
 
@@ -530,6 +544,69 @@ async fn cmd_list(cli: &Cli) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+async fn cmd_pics(cli: &Cli) -> ExitCode {
+    if cli.apps.is_empty() {
+        eprintln!("error: pics requires -app <id> (comma-separated ids allowed)");
+        return ExitCode::from(1);
+    }
+    let login_id = match &cli.loginid {
+        Some(s) => match s.parse::<u32>() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("error: invalid value for -loginid: '{s}' ({e})");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    // In --machine mode a stdin `{"cmd":"cancel"}` (or EOF, unless
+    // --ignore-stdin-eof) cancels the token; otherwise the token is never
+    // cancelled and the fetch runs to completion.
+    let cancel = if cli.machine {
+        let token = CancellationToken::new();
+        let stdin_token = token.clone();
+        let ignore_eof = cli.ignore_stdin_eof;
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else { break };
+                let value: serde_json::Value = match serde_json::from_str(line.trim()) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if value.get("cmd").and_then(|v| v.as_str()) == Some("cancel") {
+                    stdin_token.cancel();
+                }
+            }
+            // EOF / read error: the embedding app went away; cancel cleanly
+            // (unless --ignore-stdin-eof keeps explicit commands authoritative).
+            if !ignore_eof {
+                stdin_token.cancel();
+            }
+        });
+        token
+    } else {
+        CancellationToken::new()
+    };
+    let opts = PicsOptions {
+        proxy: cli.proxy.clone(),
+        cell_id: cli.cell_id,
+        login_id,
+        follow_depotfromapp: !cli.no_depotfromapp,
+        cancel,
+    };
+    match fetch_pics(&cli.apps, &opts).await {
+        Ok(v) => {
+            println!("{}", serde_json::to_string(&v).unwrap());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn spawn_stdin_commands(control: Arc<Control>, ignore_eof: bool) {
@@ -1136,6 +1213,7 @@ async fn main() -> ExitCode {
     }
     match cli.subcommand.as_str() {
         "servers" => cmd_servers(&cli).await,
+        "pics" => cmd_pics(&cli).await,
         "list" => cmd_list(&cli).await,
         "incomplete" => cmd_incomplete(&cli).await,
         "ack-finalized" => cmd_ack_finalized(&cli).await,
