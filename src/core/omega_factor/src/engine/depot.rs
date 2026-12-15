@@ -21,7 +21,6 @@ use super::chunk_cache::ChunkDedupCache;
 use super::file_worker::{process_one_file, FileOutcome, FileScope, FileTask};
 use super::routing::LazyFetcher;
 use super::types::{DepotReport, DepotSpec, OmegaEvent};
-use super::FILE_WINDOW;
 
 /// Throttle for mid-file Progress events emitted from the chunk path.
 const PROGRESS_INTERVAL_MS: u64 = 250;
@@ -66,6 +65,7 @@ pub(super) struct DepotCtx {
     pub(super) dedup: Arc<ChunkDedupCache>,
     pub(super) cpu_sem: Arc<Semaphore>,
     pub(super) max_open_reuse_sources: usize,
+    pub(super) file_window: usize,
     pub(super) file_sem: Arc<Semaphore>,
     pub(super) prior_records: Arc<Vec<Record>>,
     pub(super) filelist_lines: Option<Vec<String>>,
@@ -554,7 +554,7 @@ pub(super) async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
         if state.fatal_err.is_some() || depot_cancel.is_cancelled() {
             pending_file = None;
         }
-        while active.len() < FILE_WINDOW
+        while active.len() < ctx.file_window
             && state.fatal_err.is_none()
             && !depot_cancel.is_cancelled()
         {
@@ -621,7 +621,7 @@ pub(super) async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
         }
 
         if let Some((file_idx, file, rel, norm_name)) = pending_file.take() {
-            if active.len() < FILE_WINDOW
+            if active.len() < ctx.file_window
                 && !depot_cancel.is_cancelled()
                 && state.fatal_err.is_none()
             {

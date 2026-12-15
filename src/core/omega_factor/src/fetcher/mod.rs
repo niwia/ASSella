@@ -78,7 +78,8 @@ pub fn build_client(proxy: Option<&str>) -> Result<reqwest::Client, OmegaError> 
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(4))
         .tcp_keepalive(Duration::from_secs(60))
-        .pool_max_idle_per_host(16)
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(30))
         .user_agent("omega_factor/0.1.0");
     if let Some(p) = proxy {
         let addr = crate::session::validate_proxy_url(p, false).map_err(|e| {

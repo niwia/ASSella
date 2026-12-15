@@ -47,7 +47,7 @@ sha1 = "0.10"
 thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 wiremock = "0.6"

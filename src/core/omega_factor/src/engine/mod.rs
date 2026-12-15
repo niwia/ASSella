@@ -5,8 +5,10 @@
 //! - Multiple depots run concurrently sharing one `SmartFetcher`, one scored
 //!   server pool, one live-resizable `Control` gate, one CPU blocking pool,
 //!   and one job-global `ChunkDedupCache`.
-//! - Each depot pipelines up to `FILE_WINDOW` files concurrently so thousands
-//!   of small files saturate the network instead of serializing 1 file at a time.
+//! - Each depot pipelines a bounded window of files concurrently (up to
+//!   `planner::FILE_WINDOW`, narrowed by the job's `FdBudget` under FD
+//!   pressure) so thousands of small files saturate the network instead of
+//!   serializing 1 file at a time.
 //! - Already-valid destination files are skipped via streaming SHA-1 (or
 //!   journal fast-skip on interrupted runs) without copying into staging.
 //! - Staging files live under `.omega/staging/{depot_id}/{file_idx}.part` so
@@ -48,9 +50,7 @@ use crate::fetcher::Control;
 use crate::install_root::InstallRoot;
 use crate::jobspec::{save_job_spec_in, save_job_spec_in_with_filelist, AckRead, FinalizationAck};
 use crate::journal::{compact_journal, replay, JournalWriter, Record};
-use crate::planner::{max_open_reuse_handles, prune_removed_files_in, sanitize_rel_path};
-
-pub(super) const FILE_WINDOW: usize = 32;
+use crate::planner::{prune_removed_files_in, sanitize_rel_path, FdBudget};
 fn job_id_now() -> String {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -436,9 +436,10 @@ pub async fn run_job(
     let cpu_threads = std::thread::available_parallelism()
         .map(|n| n.get().saturating_sub(1).max(1))
         .unwrap_or(2);
-    let max_open_reuse_sources = max_open_reuse_handles(cpu_threads);
+    let fd_budget = FdBudget::current(cpu_threads, req.depots.len(), req.max_concurrency);
+    let max_open_reuse_sources = fd_budget.max_open_reuse_sources;
     let cpu_sem = Arc::new(Semaphore::new(cpu_threads));
-    let file_sem = Arc::new(Semaphore::new(FILE_WINDOW));
+    let file_sem = Arc::new(Semaphore::new(fd_budget.file_window));
     let prior_records = Arc::new(prior_records);
 
     let job_verified_bytes = Arc::new(AtomicU64::new(0));
@@ -461,6 +462,7 @@ pub async fn run_job(
             dedup: dedup.clone(),
             cpu_sem: cpu_sem.clone(),
             max_open_reuse_sources,
+            file_window: fd_budget.file_window,
             file_sem: file_sem.clone(),
             prior_records: prior_records.clone(),
             filelist_lines: filelist_lines.clone(),

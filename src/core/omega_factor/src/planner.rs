@@ -25,23 +25,69 @@ const DEFAULT_REUSE_OPEN_HANDLES: usize = 16;
 const BASELINE_FD_HEADROOM: usize = 256;
 
 fn soft_nofile_limit() -> Option<usize> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
-        let txt = std::fs::read_to_string("/proc/self/limits").ok()?;
-        for line in txt.lines() {
-            if let Some(rest) = line.strip_prefix("Max open files") {
-                let soft = rest.split_whitespace().next()?;
-                if soft == "unlimited" {
-                    return None;
-                }
-                return soft.parse::<usize>().ok();
-            }
-        }
+        // rustix maps RLIM_INFINITY to `None` in `Rlimit.current`.
+        rustix::process::getrlimit(rustix::process::Resource::Nofile)
+            .current
+            .and_then(|v| usize::try_from(v).ok())
+    }
+    #[cfg(not(unix))]
+    {
         None
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
+}
+
+/// Max files in flight per depot (the engine pipeline window); also the
+/// cap `FdBudget` derives the live window from under FD pressure.
+pub(crate) const FILE_WINDOW: usize = 32;
+
+/// Job-wide file-descriptor budget derived from the process NOFILE limit.
+///
+/// Fixed reserve (32) covers the pinned `InstallRoot` dirs (6), journal,
+/// stdio, runtime, and CM socket, plus slack; staging dirs reserve one
+/// fd per depot; the network reserve is `max_concurrency.clamp(8, 64) * 2`
+/// (in-flight + idle pooled connections). Of what remains, half goes to
+/// the per-depot file window (3 fds per active file: content dir +
+/// staging `.part` + `.idx`) and the rest to reuse-source pools split
+/// across CPU planning workers. At generous limits this yields the
+/// legacy `(FILE_WINDOW, MAX_REUSE_OPEN_HANDLES)` = (32, 32).
+pub(crate) struct FdBudget {
+    pub file_window: usize,
+    pub max_open_reuse_sources: usize,
+}
+
+impl FdBudget {
+    pub(crate) fn for_limit(
+        nofile: Option<usize>,
+        cpu_threads: usize,
+        depot_count: usize,
+        max_concurrency: usize,
+    ) -> Self {
+        let Some(limit) = nofile else {
+            return Self {
+                file_window: FILE_WINDOW,
+                max_open_reuse_sources: DEFAULT_REUSE_OPEN_HANDLES,
+            };
+        };
+        let fixed = 32 + depot_count + max_concurrency.clamp(8, 64) * 2;
+        let remaining = limit.saturating_sub(fixed);
+        let file_window = (remaining / 2 / 3).clamp(2, FILE_WINDOW);
+        let reuse_pool = remaining.saturating_sub(file_window * 3);
+        Self {
+            file_window,
+            max_open_reuse_sources: (reuse_pool / cpu_threads.max(1))
+                .clamp(1, MAX_REUSE_OPEN_HANDLES),
+        }
+    }
+
+    pub(crate) fn current(cpu_threads: usize, depot_count: usize, max_concurrency: usize) -> Self {
+        Self::for_limit(
+            soft_nofile_limit(),
+            cpu_threads,
+            depot_count,
+            max_concurrency,
+        )
     }
 }
 
@@ -1559,6 +1605,55 @@ mod tests {
             max_open_reuse_handles_for_limit(None, 8),
             DEFAULT_REUSE_OPEN_HANDLES
         );
+    }
+
+    #[test]
+    fn fd_budget_defaults_and_generous_limits_match_legacy() {
+        let none = FdBudget::for_limit(None, 7, 1, 16);
+        assert_eq!(none.file_window, 32);
+        assert_eq!(none.max_open_reuse_sources, 16);
+
+        let huge = FdBudget::for_limit(Some(1_048_576), 7, 1, 16);
+        assert_eq!(huge.file_window, 32);
+        assert_eq!(huge.max_open_reuse_sources, 32);
+
+        // Pinned tight-limit numbers: fixed reserve 32+depots+conc*2,
+        // window = (remaining/2)/3 clamped [2,32], reuse = rest/threads clamp [1,32].
+        let tight = FdBudget::for_limit(Some(256), 7, 1, 16);
+        assert_eq!(tight.file_window, 31);
+        assert_eq!(tight.max_open_reuse_sources, 14);
+
+        let mid = FdBudget::for_limit(Some(1024), 7, 1, 16);
+        assert_eq!(mid.file_window, 32);
+        assert_eq!(mid.max_open_reuse_sources, 32);
+    }
+
+    #[test]
+    fn fd_budget_never_exceeds_limit_on_tight_cases() {
+        for (limit, threads, depots, conc) in [
+            (256usize, 7usize, 1usize, 16usize),
+            (256, 7, 10, 16),
+            (512, 7, 50, 16),
+            (1024, 7, 10, 32),
+        ] {
+            let budget = FdBudget::for_limit(Some(limit), threads, depots, conc);
+            assert!(
+                (2..=32).contains(&budget.file_window),
+                "file_window {} out of range for limit {limit}",
+                budget.file_window
+            );
+            assert!(
+                (1..=32).contains(&budget.max_open_reuse_sources),
+                "reuse {} out of range for limit {limit}",
+                budget.max_open_reuse_sources
+            );
+            let fixed = 32 + depots + conc.clamp(8, 64) * 2;
+            let total = fixed + budget.file_window * 3 + budget.max_open_reuse_sources * threads;
+            assert!(
+                total <= limit,
+                "budget total {total} exceeds limit {limit} (threads={threads} depots={depots} conc={conc})"
+            );
+        }
     }
 
     #[test]
