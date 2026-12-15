@@ -43,6 +43,58 @@ enum AttemptOutcome {
     Cancelled,
 }
 
+/// Per-fetch mutable state for `fetch_chunk_ex_with_host`, grouped so the
+/// extracted pick/auth helpers can share it without long parameter lists.
+struct FetchState {
+    tried: Vec<usize>,
+    minted_for_host: HashSet<String>,
+    refreshed_for_host: HashSet<String>,
+    not_found_servers: HashSet<usize>,
+    // Token-broker outcomes within this fetch, keyed by vhost. The
+    // broker contract is `Ok(Some(token))` = granted, `Ok(None)` =
+    // definitive negative (no token for this depot/host), `Err(..)` =
+    // transient transport/service failure. Only the definitive case
+    // may auth-mark the host; a transient failure must not stick, or
+    // the next fetch would hit `AllAuthRequired` at `pick` and never
+    // consult the broker again. `minted_for_host` bounds the broker
+    // to one attempt per (fetch, host) either way.
+    transient_broker_for_host: HashMap<String, String>,
+    last_transient_broker_error: Option<String>,
+    last_auth_diagnostic: Option<String>,
+    last_message: String,
+}
+
+impl FetchState {
+    fn new() -> Self {
+        Self {
+            tried: Vec::new(),
+            minted_for_host: HashSet::new(),
+            refreshed_for_host: HashSet::new(),
+            not_found_servers: HashSet::new(),
+            transient_broker_for_host: HashMap::new(),
+            last_transient_broker_error: None,
+            last_auth_diagnostic: None,
+            last_message: String::from("no CDN servers to try"),
+        }
+    }
+}
+
+enum AuthOutcome {
+    Success(Bytes),
+    ContinueOuterLoop,
+    ProceedToSchedule {
+        transient_broker_failure: bool,
+        refresh_cap_exhausted: bool,
+    },
+}
+
+struct AuthRetry<'a> {
+    used_idx: usize,
+    used_gen: u64,
+    used_token: &'a str,
+    lease: &'a mut Lease,
+}
+
 enum FallbackProgress {
     Untried,
     Switched,
@@ -631,6 +683,342 @@ impl SmartFetcher {
             })
     }
 
+    async fn pick_lease_with_wait(
+        &self,
+        depot_id: DepotId,
+        state: &FetchState,
+    ) -> Result<Lease, FetchError> {
+        let mut pick_wait_remaining = PICK_WAIT_BUDGET;
+        loop {
+            match self.pool.pick(depot_id.0, &state.tried).await {
+                Pick::AllAuthRequired => {
+                    if let Some(diagnostic) = &state.last_transient_broker_error {
+                        return Err(FetchError::BrokerTransient(diagnostic.clone()));
+                    }
+                    return Err(FetchError::AuthRequired(
+                        match &state.last_auth_diagnostic {
+                            Some(diagnostic) => format!(
+                                "all CDN servers require an auth token for depot {}: {}",
+                                depot_id.0, diagnostic
+                            ),
+                            None => format!(
+                                "all CDN servers require an auth token for depot {}",
+                                depot_id.0
+                            ),
+                        },
+                    ));
+                }
+                Pick::Ready { lease } => return Ok(lease),
+                Pick::Wait { duration } => {
+                    if self.control.is_paused() {
+                        tokio::select! {
+                            biased;
+                            _ = self.control.cancel.cancelled() => return Err(FetchError::Cancelled),
+                            _ = self.control.notify.notified() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                        }
+                        continue;
+                    }
+                    if pick_wait_remaining.is_zero() {
+                        let msg = pool_wait_timeout_message(
+                            depot_id.0,
+                            state.last_transient_broker_error.as_deref(),
+                        );
+                        return Err(if state.last_transient_broker_error.is_some() {
+                            FetchError::BrokerTransient(msg)
+                        } else {
+                            FetchError::Transient(msg)
+                        });
+                    }
+                    let slice = duration.min(pick_wait_remaining);
+                    let seg_start = Instant::now();
+                    tokio::select! {
+                        biased;
+                        _ = self.control.cancel.cancelled() => return Err(FetchError::Cancelled),
+                        _ = tokio::time::sleep(slice) => {}
+                    }
+                    if !self.control.is_paused() {
+                        pick_wait_remaining =
+                            pick_wait_remaining.saturating_sub(seg_start.elapsed());
+                    }
+                }
+            }
+        }
+    }
+
+    async fn record_chunk_success(
+        &self,
+        depot_id: DepotId,
+        used_idx: usize,
+        used_gen: u64,
+        bps: f64,
+        latency_ms: f64,
+        lease: &mut Lease,
+    ) {
+        self.fetched_chunks.fetch_add(1, Ordering::Relaxed);
+        self.pool
+            .report_success_gen(used_idx, used_gen, bps, latency_ms)
+            .await;
+        self.pool
+            .clear_auth_gen(used_idx, used_gen, depot_id.0)
+            .await;
+        if let Some(srv) = self.pool.server(used_idx).await {
+            self.refresh_counts
+                .lock()
+                .await
+                .remove(&(depot_id.0, srv.vhost));
+        }
+        lease.disarm();
+    }
+
+    async fn handle_auth_required(
+        &self,
+        depot_id: DepotId,
+        chunk_id: &ChunkId,
+        max_wire_bytes: Option<usize>,
+        retry: AuthRetry<'_>,
+        state: &mut FetchState,
+    ) -> Result<AuthOutcome, FetchError> {
+        let used_idx = retry.used_idx;
+        let used_gen = retry.used_gen;
+        let mut transient_broker_failure = false;
+        let mut refresh_cap_exhausted = false;
+        self.auth_needed.store(true, Ordering::Relaxed);
+        state.last_auth_diagnostic = Some(state.last_message.clone());
+        let broker_opt = self.token_broker.read().await.clone();
+        if let Some(broker) = broker_opt {
+            if let Some(server) = self.pool.server(used_idx).await {
+                let cached_now = self
+                    .tokens
+                    .lock()
+                    .await
+                    .get(&(depot_id.0, server.vhost.clone()))
+                    .cloned();
+                let already_rotated_suffix = match cached_now {
+                    Some(ref newer) if !newer.is_empty() && newer != retry.used_token => {
+                        Some(newer.clone())
+                    }
+                    _ => None,
+                };
+                let is_refresh = !retry.used_token.is_empty();
+                let rotated_by_peer = already_rotated_suffix.is_some();
+                let already_done_stage = if is_refresh {
+                    state.refreshed_for_host.contains(&server.vhost)
+                } else {
+                    state.minted_for_host.contains(&server.vhost)
+                };
+                if let Some(diagnostic) = state.transient_broker_for_host.get(&server.vhost) {
+                    transient_broker_failure = true;
+                    state.last_transient_broker_error = Some(diagnostic.clone());
+                    state.last_auth_diagnostic = Some(diagnostic.clone());
+                } else if already_rotated_suffix.is_some() || !already_done_stage {
+                    let mut token: std::result::Result<Option<String>, String> = Ok(None);
+                    let mut allowed_call = true;
+                    if let Some(newer) = already_rotated_suffix {
+                        token = Ok(Some(newer));
+                    } else {
+                        if is_refresh {
+                            state.refreshed_for_host.insert(server.vhost.clone());
+                        } else {
+                            state.minted_for_host.insert(server.vhost.clone());
+                        }
+                        let allowed_refresh = if is_refresh {
+                            let mut rmap = self.refresh_counts.lock().await;
+                            let cnt = rmap.entry((depot_id.0, server.vhost.clone())).or_insert(0);
+                            if *cnt < MAX_TOKEN_REFRESHES_PER_HOST {
+                                *cnt += 1;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        };
+                        if is_refresh {
+                            // CAS-evict only the exact rejected token from SmartFetcher cache.
+                            let mut tmap = self.tokens.lock().await;
+                            if tmap
+                                .get(&(depot_id.0, server.vhost.clone()))
+                                .map(|s| s.as_str())
+                                == Some(retry.used_token)
+                            {
+                                tmap.remove(&(depot_id.0, server.vhost.clone()));
+                            }
+                        }
+                        if !allowed_refresh {
+                            allowed_call = false;
+                            refresh_cap_exhausted = true;
+                            state.last_auth_diagnostic = Some(format!(
+                                "{}; persistent early token rejection on {}",
+                                state.last_message, server.vhost
+                            ));
+                        } else {
+                            let broker_fut = async {
+                                if is_refresh {
+                                    broker
+                                        .refresh_token(
+                                            self.app_id,
+                                            depot_id.0,
+                                            &server.vhost,
+                                            retry.used_token,
+                                        )
+                                        .await
+                                } else {
+                                    broker
+                                        .get_token(self.app_id, depot_id.0, &server.vhost)
+                                        .await
+                                }
+                            };
+                            token = tokio::select! {
+                                biased;
+                                _ = self.control.cancel.cancelled() => return Err(FetchError::Cancelled),
+                                token = tokio::time::timeout(Duration::from_secs(60), broker_fut) =>
+                                    token.unwrap_or_else(|_| Err("CDN token broker timed out".to_owned())),
+                            };
+                        }
+                    }
+                    if allowed_call {
+                        if let Err(broker_error) = &token {
+                            if broker_error == "cancelled" {
+                                return Err(FetchError::Cancelled);
+                            }
+                            if is_config_broker_error(broker_error) {
+                                self.pool
+                                    .report_failure_gen(
+                                        used_idx,
+                                        used_gen,
+                                        depot_id.0,
+                                        Some(Duration::ZERO),
+                                        false,
+                                    )
+                                    .await;
+                                retry.lease.disarm();
+                                return Err(FetchError::NetConfig(
+                                    broker_error
+                                        .trim_start_matches(CONFIG_ERROR_PREFIX)
+                                        .to_owned(),
+                                ));
+                            }
+                            let diagnostic = format!(
+                                "{}; CDN token broker failed for {}: {}",
+                                state.last_message, server.vhost, broker_error
+                            );
+                            state
+                                .transient_broker_for_host
+                                .insert(server.vhost.clone(), diagnostic.clone());
+                            state.last_transient_broker_error = Some(diagnostic.clone());
+                            state.last_auth_diagnostic = Some(diagnostic);
+                            transient_broker_failure = true;
+                        } else if matches!(&token, Ok(None))
+                            || matches!(&token, Ok(Some(suffix)) if suffix.is_empty())
+                        {
+                            state.last_auth_diagnostic = Some(format!(
+                                "{}; token broker returned no token for {}",
+                                state.last_message, server.vhost
+                            ));
+                        }
+                        if let Ok(Some(suffix)) = token {
+                            if !suffix.is_empty() {
+                                if is_refresh && !rotated_by_peer {
+                                    self.auth_recovery_count.fetch_add(1, Ordering::Relaxed);
+                                }
+                                self.tokens
+                                    .lock()
+                                    .await
+                                    .insert((depot_id.0, server.vhost.clone()), suffix.clone());
+                                self.retries.fetch_add(1, Ordering::Relaxed);
+                                let dl = self.pool.attempt_deadline(used_idx).await;
+                                match self
+                                    .attempt(
+                                        &server,
+                                        depot_id,
+                                        chunk_id,
+                                        &suffix,
+                                        dl,
+                                        max_wire_bytes,
+                                    )
+                                    .await
+                                {
+                                    AttemptOutcome::Success {
+                                        bytes,
+                                        bps,
+                                        latency_ms,
+                                    } => {
+                                        self.record_chunk_success(
+                                            depot_id,
+                                            used_idx,
+                                            used_gen,
+                                            bps,
+                                            latency_ms,
+                                            retry.lease,
+                                        )
+                                        .await;
+                                        return Ok(AuthOutcome::Success(bytes));
+                                    }
+                                    AttemptOutcome::Cancelled => {
+                                        self.pool
+                                            .report_failure_gen(
+                                                used_idx,
+                                                used_gen,
+                                                depot_id.0,
+                                                Some(Duration::from_secs(1)),
+                                                false,
+                                            )
+                                            .await;
+                                        retry.lease.disarm();
+                                        return Err(FetchError::Cancelled);
+                                    }
+                                    AttemptOutcome::Retryable {
+                                        message: m2,
+                                        retry_after: ra2,
+                                        auth_required: auth2,
+                                        not_found: nf2,
+                                        fallback_category: _,
+                                        timed_out: to2,
+                                        latency_ms: lat2,
+                                    } => {
+                                        state.last_message = m2;
+                                        if to2 && lat2 > 0.0 {
+                                            self.pool
+                                                .record_latency_gen(used_idx, used_gen, lat2)
+                                                .await;
+                                        }
+                                        if nf2 {
+                                            state.not_found_servers.insert(used_idx);
+                                        }
+                                        let can_still_refresh = auth2
+                                            && !is_refresh
+                                            && !state.refreshed_for_host.contains(&server.vhost);
+                                        let (eff_cooldown, eff_auth) = if can_still_refresh {
+                                            (Some(Duration::ZERO), false)
+                                        } else {
+                                            (ra2, auth2)
+                                        };
+                                        self.pool
+                                            .report_failure_gen(
+                                                used_idx,
+                                                used_gen,
+                                                depot_id.0,
+                                                eff_cooldown,
+                                                eff_auth,
+                                            )
+                                            .await;
+                                        retry.lease.disarm();
+                                        return Ok(AuthOutcome::ContinueOuterLoop);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(AuthOutcome::ProceedToSchedule {
+            transient_broker_failure,
+            refresh_cap_exhausted,
+        })
+    }
+
     /// Like `fetch_chunk_ex`, but also returns the pool index of the host
     /// that served the chunk (for post-fetch verification failure reports)
     /// and enforces a hard cap on the response body size (`max_wire_bytes`;
@@ -643,22 +1031,7 @@ impl SmartFetcher {
     ) -> Result<(Bytes, usize), FetchError> {
         let _permit = self.control.acquire().await?;
 
-        let mut tried: Vec<usize> = Vec::new();
-        let mut minted_for_host: HashSet<String> = HashSet::new();
-        let mut refreshed_for_host: HashSet<String> = HashSet::new();
-        let mut not_found_servers: HashSet<usize> = HashSet::new();
-        let mut last_message = String::from("no CDN servers to try");
-        // Token-broker outcomes within this fetch, keyed by vhost. The
-        // broker contract is `Ok(Some(token))` = granted, `Ok(None)` =
-        // definitive negative (no token for this depot/host), `Err(..)` =
-        // transient transport/service failure. Only the definitive case
-        // may auth-mark the host; a transient failure must not stick, or
-        // the next fetch would hit `AllAuthRequired` at `pick` and never
-        // consult the broker again. `minted_for_host` bounds the broker
-        // to one attempt per (fetch, host) either way.
-        let mut transient_broker_for_host: HashMap<String, String> = HashMap::new();
-        let mut last_transient_broker_error: Option<String> = None;
-        let mut last_auth_diagnostic: Option<String> = None;
+        let mut state = FetchState::new();
 
         let mut attempt = 0usize;
         let mut lan_probe_failures = 0u32;
@@ -671,67 +1044,14 @@ impl SmartFetcher {
             if self.control.is_cancelled() {
                 return Err(FetchError::Cancelled);
             }
-            let mut pick_wait_remaining = PICK_WAIT_BUDGET;
-            let mut lease = loop {
-                match self.pool.pick(depot_id.0, &tried).await {
-                    Pick::AllAuthRequired => {
-                        if let Some(diagnostic) = &last_transient_broker_error {
-                            return Err(FetchError::BrokerTransient(diagnostic.clone()));
-                        }
-                        return Err(FetchError::AuthRequired(match &last_auth_diagnostic {
-                            Some(diagnostic) => format!(
-                                "all CDN servers require an auth token for depot {}: {}",
-                                depot_id.0, diagnostic
-                            ),
-                            None => format!(
-                                "all CDN servers require an auth token for depot {}",
-                                depot_id.0
-                            ),
-                        }));
-                    }
-                    Pick::Ready { lease } => break lease,
-                    Pick::Wait { duration } => {
-                        if self.control.is_paused() {
-                            tokio::select! {
-                                biased;
-                                _ = self.control.cancel.cancelled() => return Err(FetchError::Cancelled),
-                                _ = self.control.notify.notified() => {}
-                                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-                            }
-                            continue;
-                        }
-                        if pick_wait_remaining.is_zero() {
-                            let msg = pool_wait_timeout_message(
-                                depot_id.0,
-                                last_transient_broker_error.as_deref(),
-                            );
-                            return Err(if last_transient_broker_error.is_some() {
-                                FetchError::BrokerTransient(msg)
-                            } else {
-                                FetchError::Transient(msg)
-                            });
-                        }
-                        let slice = duration.min(pick_wait_remaining);
-                        let seg_start = Instant::now();
-                        tokio::select! {
-                            biased;
-                            _ = self.control.cancel.cancelled() => return Err(FetchError::Cancelled),
-                            _ = tokio::time::sleep(slice) => {}
-                        }
-                        if !self.control.is_paused() {
-                            pick_wait_remaining =
-                                pick_wait_remaining.saturating_sub(seg_start.elapsed());
-                        }
-                    }
-                }
-            };
+            let mut lease = self.pick_lease_with_wait(depot_id, &state).await?;
             let idx = lease.idx();
 
             if attempt > 0 {
                 self.retries.fetch_add(1, Ordering::Relaxed);
             }
-            if !tried.contains(&idx) {
-                tried.push(idx);
+            if !state.tried.contains(&idx) {
+                state.tried.push(idx);
             }
 
             let (returned_lease, used_idx, used_token, outcome) = self
@@ -746,20 +1066,10 @@ impl SmartFetcher {
                     bps,
                     latency_ms,
                 } => {
-                    self.fetched_chunks.fetch_add(1, Ordering::Relaxed);
-                    self.pool
-                        .report_success_gen(used_idx, used_gen, bps, latency_ms)
-                        .await;
-                    self.pool
-                        .clear_auth_gen(used_idx, used_gen, depot_id.0)
-                        .await;
-                    if let Some(srv) = self.pool.server(used_idx).await {
-                        self.refresh_counts
-                            .lock()
-                            .await
-                            .remove(&(depot_id.0, srv.vhost));
-                    }
-                    lease.disarm();
+                    self.record_chunk_success(
+                        depot_id, used_idx, used_gen, bps, latency_ms, &mut lease,
+                    )
+                    .await;
                     return Ok((bytes, used_idx));
                 }
                 AttemptOutcome::Cancelled => {
@@ -785,7 +1095,7 @@ impl SmartFetcher {
                     latency_ms,
                 } => {
                     attempt += 1;
-                    last_message = message;
+                    state.last_message = message;
                     if timed_out && latency_ms > 0.0 {
                         self.pool
                             .record_latency_gen(used_idx, used_gen, latency_ms)
@@ -798,7 +1108,7 @@ impl SmartFetcher {
                     if self.lancache_fallback.is_some() && used_gen == 0 {
                         // Late cache errors must not count as a 404 or auth denial on directory host 0.
                         if self.fallback_active.load(Ordering::Acquire) {
-                            tried.clear();
+                            state.tried.clear();
                             attempt = 1;
                             continue;
                         }
@@ -816,12 +1126,12 @@ impl SmartFetcher {
                                     .await;
                                 lease.disarm();
                                 if self.try_lancache_fallback(cat).await? {
-                                    tried.clear();
-                                    not_found_servers.clear();
-                                    minted_for_host.clear();
-                                    transient_broker_for_host.clear();
-                                    last_transient_broker_error = None;
-                                    last_auth_diagnostic = None;
+                                    state.tried.clear();
+                                    state.not_found_servers.clear();
+                                    state.minted_for_host.clear();
+                                    state.transient_broker_for_host.clear();
+                                    state.last_transient_broker_error = None;
+                                    state.last_auth_diagnostic = None;
                                     attempt = 1;
                                     continue;
                                 }
@@ -844,263 +1154,35 @@ impl SmartFetcher {
                     let mut transient_broker_failure = false;
                     let mut refresh_cap_exhausted = false;
                     if auth_required {
-                        self.auth_needed.store(true, Ordering::Relaxed);
-                        last_auth_diagnostic = Some(last_message.clone());
-                        let broker_opt = self.token_broker.read().await.clone();
-                        if let Some(broker) = broker_opt {
-                            if let Some(server) = self.pool.server(used_idx).await {
-                                let cached_now = self
-                                    .tokens
-                                    .lock()
-                                    .await
-                                    .get(&(depot_id.0, server.vhost.clone()))
-                                    .cloned();
-                                let already_rotated_suffix = match cached_now {
-                                    Some(ref newer)
-                                        if !newer.is_empty() && newer != &used_token =>
-                                    {
-                                        Some(newer.clone())
-                                    }
-                                    _ => None,
-                                };
-                                let is_refresh = !used_token.is_empty();
-                                let rotated_by_peer = already_rotated_suffix.is_some();
-                                let already_done_stage = if is_refresh {
-                                    refreshed_for_host.contains(&server.vhost)
-                                } else {
-                                    minted_for_host.contains(&server.vhost)
-                                };
-                                if let Some(diagnostic) =
-                                    transient_broker_for_host.get(&server.vhost)
-                                {
-                                    transient_broker_failure = true;
-                                    last_transient_broker_error = Some(diagnostic.clone());
-                                    last_auth_diagnostic = Some(diagnostic.clone());
-                                } else if already_rotated_suffix.is_some() || !already_done_stage {
-                                    let mut token: std::result::Result<Option<String>, String> =
-                                        Ok(None);
-                                    let mut allowed_call = true;
-                                    if let Some(newer) = already_rotated_suffix {
-                                        token = Ok(Some(newer));
-                                    } else {
-                                        if is_refresh {
-                                            refreshed_for_host.insert(server.vhost.clone());
-                                        } else {
-                                            minted_for_host.insert(server.vhost.clone());
-                                        }
-                                        let allowed_refresh = if is_refresh {
-                                            let mut rmap = self.refresh_counts.lock().await;
-                                            let cnt = rmap
-                                                .entry((depot_id.0, server.vhost.clone()))
-                                                .or_insert(0);
-                                            if *cnt < MAX_TOKEN_REFRESHES_PER_HOST {
-                                                *cnt += 1;
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        } else {
-                                            true
-                                        };
-                                        if is_refresh {
-                                            // CAS-evict only the exact rejected token from SmartFetcher cache.
-                                            let mut tmap = self.tokens.lock().await;
-                                            if tmap
-                                                .get(&(depot_id.0, server.vhost.clone()))
-                                                .map(|s| s.as_str())
-                                                == Some(used_token.as_str())
-                                            {
-                                                tmap.remove(&(depot_id.0, server.vhost.clone()));
-                                            }
-                                        }
-                                        if !allowed_refresh {
-                                            allowed_call = false;
-                                            refresh_cap_exhausted = true;
-                                            last_auth_diagnostic = Some(format!(
-                                                "{}; persistent early token rejection on {}",
-                                                last_message, server.vhost
-                                            ));
-                                        } else {
-                                            let broker_fut = async {
-                                                if is_refresh {
-                                                    broker
-                                                        .refresh_token(
-                                                            self.app_id,
-                                                            depot_id.0,
-                                                            &server.vhost,
-                                                            &used_token,
-                                                        )
-                                                        .await
-                                                } else {
-                                                    broker
-                                                        .get_token(
-                                                            self.app_id,
-                                                            depot_id.0,
-                                                            &server.vhost,
-                                                        )
-                                                        .await
-                                                }
-                                            };
-                                            token = tokio::select! {
-                                                biased;
-                                                _ = self.control.cancel.cancelled() => return Err(FetchError::Cancelled),
-                                                token = tokio::time::timeout(Duration::from_secs(60), broker_fut) =>
-                                                    token.unwrap_or_else(|_| Err("CDN token broker timed out".to_owned())),
-                                            };
-                                        }
-                                    }
-                                    if allowed_call {
-                                        if let Err(broker_error) = &token {
-                                            if broker_error == "cancelled" {
-                                                return Err(FetchError::Cancelled);
-                                            }
-                                            if is_config_broker_error(broker_error) {
-                                                self.pool
-                                                    .report_failure_gen(
-                                                        used_idx,
-                                                        used_gen,
-                                                        depot_id.0,
-                                                        Some(Duration::ZERO),
-                                                        false,
-                                                    )
-                                                    .await;
-                                                lease.disarm();
-                                                return Err(FetchError::NetConfig(
-                                                    broker_error
-                                                        .trim_start_matches(CONFIG_ERROR_PREFIX)
-                                                        .to_owned(),
-                                                ));
-                                            }
-                                            let diagnostic = format!(
-                                                "{}; CDN token broker failed for {}: {}",
-                                                last_message, server.vhost, broker_error
-                                            );
-                                            transient_broker_for_host
-                                                .insert(server.vhost.clone(), diagnostic.clone());
-                                            last_transient_broker_error = Some(diagnostic.clone());
-                                            last_auth_diagnostic = Some(diagnostic);
-                                            transient_broker_failure = true;
-                                        } else if matches!(&token, Ok(None))
-                                            || matches!(&token, Ok(Some(suffix)) if suffix.is_empty())
-                                        {
-                                            last_auth_diagnostic = Some(format!(
-                                                "{}; token broker returned no token for {}",
-                                                last_message, server.vhost
-                                            ));
-                                        }
-                                        if let Ok(Some(suffix)) = token {
-                                            if !suffix.is_empty() {
-                                                if is_refresh && !rotated_by_peer {
-                                                    self.auth_recovery_count
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                }
-                                                self.tokens.lock().await.insert(
-                                                    (depot_id.0, server.vhost.clone()),
-                                                    suffix.clone(),
-                                                );
-                                                self.retries.fetch_add(1, Ordering::Relaxed);
-                                                let dl = self.pool.attempt_deadline(used_idx).await;
-                                                match self
-                                                    .attempt(
-                                                        &server,
-                                                        depot_id,
-                                                        chunk_id,
-                                                        &suffix,
-                                                        dl,
-                                                        max_wire_bytes,
-                                                    )
-                                                    .await
-                                                {
-                                                    AttemptOutcome::Success {
-                                                        bytes,
-                                                        bps,
-                                                        latency_ms,
-                                                    } => {
-                                                        self.fetched_chunks
-                                                            .fetch_add(1, Ordering::Relaxed);
-                                                        self.pool
-                                                            .report_success_gen(
-                                                                used_idx, used_gen, bps, latency_ms,
-                                                            )
-                                                            .await;
-                                                        self.pool
-                                                            .clear_auth_gen(
-                                                                used_idx, used_gen, depot_id.0,
-                                                            )
-                                                            .await;
-                                                        self.refresh_counts.lock().await.remove(&(
-                                                            depot_id.0,
-                                                            server.vhost.clone(),
-                                                        ));
-                                                        lease.disarm();
-                                                        return Ok((bytes, used_idx));
-                                                    }
-                                                    AttemptOutcome::Cancelled => {
-                                                        self.pool
-                                                            .report_failure_gen(
-                                                                used_idx,
-                                                                used_gen,
-                                                                depot_id.0,
-                                                                Some(Duration::from_secs(1)),
-                                                                false,
-                                                            )
-                                                            .await;
-                                                        lease.disarm();
-                                                        return Err(FetchError::Cancelled);
-                                                    }
-                                                    AttemptOutcome::Retryable {
-                                                        message: m2,
-                                                        retry_after: ra2,
-                                                        auth_required: auth2,
-                                                        not_found: nf2,
-                                                        fallback_category: _,
-                                                        timed_out: to2,
-                                                        latency_ms: lat2,
-                                                    } => {
-                                                        last_message = m2;
-                                                        if to2 && lat2 > 0.0 {
-                                                            self.pool
-                                                                .record_latency_gen(
-                                                                    used_idx, used_gen, lat2,
-                                                                )
-                                                                .await;
-                                                        }
-                                                        if nf2 {
-                                                            not_found_servers.insert(used_idx);
-                                                        }
-                                                        let can_still_refresh = auth2
-                                                            && !is_refresh
-                                                            && !refreshed_for_host
-                                                                .contains(&server.vhost);
-                                                        let (eff_cooldown, eff_auth) =
-                                                            if can_still_refresh {
-                                                                (Some(Duration::ZERO), false)
-                                                            } else {
-                                                                (ra2, auth2)
-                                                            };
-                                                        self.pool
-                                                            .report_failure_gen(
-                                                                used_idx,
-                                                                used_gen,
-                                                                depot_id.0,
-                                                                eff_cooldown,
-                                                                eff_auth,
-                                                            )
-                                                            .await;
-                                                        lease.disarm();
-                                                        continue;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                        match self
+                            .handle_auth_required(
+                                depot_id,
+                                chunk_id,
+                                max_wire_bytes,
+                                AuthRetry {
+                                    used_idx,
+                                    used_gen,
+                                    used_token: &used_token,
+                                    lease: &mut lease,
+                                },
+                                &mut state,
+                            )
+                            .await?
+                        {
+                            AuthOutcome::Success(bytes) => return Ok((bytes, used_idx)),
+                            AuthOutcome::ContinueOuterLoop => continue,
+                            AuthOutcome::ProceedToSchedule {
+                                transient_broker_failure: t,
+                                refresh_cap_exhausted: c,
+                            } => {
+                                transient_broker_failure = t;
+                                refresh_cap_exhausted = c;
                             }
                         }
                     }
 
                     if not_found {
-                        not_found_servers.insert(used_idx);
+                        state.not_found_servers.insert(used_idx);
                     }
                     let effective_retry_after = if transient_broker_failure {
                         retry_after.or(Some(Duration::ZERO))
@@ -1118,7 +1200,7 @@ impl SmartFetcher {
                         .await;
                     lease.disarm();
                     let cur_pool_len = self.pool.len().max(1);
-                    if not_found && not_found_servers.len() >= cur_pool_len {
+                    if not_found && state.not_found_servers.len() >= cur_pool_len {
                         return Err(FetchError::NotFound(format!(
                             "chunk {chunk_id} returned 404 on all {cur_pool_len} server(s)"
                         )));
@@ -1132,9 +1214,9 @@ impl SmartFetcher {
                 }
             }
         }
-        Err(match last_transient_broker_error {
+        Err(match state.last_transient_broker_error {
             Some(msg) => FetchError::BrokerTransient(msg),
-            None => FetchError::Transient(last_message),
+            None => FetchError::Transient(state.last_message),
         })
     }
 }
