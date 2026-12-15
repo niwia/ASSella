@@ -20,6 +20,8 @@ use std::sync::Arc;
 use omega_factor::cdn::Server;
 use omega_factor::engine::{DepotSpec, JobRequest, OmegaEvent, ServerSource, NON_ATOMIC_REJECTED};
 use omega_factor::fetcher::Control;
+use omega_factor::filter::FileFilter;
+use omega_factor::inspect::{diff_manifests, plan_install, verify_install};
 use omega_factor::manifest_fetch::{fetch_manifests, ManifestDest, ManifestFetchOptions};
 use omega_factor::pics::{fetch_pics, parse_app_ids, PicsOptions};
 use omega_factor::workshop::{fetch_workshop_info, parse_pubfile_ids, WorkshopOptions};
@@ -37,6 +39,9 @@ USAGE:
   omega_factor pics -app <id>[,<id> ...] [-proxy <url>] [-cellid <n>] [-loginid <n>] [--machine] [--ignore-stdin-eof] [-no-depotfromapp]
   omega_factor workshop-info -pubfile <id>[,<id> ...] [-pubfile <id> ...] [-proxy <url>] [-cellid <n>] [-loginid <n>] [--machine] [--ignore-stdin-eof]
   omega_factor manifest -app <id> -depot <id> -manifest <gid> [-depot <id> -manifest <gid> ...] [-out <path>|-dir <outdir>] [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-cellid <n>] [-loginid <n>] [-branch <name>] [-cdn-server <addr> ...] [-use-lancache] [--machine] [--ignore-stdin-eof]
+  omega_factor diff -old <file> -new <file> [-filelist <path>] [-depotkeys <file>|-depotkey <hex>]
+  omega_factor plan -app <id> -depot <id> -manifestfile <file> [-manifestfile <file> ...] [-dir <outdir>] [-filelist <path>] [-depotkeys <file>|-depotkey <hex>] [-validate] [--machine] [--ignore-stdin-eof]
+  omega_factor verify -app <id> -depot <id> -manifestfile <file> [-manifestfile <file> ...] [-dir <outdir>] [-filelist <path>] [-depotkeys <file>|-depotkey <hex>] [--check-only] [--machine] [--ignore-stdin-eof]
   omega_factor servers [-cellid <n>]
   omega_factor resume -dir <outdir> [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-validate] [-speed-limit <bytes/sec>] [-cdn-server <addr>] [--machine] [-intent <file>] [-expected-intent <id>] [-expected-job <id>] [-remaining-only] [--resume-manifest <depot>=<path> ...]
   omega_factor ack-finalized -dir <outdir> -intent <intent_id> -job <worker_job_id>
@@ -107,6 +112,12 @@ struct Cli {
     /// `manifest` subcommand output override (`-out`): a file path for a
     /// single target, a directory otherwise.
     out: Option<PathBuf>,
+    /// `diff` subcommand inputs (`-old`/`-new` manifest files).
+    old_manifest: Option<PathBuf>,
+    new_manifest: Option<PathBuf>,
+    /// `verify` subcommand: accepted for explicitness; verify is always
+    /// check-only (no downloads), so this is currently a no-op.
+    check_only: bool,
     max_downloads: usize,
     auto_downloads: bool,
     /// Initial global speed cap in bytes/sec (0 = unlimited). Suppliedness
@@ -213,6 +224,7 @@ fn parse_cli() -> Result<Cli, String> {
             "manifest-only",
             "manifest_only",
             "no-depotfromapp",
+            "check-only",
         ];
         if BOOL_FLAGS.contains(&name) {
             if let Some(v) = &inline_val {
@@ -264,6 +276,9 @@ fn parse_cli() -> Result<Cli, String> {
                 }
             }
             "no-depotfromapp" => cli.no_depotfromapp = true,
+            "check-only" => cli.check_only = true,
+            "old" => cli.old_manifest = Some(PathBuf::from(take_value(&mut i)?)),
+            "new" => cli.new_manifest = Some(PathBuf::from(take_value(&mut i)?)),
             "app" => {
                 let parsed = parse_app_ids(&take_value(&mut i)?)?;
                 cli.app = parsed.first().copied();
@@ -322,6 +337,9 @@ fn is_subcommand(s: &str) -> bool {
             | "pics"
             | "workshop-info"
             | "manifest"
+            | "diff"
+            | "plan"
+            | "verify"
             | "resume"
             | "incomplete"
             | "ack-finalized"
@@ -366,6 +384,18 @@ fn gid_from_manifest_metadata(path: &std::path::Path) -> Option<u64> {
 }
 
 fn build_specs(cli: &Cli) -> Result<Vec<DepotSpec>, String> {
+    build_specs_inner(cli, true)
+}
+
+/// Read-only inspection (`plan`/`verify`) spec resolution: identical to
+/// `build_specs` except depot keys are optional (`key_hex` stays empty
+/// when no key source supplies one; encrypted manifests then error at
+/// load time in the inspect layer, naming the depot).
+fn build_inspect_specs(cli: &Cli) -> Result<Vec<DepotSpec>, String> {
+    build_specs_inner(cli, false)
+}
+
+fn build_specs_inner(cli: &Cli, require_keys: bool) -> Result<Vec<DepotSpec>, String> {
     // Workshop input spec (mirrors ASSella's DownloadWorkshopTask -> DDM
     // `-ugc` invocation): the provider resolves consumer app + hcontent
     // GID + manifest file + depot key for depot == consumer app, and
@@ -457,10 +487,16 @@ fn build_specs(cli: &Cli) -> Result<Vec<DepotSpec>, String> {
         let key = keys
             .get(depot)
             .cloned()
-            .or_else(|| cli.depotkey_single.clone())
-            .ok_or_else(|| {
-                format!("no depot key for depot {depot} (use -depotkeys file or -depotkey)")
-            })?;
+            .or_else(|| cli.depotkey_single.clone());
+        let key = match key {
+            Some(key) => key,
+            None if require_keys => {
+                return Err(format!(
+                    "no depot key for depot {depot} (use -depotkeys file or -depotkey)"
+                ));
+            }
+            None => String::new(),
+        };
         specs.push(DepotSpec {
             depot_id: *depot,
             manifest_id: gid,
@@ -750,6 +786,183 @@ async fn cmd_manifest(cli: &Cli) -> ExitCode {
     match fetch_manifests(app_id, &targets, &opts, &dest, &keys).await {
         Ok(v) => {
             println!("{}", serde_json::to_string(&v).unwrap());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Optional `-filelist` filter for read-only inspection commands, mirroring
+/// the engine's line handling (trim; skip empty/`#` lines).
+fn inspect_filter(cli: &Cli) -> Result<Option<FileFilter>, String> {
+    match &cli.filelist {
+        None => Ok(None),
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read filelist {}: {e}", path.display()))?;
+            let lines: Vec<String> = text
+                .lines()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .collect();
+            FileFilter::from_filelist(&lines)
+                .map(Some)
+                .map_err(|e| format!("invalid filelist: {e}"))
+        }
+    }
+}
+
+fn load_inspect_keys(cli: &Cli) -> Result<HashMap<u32, String>, String> {
+    match &cli.depotkeys_file {
+        Some(path) => parse_keys_file(path),
+        None => Ok(HashMap::new()),
+    }
+}
+
+fn diff_side_key(
+    cli: &Cli,
+    keys: &HashMap<u32, String>,
+    bytes: &[u8],
+) -> Result<Option<omega_factor::types::DepotKey>, String> {
+    let depot_id = omega_factor::manifest::DepotManifest::parse(bytes)
+        .ok()
+        .and_then(|m| m.depot_id.map(|d| d.0));
+    let hex = depot_id
+        .and_then(|id| keys.get(&id).cloned())
+        .or_else(|| cli.depotkey_single.clone());
+    match hex {
+        Some(hex) => omega_factor::parse_depot_key(&hex)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
+async fn cmd_diff(cli: &Cli) -> ExitCode {
+    let (Some(old_path), Some(new_path)) = (&cli.old_manifest, &cli.new_manifest) else {
+        eprintln!("error: diff requires -old <file> -new <file>");
+        return ExitCode::from(1);
+    };
+    let old_bytes = match std::fs::read(old_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", old_path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let new_bytes = match std::fs::read(new_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", new_path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let keys = match load_inspect_keys(cli) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let old_key = match diff_side_key(cli, &keys, &old_bytes) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let new_key = match diff_side_key(cli, &keys, &new_bytes) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let filter = match inspect_filter(cli) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match diff_manifests(
+        &old_bytes,
+        old_key.as_ref(),
+        &new_bytes,
+        new_key.as_ref(),
+        filter.as_ref(),
+    ) {
+        Ok(report) => {
+            println!("{}", serde_json::to_string(&report).unwrap());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn cmd_plan(cli: &Cli) -> ExitCode {
+    let specs = match build_inspect_specs(cli) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let filter = match inspect_filter(cli) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match plan_install(
+        &cli.dir,
+        &specs,
+        filter.as_ref(),
+        cli.verify,
+        machine_cancel_token(cli),
+    )
+    .await
+    {
+        Ok(report) => {
+            println!("{}", serde_json::to_string(&report).unwrap());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn cmd_verify(cli: &Cli) -> ExitCode {
+    // Verify is always check-only (hashes and reports; never downloads or
+    // writes), so `--check-only` is accepted as a no-op and `-validate`
+    // is ignored — hashing is unconditional here.
+    let _ = cli.check_only;
+    let specs = match build_inspect_specs(cli) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let filter = match inspect_filter(cli) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match verify_install(&cli.dir, &specs, filter.as_ref(), machine_cancel_token(cli)).await {
+        Ok(report) => {
+            println!("{}", serde_json::to_string(&report).unwrap());
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -1355,7 +1568,10 @@ async fn main() -> ExitCode {
         println!("omega_factor {}", omega_factor::VERSION);
         return ExitCode::SUCCESS;
     }
-    if cli.manifest_only && cli.subcommand != "resume" {
+    if cli.manifest_only
+        && cli.subcommand != "resume"
+        && !matches!(cli.subcommand.as_str(), "diff" | "plan" | "verify")
+    {
         // Explicit `download -manifest-only` preserves the legacy listing
         // behavior instead of silently executing a download; on `resume`
         // the flag is rejected by the resume allowlist (untouched install).
@@ -1366,6 +1582,9 @@ async fn main() -> ExitCode {
         "pics" => cmd_pics(&cli).await,
         "workshop-info" => cmd_workshop_info(&cli).await,
         "manifest" => cmd_manifest(&cli).await,
+        "diff" => cmd_diff(&cli).await,
+        "plan" => cmd_plan(&cli).await,
+        "verify" => cmd_verify(&cli).await,
         "list" => cmd_list(&cli).await,
         "incomplete" => cmd_incomplete(&cli).await,
         "ack-finalized" => cmd_ack_finalized(&cli).await,
@@ -1400,6 +1619,61 @@ mod tests {
             &Some("http://127.0.0.1:8080".into())
         ));
         assert!(!lancache_proxy_conflict(false, &None));
+    }
+
+    #[test]
+    fn inspect_subcommands_are_recognized() {
+        assert!(is_subcommand("diff"));
+        assert!(is_subcommand("plan"));
+        assert!(is_subcommand("verify"));
+        assert!(!is_subcommand("diffx"));
+    }
+
+    #[test]
+    fn build_inspect_specs_without_keys_uses_filename_gid() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("481_222.manifest");
+        // Spec resolution reads the GID from the filename; contents are
+        // only parsed later by the inspect layer.
+        std::fs::write(&manifest_path, b"placeholder").unwrap();
+        let cli = Cli {
+            depots: vec![481],
+            manifestfiles: vec![manifest_path],
+            ..Default::default()
+        };
+        let specs = build_inspect_specs(&cli).unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].depot_id, 481);
+        assert_eq!(specs[0].manifest_id, 222);
+        assert_eq!(specs[0].key_hex, "");
+        // Download/list resolution still requires a key for the same input.
+        let err = build_specs(&cli).unwrap_err();
+        assert!(err.contains("no depot key"), "{err}");
+
+        let cli = Cli {
+            depots: vec![481],
+            manifestfiles: vec![specs[0].manifest_path.clone()],
+            depotkey_single: Some("ab".repeat(32)),
+            ..Default::default()
+        };
+        let specs = build_inspect_specs(&cli).unwrap();
+        assert_eq!(specs[0].key_hex, "ab".repeat(32));
+    }
+
+    #[tokio::test]
+    async fn cmd_diff_requires_old_and_new() {
+        let cli = Cli {
+            subcommand: "diff".into(),
+            ..Default::default()
+        };
+        assert_eq!(cmd_diff(&cli).await, ExitCode::from(1));
+        let dir = tempfile::tempdir().unwrap();
+        let cli = Cli {
+            subcommand: "diff".into(),
+            old_manifest: Some(dir.path().join("old.manifest")),
+            ..Default::default()
+        };
+        assert_eq!(cmd_diff(&cli).await, ExitCode::from(1));
     }
 
     #[test]
