@@ -509,5 +509,316 @@ class AuditResultDedupTests(unittest.TestCase):
         )
 
 
+def _real_manifest(files):
+    """Serialized steam DepotManifest from (name, size, sha) triples."""
+    from steam.core.manifest import DepotManifest
+
+    man = DepotManifest()
+    man.metadata.depot_id = 1
+    man.metadata.gid_manifest = 1
+    for name, size, sha in files:
+        mapping = man.payload.mappings.add()
+        mapping.filename = name + "\x00"
+        mapping.size = size
+        mapping.sha_content = sha
+    return man.serialize()
+
+
+def _encrypted_manifest(name, key_bytes):
+    import base64
+
+    from steam.core.crypto import symmetric_encrypt
+    from steam.core.manifest import DepotManifest
+
+    man = DepotManifest()
+    man.metadata.depot_id = 101
+    man.metadata.gid_manifest = 1
+    mapping = man.payload.mappings.add()
+    mapping.filename = base64.b64encode(
+        symmetric_encrypt(name.encode(), key_bytes)
+    ).decode()
+    mapping.size = 3
+    mapping.sha_content = b"e" * 20
+    man.metadata.filenames_encrypted = True
+    return man.serialize()
+
+
+class AttributionTests(unittest.TestCase):
+    def _bundle(self, tmp, members):
+        install = tmp / "install"
+        install.mkdir(parents=True, exist_ok=True)
+        bundle = tmp / "bundle.zip"
+        _write_bundle(bundle, members)
+        return str(install), str(bundle)
+
+    def test_multi_depot_attribution_last_match_wins(self):
+        def fake_omega(*_a, **_kw):
+            return OmegaQueryResult(
+                ok=True,
+                data={
+                    "intact": False,
+                    "total_files": 5,
+                    "ok_files": 2,
+                    "verified_bytes": 10,
+                    "missing": ["gone.txt"],
+                    "size_mismatch": [],
+                    "corrupt": ["data.bin"],
+                    "symlink_mismatch": [],
+                },
+                returncode=0,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            install, bundle = self._bundle(
+                Path(tmp),
+                {
+                    "101_1.manifest": _real_manifest(
+                        [
+                            ("a.txt", 1, b"a" * 20),
+                            ("gone.txt", 1, b"g" * 20),
+                            ("data.bin", 1, b"d" * 20),
+                        ]
+                    ),
+                    "102_2.manifest": _real_manifest(
+                        [("b.txt", 1, b"b" * 20), ("data.bin", 1, b"d" * 20)]
+                    ),
+                    "103_3.manifest": _real_manifest([("c.txt", 1, b"c" * 20)]),
+                },
+            )
+            with _fake_dkm({}), patch("core.omega_query.omega_verify", fake_omega):
+                result = run_readonly_verify_audit(
+                    "480", install, bundle, {"101": "1", "102": "2", "103": "3"}
+                )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result.missing, ("gone.txt",))
+        self.assertEqual(result.corrupt, ("data.bin",))
+        self.assertEqual(
+            result.missing_by_depot,
+            {"101": ("gone.txt",), "102": (), "103": ()},
+        )
+        # data.bin exists in 101 and 102; LAST target in order wins.
+        self.assertEqual(
+            result.corrupt_by_depot,
+            {"101": (), "102": ("data.bin",), "103": ()},
+        )
+        self.assertEqual(
+            result.affected_files_by_depot(),
+            {"101": ("gone.txt",), "102": ("data.bin",), "103": ()},
+        )
+
+    def test_unattributed_path_falls_back_to_all_targets(self):
+        def fake_omega(*_a, **_kw):
+            return OmegaQueryResult(
+                ok=True,
+                data={
+                    "intact": False,
+                    "total_files": 4,
+                    "ok_files": 1,
+                    "verified_bytes": 0,
+                    "missing": ["gone.txt"],
+                    "size_mismatch": [],
+                    "corrupt": ["data.bin", "nowhere.bin"],
+                    "symlink_mismatch": [],
+                },
+                returncode=0,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            install, bundle = self._bundle(
+                Path(tmp),
+                {
+                    "101_1.manifest": _real_manifest(
+                        [("gone.txt", 1, b"g" * 20), ("data.bin", 1, b"d" * 20)]
+                    ),
+                    "102_2.manifest": b"not-a-manifest",  # unparseable
+                    "103_3.manifest": _real_manifest([("c.txt", 1, b"c" * 20)]),
+                },
+            )
+            with _fake_dkm({}), patch(
+                "core.omega_query.omega_verify", fake_omega
+            ), self.assertLogs(level="DEBUG") as logs:
+                result = run_readonly_verify_audit(
+                    "480", install, bundle, {"101": "1", "102": "2", "103": "3"}
+                )
+
+        self.assertIsNotNone(result)
+        # gone.txt only in 101; data.bin only in 101 (102 unparseable);
+        # nowhere.bin in no manifest -> fail-safe onto every target.
+        self.assertEqual(
+            result.corrupt_by_depot,
+            {
+                "101": ("data.bin", "nowhere.bin"),
+                "102": ("nowhere.bin",),
+                "103": ("nowhere.bin",),
+            },
+        )
+        self.assertEqual(
+            result.missing_by_depot,
+            {"101": ("gone.txt",), "102": (), "103": ()},
+        )
+        joined = "\n".join(logs.output)
+        self.assertIn("not in any target manifest", joined)
+
+    def test_encrypted_manifest_attribution_with_key(self):
+        key_bytes = bytes([0x5A] * 32)
+        enc_bytes = _encrypted_manifest("dir\\enc.txt", key_bytes)
+
+        def fake_omega(*_a, **_kw):
+            return OmegaQueryResult(
+                ok=True,
+                data={
+                    "intact": False,
+                    "total_files": 1,
+                    "ok_files": 0,
+                    "verified_bytes": 3,
+                    "missing": [],
+                    "size_mismatch": [],
+                    "corrupt": ["dir/enc.txt"],
+                    "symlink_mismatch": [],
+                },
+                returncode=0,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            install, bundle = self._bundle(
+                Path(tmp), {"101_1.manifest": enc_bytes}
+            )
+            with _fake_dkm({"101": key_bytes.hex()}), patch(
+                "core.omega_query.omega_verify", fake_omega
+            ):
+                result = run_readonly_verify_audit(
+                    "480", install, bundle, {"101": "1"}
+                )
+        self.assertIsNotNone(result)
+        self.assertEqual(result.corrupt_by_depot, {"101": ("dir/enc.txt",)})
+
+
+class ByDepotHelperTests(unittest.TestCase):
+    def test_dedup_order_and_empty_preservation(self):
+        result = VerifyAuditResult(
+            intact=False,
+            total_files=0,
+            ok_files=0,
+            verified_bytes=0,
+            missing_by_depot={"102": ("b.txt", "a.txt", "b.txt"), "101": ()},
+            corrupt_by_depot={"103": ("c.txt",)},
+        )
+        self.assertEqual(
+            result.missing_files_by_depot(),
+            {"102": ("b.txt", "a.txt"), "101": ()},
+        )
+        affected = result.affected_files_by_depot()
+        self.assertEqual(list(affected), ["102", "101", "103"])
+        self.assertEqual(affected["102"], ("b.txt", "a.txt"))
+        self.assertEqual(affected["101"], ())
+        self.assertEqual(affected["103"], ("c.txt",))
+
+
+class SessionByDepotStampTests(unittest.TestCase):
+    def _session(self, host, auditor, game_data=None):
+        gd = game_data if game_data is not None else {
+            "appid": "480",
+            "install_path": "/tmp/install",
+            "branch": "public",
+        }
+        session = VerifySession(
+            "480",
+            "public",
+            "Test Game",
+            gd,
+            "bundle.zip",
+            host=host,
+            resolver=FakeResolver(_local_outcome()),
+            auditor=auditor,
+        )
+        return session, gd
+
+    def test_repair_missing_stamps_both_keys_with_empty_sibling(self):
+        host = FakeHost(answers=["repair_missing"])
+        audit = VerifyAuditResult(
+            intact=False,
+            total_files=5,
+            ok_files=2,
+            verified_bytes=0,
+            missing=("gone.txt",),
+            corrupt=("bad.bin",),
+            missing_by_depot={"101": ("gone.txt",), "102": ()},
+        )
+        session, gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(len(host.submitted), 1)
+        self.assertEqual(gd["selected_files_list"], ["gone.txt"])
+        self.assertEqual(
+            gd["selected_files_by_depot"], {"101": ["gone.txt"], "102": []}
+        )
+
+    def test_repair_all_stamps_both_keys(self):
+        host = FakeHost(answers=["repair_all"])
+        audit = VerifyAuditResult(
+            intact=False,
+            total_files=5,
+            ok_files=1,
+            verified_bytes=0,
+            missing=("gone.txt",),
+            corrupt=("bad.bin",),
+            missing_by_depot={"101": ("gone.txt",), "102": ()},
+            corrupt_by_depot={"101": (), "102": ("bad.bin",)},
+        )
+        session, gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(gd["selected_files_list"], ["gone.txt", "bad.bin"])
+        self.assertEqual(
+            gd["selected_files_by_depot"],
+            {"101": ["gone.txt"], "102": ["bad.bin"]},
+        )
+
+    def test_full_pops_both_keys(self):
+        host = FakeHost(answers=["full"])
+        audit = VerifyAuditResult(
+            intact=False,
+            total_files=2,
+            ok_files=0,
+            verified_bytes=0,
+            corrupt=("bad.bin",),
+        )
+        gd = {
+            "appid": "480",
+            "install_path": "/tmp/install",
+            "selected_files_list": ["stale.txt"],
+            "selected_files_by_depot": {"101": ["stale.txt"]},
+        }
+        session, gd = self._session(
+            host, auditor=lambda *a, **k: audit, game_data=gd
+        )
+        session.start()
+        self.assertEqual(len(host.submitted), 1)
+        self.assertNotIn("selected_files_list", gd)
+        self.assertNotIn("selected_files_by_depot", gd)
+
+    def test_cancel_pops_both_keys(self):
+        host = FakeHost(answers=["cancel"])
+        audit = VerifyAuditResult(
+            intact=False,
+            total_files=2,
+            ok_files=0,
+            verified_bytes=0,
+            corrupt=("bad.bin",),
+        )
+        gd = {
+            "appid": "480",
+            "install_path": "/tmp/install",
+            "selected_files_list": ["stale.txt"],
+            "selected_files_by_depot": {"101": ["stale.txt"]},
+        }
+        session, gd = self._session(
+            host, auditor=lambda *a, **k: audit, game_data=gd
+        )
+        session.start()
+        self.assertEqual(host.submitted, [])
+        self.assertNotIn("selected_files_list", gd)
+        self.assertNotIn("selected_files_by_depot", gd)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

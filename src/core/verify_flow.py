@@ -554,6 +554,42 @@ class VerifyAuditResult:
     size_mismatch: Tuple[str, ...] = ()
     corrupt: Tuple[str, ...] = ()
     symlink_mismatch: Tuple[str, ...] = ()
+    # Per-depot attribution reconstructed from the extracted target
+    # manifests (the Rust report is flat). Empty when intact/unavailable;
+    # depots present with empty tuples are intact targets.
+    missing_by_depot: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    size_mismatch_by_depot: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    corrupt_by_depot: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    symlink_mismatch_by_depot: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+
+    def missing_files_by_depot(self) -> Dict[str, Tuple[str, ...]]:
+        return {
+            did: _dedup_preserve_order(paths)
+            for did, paths in self.missing_by_depot.items()
+        }
+
+    def affected_files_by_depot(self) -> Dict[str, Tuple[str, ...]]:
+        keys: List[str] = []
+        for source in (
+            self.missing_by_depot,
+            self.size_mismatch_by_depot,
+            self.corrupt_by_depot,
+            self.symlink_mismatch_by_depot,
+        ):
+            for did in source:
+                if did not in keys:
+                    keys.append(did)
+        return {
+            did: _dedup_preserve_order(
+                (
+                    *self.missing_by_depot.get(did, ()),
+                    *self.size_mismatch_by_depot.get(did, ()),
+                    *self.corrupt_by_depot.get(did, ()),
+                    *self.symlink_mismatch_by_depot.get(did, ()),
+                )
+            )
+            for did in keys
+        }
 
     @property
     def modified_or_corrupt(self) -> Tuple[str, ...]:
@@ -778,6 +814,39 @@ def _audit_int(value) -> int:
         return 0
 
 
+def _manifest_path_set(manifest_path, keys, did, app_id) -> set:
+    """Normalized file paths in one extracted manifest (empty on any failure)."""
+    try:
+        from steam.core.manifest import DepotManifest
+
+        dm = DepotManifest(Path(manifest_path).read_bytes())
+        if dm.filenames_encrypted:
+            key_hex = keys.get(did)
+            if not key_hex:
+                logger.debug(
+                    f"[VerifyFlow] Audit manifest for depot {did} (AppID {app_id}) "
+                    "has encrypted filenames but no depot key; cannot attribute findings"
+                )
+                return set()
+            try:
+                dm.decrypt_filenames(bytes.fromhex(key_hex))
+            except Exception as e:
+                logger.debug(
+                    f"[VerifyFlow] Audit filename decrypt failed for depot {did} "
+                    f"(AppID {app_id}): {e}"
+                )
+                return set()
+        return {
+            str(f.filename_raw).rstrip("\x00").replace("\\", "/")
+            for f in dm.iter_files()
+        }
+    except Exception as e:
+        logger.debug(
+            f"[VerifyFlow] Audit manifest parse failed for depot {did} (AppID {app_id}): {e}"
+        )
+        return set()
+
+
 def _audit_strs(value) -> Tuple[str, ...]:
     if isinstance(value, (list, tuple)):
         return tuple(str(v) for v in value)
@@ -882,15 +951,55 @@ def run_readonly_verify_audit(
                 )
                 return None
             data = res.data
+            intact = bool(data["intact"])
+            flat = {
+                "missing": _audit_strs(data.get("missing")),
+                "size_mismatch": _audit_strs(data.get("size_mismatch")),
+                "corrupt": _audit_strs(data.get("corrupt")),
+                "symlink_mismatch": _audit_strs(data.get("symlink_mismatch")),
+            }
+            by_depot = {name: {} for name in flat}
+            if not intact:
+                # Reconstruct depot attribution from the extracted target
+                # manifests (Rust VerifyReport is flat-only): a reported
+                # path belongs to the LAST target (overlay precedence)
+                # whose manifest contains it; unattributed paths fail
+                # safe onto every target so no finding is dropped.
+                path_sets = {
+                    did: _manifest_path_set(mpath, keys, did, app_id)
+                    for (did, _gid), mpath in zip(targets, manifest_files)
+                }
+                for name, paths in flat.items():
+                    attributed = {did: [] for did, _gid in targets}
+                    for path in paths:
+                        matches = [
+                            did for did, _gid in targets if path in path_sets[did]
+                        ]
+                        if matches:
+                            attributed[matches[-1]].append(path)
+                        else:
+                            logger.debug(
+                                f"[VerifyFlow] Audit path {path!r} not in any target "
+                                f"manifest for AppID {app_id}; attributing to all depots"
+                            )
+                            for did, _gid in targets:
+                                attributed[did].append(path)
+                    by_depot[name] = {
+                        did: tuple(items) for did, items in attributed.items()
+                    }
             return VerifyAuditResult(
-                intact=bool(data["intact"]),
+                intact=intact,
                 total_files=_audit_int(data.get("total_files")),
                 ok_files=_audit_int(data.get("ok_files")),
                 verified_bytes=_audit_int(data.get("verified_bytes")),
-                missing=_audit_strs(data.get("missing")),
-                size_mismatch=_audit_strs(data.get("size_mismatch")),
-                corrupt=_audit_strs(data.get("corrupt")),
-                symlink_mismatch=_audit_strs(data.get("symlink_mismatch")),
+                missing=flat["missing"],
+                size_mismatch=flat["size_mismatch"],
+                corrupt=flat["corrupt"],
+                symlink_mismatch=flat["symlink_mismatch"],
+                missing_by_depot=by_depot["missing"],
+                size_mismatch_by_depot=by_depot["size_mismatch"],
+                corrupt_by_depot=by_depot["corrupt"],
+                symlink_mismatch_by_depot=by_depot["symlink_mismatch"],
             )
     except Exception as e:
         logger.debug(f"[VerifyFlow] Read-only verify audit failed for AppID {app_id}: {e}")
@@ -1212,11 +1321,14 @@ class VerifySession:
                     f"[VerifyFlow] User forced full verify after intact audit for AppID {self._app_id}"
                 )
                 self._game_data.pop("selected_files_list", None)
+                self._game_data.pop("selected_files_by_depot", None)
                 self._submit_local(local_zip)
             else:
                 logger.info(
                     f"[VerifyFlow] User accepted intact audit for AppID {self._app_id}; verify done"
                 )
+                self._game_data.pop("selected_files_list", None)
+                self._game_data.pop("selected_files_by_depot", None)
                 self._cancel()
             return
 
@@ -1257,23 +1369,36 @@ class VerifySession:
                 f"[VerifyFlow] Repairing {len(audit.missing)} missing file(s) for AppID {self._app_id}"
             )
             self._game_data["selected_files_list"] = list(audit.missing)
+            if audit.missing_by_depot:
+                self._game_data["selected_files_by_depot"] = {
+                    did: list(paths)
+                    for did, paths in audit.missing_by_depot.items()
+                }
             self._submit_local(local_zip)
         elif choice == "repair_all":
             logger.info(
                 f"[VerifyFlow] Repairing {len(affected)} affected file(s) for AppID {self._app_id}"
             )
             self._game_data["selected_files_list"] = list(affected)
+            affected_by_depot = audit.affected_files_by_depot()
+            if affected_by_depot:
+                self._game_data["selected_files_by_depot"] = {
+                    did: list(paths) for did, paths in affected_by_depot.items()
+                }
             self._submit_local(local_zip)
         elif choice == "full":
             logger.info(
                 f"[VerifyFlow] User chose full verify after audit findings for AppID {self._app_id}"
             )
             self._game_data.pop("selected_files_list", None)
+            self._game_data.pop("selected_files_by_depot", None)
             self._submit_local(local_zip)
         else:
             logger.info(
                 f"[VerifyFlow] User cancelled verify after audit findings for AppID {self._app_id}"
             )
+            self._game_data.pop("selected_files_list", None)
+            self._game_data.pop("selected_files_by_depot", None)
             self._cancel()
 
     def _cancel(self) -> None:
