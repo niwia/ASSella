@@ -191,17 +191,90 @@ def _fetch_new_manifest_bytes(appid, depot_diffs, proxy_url=None, require_proxy=
 
 
 def _estimate_patch_bytes(appid, depot_diffs, proxy_url=None, require_proxy=False):
-    """Bytes to download for the changed depots, or None when unknown."""
+    """Bytes to download for the changed depots, or None when unknown.
+
+    Per-depot fast path: when a depotcache baseline exists, the Rust
+    ``omega_diff`` compressed-byte accounting is preferred; any miss falls
+    back per depot to ``estimate_patch_size`` (whole-file uncompressed).
+    A depot whose fallback also fails makes the whole estimate ``None``
+    (fail-closed, as before).
+    """
     new_bytes = _fetch_new_manifest_bytes(
         appid, depot_diffs, proxy_url=proxy_url, require_proxy=require_proxy
     )
     if not new_bytes:
         return None
-    old_bytes = {
-        str(depot_id): _read_depotcache_manifest(appid, depot_id, saved_gid)
-        for depot_id, saved_gid, _current_gid in depot_diffs
-    }
-    return ManifestCheckTask.estimate_patch_size(new_bytes, old_bytes)
+
+    depot_keys = {}
+    try:
+        from managers.depot_key_manager import DepotKeyManager
+
+        depot_keys = DepotKeyManager().get_depot_keys(str(appid)) or {}
+    except Exception as e:
+        logger.debug(f"[UpdateCheck {appid}] Could not load depot keys for diff estimate: {e}")
+
+    total = 0
+    for depot_id, saved_gid, _current_gid in depot_diffs or ():
+        did = str(depot_id)
+        if did not in new_bytes:
+            continue
+        new_raw = new_bytes[did]
+        old_raw = _read_depotcache_manifest(appid, depot_id, saved_gid)
+        depot_total = None
+        if old_raw:
+            try:
+                import tempfile
+
+                from core.omega_query import omega_diff
+
+                kw = {}
+                depot_key = depot_keys.get(did)
+                if depot_key:
+                    kw["depotkey"] = depot_key
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    old_path = Path(tmpdir) / "old.manifest"
+                    new_path = Path(tmpdir) / "new.manifest"
+                    old_path.write_bytes(old_raw)
+                    new_path.write_bytes(new_raw)
+                    res = omega_diff(old_path, new_path, **kw)
+                if (
+                    res.ok
+                    and isinstance(res.data, dict)
+                    and type(res.data.get("download_compressed_bytes")) is int
+                ):
+                    data = res.data
+                    chunkless = (
+                        data["download_compressed_bytes"] == 0
+                        and data.get("download_uncompressed_bytes", 0) == 0
+                        and (data.get("files_added", 0) > 0 or data.get("files_modified", 0) > 0)
+                        and data.get("total_new_bytes", 0) > 0
+                    )
+                    if not chunkless:
+                        depot_total = int(data["download_compressed_bytes"])
+                    else:
+                        logger.debug(
+                            f"[UpdateCheck {appid}] omega diff depot {depot_id} reported zero "
+                            "download bytes for changed files; falling back to estimate_patch_size."
+                        )
+                else:
+                    logger.debug(
+                        f"[UpdateCheck {appid}] omega diff miss for depot {depot_id} "
+                        f"kind={getattr(res, 'error_kind', None)} "
+                        f"detail={getattr(res, 'detail', '')}; falling back to estimate_patch_size."
+                    )
+            except Exception as e:
+                logger.debug(
+                    f"[UpdateCheck {appid}] omega diff depot {depot_id} failed: {e}; "
+                    "falling back to estimate_patch_size."
+                )
+        if depot_total is None:
+            depot_total = ManifestCheckTask.estimate_patch_size(
+                {did: new_raw}, {did: old_raw}
+            )
+        if depot_total is None:
+            return None
+        total += depot_total
+    return total
 
 
 def _store_check_diag(appid, diag_meta):

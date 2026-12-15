@@ -24,7 +24,11 @@ sys.path.insert(
 )
 
 from core.omega_query import OmegaQueryResult  # noqa: E402
-from core.tasks.manifest_check_task import _fetch_new_manifest_bytes  # noqa: E402
+from core.tasks.manifest_check_task import (  # noqa: E402
+    ManifestCheckTask,
+    _estimate_patch_bytes,
+    _fetch_new_manifest_bytes,
+)
 
 
 def make_fake_omega(files):
@@ -172,6 +176,158 @@ class RustFirstManifestFetchTests(unittest.TestCase):
         self.assertEqual(fetched, {"481": b"gen-481", "229006": b"gen-229006"})
         for _args, kwargs in mock_gen.call_args_list:
             self.assertIsNone(kwargs["depot_key"])
+
+
+def _manifest(files):
+    """Real steam DepotManifest bytes (pattern from test_update_check_stage)."""
+    from steam.core.manifest import DepotManifest
+
+    man = DepotManifest()
+    man.metadata.depot_id = 1
+    man.metadata.gid_manifest = 1
+    for name, size, sha in files:
+        mapping = man.payload.mappings.add()
+        mapping.filename = name + "\x00"
+        mapping.size = size
+        mapping.sha_content = sha
+    return man.serialize()
+
+
+# depot 481: changed b.txt (20->30) + new c.txt (40) => fallback total 70.
+OLD_481 = _manifest([("a.txt", 10, b"a" * 20), ("b.txt", 20, b"b" * 20)])
+NEW_481 = _manifest(
+    [("a.txt", 10, b"a" * 20), ("b.txt", 30, b"c" * 20), ("c.txt", 40, b"d" * 20)]
+)
+# depot 229006: unchanged x.txt + new y.txt (25) => fallback total 25.
+OLD_229006 = _manifest([("x.txt", 10, b"x" * 20)])
+NEW_229006 = _manifest([("x.txt", 10, b"x" * 20), ("y.txt", 25, b"y" * 20)])
+
+ESTIMATE_DIFFS = [(481, 100, 111), (229006, 200, 222)]
+ESTIMATE_NEW = {"481": NEW_481, "229006": NEW_229006}
+ESTIMATE_OLD = {"481": OLD_481, "229006": OLD_229006}
+
+
+def _patch_estimate_seams(new_bytes, old_by_key):
+    """Patch _fetch_new_manifest_bytes + _read_depotcache_manifest."""
+    return (
+        patch(
+            "core.tasks.manifest_check_task._fetch_new_manifest_bytes",
+            return_value=new_bytes,
+        ),
+        patch(
+            "core.tasks.manifest_check_task._read_depotcache_manifest",
+            side_effect=lambda appid, depot_id, saved_gid: old_by_key.get(
+                (depot_id, saved_gid)
+            ),
+        ),
+    )
+
+
+class EstimatePatchBytesWithOmegaDiffTests(unittest.TestCase):
+    def test_multi_depot_omega_hit_skips_fallback(self):
+        p_fetch, p_read = _patch_estimate_seams(
+            ESTIMATE_NEW, {(481, 100): OLD_481, (229006, 200): OLD_229006}
+        )
+        results = [
+            OmegaQueryResult(
+                ok=True,
+                data={"download_compressed_bytes": 111, "download_uncompressed_bytes": 130},
+                returncode=0,
+            ),
+            OmegaQueryResult(
+                ok=True,
+                data={"download_compressed_bytes": 222, "download_uncompressed_bytes": 260},
+                returncode=0,
+            ),
+        ]
+        with patch_dkm(KEYS), p_fetch, p_read, patch(
+            "core.omega_query.omega_diff", side_effect=results
+        ) as mock_diff, patch.object(
+            ManifestCheckTask, "estimate_patch_size"
+        ) as mock_est:
+            total = _estimate_patch_bytes(480, ESTIMATE_DIFFS)
+
+        self.assertEqual(total, 111 + 222)
+        mock_est.assert_not_called()
+        self.assertEqual(mock_diff.call_count, 2)
+        self.assertEqual(
+            mock_diff.call_args_list[0].kwargs["depotkey"], KEYS["481"]
+        )
+        self.assertEqual(
+            mock_diff.call_args_list[1].kwargs["depotkey"], KEYS["229006"]
+        )
+
+    def test_binary_missing_falls_back_to_real_estimate(self):
+        miss = OmegaQueryResult(
+            ok=False, error_kind="binary_missing", detail="not found"
+        )
+        p_fetch, p_read = _patch_estimate_seams(
+            ESTIMATE_NEW, {(481, 100): OLD_481, (229006, 200): OLD_229006}
+        )
+        with patch_dkm(KEYS), p_fetch, p_read, patch(
+            "core.omega_query.omega_diff", return_value=miss
+        ):
+            total = _estimate_patch_bytes(480, ESTIMATE_DIFFS)
+        # 481: changed 30 + new 40 = 70; 229006: new 25.
+        self.assertEqual(total, 70 + 25)
+
+    def test_missing_baseline_skips_omega_for_that_depot(self):
+        p_fetch, p_read = _patch_estimate_seams(
+            ESTIMATE_NEW, {(229006, 200): OLD_229006}  # 481 baseline missing
+        )
+        hit = OmegaQueryResult(
+            ok=True,
+            data={"download_compressed_bytes": 222, "download_uncompressed_bytes": 260},
+            returncode=0,
+        )
+        with patch_dkm(KEYS), p_fetch, p_read, patch(
+            "core.omega_query.omega_diff", return_value=hit
+        ) as mock_diff:
+            total = _estimate_patch_bytes(480, ESTIMATE_DIFFS)
+        mock_diff.assert_called_once()
+        # 481 fallback with no baseline = full new size 10+30+40=80; +222.
+        self.assertEqual(total, 80 + 222)
+
+    def test_chunkless_guard_falls_back(self):
+        guard_data = {
+            "download_compressed_bytes": 0,
+            "download_uncompressed_bytes": 0,
+            "files_added": 1,
+            "files_modified": 0,
+            "total_new_bytes": 40,
+        }
+        hit = OmegaQueryResult(ok=True, data=guard_data, returncode=0)
+        p_fetch, p_read = _patch_estimate_seams(
+            {"481": NEW_481}, {(481, 100): OLD_481}
+        )
+        with patch_dkm(KEYS), p_fetch, p_read, patch(
+            "core.omega_query.omega_diff", return_value=hit
+        ):
+            total = _estimate_patch_bytes(480, [(481, 100, 111)])
+        self.assertEqual(total, 70)  # real fallback, not the bogus 0
+
+    def test_fallback_none_propagates(self):
+        miss = OmegaQueryResult(
+            ok=False, error_kind="nonzero_exit", detail="boom"
+        )
+        p_fetch, p_read = _patch_estimate_seams(
+            {"481": NEW_481}, {(481, 100): b"not-a-manifest"}
+        )
+        with patch_dkm(KEYS), p_fetch, p_read, patch(
+            "core.omega_query.omega_diff", return_value=miss
+        ):
+            total = _estimate_patch_bytes(480, [(481, 100, 111)])
+        self.assertIsNone(total)
+
+    def test_omega_diff_exception_falls_back(self):
+        p_fetch, p_read = _patch_estimate_seams(
+            {"481": NEW_481}, {(481, 100): OLD_481}
+        )
+        with patch_dkm(KEYS), p_fetch, p_read, patch(
+            "core.omega_query.omega_diff", side_effect=RuntimeError("boom")
+        ):
+            total = _estimate_patch_bytes(480, [(481, 100, 111)])
+        self.assertEqual(total, 70)
 
 
 if __name__ == "__main__":
