@@ -816,6 +816,12 @@ def run_readonly_verify_audit(
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             targets = [(str(did), str(gid)) for did, gid in target_gids.items()]
+            if any(not did.isdigit() or not gid.isdigit() for did, gid in targets):
+                logger.debug(
+                    f"[VerifyFlow] Audit skipped for AppID {app_id}: "
+                    "non-numeric depot/gid targets"
+                )
+                return None
             manifest_files = []
             with zipfile.ZipFile(local_zip) as zf:
                 names = set(zf.namelist())
@@ -1171,8 +1177,9 @@ class VerifySession:
             return
         try:
             if not isinstance(result, VerifyAuditResult):
-                logger.debug(
-                    f"[VerifyFlow] Verify audit unavailable for AppID {self._app_id}; "
+                logger.warning(
+                    f"[VerifyFlow] Verify audit unavailable for AppID {self._app_id} "
+                    f"(unexpected result type {type(result).__name__}); "
                     "submitting without pre-check."
                 )
                 outcome = self._outcome
