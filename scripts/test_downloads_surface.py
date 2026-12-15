@@ -1045,6 +1045,48 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertIn(cases[0][0], mw.downloads_bar.toolTip())
         self.assertIn(cases[0][0], mw.downloads_bar.accessibleDescription())
 
+    def test_stats_header_network_peak_disk_and_wire_row(self):
+        from utils.text_format import format_size
+
+        mw = self.window
+        mw.open_downloads_surface()
+        self.app.processEvents()
+        preview = mw.downloads_preview
+        stats = {
+            "network_bps": 3_500_000,
+            "peak_bps": 5_000_000,
+            "disk_bps": 2_000_000,
+            "eta_text": "5m 0s remaining",
+            "wire_completed": 4000,
+            "wire_planned": 10000,
+            "completed_bytes": 4200,
+            "total_bytes": 10000,
+        }
+        mw.task_manager.is_processing = True
+        mw.ui_state.render_download_status(running_state(stats=stats))
+        self.app.processEvents()
+        self.assertEqual(preview.speed_label.full_text, f"{format_size(3_500_000)}/s")
+        self.assertEqual(preview.peak_label.text(), f"{format_size(5_000_000)}/s")
+        self.assertEqual(preview.disk_label.text(), f"{format_size(2_000_000)}/s")
+        self.assertTrue(preview.wire_label.isVisible())
+        self.assertEqual(
+            preview.wire_label.text(),
+            f"Downloading data {format_size(4000)} / {format_size(10000)}",
+        )
+        self.assertEqual(preview.wire_bar.value(), 400)
+        self.assertIn("Updating files 42%", preview.detail_label.text())
+        self.assertIn("Estimated 5m 0s remaining", preview.detail_label.text())
+
+        # Legacy route (no structured stats): NETWORK shows the string
+        # speed, PEAK/DISK are placeholders, wire row hides.
+        mw.ui_state.render_download_status(running_state())
+        self.app.processEvents()
+        self.assertEqual(preview.speed_label.full_text, "3.5 MB/s")
+        self.assertEqual(preview.peak_label.text(), "—")
+        self.assertEqual(preview.disk_label.text(), "—")
+        self.assertFalse(preview.wire_label.isVisible())
+        self.assertFalse(preview.wire_bar.isVisible())
+
     def test_stealth_prefix_only_for_live_proxied_job(self):
         from types import SimpleNamespace
 

@@ -17,7 +17,7 @@ by queueing worker signals into GUI-thread slots that forward here.
 
 import logging
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Optional, Protocol, Tuple
+from typing import Any, Callable, Dict, Optional, Protocol, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +44,7 @@ class DownloadStatusState:
     phase: str = IDLE
     progress: Optional[int] = None
     speed_text: str = ""
+    stats: Optional[Dict[str, Any]] = None
     status_text: str = ""
     controls_visible: bool = False
     progress_visible: bool = False
@@ -181,6 +182,16 @@ class DownloadStatusSession:
         value = "" if text is None else str(text)
         if value != self._state.speed_text:
             self._state = replace(self._state, speed_text=value)
+            self._render()
+        return self._state
+
+    def set_stats(self, stats: Any) -> DownloadStatusState:
+        """Store the latest structured task stats (Omega route; None stays legacy)."""
+        if self._state.phase == IDLE:
+            return self._state
+        value = dict(stats) if isinstance(stats, dict) else None
+        if value != self._state.stats:
+            self._state = replace(self._state, stats=value)
             self._render()
         return self._state
 

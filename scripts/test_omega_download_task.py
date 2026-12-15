@@ -1111,6 +1111,80 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertTrue(all(p >= 50 for p in pcts), pcts)
         self.assertIn(80, pcts)
 
+    def _stats_run(self, lines):
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        stats = []
+        task.stats_update.connect(stats.append)
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(
+            ("\n".join(json.dumps(x) for x in lines) + "\n").encode()
+        )
+        clock = {"v": 1000.0}
+
+        def step_time():
+            clock["v"] += 0.6
+            return clock["v"]
+
+        with patch("core.tasks.omega_download_task.time.time", side_effect=step_time):
+            task._read_events()
+        return stats
+
+    def test_stats_update_network_peak_disk(self):
+        def _progress(wire, verified, completed):
+            return {
+                "type": "progress", "depot_id": 481, "completed_bytes": completed,
+                "total_bytes": 10000, "wire_bytes_total": wire,
+                "verified_bytes": verified, "hashing_bytes": verified,
+                "reused_bytes": 0, "planned_wire_bytes": 4000,
+            }
+
+        lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 10000, "total_compressed_bytes": 4000, "total_files": 2},
+            _progress(0, 2000, 0),
+            _progress(200000, 2000, 0),
+            _progress(200000, 2000, 3000),
+            {"type": "chunk_completed", "depot_id": 481, "bytes": 1000, "wire_bytes_total": 200000},
+            {"type": "job_finished", "job_id": "j1", "success": False, "wire_bytes": 200000, "chunks_fetched": 1, "retries": 0},
+        ]
+        stats = self._stats_run(lines)
+        self.assertGreaterEqual(len(stats), 2)
+        # Hashing-only first sample: disk rate from verified delta, no wire.
+        self.assertGreater(stats[0]["disk_bps"], 0)
+        self.assertEqual(stats[0]["network_bps"], 0)
+        # Peak tracks the max network EMA and never drops below it.
+        peak = max(s["peak_bps"] for s in stats)
+        self.assertGreater(peak, 0)
+        self.assertEqual(peak, max(s["peak_bps"] for s in stats))
+        self.assertTrue(all(s["peak_bps"] >= s["network_bps"] for s in stats))
+        self.assertTrue(any(s["network_bps"] > 0 for s in stats))
+        # Completed-delta disk activity after the completed tick.
+        self.assertEqual(stats[-1]["completed_bytes"], 3000)
+        self.assertEqual(stats[-1]["total_bytes"], 10000)
+        self.assertEqual(stats[-1]["wire_planned"], 4000)
+        for key in ("network_bps", "peak_bps", "disk_bps", "eta_text",
+                    "wire_completed", "wire_planned", "completed_bytes", "total_bytes"):
+            self.assertIn(key, stats[-1])
+
+    def test_stats_peak_resets_per_run(self):
+        lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 10000, "total_compressed_bytes": 4000, "total_files": 1},
+            {"type": "progress", "depot_id": 481, "completed_bytes": 0,
+             "total_bytes": 10000, "wire_bytes_total": 200000,
+             "verified_bytes": 0, "hashing_bytes": 0,
+             "reused_bytes": 0, "planned_wire_bytes": 4000},
+            {"type": "job_finished", "job_id": "j1", "success": False, "wire_bytes": 200000, "chunks_fetched": 0, "retries": 0},
+        ]
+        first = self._stats_run(lines)
+        second = self._stats_run(lines)
+        self.assertGreater(first[0]["peak_bps"], 0)
+        self.assertEqual(second[0]["peak_bps"], first[0]["peak_bps"])
+
     def test_file_skipped_is_batched_into_summary(self):
         # Verify sweeps emit thousands of file_skipped events; each used to
         # become a progress log line + queued Qt signal (GUI stalls).

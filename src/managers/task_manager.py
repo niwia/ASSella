@@ -1689,6 +1689,12 @@ class TaskManager(
             self._on_download_speed,
             Qt.ConnectionType.QueuedConnection,
         )
+        _stats_sig = getattr(self.download_task, "stats_update", None)
+        if _stats_sig is not None:
+            _stats_sig.connect(
+                self._on_download_stats,
+                Qt.ConnectionType.QueuedConnection,
+            )
         self.download_task.completed.connect(
             self._on_download_complete, Qt.ConnectionType.QueuedConnection
         )
@@ -1803,6 +1809,9 @@ class TaskManager(
 
     def _on_download_speed(self, text):
         self._download_status_session().set_speed(text)
+
+    def _on_download_stats(self, stats):
+        self._download_status_session().set_stats(stats)
 
     def _on_download_complete(self):
         # Status transition first (100% / cancelling), then the inherited

@@ -85,6 +85,7 @@ from PyQt6.QtWidgets import (
 from core import download_status
 from ui.widgets.elided_label import ElidedLabel
 from ui.widgets.starfield import StarField, fleck_color, prefers_reduced_motion
+from utils.text_format import format_size
 
 # Distinct, harmonious thumbnail gradients for queue rows (cycled by index).
 _THUMB_PALETTES = (
@@ -1037,6 +1038,7 @@ class DownloadsPreview(QWidget):
         self._progress_value: int | None = None
         self._progress_visible = False
         self._speed_text = ""
+        self._current_stats = None
         self._activity_text = ""
         self._speed_stealth = False
         self._queue_rows: list[tuple[str, str]] = []
@@ -1097,21 +1099,45 @@ class DownloadsPreview(QWidget):
             " background: transparent; border: none;"
         )
         self.speed_arrow_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        header_layout.addWidget(self.speed_arrow_label)
 
-        self.speed_label = _PreviewElidedLabel("", self)
-        self.speed_label.setObjectName("downloadSpeed")
-        self.speed_label.setAccessibleName("Download speed")
-        self.speed_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.speed_label.setStyleSheet(
-            f"color: {self._accent_ink_css}; font-size: 12px; font-weight: 600;"
-            " background: transparent; border: none;"
-        )
-        # Preferred (not expanding): the header stretch pushes the arrow +
-        # speed pair to the right edge as one unit, so the arrow stays
-        # directly beside the speed text instead of floating mid-header.
-        self.speed_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        header_layout.addWidget(self.speed_label)
+        # Stats row (NETWORK / PEAK / DISK): speed_label is the NETWORK
+        # value so the legacy string-only route renders in the same slot
+        # (PEAK/DISK show "—" when no structured stats are present).
+        self._stats_row = QWidget(self)
+        _stats_layout = QHBoxLayout(self._stats_row)
+        _stats_layout.setContentsMargins(0, 0, 0, 0)
+        _stats_layout.setSpacing(14)
+        _stats_layout.addWidget(self.speed_arrow_label)
+
+        def _stat_block(caption, object_name, accessible):
+            col = QVBoxLayout()
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(0)
+            cap = QLabel(caption, self._stats_row)
+            cap.setStyleSheet(
+                f"color: {self._muted_css}; font-size: 8px; font-weight: 700;"
+                " background: transparent; border: none;"
+            )
+            col.addWidget(cap)
+            val = _PreviewElidedLabel("—", self._stats_row)
+            val.setObjectName(object_name)
+            val.setAccessibleName(accessible)
+            val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            val.setStyleSheet(
+                f"color: {self._accent_ink_css}; font-size: 12px; font-weight: 600;"
+                " background: transparent; border: none;"
+            )
+            val.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            col.addWidget(val)
+            wrap = QWidget(self._stats_row)
+            wrap.setLayout(col)
+            _stats_layout.addWidget(wrap)
+            return val
+
+        self.speed_label = _stat_block("▂▄▆ NETWORK", "downloadSpeed", "Download speed")
+        self.peak_label = _stat_block("▲ PEAK", "downloadPeak", "Peak download speed")
+        self.disk_label = _stat_block("⬇ DISK", "downloadDisk", "Disk write speed")
+        header_layout.addWidget(self._stats_row)
         root_layout.addLayout(header_layout)
 
         # -- idle banner (replaces the plain empty-active placeholder) -------
@@ -1232,6 +1258,34 @@ class DownloadsPreview(QWidget):
         self.progress_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._apply_progress_style(failed=False)
         card_layout.addWidget(self.progress_bar)
+
+        # Wire-bytes row (structured stats only; hidden on the legacy route).
+        self.wire_label = _PreviewElidedLabel("", self.active_card)
+        self.wire_label.setObjectName("downloadWire")
+        self.wire_label.setAccessibleName("Downloaded network data")
+        self.wire_label.setStyleSheet(
+            f"color: {self._muted_css}; font-size: 11px; background: transparent; border: none;"
+        )
+        self.wire_label.setVisible(False)
+        card_layout.addWidget(self.wire_label)
+
+        self.wire_bar = QProgressBar(self.active_card)
+        self.wire_bar.setObjectName("downloadWireProgress")
+        self.wire_bar.setAccessibleName("Network data downloaded")
+        self.wire_bar.setTextVisible(False)
+        self.wire_bar.setRange(0, 1000)
+        self.wire_bar.setValue(0)
+        self.wire_bar.setFixedHeight(4)
+        self.wire_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.wire_bar.setStyleSheet(
+            "QProgressBar {"
+            f" background-color: {self._track_css};"
+            " border: none; border-radius: 2px; min-height: 4px; max-height: 4px;"
+            "}"
+            f"QProgressBar::chunk {{ background-color: {_css(self._accent_fill)}; border-radius: 2px; }}"
+        )
+        self.wire_bar.setVisible(False)
+        card_layout.addWidget(self.wire_bar)
 
         detail_row = QHBoxLayout()
         detail_row.setContentsMargins(0, 0, 0, 0)
@@ -1616,17 +1670,44 @@ class DownloadsPreview(QWidget):
             raw_speed_text, stealth=self._speed_stealth
         )
         speed_requested = bool(getattr(state, "speed_visible", bool(speed_text)))
-        show_speed = (
-            speed_requested
-            and bool(speed_text)
-            and phase == download_status.RUNNING
-        )
+        _stats = getattr(state, "stats", None)
+        self._current_stats = _stats if isinstance(_stats, dict) else None
+        if self._current_stats is not None:
+            def _rate(key):
+                try:
+                    bps = int(self._current_stats.get(key) or 0)
+                except (TypeError, ValueError):
+                    bps = 0
+                return f"{format_size(bps)}/s" if bps > 0 else "—"
+
+            network_text = _rate("network_bps")
+            peak_text = _rate("peak_bps")
+            disk_text = _rate("disk_bps")
+            show_speed = phase == download_status.RUNNING and (
+                speed_requested
+                or bool(speed_text)
+                or network_text != "—"
+                or peak_text != "—"
+                or disk_text != "—"
+            )
+        else:
+            network_text = speed_text
+            peak_text = disk_text = "—"
+            show_speed = (
+                speed_requested
+                and bool(speed_text)
+                and phase == download_status.RUNNING
+            )
         if phase != download_status.RUNNING:
             # Never leave stale metrics parked in the hidden header label.
             speed_text = ""
+            network_text = ""
+            peak_text = disk_text = "—"
         self._speed_text = speed_text
-        self.speed_label.setText(speed_text)
-        self.speed_label.setToolTip(f"↓ {speed_text}" if show_speed else "")
+        self.speed_label.setText(network_text)
+        self.peak_label.setText(peak_text)
+        self.disk_label.setText(disk_text)
+        self.speed_label.setToolTip(f"↓ {network_text}" if show_speed else "")
         self._set_speed_visible(show_speed)
 
         # Controls: label, visibility and enabled state follow the phase.
@@ -1806,6 +1887,33 @@ class DownloadsPreview(QWidget):
         # Explicit host detail wins; otherwise the activity parsed from the
         # raw speed line (hashing/file/validating narration) sits here.
         detail_text = self._active_detail or getattr(self, "_activity_text", "")
+        _stats = getattr(self, "_current_stats", None)
+        _wire_total = 0
+        if isinstance(_stats, dict):
+            try:
+                _wire_total = int(_stats.get("wire_planned") or 0)
+            except (TypeError, ValueError):
+                _wire_total = 0
+        _show_wire = isinstance(_stats, dict) and _wire_total > 0
+        self.wire_label.setVisible(_show_wire)
+        self.wire_bar.setVisible(_show_wire)
+        if _show_wire:
+            try:
+                _wire_done = int(_stats.get("wire_completed") or 0)
+            except (TypeError, ValueError):
+                _wire_done = 0
+            self.wire_label.setText(
+                f"Downloading data {format_size(_wire_done)} / {format_size(_wire_total)}"
+            )
+            self.wire_bar.setValue(
+                max(0, min(1000, round(1000 * _wire_done / _wire_total)))
+            )
+            if self._progress_value is not None:
+                _prefix = f"Updating files {self._progress_value}%"
+                detail_text = f"{_prefix} — {detail_text}" if detail_text else _prefix
+            _eta = str(_stats.get("eta_text") or "")
+            if detail_text and _eta.endswith("remaining"):
+                detail_text = f"{detail_text} · Estimated {_eta}"
         self.detail_label.setText(detail_text)
         self.detail_label.setVisible(bool(detail_text))
         self.detail_label.setAccessibleName(detail_text)
@@ -1874,8 +1982,7 @@ class DownloadsPreview(QWidget):
             settings_button.setVisible(show)
 
     def _set_speed_visible(self, show: bool) -> None:
-        self.speed_arrow_label.setVisible(show)
-        self.speed_label.setVisible(show)
+        self._stats_row.setVisible(show)
 
     def _primary_button_style(self, object_name: str = "pauseButton", *, focus_css: str | None = None) -> str:
         selector = f"QPushButton#{object_name}"

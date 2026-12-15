@@ -373,6 +373,7 @@ class OmegaDownloadTask(QObject):
     progress = pyqtSignal(str)
     progress_percentage = pyqtSignal(int)
     speed_update = pyqtSignal(str)
+    stats_update = pyqtSignal(dict)
     completed = pyqtSignal()
     error = pyqtSignal(tuple)
 
@@ -2596,6 +2597,9 @@ class OmegaDownloadTask(QObject):
         wire_time = time.time()
         wire_ema = 0.0
         verified_prev = 0
+        disk_ema = 0.0
+        disk_prev_completed = 0
+        peak_wire_ema = 0.0
         last_speed_emit = 0.0
         flood_count = 0
         flood_last = ""
@@ -2774,9 +2778,11 @@ class OmegaDownloadTask(QObject):
                 return max(total_planned_wire - done_wire, 0)
             return max(total_planned_wire - wire, 0)
 
-        def sample_speed(wire, verified):
+        def sample_speed(wire, verified, completed_sum=0):
             # Speed from wire bytes only; verify work reported separately.
+            # Disk rate (completed+verified deltas) feeds only stats_update.
             nonlocal wire_prev, wire_time, wire_ema, verified_prev, last_speed_emit
+            nonlocal disk_ema, disk_prev_completed, peak_wire_ema
             now = time.time()
             if wire > self.actual_download_bytes_for_this_job:
                 self.actual_download_bytes_for_this_job = wire
@@ -2789,6 +2795,16 @@ class OmegaDownloadTask(QObject):
             if wire > wire_prev and now > wire_time:
                 inst = (wire - wire_prev) / max(now - wire_time, 0.001)
                 wire_ema = inst if wire_ema == 0 else wire_ema * 0.65 + inst * 0.35
+            if wire_ema > peak_wire_ema:
+                peak_wire_ema = wire_ema
+            if now > wire_time:
+                disk_delta = (
+                    max(0, completed_sum - disk_prev_completed)
+                    + max(0, verified - verified_prev)
+                )
+                if disk_delta > 0:
+                    disk_inst = disk_delta / max(now - wire_time, 0.001)
+                    disk_ema = disk_inst if disk_ema == 0 else disk_ema * 0.65 + disk_inst * 0.35
             # Passive speed-range observation: only the existing wire EMA
             # over fresh wire bytes feeds it (never reuse-derived bytes);
             # eligibility (uncapped/paused/fresh) is decided inside.
@@ -2812,6 +2828,35 @@ class OmegaDownloadTask(QObject):
                 self._emit_speed(
                     f"Validating local files... | ETA: Calculating...{self._label_suffix()}"
                 )
+            if wire_ema > 1024 or disk_ema > 0 or peak_wire_ema > 0:
+                if seen_useful_wire:
+                    _wire_completed = 0
+                    for _d in set(engine_completed_wire) | set(fallback_completed_wire) | set(planned_wire):
+                        _dw = max(engine_completed_wire.get(_d, 0), fallback_completed_wire.get(_d, 0))
+                        if _d in planned_wire:
+                            _dw = min(_dw, planned_wire[_d])
+                        _wire_completed += _dw
+                else:
+                    _wire_completed = wire
+                self.stats_update.emit({
+                    "network_bps": int(wire_ema),
+                    "peak_bps": int(peak_wire_ema),
+                    "disk_bps": int(disk_ema),
+                    "eta_text": (
+                        _fmt_eta(rem_wire / wire_ema)
+                        if wire_ema > 1024 and rem_wire is not None
+                        else "Calculating..."
+                    ),
+                    "wire_completed": int(_wire_completed),
+                    "wire_planned": int(sum(planned_wire.values())),
+                    "completed_bytes": int(completed_sum),
+                    "total_bytes": int(
+                        job_planned_total_bytes
+                        if job_planned_total_bytes is not None
+                        else sum(totals.values())
+                    ),
+                })
+            disk_prev_completed = completed_sum
             self._wire_ema_bps = wire_ema
             wire_prev = wire
             verified_prev = verified
@@ -2941,12 +2986,13 @@ class OmegaDownloadTask(QObject):
                 sample_speed(
                     max_wire_seen,
                     sum(verified_by_depot.values()),
+                    sum(completed_by_depot.values()),
                 )
             elif etype == "wire_progress":
                 wb = int(ev.get("wire_bytes_total", 0) or 0)
                 if wb > max_wire_seen:
                     max_wire_seen = wb
-                    sample_speed(wb, sum(verified_by_depot.values()))
+                    sample_speed(wb, sum(verified_by_depot.values()), sum(completed_by_depot.values()))
             elif etype == "phase":
                 # Track per-file large local stages so small sibling files finishing
                 # do not wipe out an ongoing large-file hashing/planning status.
@@ -2993,6 +3039,7 @@ class OmegaDownloadTask(QObject):
                 sample_speed(
                     max_wire_seen or self.actual_download_bytes_for_this_job,
                     sum(verified_by_depot.values()),
+                    sum(completed_by_depot.values()),
                 )
             elif etype == "file_completed":
                 seen_files_completed += 1
