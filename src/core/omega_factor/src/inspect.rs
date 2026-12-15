@@ -509,6 +509,7 @@ pub async fn plan_install(
                     &file.chunks,
                     &offsets,
                     Some(&cancel),
+                    None,
                 ) {
                     Err(()) => return Err("cancelled".to_owned()),
                     Ok(Some(probe)) if probe.whole_matches => whole_skipped = true,
@@ -519,6 +520,7 @@ pub async fn plan_install(
                             file.size,
                             file.sha_content.as_ref(),
                             Some(&cancel),
+                            None,
                         ) {
                             Err(()) => return Err("cancelled".to_owned()),
                             Ok((matched, _)) => {

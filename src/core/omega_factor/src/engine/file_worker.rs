@@ -253,12 +253,30 @@ async fn probe_existing_file(
             .await;
     }
 
+    // Gradual verified accounting: the probe callback records each hashed
+    // buffer synchronously (atomic + throttled try_send), so Progress
+    // events carrying verified_bytes advance DURING a long hash instead
+    // of only landing as one lump at probe end. The post-closure
+    // remainder below keeps the total identical.
+    let reported = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (skipped_mtime, initial_hashed_bytes, dest_positional) = {
         let _cpu = acquire_cpu_permit(&task.shared.cpu_sem, &task.shared.depot_cancel).await?;
         let probe_chunks = task.file.chunks.clone();
         let probe_offsets = offsets.to_vec();
         let scope = task.scope.clone();
         let depot_cancel = task.shared.depot_cancel.clone();
+        let shared_cb = task.shared.clone();
+        let reported_cb = reported.clone();
+        let depot_id_cb = task.shared.depot_id;
+        let progress_cb = move |delta: u64| {
+            reported_cb.fetch_add(delta, Ordering::Relaxed);
+            shared_cb.metrics.record_verified_progress(
+                depot_id_cb,
+                delta,
+                &shared_cb.fetcher,
+                &shared_cb.events,
+            );
+        };
         tokio::task::spawn_blocking(move || -> ProbeOutcome {
             let _scope = scope;
             if can_journal_skip {
@@ -294,6 +312,7 @@ async fn probe_existing_file(
                 &probe_chunks,
                 &probe_offsets,
                 Some(&depot_cancel),
+                Some(&progress_cb),
             ) {
                 Err(()) => return Err("cancelled".to_owned()),
                 Ok(Some(probe)) => {
@@ -311,6 +330,7 @@ async fn probe_existing_file(
                 expected_size,
                 sha_content.as_ref(),
                 Some(&depot_cancel),
+                Some(&progress_cb),
             ) {
                 Err(()) => return Err("cancelled".to_owned()),
                 Ok(result) => result,
@@ -325,7 +345,15 @@ async fn probe_existing_file(
         .await
         .map_err(|e| format!("verify task panicked: {e}"))??
     };
-    task.shared.metrics.record_verified(initial_hashed_bytes);
+    // Callback already recorded every hashed buffer incrementally; only
+    // the unreported remainder (e.g. journal/stat skips return 0 here)
+    // still lands as one lump, keeping totals identical to the old path.
+    let reported_total = reported.load(Ordering::Relaxed);
+    if initial_hashed_bytes > reported_total {
+        task.shared
+            .metrics
+            .record_verified(initial_hashed_bytes - reported_total);
+    }
     Ok((skipped_mtime, dest_positional))
 }
 

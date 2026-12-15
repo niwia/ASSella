@@ -180,6 +180,28 @@ impl DepotMetrics {
                 .await;
         }
     }
+
+    /// Synchronous variant for blocking closures (probe hashing): record
+    /// verified bytes and best-effort emit a throttled Progress snapshot
+    /// without awaiting. Drops the event under channel backpressure —
+    /// progress telemetry is lossy by design here.
+    pub(super) fn record_verified_progress(
+        &self,
+        depot_id: u32,
+        delta: u64,
+        fetcher: &LazyFetcher,
+        events: &mpsc::Sender<OmegaEvent>,
+    ) {
+        self.record_verified(delta);
+        if try_claim_progress_slot(&self.progress_last_ms, now_ms()) {
+            let _ = events.try_send(self.progress_event(
+                depot_id,
+                fetcher.wire_bytes(),
+                fetcher.speed_limit(),
+                fetcher.current_concurrency(),
+            ));
+        }
+    }
 }
 
 /// Immutable per-depot state shared across all `FileTask`s.

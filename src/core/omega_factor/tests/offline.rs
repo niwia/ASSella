@@ -6805,3 +6805,86 @@ async fn staging_write_failure_preserves_existing_destination() {
         "existing destination must be untouched when staging write fails"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_hash_emits_gradual_verified_progress() {
+    // Intact 8 MiB file (8 x 1 MiB chunks) pre-written at the destination:
+    // the job probe-hashes it (whole match -> skip). Gradual accounting
+    // must surface a Progress event with 0 < verified_bytes < final
+    // BEFORE the file's FileSkipped event, and the final job verified
+    // total must equal exactly the probe's hashed bytes (skip path: no
+    // commit-time double count).
+    let chunk_len = 1024 * 1024;
+    let mut content = Vec::new();
+    let mut wires = Vec::new();
+    let mut metas = Vec::new();
+    let mut offset = 0u64;
+    for i in 0..8u8 {
+        let part = pattern(10 + i, chunk_len);
+        let (id, wire) = make_wire_chunk(&part);
+        metas.push((
+            id,
+            SteamAdler32::compute(&part).0,
+            part.len() as u32,
+            offset,
+        ));
+        wires.push((id, wire));
+        offset += part.len() as u64;
+        content.extend_from_slice(&part);
+    }
+    let manifest_bytes = serialize_manifest(&[TestFile {
+        name: "big.bin".into(),
+        content: content.clone(),
+        chunks: metas,
+    }]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("big.bin"), &content).unwrap();
+
+    let srv = MockServer::start().await;
+    mount_chunks(&srv, &wires).await;
+
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        srv.address()
+    ))
+    .unwrap()]);
+
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .expect("job runs");
+    let events = drain.await.unwrap();
+    assert!(report.success(), "intact-file job failed: {report:?}");
+
+    let final_verified = events.iter().find_map(|e| match e {
+        OmegaEvent::JobFinished { verified_bytes, .. } => Some(*verified_bytes),
+        _ => None,
+    });
+    assert_eq!(final_verified, Some(content.len() as u64));
+
+    let gradual_idx = events.iter().position(|e| {
+        matches!(e, OmegaEvent::Progress { verified_bytes, .. }
+            if *verified_bytes > 0 && Some(*verified_bytes) < final_verified)
+    });
+    let skipped_idx = events.iter().position(
+        |e| matches!(e, OmegaEvent::FileSkipped { filename, .. } if filename == "big.bin"),
+    );
+    assert!(
+        gradual_idx.is_some() && skipped_idx.is_some() && gradual_idx < skipped_idx,
+        "expected a gradual Progress before FileSkipped (gradual={gradual_idx:?} skipped={skipped_idx:?})"
+    );
+}

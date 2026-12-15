@@ -884,16 +884,20 @@ pub fn verify_file_sha1_counted(
     sha_content: Option<&[u8; 20]>,
 ) -> (bool, u64) {
     // Err is unreachable: no token supplied.
-    verify_file_sha1_counted_cancellable(path, expected_size, sha_content, None).unwrap_or_default()
+    verify_file_sha1_counted_cancellable(path, expected_size, sha_content, None, None)
+        .unwrap_or_default()
 }
 
 /// Cancellable core of [`verify_file_sha1_counted`]: checks `cancel`
-/// before every buffer read; `Err(())` means cancelled.
+/// before every buffer read; `Err(())` means cancelled. `progress`, when
+/// present, is invoked synchronously after each buffer is hashed with
+/// that buffer's byte count (its sum equals the returned hashed bytes).
 pub(crate) fn verify_file_sha1_counted_cancellable(
     path: &Path,
     expected_size: u64,
     sha_content: Option<&[u8; 20]>,
     cancel: Option<&CancellationToken>,
+    progress: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> std::result::Result<(bool, u64), ()> {
     let Some(expected_sha) = sha_content else {
         return Ok((false, 0));
@@ -919,6 +923,9 @@ pub(crate) fn verify_file_sha1_counted_cancellable(
             Ok(n) => {
                 hasher.update(&buf[..n]);
                 hashed_bytes = hashed_bytes.saturating_add(n as u64);
+                if let Some(cb) = progress {
+                    cb(n as u64);
+                }
             }
             Err(_) => return Ok((false, hashed_bytes)),
         }
@@ -959,12 +966,23 @@ pub fn probe_file_sha1(
     offsets: &[u64],
 ) -> Option<Sha1Probe> {
     // Err is unreachable: no token supplied.
-    probe_file_sha1_cancellable(path, expected_size, sha_content, chunks, offsets, None)
-        .unwrap_or_default()
+    probe_file_sha1_cancellable(
+        path,
+        expected_size,
+        sha_content,
+        chunks,
+        offsets,
+        None,
+        None,
+    )
+    .unwrap_or_default()
 }
 
 /// Cancellable core of [`probe_file_sha1`]: checks `cancel` before every
 /// buffer read; `Err(())` means cancelled. `None` conditions unchanged.
+/// `progress`, when present, is invoked synchronously after each buffer
+/// is hashed with that buffer's byte count (its sum equals the returned
+/// `hashed_bytes` on every `Ok` path).
 pub(crate) fn probe_file_sha1_cancellable(
     path: &Path,
     expected_size: u64,
@@ -972,6 +990,7 @@ pub(crate) fn probe_file_sha1_cancellable(
     chunks: &[ManifestChunk],
     offsets: &[u64],
     cancel: Option<&CancellationToken>,
+    progress: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> std::result::Result<Option<Sha1Probe>, ()> {
     let Some(expected_sha) = sha_content else {
         return Ok(None);
@@ -1035,6 +1054,9 @@ pub(crate) fn probe_file_sha1_cancellable(
                     whole_hasher.update(&buf[..n]);
                     chunk_hasher.update(&buf[..n]);
                     hashed_bytes = hashed_bytes.saturating_add(n as u64);
+                    if let Some(cb) = progress {
+                        cb(n as u64);
+                    }
                     remaining -= n as u64;
                 }
             }
@@ -1720,13 +1742,18 @@ mod tests {
             Some(&whole_sha),
             &chunks,
             &offsets,
-            Some(&cancel)
+            Some(&cancel),
+            None,
         )
         .is_err());
-        assert!(
-            verify_file_sha1_counted_cancellable(&dest, 8, Some(&whole_sha), Some(&cancel))
-                .is_err()
-        );
+        assert!(verify_file_sha1_counted_cancellable(
+            &dest,
+            8,
+            Some(&whole_sha),
+            Some(&cancel),
+            None
+        )
+        .is_err());
         let f = File::open(&dest).unwrap();
         let err = verify_open_file_sha1_cancellable(&f, 8, &whole_sha, Some(&cancel)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
@@ -1930,6 +1957,7 @@ mod tests {
                     &chunks,
                     &offsets,
                     Some(&cancel),
+                    None,
                 )
                 .is_err();
                 let _ = tx.send(interrupted);
@@ -2020,6 +2048,62 @@ mod tests {
             Some(io::ErrorKind::Interrupted),
             "mid-copy cancel must surface Interrupted"
         );
+    }
+
+    #[test]
+    fn probe_progress_callback_sums_to_hashed_bytes() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        let data = vec![0xABu8; 3 * 1024 * 1024];
+        std::fs::write(&dest, &data).unwrap();
+        let sha: [u8; 20] = Sha1::digest(&data).into();
+        let chunks = vec![ManifestChunk::new(ChunkId(sha), 0, data.len() as u32)];
+        let offsets = vec![0];
+
+        let reported = std::sync::Arc::new(AtomicU64::new(0));
+        let calls = std::sync::Arc::new(AtomicU64::new(0));
+        let (rep2, calls2) = (reported.clone(), calls.clone());
+        let cb = move |n: u64| {
+            rep2.fetch_add(n, Ordering::Relaxed);
+            calls2.fetch_add(1, Ordering::Relaxed);
+        };
+        let probe = probe_file_sha1_cancellable(
+            &dest,
+            data.len() as u64,
+            Some(&sha),
+            &chunks,
+            &offsets,
+            None,
+            Some(&cb),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(probe.whole_matches);
+        assert_eq!(probe.hashed_bytes, data.len() as u64);
+        assert_eq!(reported.load(Ordering::Relaxed), probe.hashed_bytes);
+        assert!(
+            calls.load(Ordering::Relaxed) > 1,
+            "expected per-buffer callbacks for a 3 MiB file"
+        );
+
+        let reported2 = std::sync::Arc::new(AtomicU64::new(0));
+        let rep3 = reported2.clone();
+        let cb2 = move |n: u64| {
+            rep3.fetch_add(n, Ordering::Relaxed);
+        };
+        let (matched, hashed) = verify_file_sha1_counted_cancellable(
+            &dest,
+            data.len() as u64,
+            Some(&sha),
+            None,
+            Some(&cb2),
+        )
+        .unwrap();
+        assert!(matched);
+        assert_eq!(hashed, data.len() as u64);
+        assert_eq!(reported2.load(Ordering::Relaxed), hashed);
     }
 
     #[test]
