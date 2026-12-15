@@ -528,8 +528,10 @@ class ModernComboBox(QComboBox):
         centered: bool = False,
         filter_threshold: int = DEFAULT_FILTER_THRESHOLD,
         filter_placeholder: str = "Filter...",
+        elide_mode: Qt.TextElideMode = Qt.TextElideMode.ElideRight,
     ):
         super().__init__(parent)
+        self._elide_mode = elide_mode
         self._accent_override = accent_color
         self._centered = centered
         self._filter_threshold = filter_threshold
@@ -728,7 +730,7 @@ class ModernComboBox(QComboBox):
             p.setPen(item_color)
         else:
             p.setPen(ink)
-        p.drawText(text_rect, align, p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, text_rect.width()))
+        p.drawText(text_rect, align, p.fontMetrics().elidedText(text, self._elide_mode, text_rect.width()))
 
         # Small filled arrow (▾), flipped while open
         cx = self.width() - 15

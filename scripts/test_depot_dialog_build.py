@@ -570,6 +570,24 @@ def main() -> int:
     check(cd._group_list.width() >= 240, f"content list keeps a usable width ({cd._group_list.width()})")
     check(cd.height() >= 520, f"compact layout keeps its height ({cd.height()})")
 
+    # Panel rhythm: uniform 36px interactive heights, equal inner widths,
+    # drive combo elides middle with the full text on its tooltip.
+    check(cd._drive_combo.height() == 36,
+          f"drive combo height unified ({cd._drive_combo.height()})")
+    check(cd.download_btn.height() == 40,
+          f"CTA keeps its taller-by-design height ({cd.download_btn.height()})")
+    check(cd.branch_combo.height() == 36,
+          f"branch combo height unified ({cd.branch_combo.height()})")
+    check(cd._drive_combo.width() == cd.download_btn.width(),
+          f"panel controls share inner width ({cd._drive_combo.width()} vs {cd.download_btn.width()})")
+    check(cd.branch_combo.width() == cd.download_btn.width(),
+          f"branch control shares inner width ({cd.branch_combo.width()} vs {cd.download_btn.width()})")
+    from PyQt6.QtCore import Qt as _Qt
+
+    check(cd._drive_combo._elide_mode == _Qt.TextElideMode.ElideMiddle,
+          "drive combo elides from the middle")
+    check(bool(cd._drive_combo.toolTip()), "drive combo tooltip carries the full text")
+
     # headless hero + overlay: wide banner on top, controls over its
     # top-right, title block and pills below it, no visible title strip.
     from PyQt6.QtCore import QPoint as _QPoint

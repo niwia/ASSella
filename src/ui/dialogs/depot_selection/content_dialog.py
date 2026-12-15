@@ -1139,7 +1139,7 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
 
         v = QVBoxLayout(panel)
         v.setContentsMargins(16, 16, 16, 16)
-        v.setSpacing(4)
+        v.setSpacing(5)
 
         # The whole block sits low and tight against the CTA: the stretch
         # goes above "Your download", not between the controls and the CTA.
@@ -1168,7 +1168,6 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         self._summary_sizes.setWordWrap(True)
         self._summary_sizes.setAccessibleName("Download estimate and additional disk space")
         v.addWidget(self._summary_sizes)
-        v.addSpacing(10)
 
         branch_lbl = QLabel("Branch")
         branch_lbl.setObjectName("csLabel")
@@ -1176,7 +1175,7 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         combo = getattr(self, "branch_combo", None)
         branch_btn = getattr(self, "branch_btn", None)
         if combo is not None:
-            combo.setFixedHeight(34)
+            combo.setFixedHeight(36)
             combo.setMinimumWidth(0)
             combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             v.addWidget(combo)
@@ -1184,11 +1183,10 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
             _set = branch_btn.setText
             branch_btn.setText = lambda text, _s=_set: _s(str(text).split(":", 1)[-1].strip() or "public")
             branch_btn.setText(branch_btn.text())
-            branch_btn.setFixedHeight(34)
+            branch_btn.setFixedHeight(36)
             branch_btn.setMinimumWidth(0)
             branch_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             v.addWidget(branch_btn)
-        v.addSpacing(6)
 
         install_lbl = QLabel("Install to")
         install_lbl.setObjectName("csLabel")
@@ -1202,8 +1200,10 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
             else:
                 from ui.widgets.modern_dropdown import ModernComboBox
 
-                self._drive_combo = ModernComboBox()
-                self._drive_combo.setFixedHeight(34)
+                self._drive_combo = ModernComboBox(
+                    elide_mode=Qt.TextElideMode.ElideMiddle
+                )
+                self._drive_combo.setFixedHeight(36)
                 self._drive_combo.setMinimumWidth(0)
                 self._drive_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 self._prev_drive_idx = 0
@@ -1215,7 +1215,12 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
 
         dl = getattr(self, "download_btn", None)
         if dl is not None:
+            v.addSpacing(4)
             dl.setAutoDefault(True)
+            # Height stays with _cs_style_cta (40 by design); width policy
+            # here guarantees the CTA spans the panel inner width.
+            dl.setMinimumWidth(0)
+            dl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             v.addWidget(dl)
         return panel
 
@@ -1230,11 +1235,10 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
             btn = getattr(self, attr, None)
             if btn is None or btn.isHidden():
                 continue
-            btn.setFixedHeight(34)
+            btn.setFixedHeight(36)
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.setAutoDefault(False)
             layout.addWidget(btn)
-            layout.addSpacing(6)
 
     def _cs_build_bottom_bar(self) -> QHBoxLayout:
         bar = QHBoxLayout()
@@ -1296,7 +1300,7 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         )
         if not target:
             unavailable = QPushButton("Install location unavailable")
-            unavailable.setFixedHeight(34)
+            unavailable.setFixedHeight(36)
             unavailable.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             unavailable.setEnabled(False)
             unavailable.setToolTip("Could not determine the existing install location.")
@@ -1309,7 +1313,7 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
             target,
             described.label,
             described.free,
-            height=34,
+            height=36,
             radius=12,
             accent_color=getattr(self, "accent_color", None),
         )
@@ -1318,6 +1322,17 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         self.selected_storage_path = target
         self.selected_is_standalone = not is_path_in_steam_library(target)
         bar.addWidget(btn, 1)
+
+    def _sync_drive_tooltip(self, idx=None) -> None:
+        """Closed-combo tooltip = full current item text (closed text elides)."""
+        combo = getattr(self, "_drive_combo", None)
+        if combo is None:
+            return
+        i = combo.currentIndex() if idx is None else idx
+        tip = None
+        if i is not None and i >= 0:
+            tip = combo.itemData(i, Qt.ItemDataRole.ToolTipRole)
+        combo.setToolTip(str(tip or combo.currentText() or ""))
 
     def _fill_drive_combo(self) -> None:
         from ui.dialogs.depot_selection import storage_targets
@@ -1356,6 +1371,8 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         combo.setEnabled(not locked)
         if locked:
             combo.setToolTip("Installed games keep their current location.")
+        else:
+            self._sync_drive_tooltip()
         combo.blockSignals(False)
 
     def _on_drive_changed(self, idx: int) -> None:
@@ -1363,6 +1380,7 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         from ui.dialogs.depot_selection import storage_targets
         combo = self._drive_combo
         path = combo.itemData(idx)
+        self._sync_drive_tooltip(idx)
         if path == "__custom__":
             from ui.dialogs.themed_file_dialog import ThemedFileDialog
             from ui.dialogs.themed_message_box import ThemedMessageBox
@@ -1375,6 +1393,7 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
                 combo.blockSignals(True)
                 combo.setCurrentIndex(getattr(self, "_prev_drive_idx", 0))
                 combo.blockSignals(False)
+                self._sync_drive_tooltip()
                 return
 
             real_p = os.path.realpath(os.path.expanduser(chosen_dir))
@@ -1387,6 +1406,7 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
                 combo.blockSignals(True)
                 combo.setCurrentIndex(getattr(self, "_prev_drive_idx", 0))
                 combo.blockSignals(False)
+                self._sync_drive_tooltip()
                 return
 
             self.selected_storage_path = real_p
@@ -1414,6 +1434,7 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
                 combo.setCurrentIndex(insert_at)
                 self._prev_drive_idx = insert_at
             combo.blockSignals(False)
+            self._sync_drive_tooltip()
             return
 
         if not path:
