@@ -13,19 +13,19 @@ use super::control::Control;
 // Server pool with EWMA throughput + latency scoring, cooldown, and per-depot auth
 // ---------------------------------------------------------------------------
 
-pub(super) struct ServerState {
-    pub(super) server: Server,
-    pub(super) failures: u32,
-    pub(super) cooldown_until: Option<Instant>,
-    pub(super) in_flight: usize,
-    pub(super) ewma_bps: f64,
-    pub(super) ewma_latency_ms: f64,
-    pub(super) samples: u64,
+struct ServerState {
+    server: Server,
+    failures: u32,
+    cooldown_until: Option<Instant>,
+    in_flight: usize,
+    ewma_bps: f64,
+    ewma_latency_ms: f64,
+    samples: u64,
     /// Depot -> instant until which this host is excluded for that depot
     /// after a 401/403. Bounded TTL (see `AUTH_MARK_TTL`): a transient CM
     /// outage during token minting must not brick the depot on this host
     /// for the rest of the job.
-    pub(super) auth_depots: HashMap<u32, Instant>,
+    auth_depots: HashMap<u32, Instant>,
 }
 
 impl ServerState {
@@ -36,15 +36,15 @@ impl ServerState {
     }
 }
 
-pub(super) struct PoolInner {
-    pub(super) states: Vec<ServerState>,
+struct PoolInner {
+    states: Vec<ServerState>,
     cursor: usize,
     pick_counter: u64,
     generation: u64,
 }
 
 pub struct Pool {
-    pub(super) inner: Arc<Mutex<PoolInner>>,
+    inner: Arc<Mutex<PoolInner>>,
     control: Arc<Control>,
     len: AtomicUsize,
 }
@@ -143,28 +143,6 @@ pub(super) enum Pick {
     AllAuthRequired,
 }
 
-/// RAII guard on one of the (max 2) hedge slots: released on drop, with
-/// `disarm()` for paths that release explicitly. A dropped hedge future
-/// (sibling failure cancelling the owning task) used to leak the slot for
-/// the rest of the job, silently disabling hedging.
-pub(super) struct HedgeSlotGuard {
-    pub(super) counter: Arc<AtomicUsize>,
-    pub(super) armed: bool,
-}
-
-impl Drop for HedgeSlotGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.armed = false;
-            let _ = self
-                .counter
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                    Some(v.saturating_sub(1))
-                });
-        }
-    }
-}
-
 impl Pool {
     pub fn new(servers: Vec<Server>, control: Arc<Control>) -> Self {
         Self::new_with_hints(servers, control, &HashMap::new())
@@ -188,10 +166,7 @@ impl Pool {
         }
     }
 
-    pub(super) fn build_states(
-        servers: Vec<Server>,
-        hints: &HashMap<String, HostHint>,
-    ) -> Vec<ServerState> {
+    fn build_states(servers: Vec<Server>, hints: &HashMap<String, HostHint>) -> Vec<ServerState> {
         servers
             .into_iter()
             .map(|server| {
@@ -254,6 +229,32 @@ impl Pool {
             }
         }
         out
+    }
+
+    pub async fn server_stats(&self) -> Vec<ServerStats> {
+        let inner = self.inner.lock().await;
+        let now = Instant::now();
+        inner
+            .states
+            .iter()
+            .map(|st| ServerStats {
+                host: st.server.host.clone(),
+                failures: st.failures,
+                in_flight: st.in_flight,
+                ewma_bps: st.ewma_bps as u64,
+                ewma_latency_ms: st.ewma_latency_ms as u64,
+                auth_depots: st.auth_depots.keys().copied().collect(),
+                cooldown_secs: st
+                    .cooldown_until
+                    .map(|t| t.saturating_duration_since(now).as_secs_f64())
+                    .unwrap_or(0.0),
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn in_flight(&self, idx: usize) -> usize {
+        self.inner.lock().await.states[idx].in_flight
     }
 
     pub(super) fn per_host_cap(&self, _eligible_n: usize) -> usize {

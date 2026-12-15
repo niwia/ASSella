@@ -12,9 +12,7 @@ use crate::session::{is_config_broker_error, TokenBroker, CONFIG_ERROR_PREFIX};
 use crate::types::{ChunkId, DepotId};
 
 use super::control::{active_elapsed_since, wait_active, ActiveWait, Control};
-use super::pool::{
-    HedgeSlotGuard, Lease, Pick, Pool, ServerStats, MAX_TOKEN_REFRESHES_PER_HOST, PICK_WAIT_BUDGET,
-};
+use super::pool::{Lease, Pick, Pool, ServerStats, MAX_TOKEN_REFRESHES_PER_HOST, PICK_WAIT_BUDGET};
 use super::{FetchError, LancacheFallback, DEFAULT_MAX_CHUNK_WIRE_BYTES};
 
 // ---------------------------------------------------------------------------
@@ -87,6 +85,28 @@ pub struct SmartFetcher {
     retries: Arc<AtomicU64>,
     /// Concurrent hedged duplicate requests currently in flight (cap 2).
     hedge_inflight: Arc<AtomicUsize>,
+}
+
+/// RAII guard on one of the (max 2) hedge slots: released on drop, with
+/// `disarm()` for paths that release explicitly. A dropped hedge future
+/// (sibling failure cancelling the owning task) used to leak the slot for
+/// the rest of the job, silently disabling hedging.
+struct HedgeSlotGuard {
+    counter: Arc<AtomicUsize>,
+    armed: bool,
+}
+
+impl Drop for HedgeSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = self
+                .counter
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        }
+    }
 }
 
 impl SmartFetcher {
@@ -171,24 +191,7 @@ impl SmartFetcher {
     }
 
     pub async fn server_stats(&self) -> Vec<ServerStats> {
-        let inner = self.pool.inner.lock().await;
-        let now = Instant::now();
-        inner
-            .states
-            .iter()
-            .map(|st| ServerStats {
-                host: st.server.host.clone(),
-                failures: st.failures,
-                in_flight: st.in_flight,
-                ewma_bps: st.ewma_bps as u64,
-                ewma_latency_ms: st.ewma_latency_ms as u64,
-                auth_depots: st.auth_depots.keys().copied().collect(),
-                cooldown_secs: st
-                    .cooldown_until
-                    .map(|t| t.saturating_duration_since(now).as_secs_f64())
-                    .unwrap_or(0.0),
-            })
-            .collect()
+        self.pool.server_stats().await
     }
 
     async fn cached_token(&self, depot_id: u32, host: &str) -> String {
@@ -1198,9 +1201,8 @@ mod tests {
         drop(returned_lease);
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let inner = fetcher.pool.inner.lock().await;
-        assert_eq!(inner.states[0].in_flight, 0);
-        assert_eq!(inner.states[1].in_flight, 0);
+        assert_eq!(fetcher.pool.in_flight(0).await, 0);
+        assert_eq!(fetcher.pool.in_flight(1).await, 0);
         assert_eq!(fetcher.hedge_inflight.load(Ordering::SeqCst), 0);
     }
 
