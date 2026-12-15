@@ -2599,6 +2599,7 @@ class OmegaDownloadTask(QObject):
         verified_prev = 0
         disk_ema = 0.0
         disk_prev_completed = 0
+        disk_started = False
         peak_wire_ema = 0.0
         last_speed_emit = 0.0
         flood_count = 0
@@ -2782,7 +2783,7 @@ class OmegaDownloadTask(QObject):
             # Speed from wire bytes only; verify work reported separately.
             # Disk rate (completed+verified deltas) feeds only stats_update.
             nonlocal wire_prev, wire_time, wire_ema, verified_prev, last_speed_emit
-            nonlocal disk_ema, disk_prev_completed, peak_wire_ema
+            nonlocal disk_ema, disk_prev_completed, disk_started, peak_wire_ema
             now = time.time()
             if wire > self.actual_download_bytes_for_this_job:
                 self.actual_download_bytes_for_this_job = wire
@@ -2795,6 +2796,13 @@ class OmegaDownloadTask(QObject):
             if wire > wire_prev and now > wire_time:
                 inst = (wire - wire_prev) / max(now - wire_time, 0.001)
                 wire_ema = inst if wire_ema == 0 else wire_ema * 0.65 + inst * 0.35
+            elif now > wire_time:
+                # Zero-delta interval: decay toward 0 at the EMA's own
+                # half-life (x0.65 per nominal 0.5s sample, dt clamped to
+                # [0, 5s]) so a stalled transfer's rate falls instead of
+                # freezing at the last positive sample.
+                _dt = min(max(now - wire_time, 0.0), 5.0)
+                wire_ema *= 0.65 ** (_dt / 0.5)
             if wire_ema > peak_wire_ema:
                 peak_wire_ema = wire_ema
             if now > wire_time:
@@ -2803,12 +2811,24 @@ class OmegaDownloadTask(QObject):
                     + max(0, verified - verified_prev)
                 )
                 if disk_delta > 0:
-                    disk_inst = disk_delta / max(now - wire_time, 0.001)
-                    disk_ema = disk_inst if disk_ema == 0 else disk_ema * 0.65 + disk_inst * 0.35
+                    if disk_started:
+                        disk_inst = disk_delta / max(now - wire_time, 0.001)
+                        disk_ema = disk_ema * 0.65 + disk_inst * 0.35
+                    else:
+                        # First positive disk delta: seed at the nominal
+                        # sample interval so a long run-start gap before
+                        # the first sample does not dilute the rate.
+                        disk_ema = disk_delta / 0.5
+                        disk_started = True
+                elif disk_started:
+                    _dt = min(max(now - wire_time, 0.0), 5.0)
+                    disk_ema *= 0.65 ** (_dt / 0.5)
             # Passive speed-range observation: only the existing wire EMA
             # over fresh wire bytes feeds it (never reuse-derived bytes);
             # eligibility (uncapped/paused/fresh) is decided inside.
-            if wire_ema > 0:
+            # Zero-wire-delta samples are gated out entirely so decayed
+            # values can never widen the passive range downward.
+            if wire_ema > 0 and wire > wire_prev:
                 self._note_passive_observation(wire_ema, wire)
             rem_wire = estimate_remaining_wire(wire)
             if wire_ema > 1024:

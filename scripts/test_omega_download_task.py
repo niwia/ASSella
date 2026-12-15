@@ -1185,6 +1185,93 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertGreater(first[0]["peak_bps"], 0)
         self.assertEqual(second[0]["peak_bps"], first[0]["peak_bps"])
 
+    def test_stats_wire_ema_decays_on_zero_delta_and_passive_gated(self):
+        def _progress(wire):
+            return {
+                "type": "progress", "depot_id": 481, "completed_bytes": 0,
+                "total_bytes": 10000, "wire_bytes_total": wire,
+                "verified_bytes": 0, "hashing_bytes": 0,
+                "reused_bytes": 0, "planned_wire_bytes": 4000,
+            }
+
+        lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 10000, "total_compressed_bytes": 4000, "total_files": 1},
+            _progress(600000),
+            _progress(600000),
+            _progress(600000),
+            _progress(600000),
+            _progress(600000),
+            {"type": "job_finished", "job_id": "j1", "success": False, "wire_bytes": 600000, "chunks_fetched": 0, "retries": 0},
+        ]
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        stats = []
+        task.stats_update.connect(stats.append)
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(
+            ("\n".join(json.dumps(x) for x in lines) + "\n").encode()
+        )
+        clock = {"v": 1000.0}
+
+        def step_time():
+            clock["v"] += 0.6
+            return clock["v"]
+
+        with patch("core.tasks.omega_download_task.time.time", side_effect=step_time):
+            task._read_events()
+        self.assertGreaterEqual(len(stats), 2)
+        first_net = stats[0]["network_bps"]
+        self.assertGreater(first_net, 0)
+        # Four zero-delta samples decay the EMA well below peak.
+        self.assertLess(stats[-1]["network_bps"], 0.25 * stats[-1]["peak_bps"])
+        self.assertGreater(stats[-1]["peak_bps"], 0)
+        # Passive observation only ever saw the one fresh-wire sample.
+        self.assertLessEqual(task._passive_obs_samples, 1)
+
+    def test_stats_disk_first_sample_not_diluted_by_long_gap(self):
+        def _progress(verified):
+            return {
+                "type": "progress", "depot_id": 481, "completed_bytes": 0,
+                "total_bytes": 10000, "wire_bytes_total": 0,
+                "verified_bytes": verified, "hashing_bytes": verified,
+                "reused_bytes": 0, "planned_wire_bytes": 4000,
+            }
+
+        lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 10000, "total_compressed_bytes": 4000, "total_files": 1},
+            _progress(0),
+            _progress(100000),
+            {"type": "job_finished", "job_id": "j1", "success": False, "wire_bytes": 0, "chunks_fetched": 0, "retries": 0},
+        ]
+        import io
+        from unittest.mock import MagicMock
+
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        stats = []
+        task.stats_update.connect(stats.append)
+        task.process = MagicMock()
+        task.process.stdout = io.BytesIO(
+            ("\n".join(json.dumps(x) for x in lines) + "\n").encode()
+        )
+        clock = {"v": 1000.0}
+
+        def slow_time():
+            clock["v"] += 2.0
+            return clock["v"]
+
+        with patch("core.tasks.omega_download_task.time.time", side_effect=slow_time):
+            task._read_events()
+        self.assertTrue(stats)
+        # First positive delta seeded at nominal 0.5s => 200000 bps;
+        # actual-dt seeding over the 2s sample gap would give 50000.
+        self.assertGreaterEqual(stats[-1]["disk_bps"], 150000)
+
     def test_file_skipped_is_batched_into_summary(self):
         # Verify sweeps emit thousands of file_skipped events; each used to
         # become a progress log line + queued Qt signal (GUI stalls).
