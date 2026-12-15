@@ -1006,8 +1006,8 @@ class TestOmegaDownloadTask(unittest.TestCase):
             lines.append(
                 {"type": "progress", "depot_id": 481, "completed_bytes": 0,
                  "total_bytes": 10000, "wire_bytes_total": 0,
-                 "verified_bytes": verified, "reused_bytes": 0,
-                 "planned_wire_bytes": 0}
+                 "verified_bytes": verified, "hashing_bytes": verified,
+                 "reused_bytes": 0, "planned_wire_bytes": 0}
             )
         lines.append(
             {"type": "job_finished", "job_id": "j1", "success": False, "wire_bytes": 0, "chunks_fetched": 0, "retries": 0}
@@ -1023,11 +1023,13 @@ class TestOmegaDownloadTask(unittest.TestCase):
             {"type": "phase", "depot_id": 481, "filename": "big.bin", "phase": "hashing"},
             {"type": "progress", "depot_id": 481, "completed_bytes": 0,
              "total_bytes": 10000, "wire_bytes_total": 0,
-             "verified_bytes": 9000, "reused_bytes": 0, "planned_wire_bytes": 4000},
+             "verified_bytes": 9000, "hashing_bytes": 9000,
+             "reused_bytes": 0, "planned_wire_bytes": 4000},
             {"type": "file_plan", "depot_id": 481, "filename": "big.bin", "fetch_chunks": 2, "fetch_wire_bytes": 4000, "reused_bytes": 6000},
             {"type": "progress", "depot_id": 481, "completed_bytes": 6000,
              "total_bytes": 10000, "wire_bytes_total": 0,
-             "verified_bytes": 10000, "reused_bytes": 6000, "planned_wire_bytes": 4000},
+             "verified_bytes": 10000, "hashing_bytes": 0,
+             "reused_bytes": 6000, "planned_wire_bytes": 4000},
             {"type": "chunk_completed", "depot_id": 481, "bytes": 2000, "wire_bytes_total": 1000},
             {"type": "chunk_completed", "depot_id": 481, "bytes": 2000, "wire_bytes_total": 2000},
             {"type": "depot_finished", "depot_id": 481, "files_completed": 1, "files_skipped": 0, "files_removed": 0, "bytes_downloaded": 4000},
@@ -1049,8 +1051,8 @@ class TestOmegaDownloadTask(unittest.TestCase):
             lines.append(
                 {"type": "progress", "depot_id": did, "completed_bytes": 0,
                  "total_bytes": 5000, "wire_bytes_total": 0,
-                 "verified_bytes": verified, "reused_bytes": 0,
-                 "planned_wire_bytes": 0}
+                 "verified_bytes": verified, "hashing_bytes": verified,
+                 "reused_bytes": 0, "planned_wire_bytes": 0}
             )
         lines.append(
             {"type": "job_finished", "job_id": "j1", "success": False, "wire_bytes": 0, "chunks_fetched": 0, "retries": 0}
@@ -1058,6 +1060,56 @@ class TestOmegaDownloadTask(unittest.TestCase):
         _task, pcts = self._pct_harness(lines)
         self.assertEqual(pcts[:3], [25, 50, 75])
         self.assertTrue(all(p < 100 for p in pcts))
+
+    def test_fresh_job_completed_tracks_not_cumulative_verified(self):
+        # Reviewer repro regression: cumulative verified (probe+commit
+        # lumps) must NOT saturate the bar; with hashing=0 (no probe in
+        # flight) pct tracks completed only.
+        lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 10000, "total_compressed_bytes": 10000, "total_files": 10},
+        ]
+        for i in range(1, 11):
+            lines.append(
+                {"type": "progress", "depot_id": 481, "completed_bytes": i * 1000,
+                 "total_bytes": 10000, "wire_bytes_total": i * 1000,
+                 "verified_bytes": i * 1000, "hashing_bytes": 0,
+                 "reused_bytes": 0, "planned_wire_bytes": 10000}
+            )
+        lines.append(
+            {"type": "job_finished", "job_id": "j1", "success": False, "wire_bytes": 10000, "chunks_fetched": 10, "retries": 0}
+        )
+        _task, pcts = self._pct_harness(lines)
+        self.assertEqual(pcts, [10, 20, 30, 40, 50, 60, 70, 80, 90, 99])
+        self.assertEqual(pcts[4], 50)
+
+    def test_inflight_hashing_drop_holds_monotonic(self):
+        lines = [
+            {"type": "job_started", "job_id": "j1", "depots": 1},
+            {"type": "depot_started", "depot_id": 481, "manifest_id": 999, "total_bytes": 10000, "total_compressed_bytes": 4000, "total_files": 1},
+            {"type": "progress", "depot_id": 481, "completed_bytes": 0,
+             "total_bytes": 10000, "wire_bytes_total": 0,
+             "verified_bytes": 5000, "hashing_bytes": 5000,
+             "reused_bytes": 0, "planned_wire_bytes": 4000},
+            # Probe-end snapshot: in-flight hashing drops to 0 before
+            # FilePlan credit lands; bar must hold (no emit below 50).
+            {"type": "progress", "depot_id": 481, "completed_bytes": 0,
+             "total_bytes": 10000, "wire_bytes_total": 0,
+             "verified_bytes": 10000, "hashing_bytes": 0,
+             "reused_bytes": 0, "planned_wire_bytes": 4000},
+            {"type": "file_plan", "depot_id": 481, "filename": "big.bin", "fetch_chunks": 2, "fetch_wire_bytes": 4000, "reused_bytes": 6000},
+            {"type": "progress", "depot_id": 481, "completed_bytes": 6000,
+             "total_bytes": 10000, "wire_bytes_total": 0,
+             "verified_bytes": 10000, "hashing_bytes": 0,
+             "reused_bytes": 6000, "planned_wire_bytes": 4000},
+            {"type": "chunk_completed", "depot_id": 481, "bytes": 2000, "wire_bytes_total": 2000},
+            {"type": "job_finished", "job_id": "j1", "success": False, "wire_bytes": 2000, "chunks_fetched": 1, "retries": 0},
+        ]
+        _task, pcts = self._pct_harness(lines)
+        self.assertEqual(pcts, sorted(pcts))
+        self.assertEqual(pcts[0], 50)
+        self.assertTrue(all(p >= 50 for p in pcts), pcts)
+        self.assertIn(80, pcts)
 
     def test_file_skipped_is_batched_into_summary(self):
         # Verify sweeps emit thousands of file_skipped events; each used to

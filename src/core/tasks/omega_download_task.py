@@ -2552,6 +2552,7 @@ class OmegaDownloadTask(QObject):
         engine_completed: dict = {}    # depot_id -> latest authoritative Progress bytes
         fallback_completed: dict = {}  # depot_id -> raw reused+chunk bytes (never overwritten)
         verified_by_depot: dict = {}   # depot_id -> latest verified_bytes
+        hashing_by_depot: dict = {}    # depot_id -> latest in-flight hashing_bytes (assign, never max)
         reused_by_depot: dict = {}     # depot_id -> latest reused_bytes
         finished_uncompressed: dict = {}  # depot_id -> bytes_downloaded
         engine_planned: dict = {}      # depot_id -> authoritative Progress planned_wire_bytes
@@ -2652,23 +2653,25 @@ class OmegaDownloadTask(QObject):
                 if depots_requested is not None and depots_requested > 0 and len(totals) < depots_requested:
                     return
                 agg_total = sum(totals.values()) or fallback_total
-            # Hash credit: verified_bytes is a cumulative work counter
-            # (probe + commit lumps, up to 2x); credit only the part not
-            # yet accounted by completed/reused, capped by the remaining
-            # uncompleted work minus planned reuse — so reuse landing via
+            # Hash credit = in-flight probe bytes only (hashing_bytes):
+            # verified_bytes is cumulative (probe + commit lumps, up to
+            # 2x) and would saturate the bar from completed files' work.
+            # In-flight hashing excludes completed files, capped by the
+            # remaining uncompleted-minus-reuse work — reuse landing via
             # FilePlan hands over to completed without double-counting,
             # and pct>last_pct + the 99 cap keep the bar monotonic and
             # never falsely complete. Residual: one giant partially-
             # corrupt file can saturate the credit during its probe
-            # before FilePlan reveals the reuse fraction; the guard then
-            # holds the bar until completed catches up.
+            # before FilePlan reveals the reuse fraction (in-flight can
+            # reach file size while reuse is still unknown); the guard
+            # then holds the bar until completed catches up.
             completed_sum = sum(completed_by_depot.values())
-            verified_sum = sum(verified_by_depot.values())
+            hashing_sum = sum(hashing_by_depot.values())
             reused_sum = sum(reused_by_depot.values())
             hash_credit = max(
                 0,
                 min(
-                    verified_sum - reused_sum,
+                    hashing_sum,
                     agg_total - completed_sum - reused_sum,
                 ),
             )
@@ -2911,8 +2914,16 @@ class OmegaDownloadTask(QObject):
                             verified_by_depot.get(did, 0),
                             int(ev.get("verified_bytes", 0) or 0),
                         )
+                    if "hashing_bytes" in ev:
+                        # Assign latest, never max: in-flight hashing
+                        # legitimately falls to 0 when a probe ends.
+                        # Missing field (older worker) leaves 0/absent.
+                        hashing_by_depot[did] = int(ev.get("hashing_bytes", 0) or 0)
                     if "reused_bytes" in ev:
-                        reused_by_depot[did] = ev.get("reused_bytes", 0) or 0
+                        reused_by_depot[did] = max(
+                            reused_by_depot.get(did, 0),
+                            int(ev.get("reused_bytes", 0) or 0),
+                        )
                     ev_planned = ev.get("planned_wire_bytes", 0) or 0
                     if ev_planned:
                         engine_planned[did] = max(engine_planned.get(did, 0), ev_planned)
