@@ -20,6 +20,7 @@ use std::sync::Arc;
 use omega_factor::cdn::Server;
 use omega_factor::engine::{DepotSpec, JobRequest, OmegaEvent, ServerSource, NON_ATOMIC_REJECTED};
 use omega_factor::fetcher::Control;
+use omega_factor::manifest_fetch::{fetch_manifests, ManifestDest, ManifestFetchOptions};
 use omega_factor::pics::{fetch_pics, parse_app_ids, PicsOptions};
 use omega_factor::workshop::{fetch_workshop_info, parse_pubfile_ids, WorkshopOptions};
 use omega_factor::{list_manifest, run_job};
@@ -35,6 +36,7 @@ USAGE:
   omega_factor list -depot <id> -manifestfile <file> -depotkeys <file> [--json]
   omega_factor pics -app <id>[,<id> ...] [-proxy <url>] [-cellid <n>] [-loginid <n>] [--machine] [--ignore-stdin-eof] [-no-depotfromapp]
   omega_factor workshop-info -pubfile <id>[,<id> ...] [-pubfile <id> ...] [-proxy <url>] [-cellid <n>] [-loginid <n>] [--machine] [--ignore-stdin-eof]
+  omega_factor manifest -app <id> -depot <id> -manifest <gid> [-depot <id> -manifest <gid> ...] [-out <path>|-dir <outdir>] [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-cellid <n>] [-loginid <n>] [-branch <name>] [-cdn-server <addr> ...] [-use-lancache] [--machine] [--ignore-stdin-eof]
   omega_factor servers [-cellid <n>]
   omega_factor resume -dir <outdir> [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-validate] [-speed-limit <bytes/sec>] [-cdn-server <addr>] [--machine] [-intent <file>] [-expected-intent <id>] [-expected-job <id>] [-remaining-only] [--resume-manifest <depot>=<path> ...]
   omega_factor ack-finalized -dir <outdir> -intent <intent_id> -job <worker_job_id>
@@ -52,6 +54,7 @@ DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
   -ugc <id>              Workshop item: depot defaults to -app (key is the
                          depot key for depot=<app>; manifest via -manifestfile)
   -dir <path>            Output directory (default .)
+  -out <path>            `manifest` only: output file (single target) or directory (multiple targets / existing directory)
   -max-downloads <n>     Global concurrent chunk fetches (default 16, live-adjustable in --machine)
   -auto-downloads        Enable live AIMD concurrency auto-tuning (capped at -max-downloads; the internal default range is 2..16 starting at 16)
   -speed-limit <bytes/sec> Global download speed cap in bytes/sec, applied before the first chunk read (0 = unlimited, default 0; live-adjustable in --machine via set_speed_limit; on resume an explicit value overrides the saved cap and 0 clears it, omitting the flag preserves it)
@@ -101,6 +104,9 @@ struct Cli {
     depotkey_single: Option<String>,
     dir: PathBuf,
     dir_set: bool,
+    /// `manifest` subcommand output override (`-out`): a file path for a
+    /// single target, a directory otherwise.
+    out: Option<PathBuf>,
     max_downloads: usize,
     auto_downloads: bool,
     /// Initial global speed cap in bytes/sec (0 = unlimited). Suppliedness
@@ -285,6 +291,7 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.dir = PathBuf::from(take_value(&mut i)?);
                 cli.dir_set = true;
             }
+            "out" => cli.out = Some(PathBuf::from(take_value(&mut i)?)),
             "max-downloads" => {
                 cli.max_downloads = parse_num(&take_value(&mut i)?, "-max-downloads")?
             }
@@ -314,6 +321,7 @@ fn is_subcommand(s: &str) -> bool {
             | "servers"
             | "pics"
             | "workshop-info"
+            | "manifest"
             | "resume"
             | "incomplete"
             | "ack-finalized"
@@ -652,6 +660,94 @@ async fn cmd_workshop_info(cli: &Cli) -> ExitCode {
         cancel: machine_cancel_token(cli),
     };
     match fetch_workshop_info(&cli.pubfiles, &opts).await {
+        Ok(v) => {
+            println!("{}", serde_json::to_string(&v).unwrap());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `-use-lancache` probes local DNS for `lancache.steamcontent.com`; combined
+/// with `-proxy` that probe would bypass the proxy (and leak the lookup), so
+/// the combination is rejected before any network activity.
+fn lancache_proxy_conflict(use_lancache: bool, proxy: &Option<String>) -> bool {
+    use_lancache && proxy.is_some()
+}
+
+async fn cmd_manifest(cli: &Cli) -> ExitCode {
+    if lancache_proxy_conflict(cli.use_lancache, &cli.proxy) {
+        eprintln!(
+            "error: cannot use -use-lancache together with -proxy (local DNS probe would bypass proxy)"
+        );
+        return ExitCode::from(1);
+    }
+    let Some(app_id) = cli.app else {
+        eprintln!("error: manifest requires -app <id>");
+        return ExitCode::from(1);
+    };
+    if cli.depots.is_empty() || cli.manifests.len() != cli.depots.len() {
+        eprintln!(
+            "error: manifest requires exactly one -manifest <gid> per -depot ({} depots, {} manifests)",
+            cli.depots.len(),
+            cli.manifests.len()
+        );
+        return ExitCode::from(1);
+    }
+    let mut keys: HashMap<u32, String> = HashMap::new();
+    if let Some(path) = &cli.depotkeys_file {
+        match parse_keys_file(path) {
+            Ok(m) => keys = m,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if let Some(hex) = &cli.depotkey_single {
+        if cli.depots.len() != 1 {
+            eprintln!("error: -depotkey requires exactly one -depot target");
+            return ExitCode::from(1);
+        }
+        keys.insert(cli.depots[0], hex.clone());
+    }
+    let login_id = match &cli.loginid {
+        Some(s) => match s.parse::<u32>() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("error: invalid value for -loginid: '{s}' ({e})");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    let targets: Vec<(u32, u64)> = cli
+        .depots
+        .iter()
+        .copied()
+        .zip(cli.manifests.iter().copied())
+        .collect();
+    let dest = if let Some(out) = &cli.out {
+        if targets.len() > 1 || out.is_dir() {
+            ManifestDest::Directory(out.clone())
+        } else {
+            ManifestDest::SingleFile(out.clone())
+        }
+    } else {
+        ManifestDest::Directory(cli.dir.clone())
+    };
+    let opts = ManifestFetchOptions {
+        proxy: cli.proxy.clone(),
+        cell_id: cli.cell_id,
+        login_id,
+        branch: cli.branch.clone(),
+        use_lancache: cli.use_lancache,
+        cdn_servers: cli.cdn_servers.clone(),
+        cancel: machine_cancel_token(cli),
+    };
+    match fetch_manifests(app_id, &targets, &opts, &dest, &keys).await {
         Ok(v) => {
             println!("{}", serde_json::to_string(&v).unwrap());
             ExitCode::SUCCESS
@@ -1269,6 +1365,7 @@ async fn main() -> ExitCode {
         "servers" => cmd_servers(&cli).await,
         "pics" => cmd_pics(&cli).await,
         "workshop-info" => cmd_workshop_info(&cli).await,
+        "manifest" => cmd_manifest(&cli).await,
         "list" => cmd_list(&cli).await,
         "incomplete" => cmd_incomplete(&cli).await,
         "ack-finalized" => cmd_ack_finalized(&cli).await,
@@ -1289,6 +1386,20 @@ mod tests {
         };
         cli.supplied = supplied.iter().map(|s| s.to_string()).collect();
         cli
+    }
+
+    #[test]
+    fn lancache_proxy_conflict_truth_table() {
+        assert!(lancache_proxy_conflict(
+            true,
+            &Some("http://127.0.0.1:8080".into())
+        ));
+        assert!(!lancache_proxy_conflict(true, &None));
+        assert!(!lancache_proxy_conflict(
+            false,
+            &Some("http://127.0.0.1:8080".into())
+        ));
+        assert!(!lancache_proxy_conflict(false, &None));
     }
 
     #[test]

@@ -310,6 +310,17 @@ fn unzip_manifest(data: &[u8]) -> Result<Vec<u8>, ManifestError> {
     Ok(out)
 }
 
+/// Unwrap a CDN-served manifest payload: ZIP-wrapped payloads
+/// (PK\x03\x04) are unwrapped to the inner sectioned bytes; anything else
+/// is returned as-is. Saves the canonical unwrapped form to disk.
+pub(crate) fn unwrap_cdn_manifest(data: &[u8]) -> Result<Vec<u8>, ManifestError> {
+    if data.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        unzip_manifest(data)
+    } else {
+        Ok(data.to_vec())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum SectionKind {
     Payload,
