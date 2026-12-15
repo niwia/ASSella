@@ -20,6 +20,7 @@ pub mod engine;
 pub mod error;
 pub mod fetcher;
 pub mod filter;
+pub mod inspect;
 mod install_plan;
 mod install_root;
 pub mod jobspec;
@@ -38,6 +39,10 @@ pub use engine::{
 };
 pub use error::{OmegaError, Result};
 pub use fetcher::{spawn_aimd_controller, Control, FetchError};
+pub use inspect::{
+    diff_manifests, plan_install, verify_install, DiffReport, PlanDepotReport, PlanReport,
+    VerifyReport,
+};
 pub use jobspec::{
     ack_finalized, find_incomplete_jobs, load_job_spec, load_staged_intent_file, save_job_spec,
     IncompleteDepot, InstallIntent, JobSpecFile,

@@ -37,7 +37,6 @@ impl InstallPlan {
     /// whose parents do not exist yet falls back to lexical (sanitized
     /// relative) destinations, so owners/keep_files/orders still compute
     /// deterministically for a not-yet-created tree.
-    #[allow(dead_code)] // Phase 6 foundation; wired into plan/diff in a follow-up commit.
     pub(crate) fn build_readonly(
         root: &InstallRoot,
         installed: &DepotConfig,

@@ -33,7 +33,6 @@ impl Directory {
 
     /// Open an existing child directory without creating anything.
     /// `Ok(None)` when the child does not exist.
-    #[allow(dead_code)] // Used by open_readonly (Phase 6 foundation).
     fn existing_child(&self, name: &str) -> io::Result<Option<Self>> {
         #[cfg(unix)]
         {
@@ -157,7 +156,6 @@ impl InstallRoot {
     /// `staging` missing. When present, existing directories are opened
     /// read-only and the lock file is held read-only without `try_lock`;
     /// nothing is created and nothing is locked exclusively.
-    #[allow(dead_code)] // Phase 6 foundation; wired into plan/diff in a follow-up commit.
     pub(crate) fn open_readonly(path: &Path) -> io::Result<Option<Self>> {
         let canonical = match std::fs::canonicalize(path) {
             Ok(p) => p,
