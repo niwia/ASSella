@@ -12,8 +12,8 @@ use crate::fetcher::FetchError;
 use crate::manifest::ManifestChunk;
 use crate::types::{ChunkId, DepotId, DepotKey};
 
+use super::routing::LazyFetcher;
 use super::types::OmegaEvent;
-use super::LazyFetcher;
 
 /// Job-wide declared payload budget, not a bound on RSS or actual HTTP body sizes.
 pub(super) const CHUNK_PAYLOAD_BUDGET_BYTES: usize = 128 * 1024 * 1024;
