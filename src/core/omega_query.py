@@ -25,6 +25,7 @@ import json
 import logging
 import subprocess
 import threading
+import time
 import urllib.parse
 from dataclasses import dataclass
 from typing import Optional
@@ -100,6 +101,18 @@ def _watch_cancel(proc: subprocess.Popen, cancel_event) -> None:
         logger.debug("omega_query cancel-notify close failed: %s", exc)
 
 
+def _drain_stream(stream, parts) -> None:
+    """Drain one pipe stream into ``parts`` until EOF (reader thread)."""
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            parts.append(chunk)
+    except (BrokenPipeError, OSError, ValueError) as exc:
+        logger.debug("omega_query output drain stopped: %s", exc)
+
+
 def run_omega_json(
     args: list[str],
     *,
@@ -172,24 +185,92 @@ def run_omega_json(
         )
         watcher.start()
 
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        stdout, stderr = proc.communicate()
-        if watcher is not None:
-            watcher.join(timeout=2.0)
-        kind = (
-            "cancelled"
-            if cancel_event is not None and cancel_event.is_set()
-            else "timeout"
-        )
-        return OmegaQueryResult(
-            ok=False,
-            error_kind=kind,
-            detail=_stderr_tail(stderr, proxy),
-            returncode=proc.returncode,
-        )
+    if cancel_event is not None:
+        # Manual IO branch: communicate() would close stdin immediately,
+        # and the Rust --machine token cancels itself on stdin EOF — so
+        # with a cancel_event the pipe must stay open for the whole call.
+        # Reader threads drain stdout/stderr while we poll for exit or
+        # deadline (bounded by `timeout` exactly like communicate()).
+        try:
+            stdout_parts: list[str] = []
+            stderr_parts: list[str] = []
+            readers = []
+            for stream, parts in (
+                (proc.stdout, stdout_parts),
+                (proc.stderr, stderr_parts),
+            ):
+                reader = threading.Thread(
+                    target=_drain_stream, args=(stream, parts), daemon=True
+                )
+                reader.start()
+                readers.append(reader)
+            deadline = None if timeout is None else time.monotonic() + timeout
+            timed_out = False
+            while True:
+                if proc.poll() is not None:
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    timed_out = True
+                    proc.kill()
+                    proc.wait()
+                    break
+                time.sleep(0.02)
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                logger.debug("omega_query stdin close after exit failed: %s", exc)
+            for reader in readers:
+                reader.join(timeout=2.0)
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    if stream:
+                        stream.close()
+                except (BrokenPipeError, OSError, ValueError) as exc:
+                    logger.debug("omega_query stream close after exit failed: %s", exc)
+            stdout = "".join(stdout_parts)
+            stderr = "".join(stderr_parts)
+        except Exception as exc:
+            logger.debug("omega_query cancel-mode IO failed: %s", exc)
+            try:
+                proc.kill()
+            except Exception as kill_exc:
+                logger.debug("omega_query kill after IO failure skipped: %s", kill_exc)
+            return OmegaQueryResult(
+                ok=False,
+                error_kind="io_error",
+                detail=_scrub(f"omega_query IO failed: {exc}", proxy),
+                returncode=proc.poll(),
+            )
+        if timed_out:
+            if watcher is not None:
+                watcher.join(timeout=2.0)
+            kind = "cancelled" if cancel_event.is_set() else "timeout"
+            return OmegaQueryResult(
+                ok=False,
+                error_kind=kind,
+                detail=_stderr_tail(stderr, proxy),
+                returncode=proc.returncode,
+            )
+    else:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+            if watcher is not None:
+                watcher.join(timeout=2.0)
+            kind = (
+                "cancelled"
+                if cancel_event is not None and cancel_event.is_set()
+                else "timeout"
+            )
+            return OmegaQueryResult(
+                ok=False,
+                error_kind=kind,
+                detail=_stderr_tail(stderr, proxy),
+                returncode=proc.returncode,
+            )
 
     if watcher is not None:
         watcher.join(timeout=2.0)
