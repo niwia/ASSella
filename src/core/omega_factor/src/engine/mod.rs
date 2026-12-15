@@ -13,8 +13,11 @@
 //!   concurrent depots never collide and interrupted large files resume in place.
 
 mod chunk_cache;
+mod preflight;
 mod routing;
 mod types;
+
+use preflight::{recovery_plan, validate_resume_manifest_bytes, PreparedDepot};
 
 use routing::{requested_cell_for, route_kind, validate_server_source, LazyFetcher};
 
@@ -46,7 +49,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{OmegaError, Result};
 use crate::fetcher::Control;
 use crate::install_root::{ContentPath, Directory, InstallRoot};
-use crate::jobspec::{job_segment, save_job_spec_in, save_job_spec_in_with_filelist};
+use crate::jobspec::{save_job_spec_in, save_job_spec_in_with_filelist};
 use crate::journal::{
     compact_journal, file_stat_hints, incomplete_completed_files, replay, JournalWriter, Record,
 };
@@ -102,136 +105,6 @@ fn job_id_now() -> String {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     format!("omega-{}-{}", millis, std::process::id())
-}
-
-// ---------------------------------------------------------------------------
-// Job entry point
-// ---------------------------------------------------------------------------
-
-struct PreparedDepot {
-    spec: DepotSpec,
-    key: DepotKey,
-    manifest_bytes: Vec<u8>,
-    manifest: DepotManifest,
-}
-
-/// Recovery-only planning (called under the install lease): depots whose
-/// previous saved job segment already holds a durable `depot_completed`
-/// for the exact requested depot+manifest are complete and must not be
-/// re-executed. Returns (completed depot+manifest keys, seed reports for
-/// them, and their prior journal lineage records excluding the terminal
-/// completion — re-pushed under the new job so compaction retains the
-/// evidence across retries). Empty unless `req.recover_incomplete`.
-fn recovery_plan(
-    req: &JobRequest,
-    existing_spec: Option<&crate::jobspec::JobSpecFile>,
-    prior_records: &[Record],
-) -> (HashSet<(u32, u64)>, Vec<DepotReport>, Vec<Record>) {
-    let empty = || (HashSet::new(), Vec::new(), Vec::new());
-    if !req.recover_incomplete {
-        return empty();
-    }
-    let Some(previous_job_id) = req
-        .expected_job_id
-        .as_deref()
-        .or_else(|| existing_spec.and_then(|s| s.job_id.as_deref()))
-    else {
-        return empty();
-    };
-    let segment = job_segment(prior_records, previous_job_id);
-    let mut completed: HashSet<(u32, u64)> = HashSet::new();
-    for rec in segment {
-        if rec.kind == "depot_completed" {
-            if let (Some(depot_id), Some(manifest_id)) = (rec.depot_id, rec.manifest_id) {
-                completed.insert((depot_id, manifest_id));
-            }
-        }
-    }
-    if completed.is_empty() {
-        return empty();
-    }
-    let manifest_matches = |rec: &Record, depot_id: u32, manifest_id: u64| {
-        rec.depot_id == Some(depot_id)
-            && (rec.manifest_id.is_none() || rec.manifest_id == Some(manifest_id))
-    };
-    let mut seed_reports = Vec::new();
-    for depot in &req.depots {
-        if !completed.contains(&(depot.depot_id, depot.manifest_id)) {
-            continue;
-        }
-        let mut files: HashSet<&str> = HashSet::new();
-        for rec in segment {
-            if rec.kind == "file_completed"
-                && manifest_matches(rec, depot.depot_id, depot.manifest_id)
-            {
-                if let Some(name) = &rec.name {
-                    files.insert(name.as_str());
-                }
-            }
-        }
-        seed_reports.push(DepotReport {
-            depot_id: depot.depot_id,
-            manifest_id: depot.manifest_id,
-            ok: true,
-            message: String::new(),
-            files_completed: files.len() as u64,
-            files_skipped: 0,
-            files_removed: 0,
-            bytes_downloaded: 0,
-        });
-    }
-    let lineage_records: Vec<Record> = segment
-        .iter()
-        .filter(|rec| {
-            rec.kind != "depot_completed"
-                && rec.depot_id.is_some_and(|depot_id| {
-                    rec.manifest_id
-                        .is_none_or(|m| completed.contains(&(depot_id, m)))
-                        && completed.iter().any(|(d, _)| *d == depot_id)
-                })
-        })
-        .cloned()
-        .collect();
-    (completed, seed_reports, lineage_records)
-}
-
-/// Validate bound resume-manifest bytes under the install lease (the
-/// engine is the sole identity-check owner for consumed manifests; the
-/// CLI only supplies the bytes). Every bound depot must be in this job
-/// and its bytes must parse with depot/GID identity *present* and equal
-/// to the requested depot/manifest — absent identity is rejected here
-/// even though unbound legacy manifests may omit it. Called before any
-/// journal/spec persistence, so a refusal leaves the saved spec (and any
-/// prior finalization ack) untouched and the replacement path in the
-/// request is never persisted unvalidated.
-fn validate_resume_manifest_bytes(req: &JobRequest) -> Result<()> {
-    for (depot_id, bytes) in &req.resume_manifest_bytes {
-        let Some(spec) = req.depots.iter().find(|d| d.depot_id == *depot_id) else {
-            return Err(OmegaError::Config(format!(
-                "resume manifest override for depot {depot_id} is not in this job; refusing to persist an unknown replacement"
-            )));
-        };
-        let parsed = DepotManifest::parse(bytes).map_err(|e| {
-            OmegaError::Config(format!(
-                "cannot parse resume manifest override for depot {} at {}: {e}",
-                spec.depot_id,
-                spec.manifest_path.display()
-            ))
-        })?;
-        if parsed.depot_id != Some(DepotId(spec.depot_id))
-            || parsed.manifest_id != Some(ManifestId(spec.manifest_id))
-        {
-            return Err(OmegaError::Config(format!(
-                "resume manifest override for depot {} identity does not match saved depot {} manifest {} (manifest carries depot {:?} manifest {:?}; replacement manifests must carry exact depot/GID identity)",
-                spec.depot_id,
-                spec.depot_id,
-                spec.manifest_id,
-                parsed.depot_id.map(|d| d.0),
-                parsed.manifest_id.map(|m| m.0),
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Run a full job. Events are streamed on `events`; the returned report is
