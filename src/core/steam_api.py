@@ -13,6 +13,7 @@ from typing import Optional, Dict, List, Tuple, Callable
 
 from utils.image_fetcher import ImageFetcher
 from managers.db_manager import DatabaseManager
+from core.omega_query import omega_pics
 
 logger = logging.getLogger(__name__)
 
@@ -1365,19 +1366,13 @@ def _fetch_with_steam_client(
     The shared client connection cannot be routed per-request, so under an
     explicit proxy route this refuses (returns {}) instead of querying CM
     outside the job's proxy — callers use the SteamCMD HTTP path instead.
+    The Rust ``pics`` subcommand (proxy-capable, anonymous) is tried first
+    for tokenless calls; only a miss falls through to the refusal above.
     """
     try:
         proxy_url = _normalize_route(proxy_url, require_proxy, "live Steam CM/PICS lookup")
     except Exception as e:
         logger.warning(f"[SteamAPI] {_redact(e)} Live PICS skipped.")
-        return {}
-    if proxy_url or require_proxy:
-        logger.warning(
-            f"[SteamAPI] {_proxy_refusal('live Steam CM/PICS lookup')} "
-            "Live PICS skipped; use the proxy-capable SteamCMD HTTP API."
-        )
-        return {}
-    if not SteamClient:
         return {}
     try:
         try:
@@ -1388,28 +1383,76 @@ def _fetch_with_steam_client(
             )
             return {}
 
-        # Build request list with token if provided (similar to mani.py)
-        if access_token:
-            # Convert token to int if it's a numeric string
+        app_data = None
+        # Rust-first: the omega_factor `pics` subcommand needs no access
+        # token and can honor proxy routes the shared Python CM client
+        # cannot. Token callers keep the Python path untouched below.
+        if not access_token:
             try:
-                token_int = int(access_token)
-                request_list = [{"appid": int_app_id, "access_token": token_int}]
-                logger.debug(f"Using access token for AppID {app_id}")
-            except (ValueError, TypeError):
-                # If token is not numeric, use as string
-                request_list = [{"appid": int_app_id, "access_token": access_token}]
-                logger.debug(f"Using non-numeric access token for AppID {app_id}")
-        else:
-            request_list = [int_app_id]
+                res = omega_pics(
+                    [int_app_id],
+                    proxy=proxy_url,
+                    require_proxy=require_proxy,
+                    timeout=45,
+                )
+            except Exception as e:
+                logger.debug(
+                    f"[SteamAPI] omega pics helper failed ({_redact(e)}); "
+                    "falling back to Python PICS."
+                )
+                res = None
+            if res is not None:
+                candidate = None
+                if res.ok and isinstance(res.data, dict):
+                    apps_map = res.data.get("apps", {})
+                    if isinstance(apps_map, dict):
+                        candidate = apps_map.get(str(int_app_id))
+                    if (
+                        isinstance(candidate, dict)
+                        and candidate
+                        and int_app_id not in (res.data.get("missing_tokens") or [])
+                        and int_app_id not in (res.data.get("unknown_apps") or [])
+                    ):
+                        app_data = candidate
+                if app_data is None:
+                    logger.debug(
+                        f"[SteamAPI] omega pics miss for app {int_app_id} "
+                        f"kind={res.error_kind} detail={res.detail}; "
+                        "falling back to Python PICS."
+                    )
 
-        worker = get_steam_worker()
-        result = _execute_pics_product_info(worker, request_list, timeout=12)
-        try:
-            cleaned_result = json.loads(json.dumps(result, default=str))
-        except Exception as e:
-            logger.error(f"Failed to 'clean' the raw steam.client response: {e}")
-            cleaned_result = {}
-        app_data = cleaned_result.get("apps", {}).get(str(int_app_id), {})
+        if app_data is None:
+            if proxy_url or require_proxy:
+                logger.warning(
+                    f"[SteamAPI] {_proxy_refusal('live Steam CM/PICS lookup')} "
+                    "Live PICS skipped; use the proxy-capable SteamCMD HTTP API."
+                )
+                return {}
+            if not SteamClient:
+                return {}
+
+            # Build request list with token if provided (similar to mani.py)
+            if access_token:
+                # Convert token to int if it's a numeric string
+                try:
+                    token_int = int(access_token)
+                    request_list = [{"appid": int_app_id, "access_token": token_int}]
+                    logger.debug(f"Using access token for AppID {app_id}")
+                except (ValueError, TypeError):
+                    # If token is not numeric, use as string
+                    request_list = [{"appid": int_app_id, "access_token": access_token}]
+                    logger.debug(f"Using non-numeric access token for AppID {app_id}")
+            else:
+                request_list = [int_app_id]
+
+            worker = get_steam_worker()
+            result = _execute_pics_product_info(worker, request_list, timeout=12)
+            try:
+                cleaned_result = json.loads(json.dumps(result, default=str))
+            except Exception as e:
+                logger.error(f"Failed to 'clean' the raw steam.client response: {e}")
+                cleaned_result = {}
+            app_data = cleaned_result.get("apps", {}).get(str(int_app_id), {})
         depot_info = {}
         installdir = None
         header_url = None
