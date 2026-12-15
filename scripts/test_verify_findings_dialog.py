@@ -15,7 +15,7 @@ sys.path.insert(
 )
 
 from PyQt6.QtCore import Qt  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QCheckBox  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QCheckBox, QLabel  # noqa: E402
 
 from ui.dialogs.library.verify_findings_dialog import VerifyFindingsDialog  # noqa: E402
 
@@ -78,6 +78,21 @@ class VerifyFindingsDialogTests(unittest.TestCase):
         dlg2.cancel_btn.click()
         APP.processEvents()
         self.assertEqual(dlg2.result[0], "cancel")
+
+    def test_muted_ink_is_theme_derived_not_hardcoded_white(self):
+        from utils.color_utils import is_light_color, surface_overlay_rgb
+
+        dlg = _make_dialog()
+        bg = dlg.palette().color(dlg.palette().ColorRole.Window).name()
+        ov = surface_overlay_rgb(bg)
+        expected_muted = f"rgba({ov}, {0.68 if is_light_color(bg) else 0.66:.2f})"
+        expected_faint = f"rgba({ov}, {0.62 if is_light_color(bg) else 0.60:.2f})"
+        self.assertEqual(dlg._muted_css, expected_muted)
+        self.assertEqual(dlg._faint_css, expected_faint)
+        styles = [lbl.styleSheet() for lbl in dlg.findChildren(QLabel)]
+        self.assertTrue(any(expected_muted in s for s in styles))
+        self.assertTrue(any(expected_faint in s for s in styles))
+        self.assertTrue(all("rgba(255, 255, 255" not in s for s in styles))
 
     def test_close_without_choice_is_cancel(self):
         dlg = _make_dialog()

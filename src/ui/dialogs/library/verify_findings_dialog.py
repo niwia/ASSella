@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 
 from ui.dialogs.themed_dialog import install_themed_frame
 from ui.widgets.elided_label import ElidedLabel
+from utils.color_utils import is_light_color, surface_overlay_rgb
 from utils.text_format import format_size
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,14 @@ class VerifyFindingsDialog(QDialog):
         self._items = list(items)
         self._selected = {path for path, _s, _c, _d in self._items}
         self._checks = []  # list of (QCheckBox, path)
+        # Theme-adaptive muted ink, same derivation as DownloadsPreview:
+        # rgba(surface_overlay_rgb(window), 0.68 light / 0.66 dark), faint
+        # one step lower — readable on light and dark dialogs alike.
+        _win = self.palette().color(self.palette().ColorRole.Window).name()
+        _ov = surface_overlay_rgb(_win)
+        _light = is_light_color(_win)
+        self._muted_css = f"rgba({_ov}, {0.68 if _light else 0.66:.2f})"
+        self._faint_css = f"rgba({_ov}, {0.62 if _light else 0.60:.2f})"
 
         body = install_themed_frame(
             self, title=self.windowTitle(), margins=(18, 14, 18, 16), spacing=12
@@ -129,14 +138,14 @@ class VerifyFindingsDialog(QDialog):
 
         size_lbl = QLabel(format_size(size) if size else "—")
         size_lbl.setStyleSheet(
-            "color: rgba(255, 255, 255, 0.55); background: transparent; border: none;"
+            f"color: {self._muted_css}; background: transparent; border: none;"
         )
         row.addWidget(size_lbl)
 
         if depot_id:
             badge = QLabel(f"depot {depot_id}")
             badge.setStyleSheet(
-                "color: rgba(255, 255, 255, 0.45); font-size: 8pt;"
+                f"color: {self._faint_css}; font-size: 8pt;"
                 " background: transparent; border: none;"
             )
             row.addWidget(badge)

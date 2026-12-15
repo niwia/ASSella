@@ -2074,7 +2074,7 @@ class MainWindow(
             wrapper.setVisible(bool(visible))
 
     def _apply_downloads_bar_pill_style(self) -> None:
-        """Repaint the flat solid-accent pill background.
+        """Repaint the flat two-tone pill background at the current fill %.
 
         Lightweight by design: only the bar stylesheet is rebuilt, so
         ``_set_downloads_bar`` can call it on integer-% changes without
@@ -2089,22 +2089,40 @@ class MainWindow(
         if not fill_hex or not track_hex:
             self._update_downloads_footer_style()
             return
-        # Flat solid-accent pill: no gradient split, no border (the
-        # :focus ring stays as the keyboard affordance). Fill/track
-        # theme derivation above still drives the child ink colours.
+        # Flat two-tone pill: solid fill left of the percent, solid track
+        # right, joined by a hard-stop qlineargradient — duplicate stops at
+        # the same offset switch color with NO blend band, so the split
+        # reads as two flat solids. No border (the :focus ring stays as
+        # the keyboard affordance).
         accent = getattr(self, "accent_color", None) or "#a1c9fd"
         accent_color = QColor(str(accent))
-        solid = accent_color.name() if accent_color.isValid() else "#a1c9fd"
+        border_hex = accent_color.name() if accent_color.isValid() else "#a1c9fd"
+        percent = getattr(self, "_downloads_bar_fill_percent", 0)
+        try:
+            percent = max(0, min(100, int(percent)))
+        except (TypeError, ValueError):
+            percent = 0
+        if percent <= 0:
+            background = track_hex
+        elif percent >= 100:
+            background = fill_hex
+        else:
+            stop = f"{percent / 100:.2f}"
+            background = (
+                "qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+                f"stop:0 {fill_hex}, stop:{stop} {fill_hex}, "
+                f"stop:{stop} {track_hex}, stop:1 {track_hex})"
+            )
         bar.setStyleSheet(
             "QPushButton#downloadsBar {"
-            f" background: {solid};"
+            f" background: {background};"
             " border: none;"
             " border-radius: 0px;"
             " padding: 0px; }"
-            f"QPushButton#downloadsBar:hover {{ background: {solid}; border: none; }}"
-            f"QPushButton#downloadsBar:pressed {{ background: {solid}; border: none; }}"
-            f"QPushButton#downloadsBar:checked {{ background: {solid}; border: none; }}"
-            f"QPushButton#downloadsBar:focus {{ border: 1px solid {solid}; }}"
+            f"QPushButton#downloadsBar:hover {{ background: {background}; border: none; }}"
+            f"QPushButton#downloadsBar:pressed {{ background: {background}; border: none; }}"
+            f"QPushButton#downloadsBar:checked {{ background: {background}; border: none; }}"
+            f"QPushButton#downloadsBar:focus {{ border: 1px solid {border_hex}; }}"
         )
 
     def _resolve_downloads_bar_colors(self, dominant_hex, accent_hex, bg_hex):
@@ -2198,9 +2216,9 @@ class MainWindow(
         that colour darkened via ``get_dark_container_color``, fill =
         the dominant colour contrast-adjusted to readable ink), then
         the accent fallback.  The bar is flat: square corners
-        (``border-radius: 0``) at the unchanged 56px height and one
-        solid accent background (see ``_apply_downloads_bar_pill_style``;
-        the fill/track derivation here still drives child ink colours).
+        (``border-radius: 0``) at the unchanged 56px height and a flat
+        two-tone fill/track split (see ``_apply_downloads_bar_pill_style``;
+        the fill/track derivation here also drives child ink colours).
         The wrapper and every
         child re-assert transparent backgrounds here: the central
         widget's cascading QSS would otherwise paint its opaque

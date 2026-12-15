@@ -244,11 +244,23 @@ def get_best_foreground_color(bg_hex: str, dark_color: str = "#121214", light_co
     """
     Returns either dark_color or light_color depending on which one has better WCAG contrast against bg_hex.
     Guarantees contrast complies with WCAG AA/AAA.
+
+    Rescue: when neither candidate reaches 4.5:1 (e.g. saturated mid-tone
+    backgrounds like #e63946 where #121214 only reaches ~4.3:1 but pure
+    black reaches ~5:1), pure black wins if it beats the best candidate.
+    No behavior change where a candidate already passes.
     """
     try:
         ratio_light = get_contrast_ratio(bg_hex, light_color)
         ratio_dark = get_contrast_ratio(bg_hex, dark_color)
-        return light_color if ratio_light >= ratio_dark else dark_color
+        best, best_ratio = (
+            (light_color, ratio_light) if ratio_light >= ratio_dark else (dark_color, ratio_dark)
+        )
+        if best_ratio < 4.5:
+            black_ratio = get_contrast_ratio(bg_hex, "#000000")
+            if black_ratio > best_ratio:
+                return "#000000"
+        return best
     except Exception as e:
         logger.error(f"Error computing best foreground color: {e}")
         return light_color

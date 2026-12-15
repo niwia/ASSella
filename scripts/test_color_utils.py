@@ -79,6 +79,12 @@ def main() -> int:
           "a dark surface wants white ink")
     check(cu.get_best_foreground_color("#f4f4f4") == "#121214",
           "a light surface wants dark ink")
+    check(cu.get_best_foreground_color("#e63946") == "#000000",
+          "rescue: pure black beats sub-4.5 candidates on saturated red")
+    check(cu.get_best_foreground_color("#FFFFFF") == "#121214",
+          "rescue does not fire when the dark candidate already passes")
+    check(cu.get_best_foreground_color("#000000") == "#FFFFFF",
+          "rescue does not fire when the light candidate already passes")
 
     # --------------------------------------------- classifying a surface's side
     print("=== classifying a surface as light or dark ===")
