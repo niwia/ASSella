@@ -1,6 +1,6 @@
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -85,85 +85,145 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
 
     let flags = DepotFileFlags::from_bits_retain(task.file.flags);
     if flags.is_symlink() || task.file.link_target.is_some() {
-        let dest = task.dest_path.clone();
-        let target = task.file.link_target.clone();
-        let depth = task
-            .rel_path
-            .parent()
-            .map(|p| p.components().count())
-            .unwrap_or(0) as isize;
-        let scope = task.scope.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            let _scope = scope;
-            create_symlink_scoped(&dest, target.as_deref(), depth)
-        })
-        .await
-        .map_err(|e| format!("symlink task failed: {e}"))?
-        .map_err(|e| format!("symlink {}: {e}", task.norm_name))?;
-        task.shared
-            .metrics
-            .planned_files
-            .fetch_add(1, Ordering::Relaxed);
-        return Ok(match outcome {
-            SymlinkOutcome::Created => FileOutcome::Completed {
-                name: task.norm_name,
-                bytes: 0,
-                mtime_ns: None,
-            },
-            SymlinkOutcome::Unchanged | SymlinkOutcome::Skipped => FileOutcome::Skipped {
-                name: task.norm_name,
-                bytes: 0,
-                mtime_ns: None,
-            },
-        });
+        return handle_symlink(task).await;
     }
 
     if task.file.size == 0 && task.file.chunks.is_empty() {
-        let dest = task.dest_path.clone();
-        let scope = task.scope.clone();
-        let (already_empty, mtime_ns) = tokio::task::spawn_blocking(
-            move || -> std::result::Result<(bool, Option<u128>), String> {
-                let _scope = scope;
-                if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-                    if meta.file_type().is_file() && meta.len() == 0 {
-                        reconcile_executable(&dest, flags)
-                            .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
-                        return Ok((true, file_mtime_ns(&dest)));
-                    }
-                }
-                remove_stale_symlink(&dest)
-                    .map_err(|e| format!("unlink {}: {e}", dest.display()))?;
-                // Replace the inode, never truncate it: the old destination may
-                // be hard-linked to a file outside this installation.
-                crate::depot_config::write_content_atomic(&dest, &[])
-                    .map_err(|e| format!("write {}: {e}", dest.display()))?;
-                reconcile_executable(&dest, flags)
-                    .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
-                Ok((false, file_mtime_ns(&dest)))
-            },
-        )
-        .await
-        .map_err(|e| format!("empty file task panicked: {e}"))??;
+        return handle_empty_file(task, flags).await;
+    }
 
+    let offsets = chunk_offsets(&task.file);
+    let (skipped_mtime, dest_positional) = probe_existing_file(&task, flags, &offsets).await?;
+    if let Some(mtime_ns) = skipped_mtime {
         task.shared
             .metrics
             .planned_files
             .fetch_add(1, Ordering::Relaxed);
-        return Ok(if already_empty {
-            FileOutcome::Skipped {
-                name: task.norm_name,
-                bytes: 0,
-                mtime_ns,
-            }
-        } else {
-            FileOutcome::Completed {
-                name: task.norm_name,
-                bytes: 0,
-                mtime_ns,
-            }
+        task.shared
+            .metrics
+            .completed_bytes
+            .fetch_add(task.file.size, Ordering::Relaxed);
+        return Ok(FileOutcome::Skipped {
+            name: task.norm_name,
+            bytes: task.file.size,
+            mtime_ns,
         });
     }
 
+    let output_path = task
+        .scope
+        .staging
+        .path()
+        .join(format!("{}.part", task.file_idx));
+    let idx_path = task
+        .scope
+        .staging
+        .path()
+        .join(format!("{}.idx", task.file_idx));
+
+    let PreparedFilePlan {
+        out_file,
+        idx_file,
+        plan,
+    } = prepare_staging_and_reuse(&task, &output_path, &idx_path, &offsets, dest_positional)
+        .await?;
+    fetch_and_write_chunks(&task, &offsets, &plan, &out_file, &idx_file).await?;
+    drop(idx_file);
+    let mtime_ns = verify_and_commit(&task, out_file, &output_path, &idx_path, flags).await?;
+    Ok(FileOutcome::Completed {
+        name: task.norm_name,
+        bytes: task.file.size,
+        mtime_ns,
+    })
+}
+
+async fn handle_symlink(task: FileTask) -> std::result::Result<FileOutcome, String> {
+    let dest = task.dest_path.clone();
+    let target = task.file.link_target.clone();
+    let depth = task
+        .rel_path
+        .parent()
+        .map(|p| p.components().count())
+        .unwrap_or(0) as isize;
+    let scope = task.scope.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _scope = scope;
+        create_symlink_scoped(&dest, target.as_deref(), depth)
+    })
+    .await
+    .map_err(|e| format!("symlink task failed: {e}"))?
+    .map_err(|e| format!("symlink {}: {e}", task.norm_name))?;
+    task.shared
+        .metrics
+        .planned_files
+        .fetch_add(1, Ordering::Relaxed);
+    Ok(match outcome {
+        SymlinkOutcome::Created => FileOutcome::Completed {
+            name: task.norm_name,
+            bytes: 0,
+            mtime_ns: None,
+        },
+        SymlinkOutcome::Unchanged | SymlinkOutcome::Skipped => FileOutcome::Skipped {
+            name: task.norm_name,
+            bytes: 0,
+            mtime_ns: None,
+        },
+    })
+}
+
+async fn handle_empty_file(
+    task: FileTask,
+    flags: DepotFileFlags,
+) -> std::result::Result<FileOutcome, String> {
+    let dest = task.dest_path.clone();
+    let scope = task.scope.clone();
+    let (already_empty, mtime_ns) = tokio::task::spawn_blocking(
+        move || -> std::result::Result<(bool, Option<u128>), String> {
+            let _scope = scope;
+            if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                if meta.file_type().is_file() && meta.len() == 0 {
+                    reconcile_executable(&dest, flags)
+                        .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
+                    return Ok((true, file_mtime_ns(&dest)));
+                }
+            }
+            remove_stale_symlink(&dest).map_err(|e| format!("unlink {}: {e}", dest.display()))?;
+            // Replace the inode, never truncate it: the old destination may
+            // be hard-linked to a file outside this installation.
+            crate::depot_config::write_content_atomic(&dest, &[])
+                .map_err(|e| format!("write {}: {e}", dest.display()))?;
+            reconcile_executable(&dest, flags)
+                .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
+            Ok((false, file_mtime_ns(&dest)))
+        },
+    )
+    .await
+    .map_err(|e| format!("empty file task panicked: {e}"))??;
+
+    task.shared
+        .metrics
+        .planned_files
+        .fetch_add(1, Ordering::Relaxed);
+    Ok(if already_empty {
+        FileOutcome::Skipped {
+            name: task.norm_name,
+            bytes: 0,
+            mtime_ns,
+        }
+    } else {
+        FileOutcome::Completed {
+            name: task.norm_name,
+            bytes: 0,
+            mtime_ns,
+        }
+    })
+}
+
+async fn probe_existing_file(
+    task: &FileTask,
+    flags: DepotFileFlags,
+    offsets: &[u64],
+) -> std::result::Result<(Option<Option<u128>>, Option<Vec<bool>>), String> {
     // Fast-skip via interrupted journal OR completed (size, mtime_ns) hint
     // when `!verify`, falling back to streaming whole-file SHA-1 check.
     let can_journal_skip =
@@ -176,7 +236,6 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
     let expected_size = task.file.size;
     let sha_content = task.file.sha_content;
     let dest_check = task.dest_path.clone();
-    let offsets = chunk_offsets(&task.file);
 
     // Large files can spend tens of seconds hashing/planning on slow local
     // disks before any byte progress exists; announce the phase so drivers
@@ -201,7 +260,7 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
             .await
             .map_err(|_| "cpu pool closed".to_owned())?;
         let probe_chunks = task.file.chunks.clone();
-        let probe_offsets = offsets.clone();
+        let probe_offsets = offsets.to_vec();
         let scope = task.scope.clone();
         tokio::task::spawn_blocking(move || -> ProbeOutcome {
             let _scope = scope;
@@ -258,41 +317,23 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
         .map_err(|e| format!("verify task panicked: {e}"))??
     };
     task.shared.metrics.record_verified(initial_hashed_bytes);
+    Ok((skipped_mtime, dest_positional))
+}
 
-    if let Some(mtime_ns) = skipped_mtime {
-        task.shared
-            .metrics
-            .planned_files
-            .fetch_add(1, Ordering::Relaxed);
-        task.shared
-            .metrics
-            .completed_bytes
-            .fetch_add(expected_size, Ordering::Relaxed);
-        return Ok(FileOutcome::Skipped {
-            name: task.norm_name,
-            bytes: expected_size,
-            mtime_ns,
-        });
-    }
+struct PreparedFilePlan {
+    out_file: Arc<std::fs::File>,
+    idx_file: Arc<std::sync::Mutex<std::fs::File>>,
+    plan: Vec<ChunkSource>,
+}
 
-    // Prepare output/staging file + reuse plan on blocking pool.
-    let output_path = task
-        .scope
-        .staging
-        .path()
-        .join(format!("{}.part", task.file_idx));
-    let idx_path = task
-        .scope
-        .staging
-        .path()
-        .join(format!("{}.idx", task.file_idx));
-
-    struct PreparedFilePlan {
-        out_file: Arc<std::fs::File>,
-        idx_file: Arc<std::sync::Mutex<std::fs::File>>,
-        plan: Vec<ChunkSource>,
-    }
-
+async fn prepare_staging_and_reuse(
+    task: &FileTask,
+    output_path: &Path,
+    idx_path: &Path,
+    offsets: &[u64],
+    dest_positional: Option<Vec<bool>>,
+) -> std::result::Result<PreparedFilePlan, String> {
+    let expected_size = task.file.size;
     if expected_size >= PHASE_EVENT_MIN_BYTES {
         let _ = task
             .shared
@@ -305,24 +346,20 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
             .await;
     }
 
-    let PreparedFilePlan {
-        out_file,
-        idx_file,
-        plan,
-    } = {
+    let prepared = {
         let _cpu = task
             .shared
             .cpu_sem
             .acquire()
             .await
             .map_err(|_| "cpu pool closed".to_owned())?;
-        let out_p = output_path.clone();
-        let idx_p = idx_path.clone();
+        let out_p = output_path.to_path_buf();
+        let idx_p = idx_path.to_path_buf();
         let dest_p = task.dest_path.clone();
         let install_dir = task.shared.output_dir.clone();
         let cas = task.shared.cas.clone();
         let chunks = task.file.chunks.clone();
-        let offsets_c = offsets.clone();
+        let offsets_c = offsets.to_vec();
         let dest_pos = dest_positional;
         let avail_override = task.shared.available_space_override;
         let max_open_sources = task.shared.max_open_reuse_sources;
@@ -416,7 +453,16 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
         .await
         .map_err(|e| format!("plan task panicked: {e}"))??
     };
+    Ok(prepared)
+}
 
+async fn fetch_and_write_chunks(
+    task: &FileTask,
+    offsets: &[u64],
+    plan: &[ChunkSource],
+    out_file: &Arc<std::fs::File>,
+    idx_file: &Arc<std::sync::Mutex<std::fs::File>>,
+) -> std::result::Result<(), String> {
     // Account for reused chunks (InPlace + CopyFrom) immediately.
     let mut reused_bytes = 0u64;
     let mut fetch_indices = Vec::new();
@@ -556,8 +602,18 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
             return Err("cancelled".to_owned());
         }
     }
-    drop(idx_file);
+    Ok(())
+}
 
+async fn verify_and_commit(
+    task: &FileTask,
+    out_file: Arc<std::fs::File>,
+    output_path: &Path,
+    idx_path: &Path,
+    flags: DepotFileFlags,
+) -> std::result::Result<Option<u128>, String> {
+    let expected_size = task.file.size;
+    let sha_content = task.file.sha_content;
     // Verify assembled file SHA-1, promote from staging, and reconcile flags.
     let _cpu = task
         .shared
@@ -565,8 +621,8 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
         .acquire()
         .await
         .map_err(|_| "cpu pool closed".to_owned())?;
-    let out_p = output_path.clone();
-    let idx_p = idx_path.clone();
+    let out_p = output_path.to_path_buf();
+    let idx_p = idx_path.to_path_buf();
     let scope = task.scope.clone();
     let dest_p = task.dest_path.clone();
     let rel_commit = task.rel_path.clone();
@@ -612,10 +668,5 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
         })
         .await
         .map_err(|e| format!("commit task panicked: {e}"))??;
-
-    Ok(FileOutcome::Completed {
-        name: task.norm_name,
-        bytes: expected_size,
-        mtime_ns,
-    })
+    Ok(mtime_ns)
 }

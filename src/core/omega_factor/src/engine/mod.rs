@@ -21,7 +21,7 @@ use depot::{run_depot, DepotCtx, DepotRunResult};
 mod routing;
 mod types;
 
-use preflight::{recovery_plan, validate_resume_manifest_bytes, PreparedDepot};
+use preflight::{prepare_depots, recovery_plan, validate_resume_manifest_bytes};
 
 use routing::{requested_cell_for, route_kind, validate_server_source, LazyFetcher};
 
@@ -40,7 +40,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::depot_config::DepotConfig;
 use crate::filter::FileFilter;
 use crate::manifest::{DepotManifest, ManifestFile};
-use crate::types::{DepotId, ManifestId};
 use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio::task::JoinSet;
 
@@ -338,145 +337,19 @@ pub async fn run_job(
     // Parse manifests upfront so we can count duplicate chunks across all
     // depots (unique chunks take 0 bytes in the dedup cache). Invalid depots
     // are isolated and reported cleanly without aborting siblings.
-    let mut prepared: Vec<PreparedDepot> = Vec::new();
-    let mut early_reports: Vec<DepotReport> = Vec::new();
     let mut chunk_counts: HashMap<ChunkCacheKey, u32> = HashMap::new();
     // Bound resume bytes (already identity-validated under the lease
     // above) are consumed exactly as supplied — never re-opened from
     // `manifest_path`, so a swapped file cannot change what executes.
     let mut bound_manifest_bytes = std::mem::take(&mut req.resume_manifest_bytes);
-
-    for spec in &req.depots {
-        // Recovery-only: durably completed depots from the previous job are
-        // carried as seed reports, never re-parsed or re-executed.
-        if recovery_completed.contains(&(spec.depot_id, spec.manifest_id)) {
-            continue;
-        }
-        let key = match parse_depot_key(&spec.key_hex) {
-            Ok(k) => k,
-            Err(e) => {
-                let msg = e.to_string();
-                let mut j = journal.lock().await;
-                let _ = j.write_record(&Record::depot_failed(spec.depot_id, &msg));
-                let _ = events
-                    .send(OmegaEvent::DepotFailed {
-                        depot_id: spec.depot_id,
-                        message: msg.clone(),
-                    })
-                    .await;
-                early_reports.push(DepotReport {
-                    depot_id: spec.depot_id,
-                    manifest_id: spec.manifest_id,
-                    ok: false,
-                    message: msg,
-                    files_completed: 0,
-                    files_skipped: 0,
-                    files_removed: 0,
-                    bytes_downloaded: 0,
-                });
-                continue;
-            }
-        };
-        let bound_bytes = bound_manifest_bytes.remove(&spec.depot_id);
-        let is_bound_replacement = bound_bytes.is_some();
-        let manifest_bytes = match bound_bytes {
-            Some(b) => b,
-            None => match std::fs::read(&spec.manifest_path) {
-                Ok(b) => b,
-                Err(e) => {
-                    let msg = format!("cannot read manifest {}: {e}", spec.manifest_path.display());
-                    let mut j = journal.lock().await;
-                    let _ = j.write_record(&Record::depot_failed(spec.depot_id, &msg));
-                    let _ = events
-                        .send(OmegaEvent::DepotFailed {
-                            depot_id: spec.depot_id,
-                            message: msg.clone(),
-                        })
-                        .await;
-                    early_reports.push(DepotReport {
-                        depot_id: spec.depot_id,
-                        manifest_id: spec.manifest_id,
-                        ok: false,
-                        message: msg,
-                        files_completed: 0,
-                        files_skipped: 0,
-                        files_removed: 0,
-                        bytes_downloaded: 0,
-                    });
-                    continue;
-                }
-            },
-        };
-        // The parsed manifest must actually be the depot/GID the caller
-        // asked for: a wrong or appended manifest file would otherwise
-        // download with this spec's key and have its bytes saved under the
-        // spec GID, poisoning later CAS/delta reuse.
-        let manifest = match load_manifest(&manifest_bytes, &key).and_then(|m| {
-            if is_bound_replacement {
-                // Bound replacement bytes were identity-validated under
-                // the lease before persistence; re-assert strict identity
-                // on the exact parsed manifest being consumed (absent
-                // identity is a hard mismatch here, unlike unbound legacy
-                // manifests below).
-                if m.depot_id != Some(DepotId(spec.depot_id))
-                    || m.manifest_id != Some(ManifestId(spec.manifest_id))
-                {
-                    return Err(OmegaError::Manifest(format!(
-                        "resume manifest override for depot {} identity does not match saved depot {} manifest {}",
-                        spec.depot_id, spec.depot_id, spec.manifest_id
-                    )));
-                }
-            } else {
-                if let Some(d) = m.depot_id {
-                    if d.0 != spec.depot_id {
-                        return Err(OmegaError::Manifest(format!(
-                            "manifest depot_id {} does not match requested depot {}",
-                            d.0, spec.depot_id
-                        )));
-                    }
-                }
-                if let Some(g) = m.manifest_id {
-                    if g.0 != spec.manifest_id {
-                        return Err(OmegaError::Manifest(format!(
-                            "manifest_id {} does not match requested manifest {}",
-                            g.0, spec.manifest_id
-                        )));
-                    }
-                }
-            }
-            Ok(m)
-        }) {
-            Ok(m) => m,
-            Err(e) => {
-                let msg = e.to_string();
-                let mut j = journal.lock().await;
-                let _ = j.write_record(&Record::depot_failed(spec.depot_id, &msg));
-                let _ = events
-                    .send(OmegaEvent::DepotFailed {
-                        depot_id: spec.depot_id,
-                        message: msg.clone(),
-                    })
-                    .await;
-                early_reports.push(DepotReport {
-                    depot_id: spec.depot_id,
-                    manifest_id: spec.manifest_id,
-                    ok: false,
-                    message: msg,
-                    files_completed: 0,
-                    files_skipped: 0,
-                    files_removed: 0,
-                    bytes_downloaded: 0,
-                });
-                continue;
-            }
-        };
-        prepared.push(PreparedDepot {
-            spec: spec.clone(),
-            key,
-            manifest_bytes,
-            manifest,
-        });
-    }
+    let (prepared, early_reports) = prepare_depots(
+        &req.depots,
+        &recovery_completed,
+        &mut bound_manifest_bytes,
+        &journal,
+        &events,
+    )
+    .await;
 
     // Installation-wide ownership: new depots take request-order overlay
     // precedence, retained across partial updates/resumes. Resolve aliases

@@ -170,6 +170,31 @@ pub(super) fn validate_server_source(source: &ServerSource, has_proxy: bool) -> 
     Ok(())
 }
 
+fn build_token_broker(
+    explicit: Option<&Arc<dyn TokenBroker>>,
+    allow_anonymous: bool,
+    cell_id: u32,
+    proxy: Option<&String>,
+    control: &Control,
+    anon_slot: &std::sync::Mutex<Option<Arc<AnonymousTokenBroker>>>,
+) -> Option<Arc<dyn TokenBroker>> {
+    if let Some(b) = explicit {
+        return Some(b.clone());
+    }
+    if !allow_anonymous {
+        return None;
+    }
+    let anon = Arc::new(
+        AnonymousTokenBroker::new(cell_id, None)
+            .with_proxy(proxy.cloned())
+            .with_cancel(control.cancel_token()),
+    );
+    if let Ok(mut slot) = anon_slot.lock() {
+        *slot = Some(anon.clone());
+    }
+    Some(anon)
+}
+
 struct EngineLancacheFallback {
     client: reqwest::Client,
     dir_base_url: String,
@@ -213,21 +238,14 @@ impl LancacheFallback for EngineLancacheFallback {
             if servers.is_empty() {
                 return Err(FetchError::Transient(OmegaError::NoServers.to_string()));
             }
-            let broker: Option<Arc<dyn TokenBroker>> = if let Some(ref b) = self.token_broker {
-                Some(b.clone())
-            } else if self.allow_anonymous_session {
-                let anon = Arc::new(
-                    AnonymousTokenBroker::new(self.cell_id, None)
-                        .with_proxy(self.proxy.clone())
-                        .with_cancel(self.control.cancel_token()),
-                );
-                if let Ok(mut slot) = self.anon_broker.lock() {
-                    *slot = Some(anon.clone());
-                }
-                Some(anon)
-            } else {
-                None
-            };
+            let broker = build_token_broker(
+                self.token_broker.as_ref(),
+                self.allow_anonymous_session,
+                self.cell_id,
+                self.proxy.as_ref(),
+                &self.control,
+                &self.anon_broker,
+            );
             let ev = {
                 let mut st = self.route_state.lock().unwrap_or_else(|p| p.into_inner());
                 st.effective_route = Some("directory");
@@ -337,21 +355,14 @@ impl LazyFetcher {
             .await
             .map_err(|e| FetchError::Transient(e.to_string()))?;
 
-            let broker: Option<Arc<dyn TokenBroker>> = if let Some(ref b) = self.token_broker {
-                Some(b.clone())
-            } else if self.allow_anonymous_session && resolved.effective_route == "directory" {
-                let anon = Arc::new(
-                    AnonymousTokenBroker::new(resolved.effective_cell_id, None)
-                        .with_proxy(self.proxy.clone())
-                        .with_cancel(self.control.cancel_token()),
-                );
-                if let Ok(mut slot) = self.anon_broker.lock() {
-                    *slot = Some(anon.clone());
-                }
-                Some(anon)
-            } else {
-                None
-            };
+            let broker = build_token_broker(
+                self.token_broker.as_ref(),
+                self.allow_anonymous_session && resolved.effective_route == "directory",
+                resolved.effective_cell_id,
+                self.proxy.as_ref(),
+                &self.control,
+                &self.anon_broker,
+            );
 
             let allow_hedging = self.proxy.is_none();
             let mut sf_val = SmartFetcher::new_configured(
