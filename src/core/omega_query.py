@@ -1,0 +1,287 @@
+"""Thin structured-result wrapper for read-only omega_factor JSON subcommands.
+
+The read-only subcommands (``pics``, ``workshop-info``, ``manifest``) each
+print a single JSON document on stdout and exit nonzero with a stderr
+message on failure. This module spawns them fail-closed (proxy validated
+before spawn, secrets never echoed into result details) and normalizes
+every expected failure — missing binary, rejected proxy, timeout, cancel,
+nonzero exit, malformed JSON — into an :class:`OmegaQueryResult` instead of
+raising. Future read-only subcommands (list/diff/plan/verify) drop in via
+:func:`run_omega_json` or a thin typed wrapper over it.
+
+No Qt imports: safe to use from headless workers and tests.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import urllib.parse
+from dataclasses import dataclass
+from typing import Optional
+
+from core.download_engine import find_omega_binary
+
+__all__ = [
+    "OmegaQueryResult",
+    "run_omega_json",
+    "omega_pics",
+    "omega_workshop_info",
+    "omega_manifest",
+]
+
+_PROXY_SCHEMES = {"socks5", "socks5h", "http"}
+_STDERR_TAIL_CHARS = 500
+
+
+@dataclass
+class OmegaQueryResult:
+    ok: bool
+    data: Optional[dict] = None
+    # One of {"binary_missing", "proxy_rejected", "timeout", "cancelled",
+    # "nonzero_exit", "invalid_json"} when ok is False; None on success.
+    error_kind: Optional[str] = None
+    detail: str = ""
+    returncode: Optional[int] = None
+
+
+def _scrub(text: str, proxy: Optional[str]) -> str:
+    """Replace the exact proxy string in captured output with a redaction.
+
+    Result details must never echo proxy URLs or embedded credentials, even
+    if the worker itself printed one to stderr.
+    """
+    if proxy and proxy in text:
+        return text.replace(proxy, "<redacted>")
+    return text
+
+
+def _stderr_tail(stderr: Optional[str], proxy: Optional[str]) -> str:
+    tail = _scrub(stderr or "", proxy) if stderr else ""
+    return tail[-_STDERR_TAIL_CHARS:]
+
+
+def _watch_cancel(proc: subprocess.Popen, cancel_event) -> None:
+    """Block until cancellation is signalled, then ask the worker to stop.
+
+    Runs on a daemon thread: write the machine-mode cancel command, flush,
+    and close stdin so the worker sees EOF as well.
+    """
+    cancel_event.wait()
+    stdin = proc.stdin
+    if stdin is None:
+        return
+    try:
+        stdin.write('{"cmd":"cancel"}\n')
+        stdin.flush()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    try:
+        stdin.close()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+
+
+def run_omega_json(
+    args: list[str],
+    *,
+    proxy=None,
+    require_proxy=False,
+    cell_id=None,
+    login_id=None,
+    timeout=60.0,
+    cancel_event=None,
+    binary=None,
+) -> OmegaQueryResult:
+    """Run a read-only omega_factor subcommand and parse its JSON stdout.
+
+    Expected failures return ``OmegaQueryResult(ok=False, ...)`` and never
+    raise. ``proxy`` is validated fail-closed before spawn; its exact value
+    is scrubbed from every captured-detail string.
+    """
+    resolved = binary or find_omega_binary()
+    if not resolved:
+        return OmegaQueryResult(
+            ok=False,
+            error_kind="binary_missing",
+            detail="omega_factor binary not found",
+        )
+
+    if require_proxy and not (proxy and str(proxy).strip()):
+        return OmegaQueryResult(
+            ok=False,
+            error_kind="proxy_rejected",
+            detail="proxy required but not supplied",
+        )
+    if proxy:
+        scheme = urllib.parse.urlparse(str(proxy)).scheme.lower()
+        if scheme not in _PROXY_SCHEMES:
+            return OmegaQueryResult(
+                ok=False,
+                error_kind="proxy_rejected",
+                detail="unsupported proxy scheme (allowed: socks5, socks5h, http)",
+            )
+
+    argv = [resolved, *args]
+    if proxy:
+        argv += ["-proxy", str(proxy)]
+    if cell_id is not None:
+        argv += ["-cellid", str(cell_id)]
+    if login_id is not None:
+        argv += ["-loginid", str(login_id)]
+    if cancel_event is not None:
+        argv += ["--machine"]
+
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE if cancel_event is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (FileNotFoundError, OSError) as exc:
+        return OmegaQueryResult(
+            ok=False,
+            error_kind="binary_missing",
+            detail=_scrub(f"failed to launch omega_factor binary: {exc}", proxy),
+        )
+
+    watcher = None
+    if cancel_event is not None:
+        watcher = threading.Thread(
+            target=_watch_cancel, args=(proc, cancel_event), daemon=True
+        )
+        watcher.start()
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        if watcher is not None:
+            watcher.join(timeout=2.0)
+        kind = (
+            "cancelled"
+            if cancel_event is not None and cancel_event.is_set()
+            else "timeout"
+        )
+        return OmegaQueryResult(
+            ok=False,
+            error_kind=kind,
+            detail=_stderr_tail(stderr, proxy),
+            returncode=proc.returncode,
+        )
+
+    if watcher is not None:
+        watcher.join(timeout=2.0)
+
+    if proc.returncode != 0:
+        kind = (
+            "cancelled"
+            if cancel_event is not None and cancel_event.is_set()
+            else "nonzero_exit"
+        )
+        detail = _stderr_tail(stderr, proxy) or (
+            f"omega_factor exited with code {proc.returncode}"
+        )
+        return OmegaQueryResult(
+            ok=False, error_kind=kind, detail=detail, returncode=proc.returncode
+        )
+
+    text = (stdout or "").strip()
+    try:
+        parsed = json.loads(text)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return OmegaQueryResult(
+            ok=False,
+            error_kind="invalid_json",
+            detail=_scrub(
+                f"invalid JSON output from omega_factor: {exc}; "
+                f"stderr: {_stderr_tail(stderr, proxy)}",
+                proxy,
+            ),
+            returncode=0,
+        )
+    if not isinstance(parsed, dict):
+        return OmegaQueryResult(
+            ok=False,
+            error_kind="invalid_json",
+            detail=_scrub(
+                f"omega_factor returned non-object JSON; "
+                f"stderr: {_stderr_tail(stderr, proxy)}",
+                proxy,
+            ),
+            returncode=0,
+        )
+    return OmegaQueryResult(ok=True, data=parsed, returncode=0)
+
+
+def omega_pics(app_ids, *, follow_depotfromapp=True, **kw) -> OmegaQueryResult:
+    """Fetch PICS product info for ``app_ids`` (non-empty; ValueError if empty)."""
+    ids = [int(i) for i in app_ids]
+    if not ids:
+        raise ValueError("app_ids must not be empty")
+    args = ["pics", "-app", ",".join(str(i) for i in ids)]
+    if not follow_depotfromapp:
+        args.append("-no-depotfromapp")
+    return run_omega_json(args, **kw)
+
+
+def omega_workshop_info(pubfile_ids, **kw) -> OmegaQueryResult:
+    """Fetch workshop published-file details (non-empty; ValueError if empty)."""
+    ids = [int(i) for i in pubfile_ids]
+    if not ids:
+        raise ValueError("pubfile_ids must not be empty")
+    args = ["workshop-info", "-pubfile", ",".join(str(i) for i in ids)]
+    return run_omega_json(args, **kw)
+
+
+def omega_manifest(
+    app_id,
+    targets,
+    *,
+    out_dir=None,
+    single_file=None,
+    branch=None,
+    depotkeys_file=None,
+    depotkey=None,
+    use_lancache=False,
+    cdn_servers=(),
+    **kw,
+) -> OmegaQueryResult:
+    """Fetch manifests for ``targets`` = [(depot_id, manifest_id), ...].
+
+    Exactly one of ``out_dir`` (directory; ``-dir``) or ``single_file``
+    (one target only; ``-out``) is required — both or neither raises
+    ValueError, as does an empty target list.
+    """
+    pairs = [(int(depot), int(gid)) for depot, gid in targets]
+    if not pairs:
+        raise ValueError("targets must not be empty")
+    if out_dir is not None and single_file is not None:
+        raise ValueError("pass only one of out_dir or single_file")
+    if out_dir is None and single_file is None:
+        raise ValueError("out_dir or single_file required")
+    args = [
+        "manifest",
+        "-app", str(int(app_id)),
+        "-depot", ",".join(str(depot) for depot, _ in pairs),
+        "-manifest", ",".join(str(gid) for _, gid in pairs),
+    ]
+    if branch is not None:
+        args += ["-branch", str(branch)]
+    if use_lancache:
+        args.append("-use-lancache")
+    for server in cdn_servers:
+        args += ["-cdn-server", str(server)]
+    if single_file is not None:
+        args += ["-out", str(single_file)]
+    else:
+        args += ["-dir", str(out_dir)]
+    if depotkeys_file is not None:
+        args += ["-depotkeys", str(depotkeys_file)]
+    if depotkey is not None:
+        args += ["-depotkey", str(depotkey)]
+    return run_omega_json(args, **kw)

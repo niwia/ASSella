@@ -307,6 +307,7 @@ jobs:
                        test_deintegration \
                        test_omega_download_task test_omega_resume \
                        test_omega_manifest_identity test_omega_filelist_compat test_omega_diagnostics \
+                       test_omega_query \
                        test_download_policy_settings test_omega_launch_policy \
                        test_omega_proxy_preparation test_omega_intent_contract \
                        test_omega_finalize_transaction test_omega_recovery_e2e \
