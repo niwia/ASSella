@@ -9,6 +9,13 @@ nonzero exit, malformed JSON — into an :class:`OmegaQueryResult` instead of
 raising. Future read-only subcommands (list/diff/plan/verify) drop in via
 :func:`run_omega_json` or a thin typed wrapper over it.
 
+The ``diff``/``plan``/``verify`` wrappers below are offline by construction:
+they accept no proxy/cell/login parameters and never forward any to
+:func:`run_omega_json`, so Stealth ``require_proxy`` callers can run
+previews/audits without fail-closed proxy rejection or bogus flags. Key
+flags mirror main.rs precedence (``-depotkeys`` file entries win per depot,
+``-depotkey`` is the fallback; both may be given).
+
 No Qt imports: safe to use from headless workers and tests.
 """
 
@@ -32,6 +39,9 @@ __all__ = [
     "omega_pics",
     "omega_workshop_info",
     "omega_manifest",
+    "omega_diff",
+    "omega_plan",
+    "omega_verify",
 ]
 
 _PROXY_SCHEMES = {"socks5", "socks5h", "http"}
@@ -288,3 +298,134 @@ def omega_manifest(
     if depotkey is not None:
         args += ["-depotkey", str(depotkey)]
     return run_omega_json(args, **kw)
+
+
+def omega_diff(
+    old_manifest,
+    new_manifest,
+    *,
+    depotkeys_file=None,
+    depotkey=None,
+    filelist=None,
+    timeout=60.0,
+    binary=None,
+) -> OmegaQueryResult:
+    """Diff two manifest files offline (ValueError if either path is empty).
+
+    No ``cancel_event``: the binary's diff is a fast in-memory parse that
+    ignores ``--machine``. ``depotkeys_file`` and ``depotkey`` may both be
+    given (main.rs precedence: keys-file entry per depot, single key as
+    fallback).
+    """
+    if old_manifest is None or not str(old_manifest).strip():
+        raise ValueError("old_manifest must not be empty")
+    if new_manifest is None or not str(new_manifest).strip():
+        raise ValueError("new_manifest must not be empty")
+    args = ["diff", "-old", str(old_manifest), "-new", str(new_manifest)]
+    if depotkeys_file is not None:
+        args += ["-depotkeys", str(depotkeys_file)]
+    if depotkey is not None:
+        args += ["-depotkey", str(depotkey)]
+    if filelist is not None:
+        args += ["-filelist", str(filelist)]
+    return run_omega_json(args, timeout=timeout, binary=binary)
+
+
+def _inspect_depot_args(
+    depots,
+    manifest_files,
+    app_id,
+    depotkeys_file,
+    depotkey,
+    filelist,
+) -> list[str]:
+    """Shared plan/verify argv tail (main.rs build_inspect_specs semantics)."""
+    depot_ids = [int(d) for d in depots]
+    if not depot_ids:
+        raise ValueError("depots must not be empty")
+    files = [str(p) for p in manifest_files]
+    if not files:
+        raise ValueError("manifest_files must not be empty")
+    if len(files) != 1 and len(files) != len(depot_ids):
+        raise ValueError(
+            "manifest_files must align with depots by position "
+            "(or be a single shared entry, e.g. a directory)"
+        )
+    args = ["-depot", ",".join(str(d) for d in depot_ids)]
+    for path in files:
+        args += ["-manifestfile", path]
+    if app_id is not None:
+        args += ["-app", str(int(app_id))]
+    if depotkeys_file is not None:
+        args += ["-depotkeys", str(depotkeys_file)]
+    if depotkey is not None:
+        args += ["-depotkey", str(depotkey)]
+    if filelist is not None:
+        args += ["-filelist", str(filelist)]
+    return args
+
+
+def omega_plan(
+    out_dir,
+    depots,
+    *,
+    manifest_files,
+    app_id=None,
+    depotkeys_file=None,
+    depotkey=None,
+    filelist=None,
+    validate=False,
+    timeout=600.0,
+    cancel_event=None,
+    binary=None,
+) -> OmegaQueryResult:
+    """Plan an install under ``out_dir`` without writing (offline/read-only).
+
+    ``manifest_files`` aligns with ``depots`` by position, or is a single
+    shared entry (e.g. a directory — main.rs resolves per-depot files).
+    ValueError on empty depots/manifest_files, count mismatch (multi-file
+    case), or empty ``out_dir``.
+    """
+    if out_dir is None or not str(out_dir).strip():
+        raise ValueError("out_dir must not be empty")
+    args = [
+        "plan",
+        "-dir", str(out_dir),
+        *_inspect_depot_args(
+            depots, manifest_files, app_id, depotkeys_file, depotkey, filelist
+        ),
+    ]
+    if validate:
+        args.append("-validate")
+    return run_omega_json(args, timeout=timeout, cancel_event=cancel_event, binary=binary)
+
+
+def omega_verify(
+    out_dir,
+    depots,
+    *,
+    manifest_files,
+    app_id=None,
+    depotkeys_file=None,
+    depotkey=None,
+    filelist=None,
+    timeout=600.0,
+    cancel_event=None,
+    binary=None,
+) -> OmegaQueryResult:
+    """Verify the installed tree under ``out_dir`` read-only (offline).
+
+    Same spec contract as :func:`omega_plan` minus ``validate`` (never
+    passed; binary verify always hashes). Findings (``intact=False``) are
+    data, not errors: the binary exits 0 and ``ok`` stays True.
+    """
+    if out_dir is None or not str(out_dir).strip():
+        raise ValueError("out_dir must not be empty")
+    args = [
+        "verify",
+        "-dir", str(out_dir),
+        *_inspect_depot_args(
+            depots, manifest_files, app_id, depotkeys_file, depotkey, filelist
+        ),
+    ]
+    return run_omega_json(args, timeout=timeout, cancel_event=cancel_event, binary=binary)

@@ -25,8 +25,11 @@ sys.path.insert(
 )
 
 from core.omega_query import (  # noqa: E402
+    omega_diff,
     omega_manifest,
     omega_pics,
+    omega_plan,
+    omega_verify,
     omega_workshop_info,
 )
 
@@ -57,6 +60,8 @@ elif mode == "sleep":
     time.sleep(10)
 elif mode == "echo_args":
     print(json.dumps({"argv": sys.argv[1:]}))
+elif mode == "verify_bad":
+    print(json.dumps({"intact": False, "corrupt": ["x"]}))
 elif mode == "read_stdin_until_cancel":
     for line in sys.stdin:
         try:
@@ -289,6 +294,218 @@ class OmegaQueryTest(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             omega_manifest(480, [(481, 111)], binary=self.fake)
         self.assertIn("out_dir or single_file required", str(ctx.exception))
+
+    # 11. diff/plan/verify wrappers (offline; no proxy/cell/login params).
+    def test_diff_argv_and_value_errors(self):
+        with self._env("echo_args"):
+            result = omega_diff(
+                "/tmp/old.manifest",
+                "/tmp/new.manifest",
+                depotkeys_file="/tmp/keys.txt",
+                filelist="/tmp/list.txt",
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        argv = self._recorded_argv()
+        self.assertEqual(argv[:2], ["diff", "-old"])
+        self.assertEqual(argv[argv.index("-old") + 1], "/tmp/old.manifest")
+        self.assertEqual(argv[argv.index("-new") + 1], "/tmp/new.manifest")
+        self.assertEqual(argv[argv.index("-depotkeys") + 1], "/tmp/keys.txt")
+        self.assertEqual(argv[argv.index("-filelist") + 1], "/tmp/list.txt")
+
+        # Both key sources accepted (main.rs precedence: file wins per depot).
+        with self._env("echo_args"):
+            result = omega_diff(
+                "/tmp/old.manifest",
+                "/tmp/new.manifest",
+                depotkeys_file="/tmp/keys.txt",
+                depotkey="ab" * 32,
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        argv = self._recorded_argv()
+        self.assertEqual(argv[argv.index("-depotkey") + 1], "ab" * 32)
+
+        for bad in ("", None, "   "):
+            with self.assertRaises(ValueError):
+                omega_diff(bad, "/tmp/new.manifest", binary=self.fake)
+            with self.assertRaises(ValueError):
+                omega_diff("/tmp/old.manifest", bad, binary=self.fake)
+
+    def test_diff_has_no_cancel_event_param(self):
+        # cmd_diff ignores --machine (fast in-memory parse), so the wrapper
+        # deliberately does not accept cancel_event.
+        import inspect
+
+        self.assertNotIn("cancel_event", inspect.signature(omega_diff).parameters)
+
+    def test_plan_argv_validate_and_multi_depot(self):
+        with self._env("echo_args"):
+            result = omega_plan(
+                "/tmp/out",
+                [481],
+                manifest_files=["/tmp/481_222.manifest"],
+                app_id=480,
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        argv = self._recorded_argv()
+        self.assertEqual(argv[:2], ["plan", "-dir"])
+        self.assertEqual(argv[argv.index("-dir") + 1], "/tmp/out")
+        self.assertEqual(argv[argv.index("-depot") + 1], "481")
+        self.assertEqual(
+            argv[argv.index("-manifestfile") + 1], "/tmp/481_222.manifest"
+        )
+        self.assertEqual(argv[argv.index("-app") + 1], "480")
+        self.assertNotIn("-validate", argv)
+
+        with self._env("echo_args"):
+            result = omega_plan(
+                "/tmp/out",
+                [481, 229006],
+                manifest_files=["/tmp/a.manifest", "/tmp/b.manifest"],
+                validate=True,
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        argv = self._recorded_argv()
+        self.assertEqual(argv[argv.index("-depot") + 1], "481,229006")
+        self.assertEqual(
+            [argv[i + 1] for i, a in enumerate(argv) if a == "-manifestfile"],
+            ["/tmp/a.manifest", "/tmp/b.manifest"],
+        )
+        self.assertIn("-validate", argv)
+
+        # Single shared manifest_files entry (directory semantics in main.rs).
+        with self._env("echo_args"):
+            result = omega_plan(
+                "/tmp/out",
+                [481, 229006],
+                manifest_files=["/tmp/mandir"],
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+
+    def test_plan_verify_value_errors(self):
+        with self.assertRaises(ValueError):
+            omega_plan("/tmp/out", [], manifest_files=["/tmp/a"], binary=self.fake)
+        with self.assertRaises(ValueError):
+            omega_plan("/tmp/out", [481], manifest_files=[], binary=self.fake)
+        with self.assertRaises(ValueError):
+            omega_plan(
+                "/tmp/out",
+                [481, 482],
+                manifest_files=["/tmp/a", "/tmp/b", "/tmp/c"],
+                binary=self.fake,
+            )
+        with self.assertRaises(ValueError):
+            omega_verify(
+                "",
+                [481],
+                manifest_files=["/tmp/a"],
+                binary=self.fake,
+            )
+
+    def test_verify_argv_and_intact_false_payload(self):
+        with self._env("verify_bad"):
+            result = omega_verify(
+                "/tmp/out",
+                [481],
+                manifest_files=["/tmp/481_222.manifest"],
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        self.assertEqual(result.data, {"intact": False, "corrupt": ["x"]})
+
+        with self._env("echo_args"):
+            result = omega_verify(
+                "/tmp/out",
+                [481],
+                manifest_files=["/tmp/481_222.manifest"],
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        argv = self._recorded_argv()
+        self.assertEqual(argv[:2], ["verify", "-dir"])
+        self.assertNotIn("-validate", argv)
+
+    def test_verify_cancel_forwarding(self):
+        cancel_event = threading.Event()
+        timer = threading.Timer(0.3, cancel_event.set)
+        with self._env("read_stdin_until_cancel"):
+            timer.start()
+            try:
+                result = omega_verify(
+                    "/tmp/out",
+                    [481],
+                    manifest_files=["/tmp/481_222.manifest"],
+                    cancel_event=cancel_event,
+                    binary=self.fake,
+                )
+            finally:
+                timer.cancel()
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_kind, "cancelled")
+        self.assertIn("--machine", self._recorded_argv())
+
+    def test_plan_verify_timeout_defaults_and_override(self):
+        import inspect
+
+        self.assertEqual(
+            inspect.signature(omega_plan).parameters["timeout"].default, 600.0
+        )
+        self.assertEqual(
+            inspect.signature(omega_verify).parameters["timeout"].default, 600.0
+        )
+        with self._env("sleep"):
+            start = time.monotonic()
+            result = omega_plan(
+                "/tmp/out",
+                [481],
+                manifest_files=["/tmp/a.manifest"],
+                timeout=0.5,
+                binary=self.fake,
+            )
+            elapsed = time.monotonic() - start
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_kind, "timeout")
+        self.assertLess(elapsed, 5.0)
+
+    def test_inspect_wrappers_offline_discipline(self):
+        calls = [
+            lambda: omega_diff("/tmp/o", "/tmp/n", binary=self.fake),
+            lambda: omega_plan(
+                "/tmp/out", [481], manifest_files=["/tmp/a"], binary=self.fake
+            ),
+            lambda: omega_verify(
+                "/tmp/out", [481], manifest_files=["/tmp/a"], binary=self.fake
+            ),
+        ]
+        for call in calls:
+            with self._env("echo_args"):
+                result = call()
+            self.assertTrue(result.ok, result.detail)
+            argv = self._recorded_argv()
+            for flag in ("-proxy", "-cellid", "-loginid"):
+                self.assertNotIn(flag, argv)
+        with self.assertRaises(TypeError):
+            omega_plan(
+                "/tmp/out",
+                [481],
+                manifest_files=["/tmp/a"],
+                proxy="socks5h://127.0.0.1:1080",
+                binary=self.fake,
+            )
+        with self.assertRaises(TypeError):
+            omega_diff("/tmp/o", "/tmp/n", proxy="socks5h://127.0.0.1:1080", binary=self.fake)
+        with self.assertRaises(TypeError):
+            omega_verify(
+                "/tmp/out",
+                [481],
+                manifest_files=["/tmp/a"],
+                require_proxy=True,
+                binary=self.fake,
+            )
 
 
 if __name__ == "__main__":
