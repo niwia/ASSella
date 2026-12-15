@@ -53,11 +53,11 @@ use crate::journal::{
     compact_journal, file_stat_hints, incomplete_completed_files, replay, JournalWriter, Record,
 };
 use crate::planner::{
-    build_cas, chunk_offsets, copy_coalesced_runs, create_symlink_scoped, file_mtime_ns,
-    load_chunk_idx, load_previous_manifest, metadata_mtime_ns, plan_file_reuse_in, probe_file_sha1,
-    prune_removed_files_in, reconcile_executable, remove_stale_symlink, sanitize_rel_path,
-    sync_and_rename, verify_file_sha1_counted, verify_open_file_sha1, Cas, ChunkSource,
-    ReuseRequest, SymlinkOutcome,
+    build_cas, chunk_offsets, copy_coalesced_runs_in, create_symlink_scoped, file_mtime_ns,
+    load_chunk_idx, load_previous_manifest, max_open_reuse_handles, metadata_mtime_ns,
+    plan_file_reuse_in, probe_file_sha1, prune_removed_files_in, reconcile_executable,
+    remove_stale_symlink, sanitize_rel_path, sync_and_rename, verify_file_sha1_counted,
+    verify_open_file_sha1, Cas, ChunkSource, ReuseRequest, SymlinkOutcome,
 };
 use crate::session::{AnonymousTokenBroker, TokenBroker};
 
@@ -2148,6 +2148,7 @@ pub async fn run_job(
     let cpu_threads = std::thread::available_parallelism()
         .map(|n| n.get().saturating_sub(1).max(1))
         .unwrap_or(2);
+    let max_open_reuse_sources = max_open_reuse_handles(cpu_threads);
     let cpu_sem = Arc::new(Semaphore::new(cpu_threads));
     let file_sem = Arc::new(Semaphore::new(FILE_WINDOW));
     let prior_records = Arc::new(prior_records);
@@ -2171,6 +2172,7 @@ pub async fn run_job(
             config_lock: config_lock.clone(),
             dedup: dedup.clone(),
             cpu_sem: cpu_sem.clone(),
+            max_open_reuse_sources,
             file_sem: file_sem.clone(),
             prior_records: prior_records.clone(),
             filelist_lines: filelist_lines.clone(),
@@ -2420,6 +2422,7 @@ struct DepotCtx {
     config_lock: Arc<Mutex<()>>,
     dedup: Arc<ChunkDedupCache>,
     cpu_sem: Arc<Semaphore>,
+    max_open_reuse_sources: usize,
     file_sem: Arc<Semaphore>,
     prior_records: Arc<Vec<Record>>,
     filelist_lines: Option<Vec<String>>,
@@ -2671,6 +2674,7 @@ async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                         depot_cancel: depot_cancel.clone(),
                         dedup: ctx.dedup.clone(),
                         cpu_sem: ctx.cpu_sem.clone(),
+                        max_open_reuse_sources: ctx.max_open_reuse_sources,
                         events: ctx.events.clone(),
                         completed_bytes: completed_bytes.clone(),
                         progress_last_ms: progress_last_ms.clone(),
@@ -2990,6 +2994,7 @@ struct FileTask {
     depot_cancel: CancellationToken,
     dedup: Arc<ChunkDedupCache>,
     cpu_sem: Arc<Semaphore>,
+    max_open_reuse_sources: usize,
     events: mpsc::Sender<OmegaEvent>,
     completed_bytes: Arc<AtomicU64>,
     progress_last_ms: Arc<AtomicU64>,
@@ -3266,6 +3271,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
         let dest_pos = dest_positional;
         let non_atomic = task.non_atomic;
         let avail_override = task.available_space_override;
+        let max_open_sources = task.max_open_reuse_sources;
         let norm_name_space = task.norm_name.clone();
         let scope = task.scope.clone();
 
@@ -3326,7 +3332,7 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                 None
             };
 
-            let reuse = plan_file_reuse_in(
+            let mut reuse = plan_file_reuse_in(
                 &ReuseRequest {
                     out: &f,
                     out_len: orig_len,
@@ -3338,10 +3344,11 @@ async fn process_one_file(task: FileTask) -> std::result::Result<FileOutcome, St
                     offsets: &offsets_c,
                     in_place_hint: hint.as_ref(),
                     dest_positional_hint: dest_pos.as_deref(),
+                    max_open_sources: Some(max_open_sources),
                 },
                 &_scope._root,
             );
-            copy_coalesced_runs(&reuse.sources, &f, &chunks, &offsets_c, &reuse.plan)
+            copy_coalesced_runs_in(&mut reuse, &f, &chunks, &offsets_c, Some(&_scope._root))
                 .map_err(|e| format!("copy reuse {}: {e}", out_p.display()))?;
 
             let idx_handle = match idx_p {

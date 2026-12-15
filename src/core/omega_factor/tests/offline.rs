@@ -6374,3 +6374,114 @@ async fn payload_budget_releases_on_error_so_sibling_completes() {
     assert!(rep.depots[1].ok);
     assert_eq!(rep.depots[1].files_completed, 8);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn scattered_reuse_under_low_nofile_avoids_emfile_and_redownload() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Install 350 small old files (gid 100), then update to gid 200 where 4 new
+    // files reassemble all 350 chunks scattered across those 350 old files.
+    // Under RLIMIT_NOFILE = 300 in an isolated child process, 100% of chunks are
+    // reusable locally: zero HTTP requests and zero EMFILE failures should occur.
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    std::fs::create_dir_all(out.join(".DepotDownloader")).unwrap();
+
+    let mut old_files = Vec::new();
+    let mut new_chunks_per_file: [Vec<(ChunkId, u32, u32, u64)>; 4] = Default::default();
+    let mut new_bytes_per_file: [Vec<u8>; 4] = Default::default();
+    let mut old_offsets = [0u64; 4];
+
+    for i in 0..350usize {
+        let mut bytes = vec![0u8; 64];
+        bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        for (idx, b) in bytes[8..].iter_mut().enumerate() {
+            *b = ((i * 31 + idx) & 0xff) as u8;
+        }
+        let sha1: [u8; 20] = Sha1::digest(&bytes).into();
+        let cid = ChunkId(sha1);
+        let adler = SteamAdler32::compute(&bytes).0;
+        let rel = format!("old/s{i:03}.bin");
+        let full = out.join(&rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, &bytes).unwrap();
+        old_files.push(TestFile {
+            name: rel,
+            content: bytes.clone(),
+            chunks: vec![(cid, adler, 64, 0)],
+        });
+        let bucket = i % 4;
+        new_chunks_per_file[bucket].push((cid, adler, 64, old_offsets[bucket]));
+        old_offsets[bucket] += 64;
+        new_bytes_per_file[bucket].extend_from_slice(&bytes);
+    }
+    let old_manifest = serialize_manifest_for(&old_files, DEPOT_ID, 100);
+    std::fs::write(out.join(".DepotDownloader/731_100.manifest"), &old_manifest).unwrap();
+
+    let mut new_files = Vec::new();
+    for bucket in 0..4 {
+        new_files.push(TestFile {
+            name: format!("new/pack_{bucket}.bin"),
+            content: new_bytes_per_file[bucket].clone(),
+            chunks: new_chunks_per_file[bucket].clone(),
+        });
+    }
+    let new_manifest = serialize_manifest_for(&new_files, DEPOT_ID, 200);
+    let mpath = tmp.path().join("731_200.manifest");
+    std::fs::write(&mpath, &new_manifest).unwrap();
+
+    struct HttpCounter(Arc<AtomicUsize>);
+    impl wiremock::Respond for HttpCounter {
+        fn respond(&self, _req: &wiremock::Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(404)
+        }
+    }
+    let cdn = MockServer::start().await;
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .respond_with(HttpCounter(http_hits.clone()))
+        .mount(&cdn)
+        .await;
+
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", "ulimit -n 300; exec \"$@\"", "omega-nofile-test"])
+        .arg(env!("CARGO_BIN_EXE_omega_factor"))
+        .args([
+            "-app",
+            "480",
+            "-depot",
+            &DEPOT_ID.to_string(),
+            "-manifest",
+            "200",
+            "-manifestfile",
+            mpath.to_str().unwrap(),
+            "-dir",
+            out.to_str().unwrap(),
+            "-depotkey",
+            &hex(&KEY),
+            "-cdn-server",
+            &format!("http://{}", cdn.address()),
+        ]);
+    let output = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "expected scattered reuse to succeed under RLIMIT_NOFILE=300 (hits={})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        http_hits.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        http_hits.load(Ordering::SeqCst),
+        0,
+        "expected 0 redownload requests when all 350 chunks exist locally"
+    );
+    for (bucket, expected) in new_bytes_per_file.iter().enumerate() {
+        assert_eq!(
+            std::fs::read(out.join(format!("new/pack_{bucket}.bin"))).unwrap(),
+            *expected
+        );
+    }
+}

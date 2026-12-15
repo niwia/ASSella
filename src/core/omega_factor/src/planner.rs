@@ -1,10 +1,9 @@
 //! File planning, content-addressed reuse, and POSIX/Windows safe file ops.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 use crate::depot_config::DepotConfig;
 use crate::manifest::{DepotManifest, ManifestChunk, ManifestFile};
@@ -15,7 +14,53 @@ use crate::error::{OmegaError, Result};
 
 const HASH_READ_BUFFER: usize = 1 << 20;
 const REUSE_BUFFER_CAP: usize = 4 << 20;
-const MAX_REUSE_SOURCES: usize = 512;
+/// Logical source paths tracked per file (no FD held once evicted).
+const MAX_REUSE_SOURCES: usize = 4096;
+/// Ceiling on simultaneously open reuse-source FDs per planning worker.
+const MAX_REUSE_OPEN_HANDLES: usize = 32;
+/// Conservative per-worker open-handle fallback when RLIMIT_NOFILE is unknown.
+const DEFAULT_REUSE_OPEN_HANDLES: usize = 16;
+/// Headroom reserved for active `FILE_WINDOW` files, staging/idx/journal FDs,
+/// pinned `InstallRoot` dirs, and network sockets.
+const BASELINE_FD_HEADROOM: usize = 256;
+
+fn soft_nofile_limit() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let txt = std::fs::read_to_string("/proc/self/limits").ok()?;
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("Max open files") {
+                let soft = rest.split_whitespace().next()?;
+                if soft == "unlimited" {
+                    return None;
+                }
+                return soft.parse::<usize>().ok();
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn max_open_reuse_handles_for_limit(nofile: Option<usize>, concurrent_planners: usize) -> usize {
+    let workers = concurrent_planners.max(1);
+    match nofile {
+        Some(limit) => {
+            let slack = limit.saturating_sub(BASELINE_FD_HEADROOM);
+            // Leave half of spare descriptors above baseline for bursty
+            // sockets/opens across files and workers.
+            (slack / 2 / workers).clamp(1, MAX_REUSE_OPEN_HANDLES)
+        }
+        None => DEFAULT_REUSE_OPEN_HANDLES.min(MAX_REUSE_OPEN_HANDLES),
+    }
+}
+
+pub(crate) fn max_open_reuse_handles(concurrent_planners: usize) -> usize {
+    max_open_reuse_handles_for_limit(soft_nofile_limit(), concurrent_planners)
+}
 
 /// Normalize a manifest path (`\` -> `/`) and reject traversal (`..`), root
 /// prefixes, or empty components.
@@ -256,9 +301,148 @@ pub fn chunk_offsets(file: &ManifestFile) -> Vec<u64> {
     offsets
 }
 
+struct SourceSpec {
+    direct_path: PathBuf,
+    rel_path: Option<PathBuf>,
+}
+
+/// Bounded open-descriptor cache over logical local reuse sources.
+///
+/// Tracks source identities in `specs` up to `MAX_REUSE_SOURCES` while keeping
+/// at most `max_open` underlying `File` descriptors open simultaneously in an
+/// MRU/LRU cache. Eviction closes the old descriptor *before* opening a new
+/// one so concurrent planning passes never spike past `RLIMIT_NOFILE`.
+pub struct ReuseSourcePool {
+    specs: Vec<SourceSpec>,
+    by_key: HashMap<PathBuf, usize>,
+    open: HashMap<usize, File>,
+    lru: VecDeque<usize>,
+    max_open: usize,
+    target_missing: bool,
+    #[cfg(test)]
+    peak_open: usize,
+}
+
+impl ReuseSourcePool {
+    fn new(max_open: usize) -> Self {
+        Self {
+            specs: Vec::new(),
+            by_key: HashMap::new(),
+            open: HashMap::new(),
+            lru: VecDeque::new(),
+            max_open: max_open.max(1),
+            target_missing: false,
+            #[cfg(test)]
+            peak_open: 0,
+        }
+    }
+
+    fn touch_lru(&mut self, idx: usize) {
+        self.lru.retain(|&x| x != idx);
+        self.lru.push_front(idx);
+    }
+
+    fn evict_before_open(&mut self) {
+        while self.open.len() >= self.max_open {
+            let Some(victim) = self.lru.pop_back() else {
+                break;
+            };
+            self.open.remove(&victim);
+        }
+    }
+
+    fn insert_open(&mut self, idx: usize, file: File) {
+        self.open.insert(idx, file);
+        self.touch_lru(idx);
+        #[cfg(test)]
+        {
+            self.peak_open = self.peak_open.max(self.open.len());
+        }
+    }
+
+    fn register_direct(&mut self, path: PathBuf) -> usize {
+        if let Some(&idx) = self.by_key.get(&path) {
+            return idx;
+        }
+        let idx = self.specs.len();
+        self.by_key.insert(path.clone(), idx);
+        self.specs.push(SourceSpec {
+            direct_path: path,
+            rel_path: None,
+        });
+        idx
+    }
+
+    fn with_file<R>(
+        &mut self,
+        idx: usize,
+        root: Option<&crate::install_root::InstallRoot>,
+        f: impl FnOnce(&File) -> R,
+    ) -> io::Result<R> {
+        if self.open.contains_key(&idx) {
+            self.touch_lru(idx);
+            return Ok(f(&self.open[&idx]));
+        }
+        self.evict_before_open();
+        let file = {
+            let spec = &self.specs[idx];
+            match (&spec.rel_path, root) {
+                (Some(rel), Some(root)) => {
+                    let source = root.content(rel, false)?;
+                    open_regular_readonly_io(source.path())?
+                }
+                _ => open_regular_readonly_io(&spec.direct_path)?,
+            }
+        };
+        let out = f(&file);
+        self.insert_open(idx, file);
+        Ok(out)
+    }
+
+    fn ensure_cas_source(
+        &mut self,
+        abs: &Path,
+        rel: &Path,
+        root: Option<&crate::install_root::InstallRoot>,
+    ) -> Option<usize> {
+        if let Some(&idx) = self.by_key.get(abs) {
+            return Some(idx);
+        }
+        if self.specs.len() >= MAX_REUSE_SOURCES {
+            return None;
+        }
+        self.evict_before_open();
+        let file = if let Some(root) = root {
+            let source = root.content(rel, false).ok()?;
+            open_regular_readonly_io(source.path()).ok()?
+        } else {
+            open_regular_readonly_io(abs).ok()?
+        };
+        let idx = self.specs.len();
+        let key = abs.to_path_buf();
+        self.by_key.insert(key.clone(), idx);
+        self.specs.push(SourceSpec {
+            direct_path: key,
+            rel_path: Some(rel.to_path_buf()),
+        });
+        self.insert_open(idx, file);
+        Some(idx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_open_handles(&self) -> usize {
+        self.peak_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_sources(&self) -> usize {
+        self.specs.len()
+    }
+}
+
 pub struct ReusePlan {
     pub plan: Vec<ChunkSource>,
-    pub sources: Vec<Arc<File>>,
+    pub sources: ReuseSourcePool,
 }
 
 pub struct ReuseRequest<'a> {
@@ -279,6 +463,9 @@ pub struct ReuseRequest<'a> {
     /// and re-hashing every chunk of the existing file a second time; the
     /// assembled-file SHA-1 check after staging writes remains authoritative.
     pub dest_positional_hint: Option<&'a [bool]>,
+    /// Maximum simultaneous open source-file handles during planning/copying
+    /// (`None` infers dynamically from `RLIMIT_NOFILE`).
+    pub max_open_sources: Option<usize>,
 }
 
 pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
@@ -307,6 +494,7 @@ fn plan_file_reuse_with(
         offsets,
         in_place_hint,
         dest_positional_hint,
+        max_open_sources,
     } = *req;
     let cap = chunks
         .iter()
@@ -317,18 +505,14 @@ fn plan_file_reuse_with(
     let mut buf = vec![0u8; cap];
     let unidentified = [0u8; 20];
 
+    let max_open = max_open_sources.unwrap_or_else(|| max_open_reuse_handles(1));
     let mut plan = Vec::with_capacity(chunks.len());
-    let mut sources: Vec<Arc<File>> = Vec::new();
-    let mut by_path: HashMap<PathBuf, usize> = HashMap::new();
+    let mut sources = ReuseSourcePool::new(max_open);
 
-    // Existing destination file (when staging to a separate .part file).
+    // Existing destination file (registered lazily so fresh installs / all-false
+    // probes perform zero opens until a chunk actually reads or copies from it).
     let target_src = if dest_path != output_path {
-        open_regular_readonly(dest_path).map(|f| {
-            let idx = sources.len();
-            sources.push(Arc::new(f));
-            by_path.insert(dest_path.to_path_buf(), idx);
-            idx
-        })
+        Some(sources.register_direct(dest_path.to_path_buf()))
     } else {
         None
     };
@@ -359,7 +543,16 @@ fn plan_file_reuse_with(
         if let Some(ti) = target_src {
             let positional_match = match dest_positional_hint.and_then(|h| h.get(chunk_idx)) {
                 Some(&hinted) => hinted,
-                None => chunk_matches(&sources[ti], &mut buf[..size], offset, id),
+                None if sources.target_missing => false,
+                None => match sources
+                    .with_file(ti, None, |f| chunk_matches(f, &mut buf[..size], offset, id))
+                {
+                    Ok(matched) => matched,
+                    Err(_) => {
+                        sources.target_missing = true;
+                        false
+                    }
+                },
             };
             if positional_match {
                 plan.push(ChunkSource::CopyFrom {
@@ -375,10 +568,13 @@ fn plan_file_reuse_with(
             if loc.size as usize == size {
                 let abs = install_dir.join(&loc.rel_path);
                 if abs != output_path {
-                    if let Some(idx) =
-                        open_source(&abs, &loc.rel_path, root, &mut sources, &mut by_path)
-                    {
-                        if chunk_matches(&sources[idx], &mut buf[..size], loc.offset, id) {
+                    if let Some(idx) = sources.ensure_cas_source(&abs, &loc.rel_path, root) {
+                        let matched = sources
+                            .with_file(idx, root, |f| {
+                                chunk_matches(f, &mut buf[..size], loc.offset, id)
+                            })
+                            .unwrap_or(false);
+                        if matched {
                             plan.push(ChunkSource::CopyFrom {
                                 source: idx,
                                 src_offset: loc.offset,
@@ -399,11 +595,20 @@ fn plan_file_reuse_with(
 /// Coalesce contiguous `CopyFrom` chunks from the same source file into larger
 /// copy runs to minimize pread/pwrite syscall overhead.
 pub fn copy_coalesced_runs(
-    sources: &[Arc<File>],
+    reuse: &mut ReusePlan,
     out: &File,
     chunks: &[ManifestChunk],
     offsets: &[u64],
-    plan: &[ChunkSource],
+) -> io::Result<u64> {
+    copy_coalesced_runs_in(reuse, out, chunks, offsets, None)
+}
+
+pub(crate) fn copy_coalesced_runs_in(
+    reuse: &mut ReusePlan,
+    out: &File,
+    chunks: &[ManifestChunk],
+    offsets: &[u64],
+    root: Option<&crate::install_root::InstallRoot>,
 ) -> io::Result<u64> {
     struct Run {
         src_idx: usize,
@@ -414,7 +619,7 @@ pub fn copy_coalesced_runs(
 
     let mut runs: Vec<Run> = Vec::new();
     for (i, c) in chunks.iter().enumerate() {
-        if let ChunkSource::CopyFrom { source, src_offset } = plan[i] {
+        if let ChunkSource::CopyFrom { source, src_offset } = reuse.plan[i] {
             let dst_off = offsets[i];
             let sz = c.uncompressed_size as usize;
             if let Some(last) = runs.last_mut() {
@@ -436,18 +641,27 @@ pub fn copy_coalesced_runs(
         }
     }
 
+    // Group runs by source index so each source file is read in a single pass
+    // even when low descriptor limits restrict `max_open` to 1.
+    runs.sort_by_key(|r| (r.src_idx, r.src_off, r.dst_off));
+
     let max_len = runs.iter().map(|r| r.len).max().unwrap_or(0);
     let mut buf = vec![0u8; max_len];
     let mut copied_bytes = 0u64;
     for r in runs {
-        pread_exact(&sources[r.src_idx], &mut buf[..r.len], r.src_off)?;
+        reuse
+            .sources
+            .with_file(r.src_idx, root, |src| {
+                pread_exact(src, &mut buf[..r.len], r.src_off)
+            })
+            .and_then(|res| res)?;
         pwrite_all(out, &buf[..r.len], r.dst_off)?;
         copied_bytes += r.len as u64;
     }
     Ok(copied_bytes)
 }
 
-fn open_regular_readonly(path: &Path) -> Option<File> {
+fn open_regular_readonly_io(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -457,33 +671,18 @@ fn open_regular_readonly(path: &Path) -> Option<File> {
             (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
         );
     }
-    let file = options.open(path).ok()?;
-    file.metadata().ok()?.is_file().then_some(file)
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reuse source is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
-fn open_source(
-    path: &Path,
-    rel: &Path,
-    root: Option<&crate::install_root::InstallRoot>,
-    sources: &mut Vec<Arc<File>>,
-    by_path: &mut HashMap<PathBuf, usize>,
-) -> Option<usize> {
-    if let Some(&i) = by_path.get(path) {
-        return Some(i);
-    }
-    if sources.len() >= MAX_REUSE_SOURCES {
-        return None;
-    }
-    let f = if let Some(root) = root {
-        let source = root.content(rel, false).ok()?;
-        open_regular_readonly(source.path())?
-    } else {
-        open_regular_readonly(path)?
-    };
-    let idx = sources.len();
-    sources.push(Arc::new(f));
-    by_path.insert(path.to_path_buf(), idx);
-    Some(idx)
+fn open_regular_readonly(path: &Path) -> Option<File> {
+    open_regular_readonly_io(path).ok()
 }
 
 fn chunk_matches(f: &File, buf: &mut [u8], off: u64, id: &[u8; 20]) -> bool {
@@ -1186,9 +1385,95 @@ mod tests {
             offsets: &offsets,
             in_place_hint: None,
             dest_positional_hint: Some(&[true, false]),
+            max_open_sources: None,
         });
         assert!(matches!(plan.plan[0], ChunkSource::CopyFrom { .. }));
         assert_eq!(plan.plan[1], ChunkSource::Fetch);
+        // Trusting the positional hint avoids opening dest during planning.
+        assert_eq!(plan.sources.peak_open_handles(), 0);
+    }
+
+    #[test]
+    fn reuse_handle_pool_bounds_concurrent_fds_and_preserves_full_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let install_dir = dir.path();
+        let out_part = install_dir.join("assembled.part");
+        let dest = install_dir.join("assembled.bin");
+
+        let mut cas = Cas::new();
+        let mut chunks = Vec::new();
+        let mut offsets = Vec::new();
+        let mut expected = Vec::new();
+        // 40 distinct source files with a strict cap of 4 open handles.
+        for i in 0..40usize {
+            let payload = format!("chunk-{i:03}-data").into_bytes();
+            let rel = PathBuf::from(format!("old/f{i:02}.bin"));
+            let full = install_dir.join(&rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, &payload).unwrap();
+            let sha1: [u8; 20] = Sha1::digest(&payload).into();
+            cas.insert(
+                sha1,
+                CasLoc {
+                    rel_path: rel,
+                    offset: 0,
+                    size: payload.len() as u32,
+                },
+            );
+            chunks.push(ManifestChunk {
+                id: ChunkId(sha1),
+                checksum: 0,
+                offset: Some(expected.len() as u64),
+                compressed_size: Some(payload.len() as u32),
+                uncompressed_size: payload.len() as u32,
+            });
+            offsets.push(expected.len() as u64);
+            expected.extend_from_slice(&payload);
+        }
+
+        let out = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&out_part)
+            .unwrap();
+        out.set_len(expected.len() as u64).unwrap();
+
+        let mut reuse = plan_file_reuse(&ReuseRequest {
+            out: &out,
+            out_len: 0,
+            dest_path: &dest,
+            output_path: &out_part,
+            install_dir,
+            cas: &cas,
+            chunks: &chunks,
+            offsets: &offsets,
+            in_place_hint: None,
+            dest_positional_hint: None,
+            max_open_sources: Some(4),
+        });
+        assert!(reuse
+            .plan
+            .iter()
+            .all(|s| matches!(s, ChunkSource::CopyFrom { .. })));
+        assert_eq!(reuse.sources.registered_sources(), 41);
+        assert_eq!(reuse.sources.peak_open_handles(), 4);
+
+        let copied = copy_coalesced_runs(&mut reuse, &out, &chunks, &offsets).unwrap();
+        assert_eq!(copied, expected.len() as u64);
+        assert!(reuse.sources.peak_open_handles() <= 4);
+        drop(out);
+        assert_eq!(std::fs::read(&out_part).unwrap(), expected);
+
+        // Adaptive NOFILE budgeting scales safely across low-limit and capable hosts.
+        assert_eq!(max_open_reuse_handles_for_limit(Some(256), 8), 1);
+        assert_eq!(max_open_reuse_handles_for_limit(Some(1024), 16), 24);
+        assert_eq!(max_open_reuse_handles_for_limit(Some(1_048_576), 16), 32);
+        assert_eq!(
+            max_open_reuse_handles_for_limit(None, 8),
+            DEFAULT_REUSE_OPEN_HANDLES
+        );
     }
 
     #[test]
