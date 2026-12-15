@@ -19,8 +19,13 @@ credential-bearing ``proxy_url`` field is excluded from ``repr`` so a
 record can never leak it into a log line by accident.
 """
 
+import logging
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -150,3 +155,166 @@ class PreparedDownload:
         yield self.commands
         yield list(self.skipped_depots)
         yield self.depot_sizes
+
+
+@dataclass(frozen=True)
+class DownloadPlanPreview:
+    """Read-only pre-download plan summary from ``omega_plan``.
+
+    Byte fields mirror the Rust ``PlanReport`` JSON names. ``unknown_legacy``
+    carries depot ids as strings (the Rust side emits u32s; coerced here).
+    """
+
+    fetch_wire_bytes: int
+    total_bytes: int
+    reused_bytes: int
+    skipped_bytes: int
+    staging_peak_bytes: int
+    would_remove: Tuple[str, ...] = ()
+    pruning_deferred: bool = False
+    unknown_legacy: Tuple[str, ...] = ()
+
+
+def format_plan_preview_line(preview: DownloadPlanPreview) -> str:
+    """One-line human summary of a plan preview for progress/dialog text."""
+    from utils.text_format import format_size
+
+    base = f"Plan: {format_size(preview.fetch_wire_bytes)} to download"
+    clauses = []
+    if preview.reused_bytes > 0:
+        clauses.append(f"{format_size(preview.reused_bytes)} reused locally")
+    if preview.skipped_bytes > 0:
+        clauses.append(f"{format_size(preview.skipped_bytes)} up-to-date")
+    if preview.would_remove:
+        clauses.append(f"{len(preview.would_remove)} old file(s) to remove")
+    if preview.pruning_deferred:
+        clauses.append("pruning deferred (selective)")
+    # Peak staging is shown when it differs from the headline wire number,
+    # or when it is the only extra information (fresh install: peak == fetch).
+    if preview.staging_peak_bytes > 0 and (
+        preview.staging_peak_bytes != preview.fetch_wire_bytes or not clauses
+    ):
+        clauses.append(f"peak staging: {format_size(preview.staging_peak_bytes)}")
+    if clauses:
+        return f"{base} ({'; '.join(clauses)})"
+    return base
+
+
+def _preview_int(value) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _preview_strs(value) -> Tuple[str, ...]:
+    if isinstance(value, (list, tuple)):
+        return tuple(str(v) for v in value)
+    return ()
+
+
+def _parse_plan_preview(res) -> Optional[DownloadPlanPreview]:
+    if not (getattr(res, "ok", False) and isinstance(getattr(res, "data", None), dict)):
+        logger.debug(
+            f"[PreparedDownload] Plan preview miss kind={getattr(res, 'error_kind', None)} "
+            f"detail={getattr(res, 'detail', '')}"
+        )
+        return None
+    data = res.data
+    return DownloadPlanPreview(
+        fetch_wire_bytes=_preview_int(data.get("fetch_wire_bytes")),
+        total_bytes=_preview_int(data.get("total_bytes")),
+        reused_bytes=_preview_int(data.get("reused_bytes")),
+        skipped_bytes=_preview_int(data.get("skipped_bytes")),
+        staging_peak_bytes=_preview_int(data.get("staging_peak_bytes")),
+        would_remove=_preview_strs(data.get("would_remove")),
+        pruning_deferred=bool(data.get("pruning_deferred", False)),
+        unknown_legacy=_preview_strs(data.get("unknown_legacy")),
+    )
+
+
+def run_plan_preview(
+    prepared,
+    *,
+    app_id=None,
+    cancel_event=None,
+    timeout=15.0,
+) -> Optional[DownloadPlanPreview]:
+    """Best-effort read-only plan preview over prepared records.
+
+    Returns ``None`` (never raises) when a preview is not applicable or
+    the worker call fails: no depots, any depot carrying ``validate``
+    (verify jobs already hash everything), a depot without a manifest
+    file, or no download dir. Distinct per-depot filelists are unioned
+    into one temp file for the single worker invocation.
+    """
+    try:
+        if not prepared or not prepared.depots:
+            logger.debug("[PreparedDownload] Plan preview skipped: no prepared depots")
+            return None
+        depots = list(prepared.depots)
+        if any(d.validate for d in depots):
+            logger.debug("[PreparedDownload] Plan preview skipped: validate depot(s) present")
+            return None
+        for d in depots:
+            if not d.manifest_file_path:
+                logger.debug(
+                    f"[PreparedDownload] Plan preview skipped: depot {d.depot_id} has no manifest file"
+                )
+                return None
+        out_dir = prepared.download_dir or depots[0].download_dir
+        if not out_dir:
+            logger.debug("[PreparedDownload] Plan preview skipped: no download dir")
+            return None
+
+        from core.omega_query import omega_plan
+
+        def _call(filelist):
+            kw = {}
+            keys_path = prepared.keys_path
+            if keys_path:
+                kw["depotkeys_file"] = keys_path
+            return omega_plan(
+                out_dir,
+                [str(d.depot_id) for d in depots],
+                manifest_files=[d.manifest_file_path for d in depots],
+                app_id=app_id,
+                filelist=filelist,
+                validate=False,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                **kw,
+            )
+
+        paths = list(
+            dict.fromkeys(d.filelist_path for d in depots if d.filelist_path)
+        )
+        if len(paths) <= 1:
+            return _parse_plan_preview(_call(paths[0] if paths else None))
+
+        lines = []
+        seen = set()
+        for path in paths:
+            try:
+                text = Path(path).read_text(encoding="utf-8", errors="replace")
+            except OSError as e:
+                logger.warning(
+                    f"[PreparedDownload] Could not read per-depot filelist {path}: {e}; skipping its entries"
+                )
+                continue
+            for line in text.splitlines():
+                line = line.strip()
+                if line and line not in seen:
+                    seen.add(line)
+                    lines.append(line)
+        with tempfile.TemporaryDirectory() as td:
+            union_path = Path(td) / "union_filelist.txt"
+            union_path.write_text(
+                "".join(f"{line}\n" for line in lines), encoding="utf-8"
+            )
+            return _parse_plan_preview(_call(str(union_path)))
+    except Exception as e:
+        logger.debug(f"[PreparedDownload] Plan preview failed: {e}")
+        return None
