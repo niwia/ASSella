@@ -264,6 +264,59 @@ class TestOmegaBuildersAndLabels(unittest.TestCase):
         self.assertNotIn("max_downloads", fs.reads)
         self.assertNotIn("auto_max_downloads", fs.reads)
 
+    def test_build_argv_unions_distinct_per_depot_filelists(self):
+        fl1 = Path(self.tmp) / "fl1.txt"
+        fl1.write_text("a.dll\nshared.dll\n", encoding="utf-8")
+        fl2 = Path(self.tmp) / "fl2.txt"
+        fl2.write_text("b.dll\nshared.dll\n", encoding="utf-8")
+
+        def depot(did, gid, fl):
+            return PreparedDepot(
+                depot_id=did,
+                manifest_id=gid,
+                manifest_file_path=f"{did}_{gid}.manifest",
+                depot_keys_path="k.txt",
+                download_dir=self.out_dir,
+                filelist_path=str(fl),
+            )
+
+        prepared = PreparedDownload(
+            depots=(depot("481", "999", fl1), depot("229006", "888", fl2)),
+            app_id="480",
+            download_dir=self.out_dir,
+        )
+        task = OmegaDownloadTask()
+        task.download_dir = self.out_dir
+        argv = task._build_argv(
+            "/bin/omega", {"appid": "480"}, prepared, None, None,
+            speed_limit_bps=0,
+        )
+        try:
+            self.assertEqual(argv.count("-filelist"), 1)
+            union_path = argv[argv.index("-filelist") + 1]
+            self.assertEqual(
+                Path(union_path).read_text(encoding="utf-8").splitlines(),
+                ["a.dll", "shared.dll", "b.dll"],
+            )
+            self.assertEqual(task._union_filelist_path, union_path)
+        finally:
+            union_path = getattr(task, "_union_filelist_path", None)
+            if union_path and os.path.exists(union_path):
+                os.unlink(union_path)
+
+        # Identical per-depot path passes through untouched (no union file).
+        prepared_shared = PreparedDownload(
+            depots=(depot("481", "999", fl1), depot("229006", "888", fl1)),
+            app_id="480",
+            download_dir=self.out_dir,
+        )
+        argv = task._build_argv(
+            "/bin/omega", {"appid": "480"}, prepared_shared, None, None,
+            speed_limit_bps=0,
+        )
+        self.assertEqual(argv.count("-filelist"), 1)
+        self.assertEqual(argv[argv.index("-filelist") + 1], str(fl1))
+
     def test_fresh_argv_explicit_zero_and_settings_fallback(self):
         task = OmegaDownloadTask()
         task.download_dir = self.out_dir

@@ -487,6 +487,63 @@ class SelectedFilesForwardingTests(unittest.TestCase):
             mf_path.unlink(missing_ok=True)
 
 
+class PerDepotPrepTests(unittest.TestCase):
+    def test_prepare_skips_intact_sibling_and_uses_per_depot_filelist(self):
+        from core.tasks.download_depots_task import DownloadDepotsTask
+
+        task = DownloadDepotsTask()
+        mf_dir = Path(tempfile.gettempdir()) / "mistwalker_manifests"
+        mf_dir.mkdir(parents=True, exist_ok=True)
+        mf481 = mf_dir / "481_222.manifest"
+        mf229006 = mf_dir / "229006_555.manifest"
+        mf481.write_bytes(_make_manifest_bytes(481, 222))
+        mf229006.write_bytes(_make_manifest_bytes(229006, 555))
+        game_data = {
+            "appid": "480",
+            "branch": "public",
+            "job_type": "verify",
+            "manifests": {"481": "222", "229006": "555"},
+            "depots": {
+                "481": {"size": "1000", "key": "ab" * 32},
+                "229006": {"size": "1000", "key": "cd" * 32},
+            },
+            # Flat list must be ignored while the by-depot mapping is active.
+            "selected_files_list": ["union.dll"],
+            "selected_files_by_depot": {"481": ["a.dll"], "229006": []},
+        }
+        try:
+            with patch(
+                "core.tasks.download_depots_task.get_dotnet_path",
+                return_value="dotnet",
+            ), patch(
+                "core.morrenus_api.generate_single_manifest",
+                side_effect=lambda d, g, **kw: (
+                    _make_manifest_bytes(int(d), int(g)),
+                    None,
+                ),
+            ):
+                prepared = task._prepare_downloads(
+                    game_data, ["481", "229006"], "/tmp"
+                )
+            self.assertEqual([d.depot_id for d in prepared.depots], ["481"])
+            depot = prepared.depots[0]
+            self.assertIsNotNone(depot.filelist_path)
+            lines = Path(depot.filelist_path).read_text().splitlines()
+            self.assertEqual(lines, ["a.dll"])
+            commands = prepared.commands
+            self.assertEqual(len(commands), 1)
+            self.assertIn("-filelist", commands[0])
+            self.assertEqual(
+                commands[0][commands[0].index("-filelist") + 1],
+                depot.filelist_path,
+            )
+            self.assertIn("-validate", commands[0])
+        finally:
+            task._cleanup_temp_files()
+            mf481.unlink(missing_ok=True)
+            mf229006.unlink(missing_ok=True)
+
+
 class AuditResultDedupTests(unittest.TestCase):
     def test_dedup_preserves_order(self):
         result = VerifyAuditResult(

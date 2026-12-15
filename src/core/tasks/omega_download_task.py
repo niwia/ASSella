@@ -1772,6 +1772,12 @@ class OmegaDownloadTask(QObject):
                 except OSError as keys_err:
                     logger.debug(f"[OmegaTask] Resume keys cleanup skipped: {keys_err}")
                 self._resume_keys_path = None
+            if getattr(self, "_union_filelist_path", None):
+                try:
+                    os.unlink(self._union_filelist_path)
+                except OSError as union_err:
+                    logger.debug(f"[OmegaTask] Union filelist cleanup skipped: {union_err}")
+                self._union_filelist_path = None
             try:
                 helper._cleanup_stealth_proxy()
             except Exception as err:
@@ -2333,6 +2339,61 @@ class OmegaDownloadTask(QObject):
             )
         return argv
 
+    def _union_filelist_paths(self, prepared):
+        """Single job-wide ``-filelist`` for the multi-depot worker invocation.
+
+        Identical per-depot paths pass through untouched. Distinct paths
+        are unioned (dedup, first-seen order) into one temp file tracked
+        on ``self._union_filelist_path`` for run() cleanup. Unreadable
+        per-depot files are logged and skipped (their entries are lost —
+        better than failing the launch); a union write failure falls
+        back to the first per-depot path.
+        """
+        paths = [d.filelist_path for d in prepared.depots if d.filelist_path]
+        if not paths:
+            return None
+        if len(set(paths)) == 1:
+            return paths[0]
+        lines = []
+        seen = set()
+        for path in paths:
+            try:
+                text = Path(path).read_text(encoding="utf-8", errors="replace")
+            except OSError as e:
+                logger.warning(
+                    f"[OmegaTask] Could not read per-depot filelist {path}: {e}; skipping its entries"
+                )
+                continue
+            for line in text.splitlines():
+                line = line.strip()
+                if line and line not in seen:
+                    seen.add(line)
+                    lines.append(line)
+        previous = getattr(self, "_union_filelist_path", None)
+        if previous:
+            try:
+                os.unlink(previous)
+            except OSError as e:
+                logger.debug(f"[OmegaTask] Previous union filelist cleanup skipped: {e}")
+            self._union_filelist_path = None
+        try:
+            fd, union_path = tempfile.mkstemp(
+                prefix="omega_union_filelist_", suffix=".txt"
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                for line in lines:
+                    fh.write(line + "\n")
+        except OSError as e:
+            logger.warning(
+                f"[OmegaTask] Could not write union filelist: {e}; falling back to first per-depot filelist"
+            )
+            return paths[0]
+        self._union_filelist_path = union_path
+        logger.info(
+            f"[OmegaTask] Unioned {len(paths)} per-depot filelists into {union_path} ({len(lines)} entries)"
+        )
+        return union_path
+
     def _build_argv(
         self, binary, game_data, prepared, proxy_url, settings, intent_path=None,
         allow_direct_resume=False, speed_limit_bps=None,
@@ -2356,9 +2417,7 @@ class OmegaDownloadTask(QObject):
         # (shared keys/filelist, first requested cell, any validate /
         # lancache).
         keys_path = prepared.keys_path
-        filelist = next(
-            (d.filelist_path for d in prepared.depots if d.filelist_path), None
-        )
+        filelist = self._union_filelist_paths(prepared)
         cellid = next((d.cell_id for d in prepared.depots if d.cell_id), 0)
         validate = any(d.validate for d in prepared.depots)
         use_lancache = any(d.use_lancache for d in prepared.depots)

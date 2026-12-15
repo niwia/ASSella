@@ -1,5 +1,6 @@
 import logging
 import os
+from collections.abc import Mapping
 from pathlib import Path
 import hashlib
 import random
@@ -1516,6 +1517,15 @@ class DownloadDepotsTask(QObject):
         prepared_depots: List[PreparedDepot] = []
         skipped_depots = []
 
+        # Per-depot selective repair (audit-stamped): when the mapping has
+        # any affected depot, depots absent/empty in it are intact siblings
+        # and are skipped entirely (not prepared, not failed).
+        selected_by_depot = game_data.get("selected_files_by_depot")
+        by_depot_active = isinstance(selected_by_depot, Mapping) and any(
+            isinstance(v, (list, tuple)) and len(v) > 0
+            for v in selected_by_depot.values()
+        )
+
         for depot_id in selected_depots:
             depot_id_str = str(depot_id)
             # 1. Primary: check explicit manifest_overrides
@@ -1915,7 +1925,17 @@ class DownloadDepotsTask(QObject):
             self._requested_cell_id = int(cell_id or 0)
 
             # 5. Selective files list support (-filelist)
-            selected_files = game_data.get("selected_files_list")
+            if by_depot_active:
+                depot_entries = selected_by_depot.get(str(depot_id), [])
+                if not isinstance(depot_entries, (list, tuple)) or len(depot_entries) == 0:
+                    # Intact sibling (or not an audit target): nothing to
+                    # repair in this depot. Absent from the mapping means
+                    # no affected files (the audit stamps every target).
+                    logger.info(f"[DownloadDepotsTask] Skipping depot {depot_id}: no affected files to repair")
+                    continue
+                selected_files = list(depot_entries)
+            else:
+                selected_files = game_data.get("selected_files_list")
             filelist_path = None
             if selected_files is not None:
                 # Per-attempt exclusive filelist; a write or parse failure is FATAL
