@@ -33,6 +33,7 @@ from core.verify_flow import (  # noqa: E402
     VerifySession,
     run_readonly_verify_audit,
 )
+from ui.dialogs.library import actions as library_actions  # noqa: E402
 
 BUNDLE_KEY = "aa" * 32
 DKM_KEY_481 = "bb" * 32
@@ -371,6 +372,119 @@ class VerifySessionAuditTests(unittest.TestCase):
         self.assertNotIn("selected_files_list", gd)
         values = [v for _label, v in host.asked[0].choices]
         self.assertEqual(values, ["repair_all", "full", "cancel"])
+
+
+class StartVerifySessionAuditorTests(unittest.TestCase):
+    def test_start_verify_session_passes_auditor(self):
+        captured = {}
+
+        class FakeSession:
+            def __init__(self, *args, **kwargs):
+                captured["args"] = args
+                captured["kwargs"] = kwargs
+
+            def start(self):
+                captured["started"] = True
+
+        fake_self = object.__new__(library_actions.LibraryActionsMixin)
+        game_data = {"appid": "480", "install_path": "/tmp/install"}
+        with patch.object(
+            library_actions,
+            "_resolve_verify_install_dir",
+            return_value="/tmp/install",
+        ), patch("core.verify_flow.VerifySession", FakeSession):
+            fake_self._start_verify_session(
+                "480", "public", "Test Game", game_data, None, "bundle.zip"
+            )
+        self.assertTrue(captured.get("started"))
+        self.assertIs(captured["kwargs"]["auditor"], run_readonly_verify_audit)
+
+
+def _make_manifest_bytes(depot_id: int, manifest_id: int) -> bytes:
+    def _varint(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            out.append(b | 0x80 if v else b)
+            if not v:
+                return bytes(out)
+
+    mapping = (
+        _varint((1 << 3) | 2)
+        + _varint(len(b"bin/game.exe"))
+        + b"bin/game.exe"
+        + _varint((2 << 3) | 0)
+        + b"\x00"
+    )
+    payload = _varint((1 << 3) | 2) + _varint(len(mapping)) + mapping
+    meta = (
+        _varint((1 << 3) | 0)
+        + _varint(int(depot_id))
+        + _varint((2 << 3) | 0)
+        + _varint(int(manifest_id))
+    )
+    return (
+        b"\xd0\x17\xf6\x71"
+        + len(payload).to_bytes(4, "little")
+        + payload
+        + b"\xbe\x12\x48\x1f"
+        + len(meta).to_bytes(4, "little")
+        + meta
+        + b"\x17\xb8\x81\x1b\x00\x00\x00\x00"
+        + b"\xab\x15\xc4\x32"
+    )
+
+
+class SelectedFilesForwardingTests(unittest.TestCase):
+    """selected_files_list stamped by the audit must reach PreparedDepot.
+
+    Seam pinned: DownloadDepotsTask._prepare_downloads (the first hop that
+    materializes game_data into structured records) — it must turn
+    game_data["selected_files_list"] into PreparedDepot.filelist_path with
+    normalized lines, and render -validate/-filelist into the DDM argv.
+    The upstream hops (session stamp -> metadata dict copy -> job queue
+    JSON round-trip -> task-manager merge) carry the key verbatim by
+    construction (traced in the commit report).
+    """
+
+    def test_prepare_downloads_builds_filelist_from_game_data(self):
+        from core.tasks.download_depots_task import DownloadDepotsTask
+
+        task = DownloadDepotsTask()
+        valid_mf = _make_manifest_bytes(481, 222)
+        mf_dir = Path(tempfile.gettempdir()) / "mistwalker_manifests"
+        mf_dir.mkdir(parents=True, exist_ok=True)
+        mf_path = mf_dir / "481_222.manifest"
+        mf_path.write_bytes(valid_mf)
+        game_data = {
+            "appid": "480",
+            "branch": "public",
+            "job_type": "verify",
+            "manifests": {"481": "222"},
+            "depots": {"481": {"size": "1000", "key": "ab" * 32}},
+            "selected_files_list": ["bin\\game.exe", "data/file.txt"],
+        }
+        try:
+            with patch(
+                "core.tasks.download_depots_task.get_dotnet_path",
+                return_value="dotnet",
+            ), patch(
+                "core.morrenus_api.generate_single_manifest",
+                return_value=(valid_mf, None),
+            ):
+                prepared = task._prepare_downloads(game_data, ["481"], "/tmp")
+            depot = prepared.depots[0]
+            self.assertTrue(depot.validate)
+            self.assertIsNotNone(depot.filelist_path)
+            lines = Path(depot.filelist_path).read_text().splitlines()
+            self.assertEqual(lines, ["bin/game.exe", "data/file.txt"])
+            argv = depot.to_ddm_argv("dotnet", "DepotDownloader.dll", "480")
+            self.assertIn("-validate", argv)
+            self.assertEqual(argv[argv.index("-filelist") + 1], depot.filelist_path)
+        finally:
+            task._cleanup_temp_files()
+            mf_path.unlink(missing_ok=True)
 
 
 class AuditResultDedupTests(unittest.TestCase):

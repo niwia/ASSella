@@ -3082,11 +3082,14 @@ class LibraryActionsMixin:
             game_data = dict(game_data)
             game_data["install_path"] = verified_dir
 
-        from core.verify_flow import VerifySession
+        from core.verify_flow import VerifySession, run_readonly_verify_audit
 
         host = _LibraryVerifyHost(self, app_id, branch, name, dialog)
+        # Unconditional: the audit is read-only and returns None when
+        # unavailable (no binary/state), falling through to normal submit.
         VerifySession(
-            app_id, branch, name, game_data, fpath, host=host
+            app_id, branch, name, game_data, fpath, host=host,
+            auditor=run_readonly_verify_audit,
         ).start()
 
     def _cancel_verify_fetch(self, app_id: str, dialog) -> None:
