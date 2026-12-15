@@ -15,6 +15,7 @@ No Qt imports: safe to use from headless workers and tests.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import threading
 import urllib.parse
@@ -22,6 +23,8 @@ from dataclasses import dataclass
 from typing import Optional
 
 from core.download_engine import find_omega_binary
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "OmegaQueryResult",
@@ -75,12 +78,12 @@ def _watch_cancel(proc: subprocess.Popen, cancel_event) -> None:
     try:
         stdin.write('{"cmd":"cancel"}\n')
         stdin.flush()
-    except (BrokenPipeError, OSError, ValueError):
-        pass
+    except (BrokenPipeError, OSError, ValueError) as exc:
+        logger.debug("omega_query cancel-notify write failed: %s", exc)
     try:
         stdin.close()
-    except (BrokenPipeError, OSError, ValueError):
-        pass
+    except (BrokenPipeError, OSError, ValueError) as exc:
+        logger.debug("omega_query cancel-notify close failed: %s", exc)
 
 
 def run_omega_json(
