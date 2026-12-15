@@ -633,7 +633,7 @@ class ShellNavigationTests(unittest.TestCase):
 
     # -- default window size / compact resize retained -----------------------------------
 
-    def test_default_window_size_800x540_both_paths_and_compact_retained(self):
+    def test_default_window_size_800x486_both_paths_and_compact_retained(self):
         from unittest.mock import patch
 
         from PyQt6.QtCore import QRect
@@ -647,14 +647,14 @@ class ShellNavigationTests(unittest.TestCase):
 
         with patch.object(QApplication, "primaryScreen", return_value=_Screen()):
             mw._setup_window_properties()
-        self.assertEqual((mw.width(), mw.height()), (800, 540))
+        self.assertEqual((mw.width(), mw.height()), (800, 486))
 
         with patch.object(QApplication, "primaryScreen", return_value=None):
             mw._setup_window_properties()
-        self.assertEqual((mw.width(), mw.height()), (800, 540))
+        self.assertEqual((mw.width(), mw.height()), (800, 486))
 
-        # Compact stays reachable: nothing forces the 540 default back.
-        self.assertLess(mw.minimumHeight(), 540)
+        # Compact stays reachable: nothing forces the 486 default back.
+        self.assertLess(mw.minimumHeight(), 486)
         mw.resize(800, 410)
         self.app.processEvents()
         self.assertEqual((mw.width(), mw.height()), (800, 410))
@@ -2091,11 +2091,11 @@ class ShellNavigationTests(unittest.TestCase):
             )
             self.app.processEvents()
             self.assertTrue(mw.downloads_bar.isVisible())
-            # Flat-bar progress: % label + hard-stop gradient fill at 55%,
+            # Flat-bar progress: % label + solid accent fill at 55%,
             # square corners (radius 0) at the unchanged 56px height.
             self.assertEqual(mw.downloads_bar_percent.text(), "55%")
             self.assertEqual(mw._downloads_bar_fill_percent, 55)
-            self.assertIn("stop:0.55", mw.downloads_bar.styleSheet())
+            self.assertNotIn("qlineargradient", mw.downloads_bar.styleSheet().lower())
             self.assertIn("border-radius: 0px", mw.downloads_bar.styleSheet())
             self.assertEqual(mw.downloads_bar.height(), 56)
             self.assertTrue(mw.dashboard_widget.isVisible())

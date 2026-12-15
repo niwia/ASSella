@@ -363,7 +363,7 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertIn("2 queued", mw.downloads_bar.accessibleDescription())
         self.assertTrue(mw.downloads_bar.isVisible())
         self.assertEqual(mw._downloads_bar_fill_percent, 42)
-        self.assertIn("stop:0.42", mw.downloads_bar.styleSheet())
+        self.assertNotIn("qlineargradient", mw.downloads_bar.styleSheet().lower())
         # Rendering alone must not build the lazy surface.
         self.assertIsNone(mw.downloads_surface)
         # Inline controls are the hit target at their centres and act
@@ -772,14 +772,16 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertEqual(mw._downloads_artwork_shown, None)
         self.assertEqual(icon.accessibleName(), "Download")
         self.assertIn("transparent", mw.downloads_bar_wrapper.styleSheet().lower())
-        # Flat square-cornered bar (height 56 -> radius 0) whose whole
-        # background is the hard-stop progress gradient on the accent fallback.
+        # Flat square-cornered edge-to-edge bar (height 56 -> radius 0)
+        # with one solid accent background and no border.
         self.assertIn("border-radius: 0px", mw.downloads_bar.styleSheet().lower())
         self.assertNotIn("border-radius: 28px", mw.downloads_bar.styleSheet().lower())
-        self.assertIn("qlineargradient", mw.downloads_bar.styleSheet().lower())
-        self.assertIn(mw._downloads_bar_fill_hex.lower(), mw.downloads_bar.styleSheet().lower())
-        self.assertIn(mw._downloads_bar_track_hex.lower(), mw.downloads_bar.styleSheet().lower())
-        self.assertIn("rgba(", mw.downloads_bar.styleSheet().lower())
+        self.assertNotIn("qlineargradient", mw.downloads_bar.styleSheet().lower())
+        self.assertIn("border: none", mw.downloads_bar.styleSheet().lower())
+        self.assertIn(
+            f"background: {mw.accent_color.lower()}",
+            mw.downloads_bar.styleSheet().lower(),
+        )
         # Accent fallback: fill is the contrast-adjusted accent, ink
         # reaches at least 3:1 on both fill and track.
         self.assertNotEqual(mw._downloads_bar_fill_hex, mw._downloads_bar_track_hex)
@@ -791,6 +793,13 @@ class DownloadsSurfaceTests(unittest.TestCase):
         )
         self.assertIn("transparent", mw.downloads_bar_icon.styleSheet().lower())
         self.assertIn("transparent", mw.downloads_bar_percent.styleSheet().lower())
+        self.assertIn("font-size: 15px", mw.downloads_bar_percent.styleSheet().lower())
+        # Seasonal painters in AnimatedProgressBar remain (only default flattened).
+        _apb_source = (
+            Path(__file__).resolve().parents[1] / "src/ui/animated_progress_bar.py"
+        ).read_text()
+        for marker in ("_draw_ghost", "_draw_pacman", "_draw_witch", "fog_grad"):
+            self.assertIn(marker, _apb_source)
         # Square 40px thumbnail slot.
         self.assertEqual(icon.width(), 40)
         self.assertEqual(icon.height(), 40)
@@ -799,9 +808,9 @@ class DownloadsSurfaceTests(unittest.TestCase):
         mw = self.window
         self._render_running()
         self.assertEqual(mw.downloads_bar_percent.text(), "42%")
-        self.assertIn("stop:0.42", mw.downloads_bar.styleSheet())
+        self.assertNotIn("qlineargradient", mw.downloads_bar.styleSheet().lower())
         sheet_at_42 = mw.downloads_bar.styleSheet()
-        # Re-rendering the same integer percent leaves the fill untouched.
+        # Solid pill: re-rendering at another percent leaves the sheet untouched.
         self._render_running()
         self.app.processEvents()
         self.assertEqual(mw.downloads_bar.styleSheet(), sheet_at_42)
@@ -810,8 +819,7 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(mw.downloads_bar_percent.text(), "77%")
         self.assertEqual(mw._downloads_bar_fill_percent, 77)
-        self.assertIn("stop:0.77", mw.downloads_bar.styleSheet())
-        self.assertNotIn("stop:0.42", mw.downloads_bar.styleSheet())
+        self.assertEqual(mw.downloads_bar.styleSheet(), sheet_at_42)
 
         # Failed: percent cleared, fill back to the plain track, the
         # phase word survives in the tooltip.
@@ -834,7 +842,7 @@ class DownloadsSurfaceTests(unittest.TestCase):
         mw.close_downloads_surface()
         self.app.processEvents()
 
-    def test_flat_bar_hard_stop_and_override_precedence(self):
+    def test_flat_bar_solid_accent_and_override_precedence(self):
         from PyQt6.QtGui import QColor, QImage
 
         mw = self.window
@@ -843,12 +851,9 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertEqual(mw.downloads_bar.height(), 56)
         self.assertIn("border-radius: 0px", sheet)
         self.assertNotIn("border-radius: 28px", sheet)
-        # Hard-stop solid split: same stop carries fill then track.
-        self.assertIn(
-            f"stop:0.42 {mw._downloads_bar_fill_hex.lower()}, "
-            f"stop:0.42 {mw._downloads_bar_track_hex.lower()}",
-            sheet,
-        )
+        # Solid accent background at every percent (no gradient split).
+        self.assertNotIn("qlineargradient", sheet)
+        self.assertIn(f"background: {mw.accent_color.lower()}", sheet)
 
         # Unset overrides + dominant artwork -> dominant beats accent.
         image = QImage(48, 24, QImage.Format.Format_RGB32)
@@ -872,7 +877,9 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertEqual(mw._downloads_bar_ink_hex, "#f5f7fa")
         sheet = mw.downloads_bar.styleSheet().lower()
         self.assertIn("border-radius: 0px", sheet)
-        self.assertIn("stop:0.42 #5b2a86, stop:0.42 #241335", sheet)
+        # Pill background stays the solid accent; overrides drive ink/resolver hexes.
+        self.assertNotIn("qlineargradient", sheet)
+        self.assertIn(f"background: {mw.accent_color.lower()}", sheet)
         self.assertIn("#f5f7fa", mw.downloads_bar_name.styleSheet().lower())
 
         # Empty overrides are auto again: the dominant colour returns.
@@ -903,12 +910,12 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.app.processEvents()
         bar = mw.downloads_bar
         self.assertTrue(bar.isVisible())
-        # Flat bar: ~56px tall with wrapper breathing room
-        # (sides >=20px, bottom >=10px) and square corners (radius 0).
+        # Flat bar: ~56px tall, edge-to-edge horizontally (side gaps 0),
+        # bottom breathing room >=10px, square corners (radius 0).
         self.assertEqual(bar.height(), 56)
         self.assertIn("border-radius: 0px", bar.styleSheet().lower())
-        self.assertGreaterEqual(bar.x(), 20)
-        self.assertGreaterEqual(mw.width() - (bar.x() + bar.width()), 20)
+        self.assertEqual(bar.x(), 0)
+        self.assertEqual(mw.width() - (bar.x() + bar.width()), 0)
         self.assertGreaterEqual(mw.height() - (bar.y() + bar.height()), 10)
         # No separate progress track or detail label anywhere in the pill.
         self.assertEqual(bar.findChildren(QProgressBar), [])
@@ -1265,12 +1272,13 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertGreater(
             thumb.pixelColor(thumb.width() // 2, thumb.height() // 2).alpha(), 200
         )
-        # Pill theme follows the shown art's dominant colour (red fill).
+        # Pill theme derivation follows the shown art's dominant colour
+        # (red fill hex), while the pill background itself is solid accent.
         red_fill = QColor(mw._downloads_bar_fill_hex)
         self.assertGreater(red_fill.red(), red_fill.green())
         self.assertGreater(red_fill.red(), red_fill.blue())
         self.assertIn(
-            mw._downloads_bar_fill_hex.lower(),
+            f"background: {mw.accent_color.lower()}",
             mw.downloads_bar.styleSheet().lower(),
         )
 
@@ -1324,7 +1332,10 @@ class DownloadsSurfaceTests(unittest.TestCase):
         self.assertEqual(new_preview.percent_label.text(), "42%")
         self.assertEqual(new_preview.title_label.text(), "Game Alpha")
         self.assertEqual(len(new_preview.queue_row_widgets), 1)
-        self.assertIn(mw._downloads_bar_fill_hex.lower(), mw.downloads_bar.styleSheet().lower())
+        self.assertIn(
+            f"background: {mw.accent_color.lower()}",
+            mw.downloads_bar.styleSheet().lower(),
+        )
         self.assertIn("border-radius: 0px", mw.downloads_bar.styleSheet().lower())
 
         before = mw.task_manager.toggle_calls

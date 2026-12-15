@@ -485,12 +485,12 @@ class MainWindow(
         if screen:
             avail = screen.availableGeometry()
             w = min(800, avail.width())
-            h = min(540, avail.height())
+            h = min(486, avail.height())
             x = max(avail.x(), min(100, avail.x() + (avail.width() - w) // 2))
             y = max(avail.y(), min(100, avail.y() + (avail.height() - h) // 2))
             self.setGeometry(x, y, w, h)
         else:
-            self.setGeometry(100, 100, 800, 540)
+            self.setGeometry(100, 100, 800, 486)
 
         from utils.color_utils import load_assella_app_icon
         app_icon = load_assella_app_icon()
@@ -1643,8 +1643,8 @@ class MainWindow(
     def _create_downloads_bar(self) -> None:
         """Single-row compact pill footer, visible only while work is active.
 
-        A floating flat bar with square corners (20px side / 12px bottom
-        breathing room in its wrapper, margins unchanged): cached game thumbnail
+        A floating flat bar with square corners (edge-to-edge horizontally,
+        12px bottom breathing room in its wrapper): cached game thumbnail
         (contain-fit, alpha-rounded) + elided name on the left, the
         ``%`` label immediately left of the circular Pause/Resume +
         Stop controls on the right.  The whole pill is the progress
@@ -1713,7 +1713,7 @@ class MainWindow(
         percent = QLabel("", bar)
         percent.setObjectName("downloadsBarPercent")
         percent.setAccessibleName("Download percent complete")
-        percent.setFixedWidth(42)
+        percent.setFixedWidth(54)
         percent.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         percent.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout.addWidget(percent, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1766,7 +1766,7 @@ class MainWindow(
         wrapper.setStyleSheet("background: transparent; border: none;")
         wrapper.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         wrapper_layout = QVBoxLayout(wrapper)
-        wrapper_layout.setContentsMargins(20, 8, 20, 12)
+        wrapper_layout.setContentsMargins(0, 8, 0, 12)
         wrapper_layout.setSpacing(0)
         wrapper_layout.addWidget(bar)
 
@@ -2074,7 +2074,7 @@ class MainWindow(
             wrapper.setVisible(bool(visible))
 
     def _apply_downloads_bar_pill_style(self) -> None:
-        """Repaint the pill background gradient at the current fill %.
+        """Repaint the flat solid-accent pill background.
 
         Lightweight by design: only the bar stylesheet is rebuilt, so
         ``_set_downloads_bar`` can call it on integer-% changes without
@@ -2089,41 +2089,22 @@ class MainWindow(
         if not fill_hex or not track_hex:
             self._update_downloads_footer_style()
             return
+        # Flat solid-accent pill: no gradient split, no border (the
+        # :focus ring stays as the keyboard affordance). Fill/track
+        # theme derivation above still drives the child ink colours.
         accent = getattr(self, "accent_color", None) or "#a1c9fd"
         accent_color = QColor(str(accent))
-        border_hex = accent_color.name() if accent_color.isValid() else "#a1c9fd"
-        _bg = str(getattr(self, "background_color", "#111318") or "#111318")
-        from utils.color_utils import surface_overlay_rgb
-
-        _ov = surface_overlay_rgb(_bg)
-        percent = getattr(self, "_downloads_bar_fill_percent", 0)
-        try:
-            percent = max(0, min(100, int(percent)))
-        except (TypeError, ValueError):
-            percent = 0
-        if percent <= 0:
-            gradient = track_hex
-        elif percent >= 100:
-            gradient = fill_hex
-        else:
-            stop = f"{percent / 100:.2f}"
-            gradient = (
-                "qlineargradient(x1:0, y1:0, x2:1, y2:0, "
-                f"stop:0 {fill_hex}, stop:{stop} {fill_hex}, "
-                f"stop:{stop} {track_hex}, stop:1 {track_hex})"
-            )
+        solid = accent_color.name() if accent_color.isValid() else "#a1c9fd"
         bar.setStyleSheet(
             "QPushButton#downloadsBar {"
-            f" background: {gradient};"
-            f" border: 1px solid rgba({_ov}, 0.24);"
+            f" background: {solid};"
+            " border: none;"
             " border-radius: 0px;"
             " padding: 0px; }"
-            f"QPushButton#downloadsBar:hover {{ background: {gradient};"
-            f" border: 1px solid rgba({_ov}, 0.36); }}"
-            f"QPushButton#downloadsBar:pressed {{ background: {gradient}; }}"
-            f"QPushButton#downloadsBar:checked {{ background: {gradient};"
-            f" border: 1px solid {border_hex}; }}"
-            f"QPushButton#downloadsBar:focus {{ border: 1px solid {border_hex}; }}"
+            f"QPushButton#downloadsBar:hover {{ background: {solid}; border: none; }}"
+            f"QPushButton#downloadsBar:pressed {{ background: {solid}; border: none; }}"
+            f"QPushButton#downloadsBar:checked {{ background: {solid}; border: none; }}"
+            f"QPushButton#downloadsBar:focus {{ border: 1px solid {solid}; }}"
         )
 
     def _resolve_downloads_bar_colors(self, dominant_hex, accent_hex, bg_hex):
@@ -2217,9 +2198,10 @@ class MainWindow(
         that colour darkened via ``get_dark_container_color``, fill =
         the dominant colour contrast-adjusted to readable ink), then
         the accent fallback.  The bar is flat: square corners
-        (``border-radius: 0``) at the unchanged 56px height, solid
-        fill/track split by a hard-stop gradient in
-        ``_apply_downloads_bar_pill_style``.  The wrapper and every
+        (``border-radius: 0``) at the unchanged 56px height and one
+        solid accent background (see ``_apply_downloads_bar_pill_style``;
+        the fill/track derivation here still drives child ink colours).
+        The wrapper and every
         child re-assert transparent backgrounds here: the central
         widget's cascading QSS would otherwise paint its opaque
         background over the fill.
@@ -2273,15 +2255,18 @@ class MainWindow(
             icon.setStyleSheet("background: transparent; border: none;")
             # Cached artwork survives a theme change; otherwise the tray.
             self._refresh_downloads_bar_icon()
-        for label in (
-            getattr(self, "downloads_bar_name", None),
-            getattr(self, "downloads_bar_percent", None),
-        ):
-            if label is not None:
-                label.setStyleSheet(
-                    f"font-size: 12px; font-weight: 600; color: {ink_hex};"
-                    " background: transparent; border: none;"
-                )
+        _name_label = getattr(self, "downloads_bar_name", None)
+        if _name_label is not None:
+            _name_label.setStyleSheet(
+                f"font-size: 12px; font-weight: 600; color: {ink_hex};"
+                " background: transparent; border: none;"
+            )
+        _percent_label = getattr(self, "downloads_bar_percent", None)
+        if _percent_label is not None:
+            _percent_label.setStyleSheet(
+                f"font-size: 15px; font-weight: 700; color: {ink_hex};"
+                " background: transparent; border: none;"
+            )
 
     def _update_downloads_button_text(self) -> None:
         """Refresh the bottom bar (and Downloads tab tooltip) from the

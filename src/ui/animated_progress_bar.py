@@ -174,7 +174,7 @@ class AnimatedProgressBar(QProgressBar):
         # 1. Background Track (if applicable)
         if anim_mode not in no_capsule_modes:
             track_path = QPainterPath()
-            if anim_mode == "santa":
+            if anim_mode in ("santa", "standard", ""):
                 track_path.addRect(QRectF(0, 0, w, h))
             else:
                 track_path.addRoundedRect(QRectF(0, 0, w, h), r, r)
@@ -214,6 +214,8 @@ class AnimatedProgressBar(QProgressBar):
                 painter.drawPath(track_path)
             elif anim_mode == "santa":
                 self._draw_christmas_express_backdrop(painter, track_path, w, h)
+            elif anim_mode in ("standard", ""):
+                painter.fillPath(track_path, QColor(255, 255, 255, 20))
             else:
                 painter.fillPath(track_path, QColor(255, 255, 255, 20))
                 painter.setPen(QPen(QColor(255, 255, 255, 35), 1))
@@ -268,7 +270,7 @@ class AnimatedProgressBar(QProgressBar):
 
         # 4. Fill Progress Path
         clip_path = QPainterPath()
-        if anim_mode in no_capsule_modes:
+        if anim_mode in no_capsule_modes or anim_mode in ("standard", ""):
             clip_path.addRect(QRectF(0, 0, prog_w, h))
         else:
             clip_path.addRoundedRect(QRectF(0, 0, prog_w, h), r, r)
@@ -321,20 +323,8 @@ class AnimatedProgressBar(QProgressBar):
         elif anim_mode == "santa":
             pass  # Drawn as coaches + locomotive below so the headlight extends past prog_w
         else:
-            grad = QLinearGradient(0, 0, prog_w, 0)
-            grad.setColorAt(0.0, accent_color)
-            grad.setColorAt(1.0, accent_color.lighter(118))
-            painter.fillPath(clip_path, grad)
-
-            # Soft shimmer sweep across fill
-            shimmer_phase = (self._phase * 0.02) % 1.0
-            band = max(40.0, prog_w * 0.35)
-            sx = -band + (prog_w + band) * shimmer_phase
-            shimmer = QLinearGradient(sx, 0, sx + band, 0)
-            shimmer.setColorAt(0.0, QColor(255, 255, 255, 0))
-            shimmer.setColorAt(0.5, QColor(255, 255, 255, 55))
-            shimmer.setColorAt(1.0, QColor(255, 255, 255, 0))
-            painter.fillRect(QRectF(sx, 0, band, h), shimmer)
+            # Flat default: one solid accent fill, no gradient/shimmer.
+            painter.fillPath(clip_path, accent_color)
 
         painter.restore()
 
