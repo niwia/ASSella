@@ -282,6 +282,90 @@ class VerifySessionAuditTests(unittest.TestCase):
         self.assertEqual(host.asked, [])
         self.assertEqual(host.async_calls, 1)  # resolver only
 
+    def _findings_audit(self):
+        return VerifyAuditResult(
+            intact=False,
+            total_files=5,
+            ok_files=2,
+            verified_bytes=0,
+            missing=("gone.txt",),
+            corrupt=("bad.bin",),
+            missing_by_depot={"101": ("gone.txt",), "102": ()},
+            corrupt_by_depot={"101": (), "102": ("bad.bin",)},
+            file_sizes={"gone.txt": 111, "bad.bin": 222},
+        )
+
+    def _findings_host(self, findings_result):
+        host = FakeHost()
+        host.findings_prompts = []
+
+        def ask_findings(prompt):
+            host.findings_prompts.append(prompt)
+            return findings_result
+
+        host.ask_findings = ask_findings
+        return host
+
+    def test_findings_subset_checked_stamps_subset_only(self):
+        host = self._findings_host(("repair", frozenset({"gone.txt"})))
+        audit = self._findings_audit()
+        session, gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(len(host.submitted), 1)
+        self.assertEqual(gd["selected_files_list"], ["gone.txt"])
+        self.assertEqual(
+            gd["selected_files_by_depot"], {"101": ["gone.txt"], "102": []}
+        )
+        items = host.findings_prompts[0].items
+        self.assertEqual(
+            items,
+            (
+                ("gone.txt", 111, "missing", "101"),
+                ("bad.bin", 222, "modified", "102"),
+            ),
+        )
+
+    def test_findings_empty_checked_cancels_without_stamps(self):
+        host = self._findings_host(("repair", frozenset()))
+        audit = self._findings_audit()
+        session, gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(host.submitted, [])
+        self.assertNotIn("selected_files_list", gd)
+        self.assertNotIn("selected_files_by_depot", gd)
+
+    def test_findings_full_pops_stamps_and_submits(self):
+        host = self._findings_host(("full", frozenset()))
+        audit = self._findings_audit()
+        gd = {
+            "appid": "480",
+            "install_path": "/tmp/install",
+            "branch": "public",
+            "selected_files_list": ["stale.txt"],
+            "selected_files_by_depot": {"101": ["stale.txt"]},
+        }
+        session, gd = self._session(host, auditor=lambda *a, **k: audit, game_data=gd)
+        session.start()
+        self.assertEqual(len(host.submitted), 1)
+        self.assertNotIn("selected_files_list", gd)
+        self.assertNotIn("selected_files_by_depot", gd)
+
+    def test_findings_cancel_no_submit(self):
+        host = self._findings_host(("cancel", frozenset({"gone.txt"})))
+        audit = self._findings_audit()
+        session, gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(host.submitted, [])
+        self.assertNotIn("selected_files_list", gd)
+
+    def test_findings_plain_string_repair_all_tolerated(self):
+        host = self._findings_host("repair_all")
+        audit = self._findings_audit()
+        session, gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(len(host.submitted), 1)
+        self.assertEqual(gd["selected_files_list"], ["gone.txt", "bad.bin"])
+
     def test_public_cancel_sets_audit_event_and_stops_promptly(self):
         host = FakeHost()
         started = threading.Event()
@@ -689,6 +773,48 @@ class AttributionTests(unittest.TestCase):
             result.affected_files_by_depot(),
             {"101": ("gone.txt",), "102": ("data.bin",), "103": ()},
         )
+
+    def test_file_sizes_from_attributed_depots(self):
+        def fake_omega(*_a, **_kw):
+            return OmegaQueryResult(
+                ok=True,
+                data={
+                    "intact": False,
+                    "total_files": 5,
+                    "ok_files": 3,
+                    "verified_bytes": 10,
+                    "missing": ["gone.txt"],
+                    "size_mismatch": [],
+                    "corrupt": ["data.bin"],
+                    "symlink_mismatch": [],
+                },
+                returncode=0,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            install, bundle = self._bundle(
+                Path(tmp),
+                {
+                    "101_1.manifest": _real_manifest(
+                        [
+                            ("a.txt", 10, b"a" * 20),
+                            ("gone.txt", 111, b"g" * 20),
+                            ("data.bin", 222, b"d" * 20),
+                        ]
+                    ),
+                    "102_2.manifest": _real_manifest(
+                        [("b.txt", 20, b"b" * 20), ("data.bin", 333, b"d" * 20)]
+                    ),
+                    "103_3.manifest": _real_manifest([("c.txt", 30, b"c" * 20)]),
+                },
+            )
+            with _fake_dkm({}), patch("core.omega_query.omega_verify", fake_omega):
+                result = run_readonly_verify_audit(
+                    "480", install, bundle, {"101": "1", "102": "2", "103": "3"}
+                )
+        self.assertIsNotNone(result)
+        # data.bin belongs to LAST matching depot (102, size 333).
+        self.assertEqual(result.file_sizes, {"gone.txt": 111, "data.bin": 333})
 
     def test_unattributed_path_falls_back_to_all_targets(self):
         def fake_omega(*_a, **_kw):

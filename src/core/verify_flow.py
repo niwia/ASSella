@@ -34,7 +34,7 @@ import threading
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -527,7 +527,14 @@ def resolve_live_gids(live_depots: Optional[Dict[str, Any]], branch: str) -> Dic
 
 @dataclass(frozen=True)
 class VerifyPrompt:
-    """One question the Verify session needs the UI to ask the user."""
+    """One question the Verify session needs the UI to ask the user.
+
+    ``items`` is empty for ordinary choice prompts. For audit-findings
+    prompts it carries checklist rows ``(path, size_bytes, category,
+    depot_id)`` with category in {"missing", "modified", "symlink"};
+    hosts exposing ``ask_findings`` render those as checkboxes instead
+    of the plain choice buttons.
+    """
 
     kind: str
     title: str
@@ -535,6 +542,7 @@ class VerifyPrompt:
     choices: Tuple[Tuple[str, Any], ...]
     default: Any = None
     severity: str = "information"
+    items: Tuple[Tuple[str, int, str, str], ...] = ()
 
 
 def _dedup_preserve_order(items) -> Tuple[str, ...]:
@@ -566,6 +574,9 @@ class VerifyAuditResult:
     size_mismatch_by_depot: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
     corrupt_by_depot: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
     symlink_mismatch_by_depot: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    # Manifest size per affected path (from the attributed depot's
+    # manifest); paths unattributed anywhere are omitted.
+    file_sizes: Mapping[str, int] = field(default_factory=dict)
 
     def missing_files_by_depot(self) -> Dict[str, Tuple[str, ...]]:
         return {
@@ -819,8 +830,8 @@ def _audit_int(value) -> int:
         return 0
 
 
-def _manifest_path_set(manifest_path, keys, did, app_id) -> set:
-    """Normalized file paths in one extracted manifest (empty on any failure)."""
+def _manifest_path_sizes(manifest_path, keys, did, app_id) -> Dict[str, int]:
+    """Normalized path -> manifest size for one extracted manifest ({} on failure)."""
     try:
         from steam.core.manifest import DepotManifest
 
@@ -832,7 +843,7 @@ def _manifest_path_set(manifest_path, keys, did, app_id) -> set:
                     f"[VerifyFlow] Audit manifest for depot {did} (AppID {app_id}) "
                     "has encrypted filenames but no depot key; cannot attribute findings"
                 )
-                return set()
+                return {}
             try:
                 dm.decrypt_filenames(bytes.fromhex(key_hex))
             except Exception as e:
@@ -840,16 +851,24 @@ def _manifest_path_set(manifest_path, keys, did, app_id) -> set:
                     f"[VerifyFlow] Audit filename decrypt failed for depot {did} "
                     f"(AppID {app_id}): {e}"
                 )
-                return set()
-        return {
-            str(f.filename_raw).rstrip("\x00").replace("\\", "/")
-            for f in dm.iter_files()
-        }
+                return {}
+        sizes: Dict[str, int] = {}
+        for f in dm.iter_files():
+            path = str(f.filename_raw).rstrip("\x00").replace("\\", "/")
+            try:
+                sizes[path] = int(f.size or 0)
+            except Exception as size_err:
+                logger.debug(
+                    f"[VerifyFlow] Audit manifest size unreadable for {path!r} "
+                    f"(depot {did}, AppID {app_id}): {size_err}"
+                )
+                sizes[path] = 0
+        return sizes
     except Exception as e:
         logger.debug(
             f"[VerifyFlow] Audit manifest parse failed for depot {did} (AppID {app_id}): {e}"
         )
-        return set()
+        return {}
 
 
 def _audit_strs(value) -> Tuple[str, ...]:
@@ -964,24 +983,26 @@ def run_readonly_verify_audit(
                 "symlink_mismatch": _audit_strs(data.get("symlink_mismatch")),
             }
             by_depot = {name: {} for name in flat}
+            file_sizes: Dict[str, int] = {}
             if not intact:
                 # Reconstruct depot attribution from the extracted target
                 # manifests (Rust VerifyReport is flat-only): a reported
                 # path belongs to the LAST target (overlay precedence)
                 # whose manifest contains it; unattributed paths fail
                 # safe onto every target so no finding is dropped.
-                path_sets = {
-                    did: _manifest_path_set(mpath, keys, did, app_id)
+                path_sizes = {
+                    did: _manifest_path_sizes(mpath, keys, did, app_id)
                     for (did, _gid), mpath in zip(targets, manifest_files)
                 }
                 for name, paths in flat.items():
                     attributed = {did: [] for did, _gid in targets}
                     for path in paths:
                         matches = [
-                            did for did, _gid in targets if path in path_sets[did]
+                            did for did, _gid in targets if path in path_sizes[did]
                         ]
                         if matches:
                             attributed[matches[-1]].append(path)
+                            file_sizes[path] = path_sizes[matches[-1]].get(path, 0)
                         else:
                             logger.debug(
                                 f"[VerifyFlow] Audit path {path!r} not in any target "
@@ -1005,6 +1026,7 @@ def run_readonly_verify_audit(
                 size_mismatch_by_depot=by_depot["size_mismatch"],
                 corrupt_by_depot=by_depot["corrupt"],
                 symlink_mismatch_by_depot=by_depot["symlink_mismatch"],
+                file_sizes=file_sizes,
             )
     except Exception as e:
         logger.debug(f"[VerifyFlow] Read-only verify audit failed for AppID {app_id}: {e}")
@@ -1641,6 +1663,39 @@ class VerifySession:
             else:
                 self._cancel()
 
+    @staticmethod
+    def _audit_findings_items(audit: VerifyAuditResult):
+        """Checklist rows (path, size, category, depot) grouped missing → modified → symlink."""
+        def _depot_for(path, *maps):
+            for m in maps:
+                for did, paths in (m or {}).items():
+                    if path in paths:
+                        return str(did)
+            return ""
+
+        sizes = audit.file_sizes or {}
+        items = []
+        seen = set()
+        for p in audit.missing:
+            if p in seen:
+                continue
+            seen.add(p)
+            items.append((p, _audit_int(sizes.get(p, 0)), "missing",
+                          _depot_for(p, audit.missing_by_depot)))
+        for p in _dedup_preserve_order((*audit.size_mismatch, *audit.corrupt)):
+            if p in seen:
+                continue
+            seen.add(p)
+            items.append((p, _audit_int(sizes.get(p, 0)), "modified",
+                          _depot_for(p, audit.size_mismatch_by_depot, audit.corrupt_by_depot)))
+        for p in audit.symlink_mismatch:
+            if p in seen:
+                continue
+            seen.add(p)
+            items.append((p, _audit_int(sizes.get(p, 0)), "symlink",
+                          _depot_for(p, audit.symlink_mismatch_by_depot)))
+        return tuple(items)
+
     def _ask_audit(self, audit: VerifyAuditResult) -> None:
         outcome = self._outcome
         local_zip = outcome.local_zip if outcome else self._local_zip
@@ -1696,6 +1751,79 @@ class VerifySession:
                 ("Full Verify", "full"),
                 ("Cancel", "cancel"),
             )
+        # Checklist-capable hosts get per-file items; everyone else keeps
+        # the legacy choice prompt below byte-identical.
+        ask_findings = getattr(self._host, "ask_findings", None)
+        if callable(ask_findings):
+            items = self._audit_findings_items(audit)
+            if items:
+                findings_prompt = VerifyPrompt(
+                    kind="audit_findings",
+                    title="Verify Found Problems",
+                    message=message,
+                    choices=choices,
+                    default=choices[0][1],
+                    severity="question",
+                    items=items,
+                )
+                try:
+                    raw = ask_findings(findings_prompt)
+                except Exception as e:
+                    logger.debug(f"[VerifyFlow] Findings prompt failed: {e}")
+                    if self._audit_fail_closed:
+                        self._fail_closed_pinned(
+                            "The verify findings prompt could not be shown, so the "
+                            "pinned build cannot be confirmed before verification. "
+                            "Refusing to verify the pinned build against live manifests."
+                        )
+                    else:
+                        self._cancel()
+                    return
+                if isinstance(raw, tuple) and len(raw) == 2:
+                    fchoice, fchecked = raw
+                    checked_set = {str(p) for p in (fchecked or ())}
+                elif raw == "repair_all":
+                    fchoice, checked_set = "repair", {p for p, _s, _c, _d in items}
+                elif raw == "full":
+                    fchoice, checked_set = "full", set()
+                else:
+                    fchoice, checked_set = "cancel", set()
+                if fchoice == "repair_all":
+                    fchoice = "repair"
+                if fchoice == "repair":
+                    ordered = [p for p in affected if p in checked_set]
+                    if not ordered:
+                        self._game_data.pop("selected_files_list", None)
+                        self._game_data.pop("selected_files_by_depot", None)
+                        self._cancel()
+                        return
+                    logger.info(
+                        f"[VerifyFlow] Repairing {len(ordered)} checked file(s) for AppID {self._app_id}"
+                    )
+                    self._game_data["selected_files_list"] = ordered
+                    affected_by_depot = audit.affected_files_by_depot()
+                    if affected_by_depot:
+                        self._game_data["selected_files_by_depot"] = {
+                            did: [p for p in paths if p in checked_set]
+                            for did, paths in affected_by_depot.items()
+                        }
+                    self._submit_local(local_zip)
+                    return
+                if fchoice == "full":
+                    logger.info(
+                        f"[VerifyFlow] User chose full verify after audit findings for AppID {self._app_id}"
+                    )
+                    self._game_data.pop("selected_files_list", None)
+                    self._game_data.pop("selected_files_by_depot", None)
+                    self._submit_local(local_zip)
+                    return
+                logger.info(
+                    f"[VerifyFlow] User cancelled verify after audit findings for AppID {self._app_id}"
+                )
+                self._game_data.pop("selected_files_list", None)
+                self._game_data.pop("selected_files_by_depot", None)
+                self._cancel()
+                return
         prompt = VerifyPrompt(
             kind="audit_findings",
             title="Verify Found Problems",

@@ -261,6 +261,15 @@ class _LibraryVerifyHost:
             severity=prompt.severity,
         )
 
+    def ask_findings(self, prompt):
+        from ui.dialogs.library.verify_findings_dialog import VerifyFindingsDialog
+
+        dlg = VerifyFindingsDialog(
+            self._library, prompt.title, prompt.message, prompt.items
+        )
+        dlg.exec()
+        return dlg.result
+
     def submit_local(self, local_zip: str, game_data: dict) -> None:
         self._unregister()
         if hasattr(self._library, "_active_fetches"):
