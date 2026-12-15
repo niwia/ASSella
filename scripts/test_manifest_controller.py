@@ -15,6 +15,14 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from core.omega_query import OmegaQueryResult  # noqa: E402
+
+# fetch_workshop_manifest now tries the Rust workshop-info helper first;
+# these tests exercise the WebAPI/provider paths, so stub it to a miss.
+_OMEGA_MISS = OmegaQueryResult(
+    ok=False, error_kind="binary_missing", detail="omega_factor binary not found (test)"
+)
+
 
 def _make_manifest_bytes(depot_id: int, manifest_id: int, marker: str = "bin/game.exe") -> bytes:
     def _varint(v: int) -> bytes:
@@ -155,6 +163,8 @@ class ManifestControllerTests(unittest.TestCase):
             ), patch("utils.helpers.get_base_path", return_value=base), patch(
                 "requests.post", return_value=fake_resp
             ), patch.object(
+                self.mp, "omega_workshop_info", return_value=_OMEGA_MISS
+            ), patch.object(
                 self.mp, "generate_single_manifest", return_value=(_make_manifest_bytes(4000, 999888777), None)
             ) as mock_gen, patch.object(
                 self.mp, "providers_with"
@@ -201,6 +211,8 @@ class ManifestControllerTests(unittest.TestCase):
             ), patch("utils.helpers.get_base_path", return_value=base), patch(
                 "requests.post", return_value=fake_resp
             ), patch.object(
+                self.mp, "omega_workshop_info", return_value=_OMEGA_MISS
+            ), patch.object(
                 self.mp, "external_provider_is_primary", return_value=False
             ), patch.object(
                 self.mp, "providers_with", return_value=[fake_hubcap]
@@ -243,6 +255,8 @@ class ManifestControllerTests(unittest.TestCase):
             ), patch("utils.helpers.get_base_path", return_value=base), patch(
                 "requests.post", return_value=fake_resp
             ), patch.object(
+                self.mp, "omega_workshop_info", return_value=_OMEGA_MISS
+            ), patch.object(
                 self.mp, "external_provider_is_primary", return_value=True
             ), patch.object(
                 self.mp, "active_provider_id", return_value="ryuu"
@@ -275,6 +289,8 @@ class ManifestControllerTests(unittest.TestCase):
                 "utils.paths.Paths.workshop_keys", return_value=ws_keys
             ), patch("utils.helpers.get_base_path", return_value=base), patch(
                 "requests.post", return_value=fake_resp
+            ), patch.object(
+                self.mp, "omega_workshop_info", return_value=_OMEGA_MISS
             ), patch.object(
                 self.mp, "external_provider_is_primary", return_value=True
             ), patch.object(

@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.providers import Capability, CapabilityNotSupported, ManifestProvider
 from core.providers import registry
+from core.omega_query import omega_workshop_info
 
 logger = logging.getLogger(__name__)
 
@@ -931,6 +932,105 @@ def fetch_workshop_manifest(
             logger.debug("[Workshop] Could not load %s: %s", workshop_keys_file, e)
 
     details_title = ""
+
+    def _try_generate(consumer_app: str, hcontent: str, title: str) -> Optional[Dict[str, Any]]:
+        depot_key = known_keys.get(consumer_app)
+        if not depot_key and consumer_app:
+            try:
+                from managers.depot_key_manager import DepotKeyManager
+
+                dkm = DepotKeyManager.get_instance()
+                depot_key = dkm.get_depot_key(consumer_app) or dkm.get_depot_keys(consumer_app).get(consumer_app)
+            except Exception as e:
+                logger.debug("[Workshop] DepotKeyManager lookup failed: %s", e)
+            if depot_key:
+                try:
+                    workshop_keys_file.parent.mkdir(parents=True, exist_ok=True)
+                    with open(workshop_keys_file, "a", encoding="utf-8") as f:
+                        f.write(f"{consumer_app};{depot_key}\n")
+                    logger.info("[Workshop] Auto-resolved and cached depot key for App %s", consumer_app)
+                except OSError as e:
+                    logger.debug("[Workshop] Could not append key to %s: %s", workshop_keys_file, e)
+
+        if consumer_app and hcontent and hcontent != "0" and depot_key:
+            raw_bytes, err = generate_single_manifest(
+                consumer_app,
+                hcontent,
+                depot_key=depot_key,
+                force_hubcap=force_hubcap,
+                **(
+                    {"proxy_url": proxy_url, "require_proxy": require_proxy}
+                    if (proxy_url or require_proxy)
+                    else {}
+                ),
+            )
+            if raw_bytes and not err:
+                from utils.steam_manifest import save_manifest_with_sidecar
+
+                target_dir = Path(dest_dir or (get_base_path() / "manifests"))
+                mf, _ = save_manifest_with_sidecar(
+                    consumer_app, hcontent, raw_bytes, target_dir
+                )
+                logger.info("[Workshop] Fetched workshop manifest %s via single-manifest pipeline.", mf.name)
+                return {
+                    "appid": consumer_app,
+                    "manifest_id": hcontent,
+                    "depot_key": depot_key,
+                    "manifest_path": str(mf),
+                    "title": title,
+                }
+        return None
+
+    # Rust-first: the omega_factor `workshop-info` subcommand resolves
+    # consumer/hcontent without the WebAPI hop and honors proxy routes.
+    # Any miss (or non-modern kind) falls through to the WebAPI path below.
+    try:
+        wid_int = int(wid_str)
+    except (TypeError, ValueError):
+        wid_int = None
+    if wid_int is not None:
+        try:
+            res = omega_workshop_info(
+                [wid_int], proxy=proxy_url, require_proxy=require_proxy, timeout=45
+            )
+        except Exception as e:
+            logger.debug(
+                "[Workshop] omega workshop-info helper failed (%s); falling back to WebAPI.",
+                _redact_text(e, proxy_url),
+            )
+            res = None
+        if res is not None:
+            if res.ok and isinstance(res.data, dict):
+                items = res.data.get("items") or []
+                item = items[0] if items else None
+                if isinstance(item, dict):
+                    details_title = str(item.get("title") or "")
+                    if item.get("kind") == "modern_manifest":
+                        generated = _try_generate(
+                            str(item.get("consumer_appid") or ""),
+                            str(item.get("hcontent_file") or ""),
+                            details_title,
+                        )
+                        if generated is not None:
+                            return generated, None
+                    else:
+                        logger.debug(
+                            "[Workshop] omega workshop-info kind=%s for item %s; falling back to WebAPI.",
+                            item.get("kind"),
+                            wid_str,
+                        )
+                else:
+                    logger.debug(
+                        "[Workshop] omega workshop-info returned no items for %s; falling back to WebAPI.",
+                        wid_str,
+                    )
+            else:
+                logger.debug(
+                    "[Workshop] omega workshop-info miss kind=%s detail=%s; falling back to WebAPI.",
+                    res.error_kind,
+                    res.detail,
+                )
+
     try:
         details_url = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
         if proxy_url:
@@ -963,51 +1063,9 @@ def fetch_workshop_manifest(
                     details.get("consumer_app_id") or details.get("creator_app_id") or ""
                 ).strip()
                 hcontent = str(details.get("hcontent_file") or "").strip()
-                depot_key = known_keys.get(consumer_app)
-                if not depot_key and consumer_app:
-                    try:
-                        from managers.depot_key_manager import DepotKeyManager
-
-                        dkm = DepotKeyManager.get_instance()
-                        depot_key = dkm.get_depot_key(consumer_app) or dkm.get_depot_keys(consumer_app).get(consumer_app)
-                    except Exception as e:
-                        logger.debug("[Workshop] DepotKeyManager lookup failed: %s", e)
-                    if depot_key:
-                        try:
-                            workshop_keys_file.parent.mkdir(parents=True, exist_ok=True)
-                            with open(workshop_keys_file, "a", encoding="utf-8") as f:
-                                f.write(f"{consumer_app};{depot_key}\n")
-                            logger.info("[Workshop] Auto-resolved and cached depot key for App %s", consumer_app)
-                        except OSError as e:
-                            logger.debug("[Workshop] Could not append key to %s: %s", workshop_keys_file, e)
-
-                if consumer_app and hcontent and hcontent != "0" and depot_key:
-                    raw_bytes, err = generate_single_manifest(
-                        consumer_app,
-                        hcontent,
-                        depot_key=depot_key,
-                        force_hubcap=force_hubcap,
-                        **(
-                            {"proxy_url": proxy_url, "require_proxy": require_proxy}
-                            if (proxy_url or require_proxy)
-                            else {}
-                        ),
-                    )
-                    if raw_bytes and not err:
-                        from utils.steam_manifest import save_manifest_with_sidecar
-
-                        target_dir = Path(dest_dir or (get_base_path() / "manifests"))
-                        mf, _ = save_manifest_with_sidecar(
-                            consumer_app, hcontent, raw_bytes, target_dir
-                        )
-                        logger.info("[Workshop] Fetched workshop manifest %s via single-manifest pipeline.", mf.name)
-                        return {
-                            "appid": consumer_app,
-                            "manifest_id": hcontent,
-                            "depot_key": depot_key,
-                            "manifest_path": str(mf),
-                            "title": details_title,
-                        }, None
+                generated = _try_generate(consumer_app, hcontent, details_title)
+                if generated is not None:
+                    return generated, None
     except Exception as e:
         logger.warning("[Workshop] Primary Steam WebAPI/CDN resolution failed (%s); checking Workshop providers.", _redact_text(e, proxy_url))
 

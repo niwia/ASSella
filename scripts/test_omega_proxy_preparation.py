@@ -564,6 +564,7 @@ class TestManifestProvider(_RegistryGuard):
 
     def test_workshop_proxied_webapi_post_and_generate(self):
         from core import manifest_provider as mp
+        from core.omega_query import OmegaQueryResult
 
         captured = {}
         details = {
@@ -594,6 +595,7 @@ class TestManifestProvider(_RegistryGuard):
             with patch("utils.network_status.is_hard_offline", return_value=False), \
                  patch("utils.paths.Paths.workshop_keys", return_value=keys), \
                  patch("utils.kuroko.stealth_http_request", fake_stealth), \
+                 patch.object(mp, "omega_workshop_info", return_value=OmegaQueryResult(ok=False, error_kind="binary_missing", detail="test")), \
                  patch.object(mp, "generate_single_manifest", fake_generate), \
                  patch(
                      "utils.steam_manifest.save_manifest_with_sidecar",
@@ -618,6 +620,7 @@ class TestManifestProvider(_RegistryGuard):
 
     def test_workshop_hubcap_fallback_refused_under_require(self):
         from core import manifest_provider as mp
+        from core.omega_query import OmegaQueryResult
         from core.providers import registry
 
         fake = _UnsupportedHubcap()
@@ -631,6 +634,7 @@ class TestManifestProvider(_RegistryGuard):
             keys.write_text("", encoding="utf-8")
             with patch("utils.network_status.is_hard_offline", return_value=False), \
                  patch("utils.paths.Paths.workshop_keys", return_value=keys), \
+                 patch.object(mp, "omega_workshop_info", return_value=OmegaQueryResult(ok=False, error_kind="binary_missing", detail="test")), \
                  patch("utils.kuroko.stealth_http_request", fake_stealth):
                 result, err = mp.fetch_workshop_manifest(
                     "12345", dest_dir=tmp,
