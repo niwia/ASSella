@@ -14,8 +14,11 @@ GIDs? Tiers (cheapest first):
 * ``OFFLINE`` – live PICS *and* the steamcmd fallback both failed: the caller
   offers Retry or Cancel. Verification never silently reuses a stale bundle.
 
-Pinned builds are rejected before this module: verifying a pinned snapshot
-safely is not implemented yet, so they never fall through to a branch bundle.
+Pinned builds resolve offline against their pinned snapshot bundle
+(``resolve_pinned_verify_outcome``): installed identity is confirmed
+against ACF / omega-jobspec GIDs and the read-only audit must produce a
+result — any failure fails closed rather than falling through to live
+manifests.
 
 ``VerifySession`` at the bottom owns the user-facing continuation (offline
 retry, refresh-failure warning, the key-bundle choice) so callers only
@@ -25,6 +28,7 @@ render its prompts and submit the resulting bundle.
 import inspect
 import logging
 import os
+import re
 import tempfile
 import threading
 import zipfile
@@ -48,6 +52,7 @@ HUBCAP_FULL = KEY_BUNDLE_REQUIRED
 # policy can produce more than one continuation (refresh success/failure).
 LOCAL = "local"
 REFRESHED = "refreshed"
+PINNED = "pinned"
 KEY_BUNDLE = "key_bundle"
 HUBCAP = KEY_BUNDLE
 ERROR = "error"
@@ -1006,6 +1011,263 @@ def run_readonly_verify_audit(
         return None
 
 
+def read_snapshot_zip_gids(zip_path) -> Dict[str, str]:
+    """Map depot_id -> manifest GID from a pinned snapshot bundle's members.
+
+    Members are matched by basename (``{did}_{gid}.manifest``), first
+    member wins per depot. Missing/unreadable/non-zip input yields ``{}``
+    (the caller fails closed); never raises.
+    """
+    try:
+        if not zip_path or not Path(zip_path).is_file():
+            return {}
+        gids: Dict[str, str] = {}
+        with zipfile.ZipFile(zip_path) as zf:
+            for name in zf.namelist():
+                base = name.rsplit("/", 1)[-1]
+                m = re.match(r"^(\d+)_(\d+)\.manifest$", base)
+                if m and m.group(1) not in gids:
+                    gids[m.group(1)] = m.group(2)
+        return gids
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] Pinned snapshot zip unreadable ({zip_path}): {e}")
+        return {}
+
+
+def _pinned_acf_identity(app_id, install_path) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    """(per-depot GIDs, buildid) from the appmanifest near ``install_path``.
+
+    ``install_path`` is ``<library>/steamapps/common/<game>``; the ACF is
+    located by trying ``<ancestor>/steamapps/appmanifest_{app}.acf`` for
+    each install ancestor (install-relative only — never other Steam
+    libraries). An ACF with no usable InstalledDepots (missing,
+    empty, or the broken FullyInstalled-but-empty shape) counts as
+    absent entirely — ``(None, None)`` — never as an empty mismatch.
+    """
+    try:
+        from utils.steam_acf import parse_acf_file
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] ACF helpers unavailable for pinned identity: {e}")
+        return None, None
+    try:
+        # Install-relative candidates only: ``find_appmanifest_path``
+        # also scans every configured Steam library, which could bind
+        # this install's identity to a different library's ACF.
+        acf_path = None
+        for anc in Path(install_path).parents:
+            try:
+                candidate = anc / "steamapps" / f"appmanifest_{app_id}.acf"
+                if candidate.is_file():
+                    acf_path = str(candidate)
+                    break
+            except Exception as e:
+                logger.debug(f"[VerifyFlow] ACF candidate check failed at {anc}: {e}")
+        if not acf_path:
+            return None, None
+        data = parse_acf_file(acf_path)
+        state = data.get("AppState") if isinstance(data, dict) else None
+        if not isinstance(state, dict):
+            return None, None
+        raw_depots = state.get("InstalledDepots")
+        gids: Dict[str, str] = {}
+        if isinstance(raw_depots, dict):
+            for did, info in raw_depots.items():
+                gid = info.get("manifest") if isinstance(info, dict) else None
+                if gid is not None and str(did).isdigit() and str(gid).isdigit():
+                    gids[str(did)] = str(gid)
+        if not gids:
+            logger.debug(
+                f"[VerifyFlow] ACF {acf_path} has no usable InstalledDepots; "
+                "treating as absent for pinned identity"
+            )
+            return None, None
+        bid = str(state.get("buildid") or "").strip()
+        return gids, (bid if bid and bid != "0" else None)
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] Pinned ACF identity read failed for AppID {app_id}: {e}")
+        return None, None
+
+
+def _pinned_omega_gids(install_path) -> Optional[Dict[str, str]]:
+    """Per-depot GIDs from the omega jobspec at ``{install}/.omega`` (or None)."""
+    try:
+        from core.omega_resume import load_job_spec_file
+
+        spec = load_job_spec_file(install_path)
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] Omega jobspec read failed for pinned identity: {e}")
+        return None
+    try:
+        req = spec.get("request") if isinstance(spec, dict) else None
+        entries = req.get("depots") if isinstance(req, dict) else None
+        if not isinstance(entries, list):
+            return None
+        gids: Dict[str, str] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            did = entry.get("depot_id")
+            gid = entry.get("manifest_id")
+            if did is not None and gid is not None and str(did).isdigit() and str(gid).isdigit():
+                gids[str(did)] = str(gid)
+        return gids or None
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] Omega jobspec parse failed for pinned identity: {e}")
+        return None
+
+
+def _present_build_id(value) -> Optional[str]:
+    bid = str(value or "").strip()
+    return bid if bid and bid != "0" else None
+
+
+def verify_pinned_install_identity(
+    app_id,
+    install_path,
+    pinned_bid,
+    snapshot_gids,
+) -> Tuple[bool, str]:
+    """Confirm the install at ``install_path`` is exactly ``pinned_bid``.
+
+    Fail-closed: every present per-depot GID source (ACF InstalledDepots,
+    omega jobspec) must equal ``snapshot_gids`` exactly, and every
+    present build-level id (ACF buildid, metadata.json buildid, recorded
+    installed build) must equal ``pinned_bid``. At least one per-depot
+    source must exist. Returns ``(ok, reason)``; never raises.
+    """
+    bid = _present_build_id(pinned_bid)
+    if bid is None:
+        return False, (
+            "Pinned build identity cannot be confirmed: no pinned build id "
+            "is recorded for this game."
+        )
+    snap = {
+        str(did): str(gid)
+        for did, gid in (snapshot_gids or {}).items()
+        if str(did).isdigit() and str(gid).isdigit()
+    }
+    if not snap:
+        return False, (
+            "Pinned build identity cannot be confirmed: the pinned snapshot "
+            "bundle contains no depot manifests."
+        )
+    if not install_path or not Path(install_path).is_dir():
+        return False, (
+            "Pinned build identity cannot be confirmed: the installed game "
+            "directory was not found."
+        )
+
+    try:
+        acf_gids, acf_bid = _pinned_acf_identity(app_id, install_path)
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] Pinned ACF identity failed for AppID {app_id}: {e}")
+        acf_gids, acf_bid = None, None
+    try:
+        omega_gids = _pinned_omega_gids(install_path)
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] Pinned omega identity failed for AppID {app_id}: {e}")
+        omega_gids = None
+
+    per_depot_sources = [
+        ("the Steam appmanifest (ACF)", acf_gids),
+        ("the omega install record", omega_gids),
+    ]
+    present = [(label, gids) for label, gids in per_depot_sources if gids]
+    if not present:
+        return False, (
+            "Pinned build identity cannot be confirmed: no per-depot manifest "
+            "record (Steam appmanifest or omega install record) was found for "
+            "the installed game."
+        )
+    for label, gids in present:
+        if gids == snap:
+            continue
+        for did in sorted(set(snap) | set(gids)):
+            if did not in gids:
+                return False, (
+                    f"Pinned build mismatch: {label} has no manifest for depot "
+                    f"{did}, but the pinned snapshot requires manifest {snap[did]}."
+                )
+            if did not in snap:
+                return False, (
+                    f"Pinned build mismatch: {label} records depot {did} "
+                    f"(manifest {gids[did]}), which is not in the pinned snapshot."
+                )
+            if gids[did] != snap[did]:
+                return False, (
+                    f"Pinned build mismatch: {label} records depot {did} at "
+                    f"manifest {gids[did]}, but the pinned snapshot requires "
+                    f"manifest {snap[did]}. The installed build has drifted "
+                    "from the pin (for example by a Steam update)."
+                )
+        return False, f"Pinned build mismatch: {label} does not match the pinned snapshot."
+
+    build_ids = [("the Steam appmanifest buildid", acf_bid)]
+    try:
+        from utils.assella_metadata import load_accela_metadata
+
+        meta = load_accela_metadata(str(install_path))
+        build_ids.append(
+            ("the installed metadata buildid", _present_build_id(meta.get("buildid")) if meta else None)
+        )
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] Pinned metadata buildid read failed for AppID {app_id}: {e}")
+    try:
+        from utils.build_identity import read_installed_build
+
+        build_ids.append(
+            ("the recorded installed build", _present_build_id(read_installed_build(str(app_id))))
+        )
+    except Exception as e:
+        logger.debug(f"[VerifyFlow] Pinned recorded-build read failed for AppID {app_id}: {e}")
+    for label, value in build_ids:
+        if value is not None and value != bid:
+            return False, (
+                f"Pinned build mismatch: {label} is {value}, but the pinned "
+                f"build is {bid}. The installed build has drifted from the pin."
+            )
+    return True, ""
+
+
+def resolve_pinned_verify_outcome(
+    app_id,
+    pinned_bid,
+    snapshot_zip,
+    install_path,
+) -> VerifyOutcome:
+    """Offline pinned-verify resolution against the pinned snapshot bundle.
+
+    Never consults live Steam data. Any identity failure is an ``ERROR``
+    outcome carrying the human-readable reason (the session fails closed
+    on it); success yields ``PINNED`` with snapshot GIDs as both the live
+    and target maps.
+    """
+    if not snapshot_zip or not Path(snapshot_zip).is_file():
+        return VerifyOutcome(
+            ERROR,
+            error=(
+                "The pinned snapshot bundle was not found, so the pinned "
+                f"build cannot be verified: {snapshot_zip}"
+            ),
+        )
+    snap = read_snapshot_zip_gids(snapshot_zip)
+    if not snap:
+        return VerifyOutcome(
+            ERROR,
+            error="The pinned snapshot bundle contains no depot manifests, so the pinned build cannot be verified.",
+        )
+    ok, reason = verify_pinned_install_identity(app_id, install_path, pinned_bid, snap)
+    if not ok:
+        return VerifyOutcome(ERROR, error=reason)
+    return VerifyOutcome(
+        PINNED,
+        local_zip=str(snapshot_zip),
+        live_gids=dict(snap),
+        target_gids=dict(snap),
+        source_label=f"pinned build {_present_build_id(pinned_bid) or pinned_bid}",
+    )
+
+
 class VerifySession:
     """One Verify request, from its local bundle to job submission.
 
@@ -1041,6 +1303,7 @@ class VerifySession:
         self._host = host
         self._resolver = resolver or resolve_verify_outcome
         self._auditor = auditor
+        self._audit_fail_closed = False
         self._audit_cancel_event: Optional[threading.Event] = None
         self._outcome: Optional[VerifyOutcome] = None
         self._finished = False
@@ -1164,6 +1427,32 @@ class VerifySession:
                 self._submit_or_audit(outcome)
             else:
                 self._ask_refresh_failed()
+        elif kind == PINNED:
+            # Pinned verify never falls through to live manifests: both
+            # the resolver outcome and the audit must be present and
+            # successful, otherwise fail closed below.
+            targets = {
+                str(did): str(gid) for did, gid in (outcome.target_gids or {}).items()
+            }
+            if not targets:
+                self._fail_closed_pinned(
+                    "The pinned snapshot produced no depot targets, so the "
+                    "pinned build cannot be verified safely."
+                )
+                return
+            self._game_data["_verify_target_gids"] = targets
+            self._game_data["_verify_live_gids"] = dict(outcome.live_gids or {})
+            self._game_data["_manifest_source_label"] = outcome.source_label or "the pinned snapshot"
+            self._game_data["_pin_build"] = True
+            self._game_data["_is_rollback"] = True
+            if self._auditor is None:
+                self._fail_closed_pinned(
+                    "The read-only audit is unavailable, so the pinned build "
+                    "cannot be confirmed before verification. Refusing to "
+                    "verify the pinned build against live manifests."
+                )
+                return
+            self._submit_or_audit(outcome, fail_closed_on_audit_unavailable=True)
         elif kind == KEY_BUNDLE:
             self._ask_key_bundle()
         else:
@@ -1244,15 +1533,38 @@ class VerifySession:
             )
             self._cancel()
 
-    def _submit_or_audit(self, outcome: VerifyOutcome) -> None:
+    def _fail_closed_pinned(self, detail: str) -> None:
+        """Refuse a pinned verify: warn explicitly and finish without submitting."""
+        logger.warning(
+            f"[VerifyFlow] Pinned verify refused for AppID {self._app_id}: {detail}"
+        )
+        try:
+            self._host.warn("Pinned Verify Unavailable", detail)
+        except Exception as e:
+            logger.debug(f"[VerifyFlow] Could not show pinned-verify refusal: {e}")
+        self._cancel()
+
+    def _submit_or_audit(
+        self, outcome: VerifyOutcome, *, fail_closed_on_audit_unavailable: bool = False
+    ) -> None:
         """Submit directly, or run the opt-in read-only audit first.
 
         With no auditor configured (the default) behavior is exactly the
         pre-audit submit. Otherwise the auditor runs off the GUI thread
         via the same ``host.run_async`` marshaling the resolver uses; a
-        ``None``/unexpected audit result falls through to submit.
+        ``None``/unexpected audit result falls through to submit — unless
+        ``fail_closed_on_audit_unavailable`` (pinned verify), where an
+        unavailable audit refuses the verify instead of submitting.
         """
+        self._audit_fail_closed = fail_closed_on_audit_unavailable
         if self._auditor is None:
+            if fail_closed_on_audit_unavailable:
+                self._fail_closed_pinned(
+                    "The read-only audit is unavailable, so the pinned build "
+                    "cannot be confirmed before verification. Refusing to "
+                    "verify the pinned build against live manifests."
+                )
+                return
             self._submit_local(outcome.local_zip)
             return
         install_path = self._game_data.get("install_path")
@@ -1279,13 +1591,31 @@ class VerifySession:
                 f"[VerifyFlow] Could not dispatch verify audit for AppID {self._app_id}: {e}",
                 exc_info=True,
             )
-            self._cancel()
+            if fail_closed_on_audit_unavailable:
+                self._fail_closed_pinned(
+                    "The read-only audit could not run, so the pinned build "
+                    "cannot be confirmed before verification. Refusing to "
+                    "verify the pinned build against live manifests."
+                )
+            else:
+                self._cancel()
 
     def _on_audit_result(self, result) -> None:
         if self._finished:
             return
         try:
             if not isinstance(result, VerifyAuditResult):
+                if self._audit_fail_closed:
+                    logger.warning(
+                        f"[VerifyFlow] Pinned verify audit unavailable for AppID {self._app_id} "
+                        f"(unexpected result type {type(result).__name__}); refusing to submit."
+                    )
+                    self._fail_closed_pinned(
+                        "The read-only audit is unavailable, so the pinned build "
+                        "cannot be confirmed before verification. Refusing to "
+                        "verify the pinned build against live manifests."
+                    )
+                    return
                 logger.warning(
                     f"[VerifyFlow] Verify audit unavailable for AppID {self._app_id} "
                     f"(unexpected result type {type(result).__name__}); "
@@ -1298,7 +1628,14 @@ class VerifySession:
         except Exception as e:
             # The dialog may have closed while auditing; never strand the fetch.
             logger.debug(f"[VerifyFlow] Verify audit continuation failed: {e}")
-            self._cancel()
+            if self._audit_fail_closed and not self._finished:
+                self._fail_closed_pinned(
+                    "The read-only audit could not complete, so the pinned build "
+                    "cannot be confirmed before verification. Refusing to "
+                    "verify the pinned build against live manifests."
+                )
+            else:
+                self._cancel()
 
     def _ask_audit(self, audit: VerifyAuditResult) -> None:
         outcome = self._outcome

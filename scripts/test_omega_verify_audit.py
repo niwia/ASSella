@@ -9,6 +9,7 @@ No network, no Qt beyond offscreen import safety.
     QT_QPA_PLATFORM=offscreen python3 scripts/test_omega_verify_audit.py
 """
 
+import json
 import os
 import stat
 import sys
@@ -27,11 +28,16 @@ sys.path.insert(
 
 from core.omega_query import OmegaQueryResult  # noqa: E402
 from core.verify_flow import (  # noqa: E402
+    ERROR,
     LOCAL,
+    PINNED,
     VerifyAuditResult,
     VerifyOutcome,
     VerifySession,
+    read_snapshot_zip_gids,
+    resolve_pinned_verify_outcome,
     run_readonly_verify_audit,
+    verify_pinned_install_identity,
 )
 from ui.dialogs.library import actions as library_actions  # noqa: E402
 
@@ -875,6 +881,350 @@ class SessionByDepotStampTests(unittest.TestCase):
         self.assertEqual(host.submitted, [])
         self.assertNotIn("selected_files_list", gd)
         self.assertNotIn("selected_files_by_depot", gd)
+
+
+PINNED_BID = "12345"
+SNAPSHOT_GIDS = {"481": "222", "229006": "555"}
+
+
+def _acf_text(buildid, depots, flags="4"):
+    rows = "\n".join(
+        f'\t\t"{did}"\n\t\t{{\n\t\t\t"manifest"\t\t"{gid}"\n\t\t\t"size"\t\t"1000"\n\t\t}}'
+        for did, gid in depots.items()
+    )
+    return (
+        '"AppState"\n{\n'
+        '\t"appid"\t\t"480"\n'
+        f'\t"buildid"\t\t"{buildid}"\n'
+        f'\t"StateFlags"\t\t"{flags}"\n'
+        '\t"InstalledDepots"\n\t{\n'
+        f"{rows}\n"
+        "\t}\n}\n"
+    )
+
+
+def _pinned_layout(tmp: Path):
+    """<tmp>/lib/steamapps/common/Game + appmanifest_480.acf beside it."""
+    lib = tmp / "lib"
+    install = lib / "steamapps" / "common" / "Game"
+    install.mkdir(parents=True)
+    return lib, install
+
+
+def _write_jobspec(install: Path, gids):
+    omega = install / ".omega"
+    omega.mkdir(parents=True, exist_ok=True)
+    spec = {
+        "schema_version": 1,
+        "job_id": "j1",
+        "request": {
+            "depots": [
+                {"depot_id": int(did), "manifest_id": int(gid)}
+                for did, gid in gids.items()
+            ]
+        },
+    }
+    (omega / "job.json").write_text(json.dumps(spec))
+
+
+def _write_metadata(install: Path, buildid):
+    dd = install / ".DepotDownloader"
+    dd.mkdir(parents=True, exist_ok=True)
+    (dd / "metadata.json").write_text(
+        json.dumps({"appid": "480", "buildid": buildid})
+    )
+
+
+def _no_recorded_build():
+    return patch("utils.build_identity.read_installed_build", return_value="")
+
+
+class PinnedIdentityTests(unittest.TestCase):
+    def test_matching_acf_and_jobspec(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib, install = _pinned_layout(Path(tmp))
+            (lib / "steamapps" / "appmanifest_480.acf").write_text(
+                _acf_text(PINNED_BID, SNAPSHOT_GIDS)
+            )
+            _write_jobspec(install, SNAPSHOT_GIDS)
+            with _no_recorded_build():
+                ok, reason = verify_pinned_install_identity(
+                    "480", str(install), PINNED_BID, SNAPSHOT_GIDS
+                )
+            self.assertTrue(ok, reason)
+
+    def test_jobspec_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _lib, install = _pinned_layout(Path(tmp))
+            _write_jobspec(install, SNAPSHOT_GIDS)
+            with _no_recorded_build():
+                ok, reason = verify_pinned_install_identity(
+                    "480", str(install), PINNED_BID, SNAPSHOT_GIDS
+                )
+            self.assertTrue(ok, reason)
+
+    def test_acf_drift_caught_even_when_jobspec_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib, install = _pinned_layout(Path(tmp))
+            drifted = dict(SNAPSHOT_GIDS, **{"229006": "999"})
+            (lib / "steamapps" / "appmanifest_480.acf").write_text(
+                _acf_text(PINNED_BID, drifted)
+            )
+            _write_jobspec(install, SNAPSHOT_GIDS)
+            with _no_recorded_build():
+                ok, reason = verify_pinned_install_identity(
+                    "480", str(install), PINNED_BID, SNAPSHOT_GIDS
+                )
+            self.assertFalse(ok)
+            self.assertIn("229006", reason)
+
+    def test_acf_extra_depot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib, install = _pinned_layout(Path(tmp))
+            extra = dict(SNAPSHOT_GIDS, **{"999": "111"})
+            (lib / "steamapps" / "appmanifest_480.acf").write_text(
+                _acf_text(PINNED_BID, extra)
+            )
+            with _no_recorded_build():
+                ok, reason = verify_pinned_install_identity(
+                    "480", str(install), PINNED_BID, SNAPSHOT_GIDS
+                )
+            self.assertFalse(ok)
+            self.assertIn("999", reason)
+
+    def test_metadata_only_cannot_confirm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _lib, install = _pinned_layout(Path(tmp))
+            _write_metadata(install, PINNED_BID)
+            with _no_recorded_build():
+                ok, reason = verify_pinned_install_identity(
+                    "480", str(install), PINNED_BID, SNAPSHOT_GIDS
+                )
+            self.assertFalse(ok)
+            self.assertIn("no per-depot", reason)
+
+    def test_acf_buildid_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib, install = _pinned_layout(Path(tmp))
+            (lib / "steamapps" / "appmanifest_480.acf").write_text(
+                _acf_text("99999", SNAPSHOT_GIDS)
+            )
+            with _no_recorded_build():
+                ok, reason = verify_pinned_install_identity(
+                    "480", str(install), PINNED_BID, SNAPSHOT_GIDS
+                )
+            self.assertFalse(ok)
+            self.assertIn("99999", reason)
+
+    def test_metadata_buildid_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _lib, install = _pinned_layout(Path(tmp))
+            _write_jobspec(install, SNAPSHOT_GIDS)
+            _write_metadata(install, "77777")
+            with _no_recorded_build():
+                ok, reason = verify_pinned_install_identity(
+                    "480", str(install), PINNED_BID, SNAPSHOT_GIDS
+                )
+            self.assertFalse(ok)
+            self.assertIn("77777", reason)
+
+    def test_broken_acf_treated_absent_jobspec_decides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib, install = _pinned_layout(Path(tmp))
+            (lib / "steamapps" / "appmanifest_480.acf").write_text(
+                _acf_text(PINNED_BID, {}, flags="4")
+            )
+            _write_jobspec(install, SNAPSHOT_GIDS)
+            with _no_recorded_build():
+                ok, reason = verify_pinned_install_identity(
+                    "480", str(install), PINNED_BID, SNAPSHOT_GIDS
+                )
+            self.assertTrue(ok, reason)
+
+    def test_empty_snapshot_and_bid_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _lib, install = _pinned_layout(Path(tmp))
+            _write_jobspec(install, SNAPSHOT_GIDS)
+            with _no_recorded_build():
+                ok, _r = verify_pinned_install_identity(
+                    "480", str(install), PINNED_BID, {}
+                )
+                self.assertFalse(ok)
+                ok, _r = verify_pinned_install_identity(
+                    "480", str(install), "", SNAPSHOT_GIDS
+                )
+                self.assertFalse(ok)
+                ok, _r = verify_pinned_install_identity(
+                    "480", str(install), "0", SNAPSHOT_GIDS
+                )
+                self.assertFalse(ok)
+
+    def test_snapshot_zip_gids_basename_and_garbage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            zpath = Path(tmp) / "accela_fetch_480_build_12345.zip"
+            _write_bundle(
+                zpath,
+                {
+                    "481_222.manifest": b"A",
+                    "nested/229006_555.manifest": b"B",
+                    "480.lua": b"lua",
+                },
+            )
+            self.assertEqual(read_snapshot_zip_gids(str(zpath)), SNAPSHOT_GIDS)
+            bad = Path(tmp) / "bad.zip"
+            bad.write_bytes(b"not a zip")
+            self.assertEqual(read_snapshot_zip_gids(str(bad)), {})
+            self.assertEqual(read_snapshot_zip_gids(str(Path(tmp) / "missing.zip")), {})
+
+
+class ResolvePinnedOutcomeTests(unittest.TestCase):
+    def _snapshot_zip(self, tmp: Path):
+        zpath = tmp / f"accela_fetch_480_build_{PINNED_BID}.zip"
+        _write_bundle(
+            zpath,
+            {
+                "481_222.manifest": b"A",
+                "229006_555.manifest": b"B",
+            },
+        )
+        return zpath
+
+    def test_happy_pinned_outcome(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _lib, install = _pinned_layout(Path(tmp))
+            _write_jobspec(install, SNAPSHOT_GIDS)
+            zpath = self._snapshot_zip(Path(tmp))
+            with _no_recorded_build():
+                outcome = resolve_pinned_verify_outcome(
+                    "480", PINNED_BID, str(zpath), str(install)
+                )
+            self.assertEqual(outcome.kind, PINNED)
+            self.assertEqual(outcome.local_zip, str(zpath))
+            self.assertEqual(outcome.target_gids, SNAPSHOT_GIDS)
+            self.assertEqual(outcome.live_gids, SNAPSHOT_GIDS)
+            self.assertIn(PINNED_BID, outcome.source_label)
+
+    def test_missing_zip_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _lib, install = _pinned_layout(Path(tmp))
+            outcome = resolve_pinned_verify_outcome(
+                "480", PINNED_BID, str(Path(tmp) / "nope.zip"), str(install)
+            )
+            self.assertEqual(outcome.kind, ERROR)
+            self.assertTrue(outcome.error)
+
+    def test_identity_mismatch_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _lib, install = _pinned_layout(Path(tmp))
+            _write_jobspec(install, dict(SNAPSHOT_GIDS, **{"481": "333"}))
+            zpath = self._snapshot_zip(Path(tmp))
+            with _no_recorded_build():
+                outcome = resolve_pinned_verify_outcome(
+                    "480", PINNED_BID, str(zpath), str(install)
+                )
+            self.assertEqual(outcome.kind, ERROR)
+            self.assertIn("481", outcome.error)
+
+
+def _pinned_outcome():
+    return VerifyOutcome(
+        PINNED,
+        local_zip="pinned.zip",
+        live_gids={"481": "222"},
+        target_gids={"481": "222"},
+        source_label=f"pinned build {PINNED_BID}",
+    )
+
+
+class VerifySessionPinnedTests(unittest.TestCase):
+    def _session(self, host, auditor):
+        gd = {
+            "appid": "480",
+            "install_path": "/tmp/install",
+            "branch": "public",
+            "selected_files_list": ["stale.txt"],
+        }
+        session = VerifySession(
+            "480",
+            "public",
+            "Test Game",
+            gd,
+            "pinned.zip",
+            host=host,
+            resolver=FakeResolver(_pinned_outcome()),
+            auditor=auditor,
+        )
+        return session, gd
+
+    def test_intact_done_no_submit_stamps_retained(self):
+        host = FakeHost(answers=["done"])
+        audit = VerifyAuditResult(intact=True, total_files=3, ok_files=3, verified_bytes=10)
+        session, gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(host.submitted, [])
+        self.assertEqual(host.cancelled, 1)
+        self.assertTrue(gd["_pin_build"])
+        self.assertTrue(gd["_is_rollback"])
+        self.assertEqual(gd["_verify_target_gids"], {"481": "222"})
+        self.assertEqual(host.warnings, [])
+
+    def test_intact_full_submits_with_pin_stamps(self):
+        host = FakeHost(answers=["full"])
+        audit = VerifyAuditResult(intact=True, total_files=1, ok_files=1, verified_bytes=10)
+        session, gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(len(host.submitted), 1)
+        self.assertEqual(host.submitted[0][0], "pinned.zip")
+        self.assertTrue(gd["_pin_build"])
+        self.assertTrue(gd["_is_rollback"])
+        self.assertNotIn("selected_files_list", gd)
+
+    def test_repair_missing_stamps_and_pin_retained(self):
+        host = FakeHost(answers=["repair_missing"])
+        audit = VerifyAuditResult(
+            intact=False,
+            total_files=5,
+            ok_files=2,
+            verified_bytes=0,
+            missing=("gone.txt",),
+            corrupt=("bad.bin",),
+            missing_by_depot={"481": ("gone.txt",)},
+        )
+        session, gd = self._session(host, auditor=lambda *a, **k: audit)
+        session.start()
+        self.assertEqual(len(host.submitted), 1)
+        self.assertEqual(gd["selected_files_list"], ["gone.txt"])
+        self.assertTrue(gd["_pin_build"])
+        self.assertTrue(gd["_is_rollback"])
+
+    def test_no_auditor_fail_closed_no_submit(self):
+        host = FakeHost()
+        session, gd = self._session(host, auditor=None)
+        session.start()
+        self.assertEqual(host.submitted, [])
+        self.assertEqual(len(host.warnings), 1)
+        self.assertEqual(host.warnings[0][0], "Pinned Verify Unavailable")
+        self.assertTrue(gd["_pin_build"])
+
+    def test_auditor_none_result_fail_closed(self):
+        host = FakeHost()
+        session, _gd = self._session(host, auditor=lambda *a, **k: None)
+        session.start()
+        self.assertEqual(host.submitted, [])
+        self.assertEqual(len(host.warnings), 1)
+        self.assertEqual(host.warnings[0][0], "Pinned Verify Unavailable")
+
+    def test_auditor_crash_fail_closed(self):
+        host = FakeHost()
+
+        def boom(*a, **k):
+            raise RuntimeError("auditor exploded")
+
+        session, _gd = self._session(host, auditor=boom)
+        session.start()
+        self.assertEqual(host.submitted, [])
+        self.assertEqual(len(host.warnings), 1)
+        self.assertEqual(host.warnings[0][0], "Pinned Verify Unavailable")
 
 
 if __name__ == "__main__":
