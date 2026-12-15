@@ -39,7 +39,8 @@ def _positive_int_size(value) -> Optional[int]:
         return None
     try:
         parsed = int(str(value).strip())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.debug("[ProcessZipTask] Unparseable size value %r (%s); treating as missing.", value, exc)
         return None
     return parsed if parsed > 0 else None
 

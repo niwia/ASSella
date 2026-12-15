@@ -28,7 +28,8 @@ def _positive_size_raw(value):
         return None
     try:
         parsed = int(str(value).strip())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.debug("[SteamAPI] Unparseable size value %r (%s); treating as missing.", value, exc)
         return None
     return value if parsed > 0 else None
 
