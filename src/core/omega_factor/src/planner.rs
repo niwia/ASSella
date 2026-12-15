@@ -446,7 +446,10 @@ pub struct ReusePlan {
 }
 
 pub struct ReuseRequest<'a> {
-    pub out: &'a File,
+    /// Staging output file for in-place checks. `None` for read-only
+    /// planning (no staging file yet): in-place-from-`out` sources are
+    /// unavailable, but destination-positional and CAS reuse still plan.
+    pub out: Option<&'a File>,
     pub out_len: u64,
     pub dest_path: &'a Path,
     pub output_path: &'a Path,
@@ -532,7 +535,15 @@ fn plan_file_reuse_with(
             Some(hint) => hint.contains(&chunk_idx),
             None => true,
         };
-        if check_in_place && end <= out_len && chunk_matches(out, &mut buf[..size], offset, id) {
+        let in_place_match = match out {
+            Some(out_file) => {
+                check_in_place
+                    && end <= out_len
+                    && chunk_matches(out_file, &mut buf[..size], offset, id)
+            }
+            None => false,
+        };
+        if in_place_match {
             plan.push(ChunkSource::InPlace);
             continue;
         }
@@ -1150,11 +1161,14 @@ pub fn prune_removed_files(
         .unwrap_or_default()
 }
 
-pub(crate) fn prune_removed_files_in(
+/// Files `prune_removed_files_in` would remove: present in `old_manifests`,
+/// absent from `keep_files`, and not aliasing a retained (kept) identity.
+/// Pure computation over directory entries — deletes nothing.
+pub(crate) fn candidate_removals(
     root: &crate::install_root::InstallRoot,
     old_manifests: &[(u32, DepotManifest)],
     keep_files: &HashSet<PathBuf>,
-) -> io::Result<Vec<(u32, String)>> {
+) -> io::Result<Vec<(u32, PathBuf)>> {
     let mut retained = HashSet::new();
     for rel in keep_files {
         match root.content(rel, false) {
@@ -1169,8 +1183,7 @@ pub(crate) fn prune_removed_files_in(
             Err(e) => return Err(e),
         }
     }
-    let mut removed = Vec::new();
-    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    let mut candidates = Vec::new();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
 
     for (depot_id, old) in old_manifests {
@@ -1197,33 +1210,76 @@ pub(crate) fn prune_removed_files_in(
             if retained.contains(&path.identity()?) {
                 continue;
             }
-            match std::fs::symlink_metadata(path.path()) {
-                Ok(meta) => {
-                    let result = if meta.is_dir() {
-                        std::fs::remove_dir(path.path())
-                    } else {
-                        std::fs::remove_file(path.path())
-                    };
-                    match result {
-                        Ok(()) => {
-                            path.sync_parent()?;
-                            removed.push((*depot_id, rel.to_string_lossy().replace('\\', "/")));
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {}
-                        Err(e) => return Err(e),
+            candidates.push((*depot_id, rel));
+        }
+    }
+
+    Ok(candidates)
+}
+
+pub(crate) fn prune_removed_files_in(
+    root: &crate::install_root::InstallRoot,
+    old_manifests: &[(u32, DepotManifest)],
+    keep_files: &HashSet<PathBuf>,
+) -> io::Result<Vec<(u32, String)>> {
+    let candidates = candidate_removals(root, old_manifests, keep_files)?;
+    // Retained identities again for the empty-dir phase below.
+    let mut retained = HashSet::new();
+    for rel in keep_files {
+        match root.content(rel, false) {
+            Ok(path) => {
+                retained.insert(path.identity()?);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut removed = Vec::new();
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+
+    for (depot_id, rel) in &candidates {
+        let path = match root.content(rel, false) {
+            Ok(path) => path,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e),
+        };
+        match std::fs::symlink_metadata(path.path()) {
+            Ok(meta) => {
+                let result = if meta.is_dir() {
+                    std::fs::remove_dir(path.path())
+                } else {
+                    std::fs::remove_file(path.path())
+                };
+                match result {
+                    Ok(()) => {
+                        path.sync_parent()?;
+                        removed.push((*depot_id, rel.to_string_lossy().replace('\\', "/")));
                     }
+                    Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
             }
-            let mut cur = rel.parent();
-            while let Some(d) = cur {
-                if d.as_os_str().is_empty() {
-                    break;
-                }
-                candidate_dirs.push(d.to_path_buf());
-                cur = d.parent();
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut cur = rel.parent();
+        while let Some(d) = cur {
+            if d.as_os_str().is_empty() {
+                break;
             }
+            candidate_dirs.push(d.to_path_buf());
+            cur = d.parent();
         }
     }
 
@@ -1375,7 +1431,7 @@ mod tests {
         let offsets = vec![0, 4];
         let cas = Cas::new();
         let plan = plan_file_reuse(&ReuseRequest {
-            out: &out,
+            out: Some(&out),
             out_len: 0,
             dest_path: &dest,
             output_path: &staging,
@@ -1391,6 +1447,35 @@ mod tests {
         assert_eq!(plan.plan[1], ChunkSource::Fetch);
         // Trusting the positional hint avoids opening dest during planning.
         assert_eq!(plan.sources.peak_open_handles(), 0);
+    }
+
+    #[test]
+    fn plan_reuse_readonly_without_out_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        std::fs::write(&dest, b"aaaabbbb").unwrap();
+        let staging = dir.path().join("f.part");
+        let chunks = vec![chunk_for(b"aaaa"), chunk_for(b"bbbb")];
+        let offsets = vec![0, 4];
+        let cas = Cas::new();
+        let plan = plan_file_reuse(&ReuseRequest {
+            out: None,
+            out_len: 0,
+            dest_path: &dest,
+            output_path: &staging,
+            install_dir: dir.path(),
+            cas: &cas,
+            chunks: &chunks,
+            offsets: &offsets,
+            in_place_hint: None,
+            dest_positional_hint: None,
+            max_open_sources: None,
+        });
+        // Destination-positional reuse still plans from dest_path reads;
+        // no staging file is created.
+        assert!(matches!(plan.plan[0], ChunkSource::CopyFrom { .. }));
+        assert!(matches!(plan.plan[1], ChunkSource::CopyFrom { .. }));
+        assert!(!staging.exists());
     }
 
     #[test]
@@ -1441,7 +1526,7 @@ mod tests {
         out.set_len(expected.len() as u64).unwrap();
 
         let mut reuse = plan_file_reuse(&ReuseRequest {
-            out: &out,
+            out: Some(&out),
             out_len: 0,
             dest_path: &dest,
             output_path: &out_part,

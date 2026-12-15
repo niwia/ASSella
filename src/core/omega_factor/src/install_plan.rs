@@ -30,6 +30,32 @@ impl InstallPlan {
         filter: &FileFilter,
         selective: bool,
     ) -> Result<Self> {
+        Self::build_inner(root, installed, requested, filter, selective, true)
+    }
+
+    /// Read-only variant: never creates directories. Ownership for paths
+    /// whose parents do not exist yet falls back to lexical (sanitized
+    /// relative) destinations, so owners/keep_files/orders still compute
+    /// deterministically for a not-yet-created tree.
+    #[allow(dead_code)] // Phase 6 foundation; wired into plan/diff in a follow-up commit.
+    pub(crate) fn build_readonly(
+        root: &InstallRoot,
+        installed: &DepotConfig,
+        requested: &[(u32, &DepotManifest)],
+        filter: &FileFilter,
+        selective: bool,
+    ) -> Result<Self> {
+        Self::build_inner(root, installed, requested, filter, selective, false)
+    }
+
+    fn build_inner(
+        root: &InstallRoot,
+        installed: &DepotConfig,
+        requested: &[(u32, &DepotManifest)],
+        filter: &FileFilter,
+        selective: bool,
+        create_dirs: bool,
+    ) -> Result<Self> {
         let requested_ids: HashSet<_> = requested.iter().map(|(id, _)| *id).collect();
         let mut unknown_legacy = HashSet::new();
         for entry in std::fs::read_dir(root.config())? {
@@ -156,7 +182,9 @@ impl InstallPlan {
         // a later directory can make an earlier dangling alias resolve; doing
         // these in one pass would miss duplicate destinations/overlay owners.
         // Errors stay depot-local, as in the identity pass below.
-        {
+        // Skipped entirely for read-only builds (no directories are created;
+        // missing parents fall back to lexical destinations below).
+        if create_dirs {
             let mut pending: Vec<_> = declarations
                 .iter()
                 .filter(|(_, id, _)| requested_ids.contains(id))
@@ -191,6 +219,22 @@ impl InstallPlan {
                     {
                         continue
                     }
+                    // Read-only build with no directory to resolve: the
+                    // sanitized relative path itself is the destination
+                    // identity (parent + leaf), keeping owners deterministic.
+                    Err(e)
+                        if !create_dirs
+                            && requested_ids.contains(&id)
+                            && matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) =>
+                    {
+                        (
+                            rel.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
+                            rel.file_name().unwrap_or(rel.as_os_str()).to_os_string(),
+                        )
+                    }
                     // run_depot reports this path as a depot-local failure.
                     Err(_) if requested_ids.contains(&id) => {
                         (PathBuf::from("!unresolved"), rel.as_os_str().to_os_string())
@@ -217,5 +261,26 @@ impl InstallPlan {
             keep_files,
             unknown_legacy,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{DepotManifest, ManifestFile};
+
+    #[test]
+    fn build_readonly_does_not_create_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = InstallRoot::open(dir.path()).unwrap();
+        let installed = DepotConfig::default();
+        let manifest = DepotManifest::new(vec![ManifestFile::new("a/b/game.exe".into(), 3)]);
+        let requested = vec![(481, &manifest)];
+        let plan =
+            InstallPlan::build_readonly(&root, &installed, &requested, &FileFilter::None, false)
+                .unwrap();
+        assert_eq!(plan.owners.get(&PathBuf::from("a/b/game.exe")), Some(&481));
+        assert!(plan.keep_files.contains(&PathBuf::from("a/b/game.exe")));
+        assert!(!dir.path().join("a").exists());
     }
 }

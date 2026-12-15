@@ -421,7 +421,7 @@ async fn prepare_staging_and_reuse(
 
             let mut reuse = plan_file_reuse_in(
                 &ReuseRequest {
-                    out: &f,
+                    out: Some(&f),
                     out_len: orig_len,
                     dest_path: &dest_p,
                     output_path: &out_p,

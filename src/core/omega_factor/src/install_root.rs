@@ -31,6 +31,39 @@ impl Directory {
         &self.path
     }
 
+    /// Open an existing child directory without creating anything.
+    /// `Ok(None)` when the child does not exist.
+    #[allow(dead_code)] // Used by open_readonly (Phase 6 foundation).
+    fn existing_child(&self, name: &str) -> io::Result<Option<Self>> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{openat, Mode, OFlags};
+            match openat(
+                &self.file,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => Ok(Some(Self::from_file(fd.into(), self.path.join(name)))),
+                Err(rustix::io::Errno::NOENT) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let path = self.path.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "symlink in private state directory",
+                )),
+                Ok(_) => Ok(Some(Self::from_file(File::open(&path)?, path))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
     fn private_child(&self, name: &str) -> io::Result<Self> {
         #[cfg(unix)]
         {
@@ -116,6 +149,58 @@ impl InstallRoot {
             staging,
             _lock: lock,
         })
+    }
+
+    /// Strictly non-creating open for read-only inspection (plan/diff):
+    /// `Ok(None)` when there is no install state to read — `path/.omega/
+    /// install.lock` absent, or any of `.omega`/config/`manifests`/
+    /// `staging` missing. When present, existing directories are opened
+    /// read-only and the lock file is held read-only without `try_lock`;
+    /// nothing is created and nothing is locked exclusively.
+    #[allow(dead_code)] // Phase 6 foundation; wired into plan/diff in a follow-up commit.
+    pub(crate) fn open_readonly(path: &Path) -> io::Result<Option<Self>> {
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let directory = Directory::from_file(File::open(&canonical)?, canonical.clone());
+        let Some(omega) = directory.existing_child(".omega")? else {
+            return Ok(None);
+        };
+        let lock = match open_private(
+            &omega.path().join("install.lock"),
+            OpenOptions::new().read(true),
+        ) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let config_name = if std::fs::symlink_metadata(canonical.join(".DepotDownloader")).is_ok() {
+            ".DepotDownloader"
+        } else if std::fs::symlink_metadata(canonical.join(".depotdownloader")).is_ok() {
+            ".depotdownloader"
+        } else {
+            return Ok(None);
+        };
+        let Some(config) = directory.existing_child(config_name)? else {
+            return Ok(None);
+        };
+        let Some(manifests) = config.existing_child("manifests")? else {
+            return Ok(None);
+        };
+        let Some(staging) = omega.existing_child("staging")? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            directory,
+            canonical,
+            omega,
+            config,
+            manifests,
+            staging,
+            _lock: lock,
+        }))
     }
 
     pub(crate) fn omega(&self) -> &Path {
@@ -342,5 +427,16 @@ mod tests {
             "finished lease remained locked through a duplicate"
         );
         drop(inherited);
+    }
+
+    #[test]
+    fn open_readonly_creates_nothing_and_reads_existing_state() {
+        let dir = tempfile::tempdir().unwrap();
+        // No install state yet: None, and the tree stays empty.
+        assert!(InstallRoot::open_readonly(dir.path()).unwrap().is_none());
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        drop(InstallRoot::open(dir.path()).unwrap());
+        // State exists: opens read-only (held lock file, no exclusive lock).
+        assert!(InstallRoot::open_readonly(dir.path()).unwrap().is_some());
     }
 }
