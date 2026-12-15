@@ -173,7 +173,7 @@ class RunPlanPreviewTests(unittest.TestCase):
         )
         self.assertEqual(captured["kw"]["depotkeys_file"], "k.txt")
         self.assertIs(captured["kw"]["validate"], False)
-        self.assertEqual(captured["kw"]["timeout"], 15.0)
+        self.assertEqual(captured["kw"]["timeout"], 3.0)
         self.assertEqual(captured["kw"]["app_id"], "480")
         self.assertIsNone(captured["kw"]["filelist"])
 

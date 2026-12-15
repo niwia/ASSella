@@ -240,9 +240,14 @@ def run_plan_preview(
     *,
     app_id=None,
     cancel_event=None,
-    timeout=15.0,
+    timeout=3.0,
 ) -> Optional[DownloadPlanPreview]:
     """Best-effort read-only plan preview over prepared records.
+
+    The default timeout is deliberately short (3s, fail-open): this runs
+    synchronously before worker launch, so on slow media a long probe
+    would stall startup for no benefit — fresh installs and journal-hit
+    updates still preview in milliseconds.
 
     Returns ``None`` (never raises) when a preview is not applicable or
     the worker call fails: no depots, any depot carrying ``validate``
