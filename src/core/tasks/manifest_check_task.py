@@ -70,12 +70,18 @@ def _read_depotcache_manifest(appid, depot_id, manifest_gid):
     return None
 
 
-def _fetch_new_manifest_bytes(appid, depot_diffs):
+def _fetch_new_manifest_bytes(appid, depot_diffs, proxy_url=None, require_proxy=False):
     """Fetch new manifest bytes for the depots whose GID changed.
 
-    Reuses the existing single-manifest generation path (provider order, proxy
-    settings and depot keys are all owned by that layer). Any failure returns
-    an empty mapping so the caller degrades to an unknown estimate.
+    Rust-first: one batched ``omega_factor manifest`` fetch (no depotkeys
+    passed — keys stay local), then Python-side filename decryption via
+    ``unpack_and_process_manifest`` (decrypted normalized bytes are
+    mandatory: ``estimate_patch_size`` rejects encrypted manifests, and
+    encrypted bytes must never reach it). Depots the Rust path cannot
+    serve fall back to the existing single-manifest generation path
+    (provider order, proxy settings and depot keys are all owned by that
+    layer). Any failure returns an empty mapping so the caller degrades
+    to an unknown estimate.
     """
     fetched = {}
     try:
@@ -88,9 +94,88 @@ def _fetch_new_manifest_bytes(appid, depot_diffs):
         except Exception as e:
             logger.debug(f"[UpdateCheck {appid}] Could not load depot keys: {e}")
 
+        targets = []
         for depot_id, _saved_gid, current_gid in depot_diffs or ():
+            try:
+                targets.append((int(depot_id), int(current_gid)))
+            except (TypeError, ValueError):
+                continue
+        if targets:
+            try:
+                import tempfile
+
+                from core.at0m import unpack_and_process_manifest
+                from core.omega_query import omega_manifest as _omega_manifest
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    res = _omega_manifest(
+                        appid,
+                        targets,
+                        out_dir=tmpdir,
+                        proxy=proxy_url,
+                        require_proxy=require_proxy,
+                    )
+                    if res.error_kind == "proxy_rejected":
+                        logger.warning(
+                            f"[UpdateCheck {appid}] omega manifest fetch refused "
+                            "(proxy route rejected); skipping patch estimate."
+                        )
+                        return {}
+                    if res.ok and isinstance(res.data, dict):
+                        entries = {}
+                        for entry in res.data.get("manifests") or []:
+                            if isinstance(entry, dict):
+                                try:
+                                    key = (
+                                        int(entry.get("depot_id")),
+                                        int(entry.get("manifest_id")),
+                                    )
+                                except (TypeError, ValueError):
+                                    continue
+                                entries[key] = entry
+                        for depot_id, manifest_id in targets:
+                            entry = entries.get((depot_id, manifest_id))
+                            if entry is None:
+                                continue
+                            depot_key = depot_keys.get(str(depot_id))
+                            if not depot_key:
+                                # No local key: never hand encrypted bytes
+                                # to estimate_patch_size; the fallback below
+                                # generates with provider-side key handling.
+                                continue
+                            try:
+                                file_bytes = Path(entry["path"]).read_bytes()
+                                processed = unpack_and_process_manifest(
+                                    file_bytes, depot_key=depot_key
+                                )
+                            except Exception as e:
+                                logger.debug(
+                                    f"[UpdateCheck {appid}] omega manifest depot {depot_id} read/decrypt failed: {e}"
+                                )
+                                continue
+                            if processed:
+                                fetched[str(depot_id)] = processed
+                    else:
+                        logger.debug(
+                            f"[UpdateCheck {appid}] omega manifest fetch miss "
+                            f"kind={res.error_kind} detail={res.detail}; "
+                            "falling back to per-depot generation."
+                        )
+            except Exception as e:
+                logger.debug(f"[UpdateCheck {appid}] omega manifest fetch failed: {e}")
+
+        for depot_id, _saved_gid, current_gid in depot_diffs or ():
+            if str(depot_id) in fetched:
+                continue
             raw_bytes, err = morrenus_api.generate_single_manifest(
-                str(depot_id), str(current_gid), depot_key=depot_keys.get(str(depot_id))
+                str(depot_id),
+                str(current_gid),
+                depot_key=depot_keys.get(str(depot_id)),
+                **(
+                    {"proxy_url": proxy_url, "require_proxy": require_proxy}
+                    if (proxy_url or require_proxy)
+                    else {}
+                ),
             )
             if raw_bytes:
                 fetched[str(depot_id)] = raw_bytes
@@ -103,9 +188,11 @@ def _fetch_new_manifest_bytes(appid, depot_diffs):
     return fetched
 
 
-def _estimate_patch_bytes(appid, depot_diffs):
+def _estimate_patch_bytes(appid, depot_diffs, proxy_url=None, require_proxy=False):
     """Bytes to download for the changed depots, or None when unknown."""
-    new_bytes = _fetch_new_manifest_bytes(appid, depot_diffs)
+    new_bytes = _fetch_new_manifest_bytes(
+        appid, depot_diffs, proxy_url=proxy_url, require_proxy=require_proxy
+    )
     if not new_bytes:
         return None
     old_bytes = {
