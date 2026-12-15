@@ -34,10 +34,24 @@ class HeaderImageMixin:
     """Thumbnail fetching for the header."""
 
     def _fetch_header_image(self, app_id):
-        if getattr(self, "_require_proxy", False):
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if getattr(self, "_require_proxy", False) or is_category_masked(
+            Category.THIRD_PARTY, settings=getattr(self, "_settings", None)
+        ):
             # Optional artwork: never start a network fetch (or tunnel)
-            # for decoration under a required route.
+            # for decoration under a required route; local cache only.
             self.fetcher = None
+            self._current_app_id = app_id
+            try:
+                cached = ImageFetcher.get_cached_image_bytes(app_id)
+            except Exception:
+                cached = None
+            if cached:
+                pixmap = QPixmap()
+                if pixmap.loadFromData(cached) and not pixmap.isNull():
+                    self._apply_header_pixmap(pixmap)
+                    return
             self._show_no_image()
             return
         self._current_app_id = app_id
@@ -67,7 +81,11 @@ class HeaderImageMixin:
         """
         Fetch the correct header URL from Steam API asynchronously without blocking GUI.
         """
-        if getattr(self, "_require_proxy", False):
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if getattr(self, "_require_proxy", False) or is_category_masked(
+            Category.THIRD_PARTY, settings=getattr(self, "_settings", None)
+        ):
             self._show_no_image()
             return
         app_id = getattr(self, "_current_app_id", None)

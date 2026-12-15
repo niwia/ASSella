@@ -439,7 +439,16 @@ class BranchBuildMixin:
         has_branch_manifests = any(
             isinstance(d, dict) and "manifests" in d for d in self.depots.values()
         )
-        if not has_branch_manifests and self.app_id and not getattr(self, "_require_proxy", False):
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if (
+            not has_branch_manifests
+            and self.app_id
+            and not getattr(self, "_require_proxy", False)
+            and not is_category_masked(
+                Category.LIVE_API, settings=getattr(self, "_settings", None)
+            )
+        ):
             try:
                 from core.steam_api import get_depot_info_from_api
                 pics_info = get_depot_info_from_api(self.app_id)
@@ -559,7 +568,11 @@ class BranchBuildMixin:
                     logger.info(f"[DepotSelection] Overrode depot {did} manifest to {mid} for build {selected_bid}")
 
     def _on_builds_clicked(self):
-        if getattr(self, "_require_proxy", False):
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if is_category_masked(
+            Category.THIRD_PARTY, settings=getattr(self, "_settings", None)
+        ):
             # Build browsing launches unrouted network lookups; a manual
             # click is not proxy consent. Refuse before constructing the
             # dialog, leaving branch/build/pin/selection untouched.

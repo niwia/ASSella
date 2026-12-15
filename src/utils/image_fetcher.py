@@ -557,6 +557,24 @@ class ImageFetcher(QObject):
             _session_memory_cache.popitem(last=False)
 
     @staticmethod
+    def get_cached_image_bytes(app_id) -> Optional[bytes]:
+        """Session/disk cached bytes only; no network or revalidation."""
+        if app_id is None or str(app_id).strip() == "":
+            return None
+        data = ImageFetcher.get_from_session_cache(str(app_id))
+        if data:
+            return data
+        try:
+            cached_path = ImageFetcher.get_cache_path(str(app_id))
+            if cached_path.exists():
+                data = cached_path.read_bytes()
+                if data:
+                    return data
+        except Exception as e:
+            logger.debug(f"Cached image read failed for AppID {app_id}: {e}")
+        return None
+
+    @staticmethod
     def promote_to_permanent_cache(app_id: Union[str, int]) -> bool:
         """Promote an in-memory session image to permanent disk cache when installed or downloaded."""
         app_id_str = str(app_id)

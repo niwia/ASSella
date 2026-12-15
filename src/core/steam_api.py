@@ -18,6 +18,21 @@ from core.omega_query import omega_pics
 logger = logging.getLogger(__name__)
 
 
+def _positive_size_raw(value):
+    """Return ``value`` unchanged when it parses to int > 0, else None.
+
+    Steam sends sizes as str/int mixed and uses "0" for unknown/placeholder
+    depots; "0" is truthy, so truthiness fallbacks never fire for it.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if parsed > 0 else None
+
+
 def _redact(text, proxy_url=None) -> str:
     """Credential-safe rendering of transport errors for logs/returns."""
     try:
@@ -846,6 +861,24 @@ def expand_dlc_depots(
                         for k, v in merged_info.items():
                             if v is not None and (base_depots[d_id_str].get(k) is None or base_depots[d_id_str].get(k) == ""):
                                 base_depots[d_id_str][k] = v
+                        # A zero-size placeholder base depot (e.g. Brotato
+                        # 2868390: size "0", empty-manifest GID) must not
+                        # shadow the DLC child's real size/GID.
+                        _base_size = base_depots[d_id_str].get("size")
+                        _base_zero = (
+                            _base_size is None
+                            or _base_size == 0
+                            or (
+                                isinstance(_base_size, str)
+                                and _base_size.strip() in ("", "0")
+                            )
+                        )
+                        if _base_zero and _positive_size_raw(
+                            merged_info.get("size")
+                        ) is not None:
+                            for k in ("size", "manifest_id", "manifests"):
+                                if k in merged_info and merged_info[k] is not None and merged_info[k] != "":
+                                    base_depots[d_id_str][k] = merged_info[k]
 
     logger.info(
         f"[SteamAPI] Expanded/Enriched {added_count} added, {enriched_count} named DLC depot(s) from {len(dlc_results)} DLC(s). "
@@ -1506,6 +1539,7 @@ def _fetch_with_steam_client(
                     # Handle manifests dictionary
                     manifests_dict = value.get("manifests", {})
                     manifest_id = None
+                    public_manifest = None
                     if isinstance(manifests_dict, dict):
                         public_manifest = manifests_dict.get("public")
                         if isinstance(public_manifest, dict):
@@ -1516,15 +1550,24 @@ def _fetch_with_steam_client(
                     # Also store the raw manifests dictionary for branch resolution
                     raw_manifests = manifests_dict if isinstance(manifests_dict, dict) else {}
 
-                    # Extract raw size directly from API or manifest entries
-                    raw_size = value.get("maxsize")
-                    if not raw_size and isinstance(public_manifest, dict):
-                        raw_size = public_manifest.get("size") or public_manifest.get("download")
-                    if not raw_size and isinstance(manifests_dict, dict):
+                    # Extract raw size directly from API or manifest entries.
+                    # "0" is truthy but means unknown/placeholder: only a
+                    # positive size wins, else store int 0 below.
+                    raw_size = _positive_size_raw(value.get("maxsize"))
+                    if raw_size is None and isinstance(public_manifest, dict):
+                        raw_size = _positive_size_raw(
+                            public_manifest.get("size")
+                        ) or _positive_size_raw(public_manifest.get("download"))
+                    if raw_size is None and isinstance(manifests_dict, dict):
                         for m_entry in manifests_dict.values():
-                            if isinstance(m_entry, dict) and (m_entry.get("size") or m_entry.get("download")):
-                                raw_size = m_entry.get("size") or m_entry.get("download")
-                                break
+                            if isinstance(m_entry, dict):
+                                raw_size = _positive_size_raw(
+                                    m_entry.get("size")
+                                ) or _positive_size_raw(m_entry.get("download"))
+                                if raw_size is not None:
+                                    break
+                    if raw_size is None:
+                        raw_size = 0
                     logger.debug(
                         f"Depot {depot_id}: Found raw size from API: {raw_size} (Type: {type(raw_size)})"
                     )

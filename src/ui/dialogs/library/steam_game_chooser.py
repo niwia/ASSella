@@ -34,6 +34,7 @@ CHOICE_DLC = "dlc"
 CHOICE_STORE = "store"
 CHOICE_STEAMDB = "steamdb"
 CHOICE_FOLDER = "folder"
+CHOICE_MOVE = "move"
 
 
 class SteamGameChooserDialog(QDialog):
@@ -47,6 +48,7 @@ class SteamGameChooserDialog(QDialog):
         accent_color: str = "#a1c9fd",
         install_path: str = "",
         is_dlc_only: bool = False,
+        managed_by: str = "",
     ):
         super().__init__(parent)
         self.game_data = dict(game_data or {})
@@ -54,6 +56,7 @@ class SteamGameChooserDialog(QDialog):
         self.accent_color = accent_color or "#a1c9fd"
         self.install_path = str(install_path or "").strip()
         self.is_dlc_only = bool(is_dlc_only)
+        self.managed_by = str(managed_by or "").strip()
         self.choice: Optional[str] = None
         self.buttons: Dict[str, QPushButton] = {}
 
@@ -88,8 +91,8 @@ class SteamGameChooserDialog(QDialog):
         if self.appid:
             sub_parts.append(f"AppID: {self.appid}")
         sub_parts.append("Steam Library")
-        if self.is_dlc_only:
-            sub_parts.append("DLC-Only")
+        if self.managed_by:
+            sub_parts.append(self.managed_by)
         sub = QLabel(" • ".join(sub_parts))
         sub.setStyleSheet(f"color: {MUTED}; font-size: 8.5pt; background: transparent;")
         body.addWidget(sub)
@@ -141,6 +144,7 @@ class SteamGameChooserDialog(QDialog):
         self.buttons[CHOICE_STEAMDB] = steamdb_btn
         grid.addWidget(steamdb_btn, 1, 1)
 
+        next_row = 2
         if self.install_path and os.path.isdir(self.install_path):
             folder_btn = self._action_button(
                 "Open Install Folder",
@@ -148,7 +152,18 @@ class SteamGameChooserDialog(QDialog):
                 lambda: self._choose(CHOICE_FOLDER),
             )
             self.buttons[CHOICE_FOLDER] = folder_btn
-            grid.addWidget(folder_btn, 2, 0, 1, 2)
+            grid.addWidget(folder_btn, next_row, 0, 1, 2)
+            next_row += 1
+
+        if self.managed_by:
+            move_label = "Move to ASSella" if "AT0-M" in self.managed_by else "Move to AT0-M"
+            move_btn = self._action_button(
+                move_label,
+                "Switch this game's DLC configuration to the other mode.",
+                lambda: self._choose(CHOICE_MOVE),
+            )
+            self.buttons[CHOICE_MOVE] = move_btn
+            grid.addWidget(move_btn, next_row, 0, 1, 2)
 
         body.addLayout(grid)
 
@@ -237,6 +252,7 @@ class SteamGameChooserDialog(QDialog):
         accent_color: str = "#a1c9fd",
         install_path: str = "",
         is_dlc_only: bool = False,
+        managed_by: str = "",
     ) -> Optional[str]:
         """Show the popup and return the chosen CHOICE_* value (None = cancelled)."""
         dlg = cls(
@@ -245,6 +261,7 @@ class SteamGameChooserDialog(QDialog):
             accent_color=accent_color,
             install_path=install_path,
             is_dlc_only=is_dlc_only,
+            managed_by=managed_by,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             return dlg.choice

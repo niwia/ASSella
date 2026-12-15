@@ -149,6 +149,39 @@ class TestRequiredProxyDispatch(unittest.TestCase):
         )
         self.assertFalse(TaskManager._job_require_proxy(tm))
 
+    def test_cdn_mask_dispatch_computation(self):
+        # S-site dispatch shape: carrier OR cdn_requires_route(settings).
+        # mask_cdn on (or absent -> default True) with master on requires
+        # the route; mask_cdn off dispatches direct legacy.
+        from utils.kuroko.categories import (
+            Category,
+            cdn_requires_route,
+            is_category_masked,
+        )
+
+        on = FakeSettings({"enable_stealth_proxy": True, "stealth_mask_cdn": True})
+        on_default = FakeSettings({"enable_stealth_proxy": True})
+        off = FakeSettings({"enable_stealth_proxy": True, "stealth_mask_cdn": False})
+        master_off = FakeSettings(
+            {"enable_stealth_proxy": False, "stealth_mask_cdn": True}
+        )
+        self.assertTrue(cdn_requires_route(settings=on))
+        self.assertTrue(cdn_requires_route(settings=on_default))
+        self.assertFalse(cdn_requires_route(settings=off))
+        self.assertFalse(cdn_requires_route(settings=master_off))
+        self.assertTrue(
+            bool({}.get("_require_proxy")) or cdn_requires_route(settings=on)
+        )
+        self.assertFalse(
+            bool({}.get("_require_proxy")) or cdn_requires_route(settings=off)
+        )
+        # A stamped carrier is never weakened by the live mask setting.
+        self.assertTrue(
+            bool({"_require_proxy": True}.get("_require_proxy"))
+            or cdn_requires_route(settings=off)
+        )
+        self.assertFalse(is_category_masked(Category.CDN, settings=off))
+
     def test_manifest_targets_precedence_and_shape_guards(self):
         from managers.task_manager import TaskManager
 

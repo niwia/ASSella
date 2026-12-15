@@ -96,6 +96,7 @@ class AtomDlcSetupDialog(QDialog):
         discovery: Any = None,
         manifest_data: Optional[Dict[str, Any]] = None,
         cached_selected_depots: Optional[List[str]] = None,
+        require_proxy: bool = False,
     ):
         super().__init__(parent)
         self.appid = str(app_id).strip()
@@ -103,6 +104,7 @@ class AtomDlcSetupDialog(QDialog):
         self.game_name = game_name or f"App {self.appid}"
         self.accent_color = accent_color or "#6c5ce7"
         self.settings = get_settings()
+        self._require_proxy = bool(require_proxy)
         self.game_data = build_dlc_setup_game_data(self.appid, self.game_name, discovery, manifest_data)
         self._registered_success = False
         self._atom_registered = False
@@ -155,7 +157,12 @@ class AtomDlcSetupDialog(QDialog):
 
         from ui.dialogs.game_details.depots_tab import build_depots_panel
 
-        self.panel = build_depots_panel(self, mode="dlc_setup", on_registered=self._on_registered)
+        self.panel = build_depots_panel(
+            self,
+            mode="dlc_setup",
+            on_registered=self._on_registered,
+            require_proxy=self._require_proxy,
+        )
         lay.addWidget(self.panel, 1)
         root.addWidget(card)
 

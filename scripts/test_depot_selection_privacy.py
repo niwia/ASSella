@@ -53,6 +53,27 @@ def check(cond, label):
     return bool(cond)
 
 
+def _apply_mask_keys(master=None, cdn=None, live=None, third=None):
+    """Set/clear stealth masking keys on the hermetic real settings."""
+    from utils.settings import get_settings
+
+    _s = get_settings()
+    for _k, _v in (
+        ("enable_stealth_proxy", master),
+        ("stealth_mask_cdn", cdn),
+        ("stealth_mask_live_api", live),
+        ("stealth_mask_third_party", third),
+    ):
+        if _v is None:
+            try:
+                _s.remove(_k)
+            except Exception:
+                _s.setValue(_k, False)
+        else:
+            _s.setValue(_k, _v)
+    _s.sync()
+
+
 def _stub_db_manager():
     if "managers.db_manager" in sys.modules:
         return
@@ -81,6 +102,9 @@ def _stub_db_manager():
 
         def get_missing_hubcap_depots(self, app_id):
             return []
+
+        def get_at0m_update_status(self, app_id):
+            return None
 
     mod = types.ModuleType("managers.db_manager")
     mod.DatabaseManager = _FakeDatabaseManager
@@ -270,6 +294,7 @@ def main() -> int:
         _stack.enter_context(patch.object(single_mod, "ManifestDumpRunner", FakeDumpRunner))
 
         print("=== flagged multi-depot dialog: no automatic online work starts ===")
+        _apply_mask_keys(True, True, True, True)
         reset()
         dlg = DepotSelectionDialog(
             "2185060", "Flagged Game", _generic_depots(3),
@@ -410,14 +435,16 @@ def main() -> int:
         dlg2._on_select_files_clicked()
         check(not dump_runner_calls, "single: Browse Files refused before dump runner")
         dlg2.close()
+        _apply_mask_keys()
 
-        print("=== flagged AT0-M DLC branch refuses before panel construction ===")
+        print("=== flagged AT0-M DLC branch opens panel in require_proxy mode ===")
         import ui.dialogs.library.actions as actions_mod
         from types import SimpleNamespace as _NS
         from ui.dialogs.library.actions import LibraryActionsMixin
 
         atom_host = object.__new__(LibraryActionsMixin)
         atom_host._active_fetches = {"42"}
+        atom_host.accept = lambda: None
         _dismissed = []
         _resets = []
         atom_host._dismiss_steam_loading_overlay = lambda: _dismissed.append(1)
@@ -428,7 +455,7 @@ def main() -> int:
 
         class _FakeAtomDlg:
             def __init__(self, *a, **kw):
-                atom_constructions.append(1)
+                atom_constructions.append(kw)
 
             def exec(self):
                 return 1
@@ -446,12 +473,94 @@ def main() -> int:
                    lambda: _NS(value=lambda *a, **kw: None, setValue=lambda *a: None)):
             LibraryActionsMixin._on_zip_parse_complete(
                 atom_host, _parsed_atom, "/tmp/x.zip", _game_atom, None)
-        check(not atom_constructions,
-              "AT0-M refusal: panel dialog never constructed (no auto quota/release/enrichment threads)")
-        check(any("AT0-M DLC Setup Unavailable" in t for t, _ in warnings),
-              "AT0-M refusal is actionable")
-        check(_game_atom == _game_atom_before and _resets == ["42"],
-              "AT0-M refusal: game_data unchanged, smart button reset")
+        check(len(atom_constructions) == 1
+              and atom_constructions[0].get("require_proxy") is True,
+              "AT0-M flagged: panel constructed with require_proxy=True")
+        check(not any("AT0-M DLC Setup Unavailable" in t for t, _ in warnings),
+              "AT0-M flagged: no refusal warning issued")
+        check(_game_atom == _game_atom_before and _resets == [],
+              "AT0-M flagged: game_data unchanged, smart button not reset")
+
+        print("=== real depots panel in dlc_setup+require_proxy starts no threads ===")
+        _apply_mask_keys(True, True, True, True)
+        reset()
+        try:
+            from ui.dialogs.game_details.depots_tab import build_depots_panel
+            _fake_dialog = _NS(
+                appid="1435790",
+                game_data={"appid": "1435790", "game_name": "Escape Sim",
+                           "depots": {}, "dlcs": {}, "keys": {}},
+                accent_color="#4CAF50",
+            )
+            _panel = build_depots_panel(
+                _fake_dialog, mode="dlc_setup", require_proxy=True)
+            _ctrl = getattr(_panel, "_depots_controller", None)
+            check(_ctrl is not None and getattr(_ctrl, "_require_proxy", None) is True
+                  and not py_threads,
+                  "real panel dlc_setup+require_proxy: flag stored, no threads started")
+            check(_ctrl is not None and hasattr(_ctrl, "refetch_btn")
+                  and not _ctrl.refetch_btn.isEnabled()
+                  and _ctrl.refetch_btn.toolTip() == "Unavailable while third-party lookups are masked by Stealth",
+                  "real panel flagged+cat3-masked: refetch disabled with masked tooltip")
+            if _ctrl is not None and hasattr(_ctrl, "container"):
+                _ctrl.container.close()
+        except Exception as _panel_err:  # fall back to guard unit-style
+            print(f"  [note] real panel construction unavailable here: {_panel_err}")
+            from ui.dialogs.game_details.depots_tab_mixins.enrichment import (
+                DepotsEnrichmentMixin as _EnrichMixin,
+            )
+            _guard = object.__new__(_EnrichMixin)
+            _guard._require_proxy = True
+            _guard.appid_str = "1435790"
+            _guard.refetch_btn = _NS(
+                setEnabled=lambda _v: None, setToolTip=lambda _t: None)
+            py_threads.clear()
+            _guard._init_quota_checks()
+            _guard._schedule_background_tasks()
+            check(not py_threads,
+                  "enrichment guards: quota thread skipped and schedule returns early")
+        _apply_mask_keys()
+
+        print("=== flagged header image uses local cache only ===")
+        _apply_mask_keys(True, True, True, True)
+        reset()
+        from PyQt6.QtCore import QBuffer as _QBuffer, QIODevice as _QIODevice
+        from PyQt6.QtGui import QColor as _QColor, QPixmap
+        _pm = QPixmap(184, 86)
+        _pm.fill(_QColor(20, 30, 40))
+        _buf = _QBuffer()
+        _buf.open(_QIODevice.OpenModeFlag.WriteOnly)
+        _pm.save(_buf, "PNG")
+        _png = bytes(_buf.data())
+        _buf.close()
+        ImageFetcher.put_to_session_cache("999888", _png)
+        _hdr_dlg = DepotSelectionDialog(
+            "999888", "Cached Header", _generic_depots(2),
+            header_url="", show_storage=False, is_single_depot=False,
+            branch="public", branches={"public": {}},
+            current_build_id="1", require_proxy=True,
+        )
+        _hdr_pm = _hdr_dlg.header_label.pixmap()
+        check(_hdr_pm is not None and not _hdr_pm.isNull()
+              and _hdr_dlg.header_label.text() == "",
+              "flagged header: cached pixmap shown (not 'No Image' text)")
+        check(not artwork_starts and not py_threads and not edition_threads,
+              "flagged header: no fetcher/thread/network started")
+        _hdr_dlg.close()
+        reset()
+        _hdr_miss = DepotSelectionDialog(
+            "999889", "Missing Header", _generic_depots(2),
+            header_url="", show_storage=False, is_single_depot=False,
+            branch="public", branches={"public": {}},
+            current_build_id="1", require_proxy=True,
+        )
+        _miss_pm = _hdr_miss.header_label.pixmap()
+        check(_miss_pm is None or _miss_pm.isNull(),
+              "flagged header cache miss: no pixmap shown (network stays blocked)")
+        check(not artwork_starts,
+              "flagged header cache miss: no network fetch started")
+        _hdr_miss.close()
+        _apply_mask_keys()
 
         print("=== unflagged constructor keeps legacy worker starts (fakes) ===")
         reset()
@@ -501,6 +610,7 @@ def main() -> int:
         dlg3.close()
 
         print("=== flagged release-state scheduler never starts (cold catalog) ===")
+        _apply_mask_keys(True, True, True, True)
         reset()
         dlg4 = DepotSelectionDialog(
             "2185060", "Flagged DLC", _generic_depots(2),
@@ -515,6 +625,7 @@ def main() -> int:
         check(not getattr(dlg4, "_release_check_started", False),
               "release-state: scheduler not marked started (local cached UI retained)")
         dlg4.close()
+        _apply_mask_keys()
 
         print("=== unflagged release-state scheduler starts as before ===")
         reset()
@@ -737,7 +848,10 @@ def main() -> int:
         from ui.dialogs.library.actions import _job_manifest_targets
 
         _smart_settings = types.SimpleNamespace(
-            value=lambda k, d=None, type=None: True if k == "enable_stealth_proxy" else d,
+            value=lambda k, d=None, type=None: True if k in (
+                "enable_stealth_proxy", "stealth_mask_cdn",
+                "stealth_mask_live_api", "stealth_mask_third_party",
+            ) else d,
             setValue=lambda *a: None,
         )
         _smart_pics = _Recorder(result={
@@ -1330,6 +1444,236 @@ def main() -> int:
               and transports["generate"].calls == [],
               "beta->public accept: exact public targets + build 101 (beta job map not reused)")
         _ib2.close()
+
+        print("=== stealth masking categories: masked unflagged dialog skips silently ===")
+
+        def _set_mask_keys(master=None, cdn=None, live=None, third=None):
+            from utils.settings import get_settings as _gs
+
+            _s = _gs()
+            for _k, _v in (
+                ("enable_stealth_proxy", master),
+                ("stealth_mask_cdn", cdn),
+                ("stealth_mask_live_api", live),
+                ("stealth_mask_third_party", third),
+            ):
+                if _v is None:
+                    try:
+                        _s.remove(_k)
+                    except Exception:
+                        _s.setValue(_k, False)
+                else:
+                    _s.setValue(_k, _v)
+            _s.sync()
+
+        _set_mask_keys(True, True, True, True)
+        try:
+            reset()
+            warnings.clear()
+            _mdlg = DepotSelectionDialog(
+                "2185060", "Masked Game", _generic_depots(3),
+                header_url="", show_storage=False, is_single_depot=False,
+                missing_hubcap_depots={"1004": "no key"},
+                missing_depots_info={"1004": {"name": "Missing DLC"}},
+                branch="public",
+                branches={"public": {"buildid": "777"}, "public_beta": {"buildid": "888"}},
+                current_build_id="777",
+            )
+            check(getattr(_mdlg, "_require_proxy", None) is False,
+                  "masked unflagged: carrier flag stays False")
+            check(not py_threads, "masked unflagged: no enrichment/contents worker threads started")
+            check(not edition_threads, "masked unflagged: edition prefetch thread never started")
+            check(not artwork_starts, "masked unflagged: artwork fetcher never started")
+            check(all(not r.calls for r in transports.values()),
+                  "masked unflagged: zero transport calls on open")
+            transports["pics"].calls.clear()
+            warnings.clear()
+            _mdlg._on_branch_changed("public_beta")
+            check(transports["pics"].calls == [] and _mdlg.branch == "public_beta",
+                  "masked cat2: branch change proceeds locally, PICS skipped silently (no refusal)")
+            check(not any("Branch Change Unavailable" in t for t, _ in warnings),
+                  "masked cat2: no refusal warning on branch change")
+            warnings.clear()
+            build_dlg_constructions.clear()
+            _mdlg._on_builds_clicked()
+            check(not build_dlg_constructions
+                  and any("Browse Builds Unavailable" in t for t, _ in warnings),
+                  "masked cat3: Builds button refuses before launching build browser")
+            dump_runner_calls.clear()
+            _mdlg._on_select_files_clicked()
+            check(not dump_runner_calls, "masked cat1: Browse Files refused before dump runner")
+            _mdlg.close()
+
+            print("=== stealth masking categories: masked Game Details panel starts no threads ===")
+            reset()
+            from ui.dialogs.game_details.depots_tab import build_depots_panel as _bdp_masked
+            _fake_dialog_masked = _NS(
+                appid="1435790",
+                game_data={"appid": "1435790", "game_name": "Escape Sim",
+                           "depots": {}, "dlcs": {}, "keys": {}},
+                accent_color="#4CAF50",
+            )
+            _panel_masked = _bdp_masked(
+                _fake_dialog_masked, mode="dlc_setup", require_proxy=False)
+            _ctrl_masked = getattr(_panel_masked, "_depots_controller", None)
+            check(_ctrl_masked is not None and not py_threads,
+                  "masked panel: quota/background threads never started")
+            check(_ctrl_masked is not None and hasattr(_ctrl_masked, "refetch_btn")
+                  and not _ctrl_masked.refetch_btn.isEnabled(),
+                  "masked panel: refetch button disabled")
+            if _ctrl_masked is not None and hasattr(_ctrl_masked, "container"):
+                _ctrl_masked.container.close()
+        finally:
+            _set_mask_keys()
+
+        print("=== stealth masking categories: keys off keeps legacy thread starts ===")
+        _set_mask_keys(True, False, False, False)
+        try:
+            reset()
+            _udlg = DepotSelectionDialog(
+                "2185060", "Unmasked Game", _generic_depots(3),
+                header_url="", show_storage=False, is_single_depot=False,
+                missing_hubcap_depots={"1004": "no key"},
+                missing_depots_info={"1004": {"name": "Missing DLC"}},
+                branch="public",
+                branches={"public": {"buildid": "777"}, "public_beta": {"buildid": "888"}},
+                current_build_id="777",
+            )
+            check(len(py_threads) >= 1,
+                  "keys off (cat2/cat3 sites): enrichment/contents worker threads started")
+            check(len(edition_threads) >= 1 and edition_threads[0].started,
+                  "keys off (cat3 site): edition prefetch thread started")
+            transports["pics"].calls.clear()
+            _udlg._on_branch_changed("public_beta")
+            check(len(transports["pics"].calls) >= 1,
+                  "keys off (cat2 site): branch change performs the legacy PICS lookup")
+            _udlg.close()
+        finally:
+            _set_mask_keys()
+
+        print("=== stealth masking categories: flagged dialog with masks OFF runs legacy enrichment ===")
+        _set_mask_keys(True, False, False, False)
+        try:
+            reset()
+            warnings.clear()
+            build_dlg_constructions.clear()
+            _fdlg = DepotSelectionDialog(
+                "2185060", "Flagged Unmasked", _generic_depots(3),
+                header_url="", show_storage=False, is_single_depot=False,
+                missing_hubcap_depots={"1004": "no key"},
+                missing_depots_info={"1004": {"name": "Missing DLC"}},
+                branch="public",
+                branches={"public": {"buildid": "777"}, "public_beta": {"buildid": "888"}},
+                current_build_id="777", require_proxy=True,
+            )
+            check(len(py_threads) >= 1,
+                  "flagged + masks off: enrichment/contents worker threads started (legacy direct)")
+            check(len(edition_threads) >= 1 and edition_threads[0].started,
+                  "flagged + masks off: edition prefetch thread started (cat3 predicate only)")
+            check(not artwork_starts,
+                  "flagged + masks off: header fetch still cache-only (carrier kept at header)")
+            _fdlg._on_builds_clicked()
+            check(len(build_dlg_constructions) == 1,
+                  "flagged + masks off: Builds launches browser (cat3 predicate only)")
+            _fdlg.close()
+
+            # Branch PICS fallthrough keeps its carrier term (S-adjacent
+            # carve-out): with nothing checked, validation passes and the
+            # branch applies locally, but the live PICS fetch stays gated.
+            reset()
+            _bfdlg = DepotSelectionDialog(
+                "2185060", "Flagged Fallthrough", _generic_depots(2),
+                header_url="", show_storage=False, is_single_depot=False,
+                branch="public",
+                branches={"public": {"buildid": "100"}, "public_beta": {"buildid": "200"}},
+                current_build_id="100", require_proxy=True,
+            )
+            _set_checked(_bfdlg, set())
+            transports["pics"].calls.clear()
+            _bfdlg._on_branch_changed("public_beta")
+            check(_bfdlg.branch == "public_beta" and transports["pics"].calls == [],
+                  "flagged + live off: branch applies locally, fallthrough PICS carrier-gated (zero PICS)")
+            _bfdlg.close()
+
+            reset()
+            _sbf = DepotSelectionDialog(
+                "730", "Flagged Single Fallthrough", _generic_depots(1),
+                show_storage=False, is_single_depot=True,
+                branch="public",
+                branches={"public": {"buildid": "100"}, "public_beta": {"buildid": "200"}},
+                current_build_id="100", require_proxy=True,
+            )
+            _sbf.depot_checkbox.setChecked(False)
+            transports["pics"].calls.clear()
+            _sbf._on_branch_changed("public_beta")
+            check(_sbf.branch == "public_beta" and transports["pics"].calls == [],
+                  "single flagged + live off: fallthrough PICS carrier-gated (zero PICS)")
+            _sbf.close()
+
+            print("=== stealth masking categories: flagged panel with cat3 OFF starts threads ===")
+            reset()
+            from ui.dialogs.game_details.depots_tab import build_depots_panel as _bdp_off
+            _panel_off = _bdp_off(
+                _NS(
+                    appid="1435790",
+                    game_data={"appid": "1435790", "game_name": "Escape Sim",
+                               "depots": {}, "dlcs": {}, "keys": {}},
+                    accent_color="#4CAF50",
+                ),
+                mode="dlc_setup", require_proxy=True)
+            _ctrl_off = getattr(_panel_off, "_depots_controller", None)
+            check(_ctrl_off is not None and len(py_threads) >= 1,
+                  "flagged panel + cat3 off: quota/background threads started (predicate only)")
+            check(_ctrl_off is not None and hasattr(_ctrl_off, "refetch_btn")
+                  and _ctrl_off.refetch_btn.isEnabled(),
+                  "flagged panel + cat3 off: refetch enabled (predicate-only button)")
+            if _ctrl_off is not None and hasattr(_ctrl_off, "container"):
+                _ctrl_off.container.close()
+        finally:
+            _set_mask_keys()
+
+        print("=== stealth masking categories: dispatch computation stamps routed accept ===")
+        from utils.kuroko.categories import Category as _Cat, cdn_requires_route as _cdn_req
+
+        class _MaskFS:
+            def __init__(self, vals):
+                self._v = dict(vals)
+
+            def value(self, k, d=None, type=None):
+                _raw = self._v.get(k, d)
+                return bool(_raw) if type is bool else _raw
+
+        _job_on = bool({}.get("_require_proxy")) or _cdn_req(
+            settings=_MaskFS({"enable_stealth_proxy": True, "stealth_mask_cdn": True}))
+        _job_off = bool({}.get("_require_proxy")) or _cdn_req(
+            settings=_MaskFS({"enable_stealth_proxy": True, "stealth_mask_cdn": False}))
+        check(_job_on is True and _job_off is False,
+              "dispatch computation: carrier False + mask_cdn on routes, mask_cdn off does not")
+        _stamp_depots = {
+            "10": {"desc": "Depot 10", "manifest_id": "111"},
+            "11": {"desc": "Depot 11", "manifest_id": "222"},
+        }
+        _stamp_dlg = DepotSelectionDialog(
+            "2185060", "Stamp Game", _stamp_depots,
+            header_url="", show_storage=False, is_single_depot=False,
+            branch="public", branches={"public": {"buildid": "100"}},
+            current_build_id="100", require_proxy=_job_on,
+            manifest_targets={"branch": "public", "build_id": "100",
+                              "targets": {"10": "111", "11": "222"},
+                              "require_proxy": True, "pinned": False},
+        )
+        _set_checked(_stamp_dlg, {"10", "11"})
+        transports["generate"].calls.clear()
+        import ui.dialogs.depot_selection._mixins.metadata as _md_stamp
+        with patch.object(_md_stamp, "ThemedMessageBox", FakeTMB):
+            _stamp_dlg.accept()
+        _stamp_snap = _stamp_dlg.get_accepted_selection()
+        check(_stamp_dlg.result() == 1 and _stamp_snap is not None
+              and _stamp_snap.get("require_proxy") is True
+              and _stamp_snap.get("targets") == {"10": "111", "11": "222"}
+              and transports["generate"].calls == [],
+              "mask_cdn-derived flag: accept stamps routed with exact targets, zero generation")
+        _stamp_dlg.close()
 
     print()
     if _failures:

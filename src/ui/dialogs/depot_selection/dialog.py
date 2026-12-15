@@ -172,12 +172,12 @@ class DepotSelectionDialog(
             from ui.dialogs.single_depot_dialog import SingleDepotSelectionDialog
             return SingleDepotSelectionDialog(*args, **kwargs)
 
-        # Normal installs use the content-grouped layout by default; Settings ->
-        # Downloads -> Depot selection -> "Use the classic depot selector" opts
-        # back into the single-list window. DLC-only and AT0-M configuration
-        # always keep the classic window.
-        is_atom = bool(kwargs.get("is_atom_mode"))
-        if not is_dlc and not is_atom:
+        # Normal installs and DLC-only flows use the content-grouped layout by
+        # default; Settings -> Downloads -> Depot selection -> "Use the classic
+        # depot selector" opts back into the single-list window. AT0-M
+        # configuration keeps the classic window.
+        is_atom = bool(kwargs.get("is_atom_mode") or (len(args) > 18 and args[18]))
+        if not is_atom:
             try:
                 from utils.settings import get_settings
                 use_classic = get_settings().value("use_classic_depot_selector", False, type=bool)
@@ -360,6 +360,7 @@ class DepotSelectionDialog(
                 if config_path and config_path.exists():
                     remove_additional_app(config_path, self.app_id)
                 get_settings().setValue(f"dlc_only_mode/{self.app_id}", True)
+                get_settings().setValue(f"dlc_mode_source/{self.app_id}", "assella")
             except Exception as e:
                 logger.warning(f"[DepotSelectionDialog] DLC-only config update failed: {e}")
 

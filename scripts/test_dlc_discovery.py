@@ -178,6 +178,47 @@ def main() -> int:
         "a comma string is split into an os list",
     )
 
+    print("=== Zero-size placeholder base depot yields to DLC child ===")
+    # Brotato 2868390: base PICS size "0" + empty GID; DLC child has real ones.
+    from unittest.mock import patch as _patch
+
+    import core.steam_api as _steam_api
+
+    _child = {
+        "2868390": {
+            "size": 57980096,
+            "manifest_id": "4935086301375852784",
+            "manifests": {"public": {"gid": "4935086301375852784", "size": "57980096"}},
+        }
+    }
+
+    def _fake_child_fetch(ids, **_kw):
+        return {"777001": {"name": "Abyssal Terrors", "depots": dict(_child)}}
+
+    app_info = {
+        "appid": "0",
+        "hasdepotsindlc": 1,
+        "listofdlc": "777001",
+        "depots": {
+            "2868390": {
+                "size": "0",
+                "manifest_id": "6019094460507247896",
+                "manifests": {"public": {"gid": "6019094460507247896", "size": "0"}},
+                "dlcappid": "777001",
+            }
+        },
+    }
+    with _patch.object(_steam_api, "batched_fetch_steamcmd_info", _fake_child_fetch), \
+         _patch.object(_steam_api, "_store_release_state",
+                       side_effect=AssertionError("store must not be consulted")):
+        _steam_api.expand_dlc_depots(app_info)
+    _merged = app_info["depots"]["2868390"]
+    check(_merged.get("size") == 57980096, "expand merge: child size overwrites base '0'")
+    check(_merged.get("manifest_id") == "4935086301375852784",
+          "expand merge: child manifest_id overwrites empty-placeholder GID")
+    check((_merged.get("manifests") or {}).get("public", {}).get("gid") == "4935086301375852784",
+          "expand merge: child manifests overwrite base placeholder manifests")
+
     print("=== The old preflight still answers the same question ===")
     check(has_game_dlcs(base, depots) is True, "has_game_dlcs sees the DLC depots")
 

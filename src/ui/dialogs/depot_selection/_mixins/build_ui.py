@@ -336,28 +336,37 @@ class BuildUIMixin:
         title_layout.addLayout(badges_row)
 
         # Storage / Install Path row (the storage picker sits in the bottom bar
-        # for classic installs, and in the header for DLC-only mode).
-        if self.show_storage and dlc_mode:
+        # for classic/unlocked installs, and as a locked label in the header
+        # for locked DLC-only mode).
+        if self.show_storage and dlc_mode and bool(getattr(self, "lock_storage", False)):
+            from core.steam_helpers import is_path_in_steam_library
+            from ui.dialogs.storage_lock import resolve_locked_target
+
+            locked_target = resolve_locked_target(
+                self.parent(),
+                getattr(self, "app_id", ""),
+                self.preferred_library_path,
+                None,
+                True,
+            )
             storage_row = QHBoxLayout()
             storage_row.setSpacing(8)
             storage_lbl = QLabel("Install Location:")
             storage_lbl.setStyleSheet("font-size: 8.5pt; font-weight: 600; color: rgba(255, 255, 255, 0.7);")
             storage_row.addWidget(storage_lbl)
 
-            disp_path = self.preferred_library_path or ""
-            if not disp_path:
-                try:
-                    from core.steam_helpers import get_steam_libraries
-                    libs = get_steam_libraries()
-                    if libs:
-                        disp_path = libs[0]
-                except Exception:
-                    pass
-            if not disp_path:
-                disp_path = "Steam default directory"
+            if locked_target:
+                self.selected_storage_path = locked_target
+                self.selected_is_standalone = not is_path_in_steam_library(locked_target)
+                disp_path = locked_target
+                path_color = "rgba(255, 255, 255, 0.85)"
+            else:
+                self.selected_storage_path = None
+                disp_path = "Install location unavailable"
+                path_color = "rgba(255, 183, 77, 0.9)"
 
             path_text = QLabel(disp_path)
-            path_text.setStyleSheet("font-size: 8.5pt; color: rgba(255, 255, 255, 0.85); font-weight: 500;")
+            path_text.setStyleSheet(f"font-size: 8.5pt; color: {path_color}; font-weight: 500;")
             storage_row.addWidget(path_text)
             storage_row.addStretch()
             title_layout.addLayout(storage_row)
@@ -537,9 +546,9 @@ class BuildUIMixin:
         """Build the 3 action buttons: Inject DLC Data Only, Close, Download Selected."""
         dlc_mode = bool(getattr(self, "_dlc_only_mode", False))
 
-        # Classic installs pick a drive above the buttons, the way the selector
-        # always did; DLC-only mode keeps it in the header next to the badges.
-        if self.show_storage and not dlc_mode:
+        # Classic installs (and unlocked DLC-only mode) pick a drive above the
+        # buttons; locked DLC-only keeps the resolved install location in the header.
+        if self.show_storage and (not dlc_mode or not bool(getattr(self, "lock_storage", False))):
             classic_storage_row = QHBoxLayout()
             classic_storage_row.setSpacing(8)
             self._setup_storage_buttons(classic_storage_row)
@@ -612,9 +621,10 @@ class BuildUIMixin:
             }
         """)
         is_atom = bool(getattr(self, "_is_atom_mode", False))
+        lock_dlc = bool(getattr(self, "lock_dlc_only", False))
         if hasattr(self, "_handle_move_to_atom_clicked"):
             self.move_to_atom_btn.clicked.connect(self._handle_move_to_atom_clicked)
-        self.move_to_atom_btn.setVisible(dlc_mode and not is_atom)
+        self.move_to_atom_btn.setVisible(dlc_mode and not is_atom and not lock_dlc)
 
         # Close button in bottom buttons removed per UX requirement (dialog relies on window titlebar close button)
         self.cancel_btn = None
@@ -689,6 +699,10 @@ class BuildUIMixin:
             if getattr(self, "_dlc_only_mode", False):
                 remove_additional_app(config_path, self.app_id)
                 get_settings().setValue(f"dlc_only_mode/{self.app_id}", True)
+                get_settings().setValue(
+                    f"dlc_mode_source/{self.app_id}",
+                    "native" if getattr(self, "_is_atom_mode", False) else "assella",
+                )
 
             self._injection_only = True
             self._config_written = True

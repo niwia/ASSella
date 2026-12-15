@@ -130,6 +130,56 @@ class LuaAppIdentityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ProcessZipTask._parse_lua(LUA, {}, expected_appid="../3846120")
 
+    def test_zero_api_size_falls_back_to_lua_size_and_bundle_gid(self):
+        # Brotato 1942280 / depot 2868390: base PICS reports size "0" with an
+        # empty-placeholder GID; the LUA/bundle carries the real size+GID.
+        lua = (
+            f'addappid(1942280,0,"{KEY}") -- Brotato\n'
+            f'addappid(2868390,0,"{KEY}") -- Abyssal Terrors\n'
+            'setManifestid(2868390,"4935086301375852784",57980096)\n'
+        )
+        api = {
+            "name": "Brotato",
+            "buildid": "123",
+            "depots": {
+                "2868390": {
+                    "size": "0",
+                    "manifest_id": "6019094460507247896",
+                    "manifests": {
+                        "public": {
+                            "gid": "6019094460507247896",
+                            "size": "0",
+                            "download": "0",
+                        }
+                    },
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bundle = base / "accela_fetch_1942280.zip"
+            with zipfile.ZipFile(bundle, "w") as archive:
+                archive.writestr("1942280.lua", lua)
+            settings = MagicMock()
+            settings.value.return_value = False
+            fake_db = MagicMock()
+            fake_db.get_depot_enrichments.return_value = {}
+            with (
+                patch("core.tasks.process_zip_task.get_base_path", return_value=base),
+                patch("core.tasks.process_zip_task.get_settings", return_value=settings),
+                patch("core.tasks.process_zip_task.parse_depots_ini", return_value={}),
+                patch("core.tasks.process_zip_task.DepotKeyManager", None),
+                patch("core.tasks.process_zip_task.ProcessZipTask._extract_app_token", return_value=None),
+                patch("managers.db_manager.DatabaseManager", return_value=fake_db),
+                patch("core.steam_api.get_depot_info_from_api", return_value=api),
+                patch("tempfile.gettempdir", return_value=tmp),
+            ):
+                data = ProcessZipTask().run(bundle)
+            depot = data["depots"]["2868390"]
+            self.assertEqual(depot["size"], "57980096")
+            self.assertEqual(depot["manifest_id"], "4935086301375852784")
+            self.assertNotIn("manifests", depot)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

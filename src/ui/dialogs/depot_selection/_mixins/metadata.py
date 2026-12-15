@@ -86,11 +86,24 @@ class DepotMetadataMixin:
             if not current.get("name") or not current.get("size"):
                 missing_to_fetch.append(did_str)
 
-        if missing_to_fetch and not getattr(self, "_require_proxy", False):
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if (
+            missing_to_fetch
+            and not is_category_masked(
+                Category.LIVE_API, settings=getattr(self, "_settings", None)
+            )
+        ):
             self._start_missing_depots_fetch_async(missing_to_fetch)
 
     def _start_missing_depots_fetch_async(self, dids: list):
         """Asynchronously queries steamcmd for any missing depots that lacked local metadata."""
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if is_category_masked(
+            Category.LIVE_API, settings=getattr(self, "_settings", None)
+        ):
+            return
         import threading
         def _worker():
             try:
@@ -165,10 +178,15 @@ class DepotMetadataMixin:
         if not self.missing_hubcap_depots:
             return
 
-        if getattr(self, "_require_proxy", False):
-            # Optional recovery discovery stays local-only under a required
-            # route: settle the checking/spinner state (rows render as
-            # [Missing]) instead of starting the network worker.
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if is_category_masked(
+            Category.THIRD_PARTY, settings=getattr(self, "_settings", None)
+        ):
+            # Optional recovery discovery stays local-only under a masked
+            # third-party category: settle the checking/spinner state
+            # (rows render as [Missing]) instead of starting the network
+            # worker.
             self._is_checking_missing_contents = False
             if hasattr(self, "_spinner_timer") and self._spinner_timer.isActive():
                 self._spinner_timer.stop()
@@ -627,9 +645,19 @@ class DepotMetadataMixin:
         except Exception as e:
             logger.debug(f"[DepotSelection] DB cache enrichment lookup error: {e}")
 
-        if getattr(self, "_require_proxy", False):
-            # Local DB tier above is the whole enrichment under a required
-            # route; the SteamDB/Store background thread never starts.
+        from utils.kuroko.categories import Category, is_category_masked
+
+        # Snapshot the category masks on the main thread before any worker
+        # starts; the worker below consumes these bools (no cross-thread
+        # settings reads) and guards each network leg independently.
+        _mask_live_api = is_category_masked(
+            Category.LIVE_API, settings=getattr(self, "_settings", None)
+        )
+        _mask_third_party = is_category_masked(
+            Category.THIRD_PARTY, settings=getattr(self, "_settings", None)
+        )
+
+        if _mask_live_api and _mask_third_party:
             return
 
         # Snapshot the placeholder depots up front (main thread): the Store
@@ -653,15 +681,16 @@ class DepotMetadataMixin:
             try:
                 from core.steamdb_scraper import ByparrManager, SteamDBScraper
                 from managers.db_manager import DatabaseManager
-                scraper = SteamDBScraper()
                 depots_info = {}
 
-                # Try SteamDB (via Fast-Path race or Byparr)
-                depots_info = scraper.get_app_depots(str(self.app_id))
+                if not _mask_third_party:
+                    scraper = SteamDBScraper()
+                    # Try SteamDB (via Fast-Path race or Byparr)
+                    depots_info = scraper.get_app_depots(str(self.app_id))
 
-                # Fast fallback: if SteamDB returned empty or Byparr is not running, query Steam Store API
-                if not depots_info:
-                    depots_info = scraper._fetch_depots_fallback_steam_store(str(self.app_id))
+                    # Fast fallback: if SteamDB returned empty or Byparr is not running, query Steam Store API
+                    if not depots_info:
+                        depots_info = scraper._fetch_depots_fallback_steam_store(str(self.app_id))
 
                 # Depots belonging to Store child apps that neither SteamDB's
                 # base-app page nor listofdlc knows about (soundtrack albums
@@ -677,7 +706,7 @@ class DepotMetadataMixin:
                 _still_placeholder = [
                     did for did, dlc_id in _placeholder_depots if not _named_by_scrapes(did, dlc_id)
                 ]
-                if _still_placeholder:
+                if _still_placeholder and not _mask_live_api:
                     try:
                         from core.steam_api import resolve_unresolved_depot_names
                         _extra = resolve_unresolved_depot_names(

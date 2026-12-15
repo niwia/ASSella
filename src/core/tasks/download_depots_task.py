@@ -2023,8 +2023,13 @@ class DownloadDepotsTask(QObject):
         Fails closed (raises RuntimeError) if proxy is enabled but fails to initialize.
         """
         from utils.kuroko import resolve_stealth_proxy_url
+        from utils.kuroko.categories import cdn_requires_route
 
         self._proxy_info_tag = None
+        if not cdn_requires_route(settings=settings):
+            # Master OFF, or the CDN mask is OFF while Stealth is on:
+            # CDN fetches/downloads run direct (legacy), no tunnel lease.
+            return None
         # Join an in-flight startup warm-up with a bounded wait instead of
         # racing it: resolve below would otherwise stop/restart the tunnel
         # the warm-up is still converging.

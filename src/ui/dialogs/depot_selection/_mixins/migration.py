@@ -10,7 +10,11 @@ class MigrationMixin:
 
     def _handle_move_to_atom_clicked(self):
         """Registers checked depots / DLC entitlements into SLSsteam AT0-M plugin mode."""
-        if getattr(self, "_require_proxy", False):
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if getattr(self, "_require_proxy", False) or is_category_masked(
+            Category.CDN, settings=getattr(self, "_settings", None)
+        ):
             # Migration refetches depot keys over the network inside
             # plugin_games, bypassing the queue's routed preparation.
             # Refuse before any plan/migration/config call.
@@ -115,6 +119,7 @@ class MigrationMixin:
                 from utils.settings import get_settings
 
                 get_settings().setValue(f"dlc_only_mode/{self.app_id}", True)
+                get_settings().setValue(f"dlc_mode_source/{self.app_id}", "native")
 
             self._atom_registered = True
             self._config_written = True

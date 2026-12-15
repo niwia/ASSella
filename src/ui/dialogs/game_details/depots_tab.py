@@ -76,6 +76,7 @@ def build_depots_panel(
     dialog: Any,
     mode: str = "details",
     on_registered: Optional[Callable[[Dict[str, Any]], None]] = None,
+    require_proxy: bool = False,
 ) -> QWidget:
     """The AdditionalApps / AdditionalDepots / DecryptionKeys editor.
 
@@ -90,7 +91,10 @@ def build_depots_panel(
     ``dialog`` only needs ``appid``, ``game_data`` and ``accent_color``.
     """
     controller = DepotsTabController(
-        dialog=dialog, mode=mode, on_registered=on_registered
+        dialog=dialog,
+        mode=mode,
+        on_registered=on_registered,
+        require_proxy=require_proxy,
     )
     return controller.container
 
@@ -157,9 +161,11 @@ class DepotsTabController(
         dialog: Any,
         mode: str = "details",
         on_registered: Optional[Callable[[Dict[str, Any]], None]] = None,
+        require_proxy: bool = False,
     ):
         super().__init__()
         self._dialog_ref = None
+        self._require_proxy = bool(require_proxy)
         self.dialog = dialog
         self._fallback_game_data: Dict[str, Any] = dict(
             getattr(dialog, "game_data", None) or {}
@@ -202,6 +208,14 @@ class DepotsTabController(
         )
 
         self._build_ui()
+        if hasattr(self, "refetch_btn"):
+            from utils.kuroko.categories import Category, is_category_masked
+
+            if is_category_masked(Category.THIRD_PARTY):
+                self.refetch_btn.setEnabled(False)
+                self.refetch_btn.setToolTip(
+                    "Unavailable while third-party lookups are masked by Stealth"
+                )
         self._init_quota_checks()
 
         if self.is_dlc_setup:

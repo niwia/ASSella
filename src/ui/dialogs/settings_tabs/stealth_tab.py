@@ -196,6 +196,54 @@ def create_stealth_subtab(dialog) -> QWidget:
     )
     card_sub_options_layout.addWidget(dialog.stealth_rotation_checkbox)
 
+    # Stealth masking scope: which destinations Stealth masks while the
+    # master switch above is ON. Defaults mirror
+    # utils.kuroko.categories.CATEGORY_SETTINGS exactly.
+    mask_scope_title = QLabel("Stealth masking scope")
+    mask_scope_title.setStyleSheet(f"font-size: 8.5pt; font-weight: bold; color: {accent_color}; border: none; background: transparent;")
+    card_sub_options_layout.addWidget(mask_scope_title)
+
+    dialog.stealth_mask_cdn_checkbox = create_checkbox_setting(
+        "Route required CDN fetches through Stealth (fail closed)",
+        "stealth_mask_cdn",
+        True,
+        dialog,
+        "CDN fetches and downloads run direct (legacy) when off.",
+    )
+    card_sub_options_layout.addWidget(dialog.stealth_mask_cdn_checkbox)
+
+    dialog.stealth_mask_live_api_checkbox = create_checkbox_setting(
+        "Skip live Steam API (PICS) lookups while Stealth is on",
+        "stealth_mask_live_api",
+        False,
+        dialog,
+        "Live Steam API (PICS) lookups are skipped while Stealth is on.",
+    )
+    card_sub_options_layout.addWidget(dialog.stealth_mask_live_api_checkbox)
+
+    dialog.stealth_mask_third_party_checkbox = create_checkbox_setting(
+        "Skip third-party lookups (SteamDB, Hubcap, Store, SteamGridDB) while Stealth is on",
+        "stealth_mask_third_party",
+        False,
+        dialog,
+        "Third-party lookups (SteamDB, Hubcap, Store, SteamGridDB) are skipped while Stealth is on.",
+    )
+    card_sub_options_layout.addWidget(dialog.stealth_mask_third_party_checkbox)
+
+    def _save_mask_scope(key, checked):
+        dialog.settings.setValue(key, checked)
+        dialog.settings.sync()
+
+    dialog.stealth_mask_cdn_checkbox.toggled.connect(
+        lambda checked: _save_mask_scope("stealth_mask_cdn", checked)
+    )
+    dialog.stealth_mask_live_api_checkbox.toggled.connect(
+        lambda checked: _save_mask_scope("stealth_mask_live_api", checked)
+    )
+    dialog.stealth_mask_third_party_checkbox.toggled.connect(
+        lambda checked: _save_mask_scope("stealth_mask_third_party", checked)
+    )
+
     # Benchmark All Container (visible when Rotation is ON)
     benchmark_container = QWidget()
     benchmark_layout = QVBoxLayout(benchmark_container)

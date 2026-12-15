@@ -33,6 +33,17 @@ except Exception:
 logger = logging.getLogger(__name__)
 
 
+def _positive_int_size(value) -> Optional[int]:
+    """int > 0 for a size candidate, else None ("0"/malformed are missing)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
 def build_available_depots(filtered_depots, manifests) -> Dict[str, str]:
     """Depot baseline handed to check_hubcap_vs_steam_depots.
 
@@ -1473,6 +1484,47 @@ class ProcessZipTask:
                                         else f"Depot {depot_id}"
                                     )
 
+                            # Normalized sizes first: "0" from the API is a
+                            # placeholder (empty manifest), not a real size,
+                            # and must not shadow a positive LUA/bundle size.
+                            _api_size = None
+                            if details:
+                                _size_candidates = [details.get("size")]
+                                _d_manifests = details.get("manifests")
+                                if isinstance(_d_manifests, dict) and _d_manifests:
+                                    _branch_entry = _d_manifests.get(
+                                        game_data.get("branch", "public")
+                                    ) or _d_manifests.get("public")
+                                    if isinstance(_branch_entry, dict):
+                                        _size_candidates.append(
+                                            _branch_entry.get("download")
+                                        )
+                                        _size_candidates.append(
+                                            _branch_entry.get("size")
+                                        )
+                                _size_candidates.append(details.get("maxsize"))
+                                for _candidate in _size_candidates:
+                                    _api_size = _positive_int_size(_candidate)
+                                    if _api_size is not None:
+                                        break
+                            _manifest_sizes = game_data.get("manifest_sizes") or {}
+                            _lua_size = _positive_int_size(
+                                _manifest_sizes.get(depot_id)
+                                if isinstance(_manifest_sizes, dict)
+                                else None
+                            )
+                            if _lua_size is None and isinstance(
+                                _manifest_sizes, dict
+                            ):
+                                _lua_size = _positive_int_size(
+                                    _manifest_sizes.get(str(depot_id))
+                                )
+                            _skip_api_manifest = bool(
+                                details
+                                and _api_size is None
+                                and _lua_size is not None
+                            )
+
                             if details:
                                 tags = []
                                 if details.get("oslist"):
@@ -1497,10 +1549,27 @@ class ProcessZipTask:
                                 final_depot_data["language"] = details.get("language") or (
                                     (e_info or {}).get("language")
                                 )
-                                if details.get("manifests"):
-                                    final_depot_data["manifests"] = details["manifests"]
-                                if details.get("manifest_id"):
-                                    final_depot_data["manifest_id"] = str(details["manifest_id"])
+                                if not _skip_api_manifest:
+                                    if details.get("manifests"):
+                                        final_depot_data["manifests"] = details["manifests"]
+                                    if details.get("manifest_id"):
+                                        final_depot_data["manifest_id"] = str(details["manifest_id"])
+                                else:
+                                    logger.warning(
+                                        f"[ProcessZipTask] Depot {depot_id}: skipping API manifest/GID "
+                                        f"(size 0/missing but LUA size {_lua_size} > 0); "
+                                        "keeping bundle manifest identity."
+                                    )
+                                    _bundle_manifests = game_data.get("manifests") or {}
+                                    _bundle_gid = None
+                                    if isinstance(_bundle_manifests, dict):
+                                        _bundle_gid = _bundle_manifests.get(
+                                            depot_id
+                                        ) or _bundle_manifests.get(str(depot_id))
+                                    if _bundle_gid:
+                                        final_depot_data["manifest_id"] = str(
+                                            _bundle_gid
+                                        )
                                 dlcappid_val = str(details.get("dlcappid") or "").strip()
                                 if not dlcappid_val:
                                     # Enrichment-only attribution (e.g. a
@@ -1543,29 +1612,16 @@ class ProcessZipTask:
                                     )
                                     continue
 
-                            api_size = None
-                            if details:
-                                api_size = details.get("size")
-                                if not api_size and details.get("manifests"):
-                                    branch_entry = details["manifests"].get(game_data.get("branch", "public")) or details["manifests"].get("public")
-                                    if isinstance(branch_entry, dict):
-                                        api_size = branch_entry.get("download") or branch_entry.get("size")
-                                if not api_size:
-                                    api_size = details.get("maxsize")
-
-                            if api_size:
-                                final_depot_data["size"] = str(api_size)
+                            if _api_size is not None:
+                                final_depot_data["size"] = str(_api_size)
                                 logger.debug(
-                                    f"Using API size for depot {depot_id}: {api_size}"
+                                    f"Using API size for depot {depot_id}: {_api_size}"
                                 )
                             else:
-                                lua_size = game_data.get("manifest_sizes", {}).get(
-                                    depot_id
-                                )
-                                if lua_size:
-                                    final_depot_data["size"] = str(lua_size)
+                                if _lua_size is not None:
+                                    final_depot_data["size"] = str(_lua_size)
                                     logger.debug(
-                                        f"Using LUA fallback size for depot {depot_id}: {lua_size}"
+                                        f"Using LUA fallback size for depot {depot_id}: {_lua_size}"
                                     )
                                 else:
                                     logger.debug(

@@ -695,13 +695,20 @@ class LibraryActionsMixin:
             return
 
         install_path = str(game_data.get("install_path") or "").strip()
-        if not install_path or not os.path.isdir(install_path):
+        resolved_loc = None
+        if not install_path or not os.path.isdir(install_path) or not game_data.get("library_path"):
             try:
                 from utils.game_modes import resolve_installed_game_location
 
-                resolved = resolve_installed_game_location(appid, game_data)
-                if resolved and resolved.get("install_path"):
-                    install_path = str(resolved["install_path"])
+                resolved_loc = resolve_installed_game_location(appid, game_data)
+                if resolved_loc:
+                    if not install_path or not os.path.isdir(install_path):
+                        install_path = str(resolved_loc.get("install_path") or "")
+                    game_data = dict(game_data)
+                    if resolved_loc.get("install_path") and not game_data.get("install_path"):
+                        game_data["install_path"] = resolved_loc["install_path"]
+                    if resolved_loc.get("library_path") and not game_data.get("library_path"):
+                        game_data["library_path"] = resolved_loc["library_path"]
             except Exception as e:
                 logger.debug(f"[SteamTab] Install path resolution failed for {appid}: {e}")
 
@@ -715,10 +722,20 @@ class LibraryActionsMixin:
             logger.debug(f"[SteamTab] DLC-only check failed for {appid}: {e}")
             is_dlc_only = bool(game_data.get("is_dlc_only") or game_data.get("dlc_only"))
 
+        try:
+            detected_mode = self._detect_configured_dlc_mode(appid)
+        except Exception as e:
+            logger.debug(f"[SteamTab] DLC mode detection failed for {appid}: {e}")
+            detected_mode = None
+        managed_by = {"assella": "Managed by ASSella", "native": "Managed by AT0-M"}.get(
+            detected_mode or "", ""
+        )
+
         from ui.dialogs.library.steam_game_chooser import (
             CHOICE_DLC,
             CHOICE_DETAILS,
             CHOICE_FOLDER,
+            CHOICE_MOVE,
             CHOICE_STEAMDB,
             CHOICE_STORE,
             SteamGameChooserDialog,
@@ -732,9 +749,22 @@ class LibraryActionsMixin:
                 accent_color=getattr(self, "accent_color", "#a1c9fd"),
                 install_path=install_path,
                 is_dlc_only=is_dlc_only,
+                managed_by=managed_by,
             )
             if choice == CHOICE_DETAILS:
                 self._show_game_details_dialog(game_data)
+            elif choice == CHOICE_MOVE:
+                # Chooser scope is Steam-owned DLC configuration only: flip
+                # the recorded DLC-config source, then rerun the normal
+                # flow (it re-detects the recorded source). Do NOT use
+                # migrate_game_to_atom / on_remove_from_vapor_clicked here;
+                # those convert full installs (Game Details scope).
+                target = {"assella": "native", "native": "assella"}.get(detected_mode or "")
+                if target:
+                    from utils.settings import get_settings
+
+                    get_settings().setValue(f"dlc_mode_source/{appid}", target)
+                    self._handle_steam_tab_game_clicked(game_data)
             elif choice == CHOICE_DLC:
                 self._handle_steam_tab_game_clicked(game_data)
             elif choice == CHOICE_STORE:
@@ -809,14 +839,44 @@ class LibraryActionsMixin:
         if not appid or appid in ("0", "N/A", "unknown"):
             return
 
+        if not game_data.get("library_path") or not game_data.get("install_path"):
+            try:
+                from utils.game_modes import resolve_installed_game_location
+
+                resolved_loc = resolve_installed_game_location(appid, game_data)
+                if resolved_loc:
+                    game_data = dict(game_data)
+                    for _loc_k in ("install_path", "library_path", "install_dir", "appmanifest_path"):
+                        if resolved_loc.get(_loc_k) and not game_data.get(_loc_k):
+                            game_data[_loc_k] = resolved_loc[_loc_k]
+            except Exception as e:
+                logger.debug(f"[SteamTab] Pre-DLC install path lookup failed for {appid}: {e}")
+
         name = game_data.get("game_name", "this game")
         self._show_steam_loading_overlay(f"Discovering DLCs for {name}...")
 
         def _bg_discover(allow_store: bool = False):
             try:
                 from utils.dlc_helpers import discover_dlc_depots, enrich_dlc_names_with_byparr_or_store
-                disc = discover_dlc_depots(appid, game_data.get("depots"), allow_store=allow_store)
-                if disc and disc.catalog:
+                from utils.kuroko.categories import Category, is_category_masked
+
+                _settings = getattr(self, "settings", None)
+                _live_masked = is_category_masked(
+                    Category.LIVE_API, settings=_settings
+                )
+                _third_masked = is_category_masked(
+                    Category.THIRD_PARTY, settings=_settings
+                )
+                _fetcher_kw = (
+                    {"depot_info_fetcher": lambda _appid: None}
+                    if _live_masked
+                    else {}
+                )
+                disc = discover_dlc_depots(
+                    appid, game_data.get("depots"), allow_store=allow_store,
+                    **_fetcher_kw,
+                )
+                if disc and disc.catalog and not _third_masked:
                     try:
                         enriched_catalog = enrich_dlc_names_with_byparr_or_store(appid, disc.catalog)
                         disc = disc.__class__(
@@ -864,8 +924,25 @@ class LibraryActionsMixin:
                 def _bg_store_discover():
                     try:
                         from utils.dlc_helpers import discover_dlc_depots, enrich_dlc_names_with_byparr_or_store
-                        disc = discover_dlc_depots(appid, game_data.get("depots"), allow_store=True)
-                        if disc and disc.catalog:
+                        from utils.kuroko.categories import Category, is_category_masked
+
+                        _settings = getattr(self, "settings", None)
+                        _third_masked = is_category_masked(
+                            Category.THIRD_PARTY, settings=_settings
+                        )
+                        _live_masked = is_category_masked(
+                            Category.LIVE_API, settings=_settings
+                        )
+                        _fetcher_kw = (
+                            {"depot_info_fetcher": lambda _appid: None}
+                            if _live_masked
+                            else {}
+                        )
+                        disc = discover_dlc_depots(
+                            appid, game_data.get("depots"),
+                            allow_store=not _third_masked, **_fetcher_kw,
+                        )
+                        if disc and disc.catalog and not _third_masked:
                             try:
                                 enriched_catalog = enrich_dlc_names_with_byparr_or_store(appid, disc.catalog)
                                 disc = disc.__class__(
@@ -1118,6 +1195,11 @@ class LibraryActionsMixin:
             "native" for AT0-M mode,
             "assella" for ACCELA / ASSella mode,
             or None if unconfigured.
+
+        Recorded source and ASSella-only evidence outrank shared-write
+        heuristics: SLSsteam DlcData is written by BOTH modes, so it is
+        only a last-resort legacy signal, never evidence against an
+        explicit dlc_only_mode / dlc_mode_source record.
         """
         appid_str = str(appid).strip()
         if not appid_str:
@@ -1134,17 +1216,7 @@ class LibraryActionsMixin:
         except Exception as e:
             logger.debug(f"[DLCModeDetect] Error checking .depot file for {appid_str}: {e}")
 
-        # 2. Check AT0-M configuration in plugin_library:
-        try:
-            from utils.plugin_games import load_plugin_library
-            plugin_lib = load_plugin_library()
-            p_rec = plugin_lib.get(appid_str, {})
-            if p_rec.get("is_atom") or p_rec.get("is_dlc_only") or p_rec.get("dlc_appids"):
-                return "native"
-        except Exception as e:
-            logger.debug(f"[DLCModeDetect] Error checking plugin_library for {appid_str}: {e}")
-
-        # 3. Check the mode recorded when the game's DLCs were configured.
+        # 2. Check the mode recorded when the game's DLCs were configured.
         #    ASSella's config-only path also writes DlcData, so DlcData alone
         #    cannot tell the two modes apart; the recorded source can.
         try:
@@ -1155,7 +1227,29 @@ class LibraryActionsMixin:
         except Exception as e:
             logger.debug(f"[DLCModeDetect] Error checking dlc_mode_source for {appid_str}: {e}")
 
-        # 4. Check SLSsteam DlcData (written by AT0-M and by ASSella config-only):
+        # 3. Check ASSella DLC-only mode setting (ASSella-only evidence;
+        #    must outrank the DlcData heuristic below, which ASSella's
+        #    own download path also writes).
+        try:
+            from utils.dlc_helpers import is_dlc_only_mode
+            if is_dlc_only_mode(appid_str):
+                return "assella"
+        except Exception as e:
+            logger.debug(f"[DLCModeDetect] Error checking is_dlc_only_mode for {appid_str}: {e}")
+
+        # 4. Check AT0-M configuration in plugin_library. Only an explicit
+        #    is_atom flag is native evidence; is_dlc_only / dlc_appids are
+        #    written by shared DLC bookkeeping in both modes.
+        try:
+            from utils.plugin_games import load_plugin_library
+            plugin_lib = load_plugin_library()
+            p_rec = plugin_lib.get(appid_str, {})
+            if p_rec.get("is_atom"):
+                return "native"
+        except Exception as e:
+            logger.debug(f"[DLCModeDetect] Error checking plugin_library for {appid_str}: {e}")
+
+        # 5. Check SLSsteam DlcData (written by AT0-M and by ASSella config-only):
         try:
             from utils.yaml_config_manager import get_user_config_path, get_dlc_data
             cfg_path = get_user_config_path()
@@ -1164,14 +1258,6 @@ class LibraryActionsMixin:
                     return "native"
         except Exception as e:
             logger.debug(f"[DLCModeDetect] Error checking SLSsteam DlcData for {appid_str}: {e}")
-
-        # 5. Check ASSella DLC-only mode setting:
-        try:
-            from utils.dlc_helpers import is_dlc_only_mode
-            if is_dlc_only_mode(appid_str):
-                return "assella"
-        except Exception as e:
-            logger.debug(f"[DLCModeDetect] Error checking is_dlc_only_mode for {appid_str}: {e}")
 
         # 6. Fallback for depot-less DLCs already registered in AdditionalApps:
         # If there are NO sized content depots (depotless DLCs) and any DLC ID is in AdditionalApps:
@@ -2430,8 +2516,14 @@ class LibraryActionsMixin:
                 from utils.steam_manifest import write_acf_file
                 info = None
                 try:
-                    from core.steam_api import get_depot_info_from_api
-                    info = get_depot_info_from_api(appid)
+                    from utils.kuroko.categories import Category, is_category_masked
+
+                    if not is_category_masked(
+                        Category.LIVE_API,
+                        settings=getattr(self, "settings", None),
+                    ):
+                        from core.steam_api import get_depot_info_from_api
+                        info = get_depot_info_from_api(appid)
                 except Exception as e:
                     logger.debug(f"[Library] Could not look up depot info for {appid}: {e}")
                 target_info = info or game_data
@@ -2733,8 +2825,10 @@ class LibraryActionsMixin:
         # here — before branch selection, the Voices prompt, and the
         # recovered-depots preflight below (which must go local-only when
         # required). An existing True in game_data is never weakened.
-        job_require_proxy = bool(game_data.get("_require_proxy")) or bool(
-            self.settings.value("enable_stealth_proxy", False, type=bool)
+        from utils.kuroko.categories import cdn_requires_route
+
+        job_require_proxy = bool(game_data.get("_require_proxy")) or cdn_requires_route(
+            settings=getattr(self, "settings", None)
         )
 
         name = game_data.get("game_name", "Unknown")
@@ -3030,9 +3124,9 @@ class LibraryActionsMixin:
         if require_proxy is None:
             _settings = getattr(self, "settings", None)
             if _settings is not None:
-                require_proxy = bool(
-                    _settings.value("enable_stealth_proxy", False, type=bool)
-                )
+                from utils.kuroko.categories import cdn_requires_route
+
+                require_proxy = cdn_requires_route(settings=_settings)
         branch = branch or game_data.get("branch") or morrenus_api.get_selected_branch(app_id)
         if not hasattr(self, "_smart_runners"):
             self._smart_runners = {}
@@ -3870,26 +3964,6 @@ class LibraryActionsMixin:
 
                 is_atom_dlc = bool(game_data.get("_is_atom_dlc"))
                 if is_atom_dlc:
-                    if bool(
-                        parsed_data.get("_require_proxy") or game_data.get("_require_proxy")
-                    ):
-                        # The AT0-M DLC panel auto-starts Hubcap quota,
-                        # release-state, and enrichment network threads on
-                        # construction — all unrouted. Refuse the routed job
-                        # before constructing it; DLC selection/config are
-                        # untouched (nothing is written on this path).
-                        self._reset_smart_button(dialog, app_id=appid)
-                        self._dismiss_steam_loading_overlay()
-                        ThemedMessageBox.warning(
-                            self,
-                            "AT0-M DLC Setup Unavailable",
-                            "AT0-M DLC setup performs automatic online "
-                            "lookups that cannot honor this job's required "
-                            "Stealth route, so it was not opened. No DLC "
-                            "selection or configuration was changed. Retry "
-                            "the update without the required route.",
-                        )
-                        return
                     # Config-only setup in the same panel as Game Details > Depots
                     from ui.dialogs.atom_dlc_setup_dialog import AtomDlcSetupDialog
                     accent_color = getattr(self, "accent_color", "#6c5ce7")
@@ -3901,6 +3975,10 @@ class LibraryActionsMixin:
                         discovery=game_data.get("_dlc_discovery"),
                         manifest_data=parsed_data,
                         cached_selected_depots=cached_selected,
+                        require_proxy=bool(
+                            parsed_data.get("_require_proxy")
+                            or game_data.get("_require_proxy")
+                        ),
                     )
                     atom_dlg.exec()
                     if hasattr(self, "_active_fetches"):
@@ -3926,6 +4004,21 @@ class LibraryActionsMixin:
                     return
 
                 _dialog_targets = _job_manifest_targets(parsed_data, game_data)
+                _dlg_lib_path = (
+                    game_info.get("library_path")
+                    or game_data.get("library_path")
+                    or game_info.get("install_path")
+                    or game_data.get("install_path")
+                )
+                if lock_storage and not _dlg_lib_path:
+                    try:
+                        from utils.game_modes import resolve_installed_game_location
+
+                        _resolved_loc = resolve_installed_game_location(appid, game_info or game_data)
+                        if _resolved_loc:
+                            _dlg_lib_path = _resolved_loc.get("library_path") or _resolved_loc.get("install_path")
+                    except Exception as _loc_err:
+                        logger.debug(f"[Library] Fallback locked install path lookup failed for {appid}: {_loc_err}")
                 depot_dialog = DepotSelectionDialog(
                     parsed_data["appid"],
                     parsed_data.get("game_name", ""),
@@ -3940,8 +4033,7 @@ class LibraryActionsMixin:
                     is_single_depot=(len(depots) == 1),
                     missing_hubcap_depots=parsed_data.get("missing_depots_from_hubcap"),
                     missing_depots_info=parsed_data.get("missing_depots_info"),
-                    library_path=(game_info.get("library_path") or game_data.get("library_path")
-                                  or game_info.get("install_path") or game_data.get("install_path")),
+                    library_path=_dlg_lib_path,
                     refetched_depots=game_data.get("_recovered_depot_ids") or parsed_data.get("refetched_depots"),
                     current_build_id=str(_dialog_targets.get("build_id") or ("" if _dialog_require else (parsed_data.get("buildid") or (game_info.get("buildid") if isinstance(game_info, dict) else "") or ""))).strip(),
                     lock_storage=lock_storage,

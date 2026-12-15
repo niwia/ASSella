@@ -431,9 +431,14 @@ class SelectionMixin:
 
     def _start_edition_prefetch(self) -> None:
         """Ask the store for its edition tiers once, off the UI thread."""
-        if getattr(self, "_require_proxy", False):
-            # Optional store tiers stay local-only under a required route:
-            # the offline editions resolved at build time are the menu.
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if is_category_masked(
+            Category.THIRD_PARTY, settings=getattr(self, "_settings", None)
+        ):
+            # Optional store tiers stay local-only under a masked
+            # third-party category: the offline editions resolved at
+            # build time are the menu.
             return
         if getattr(self, "_edition_prefetch_started", False):
             return
@@ -566,6 +571,11 @@ class SelectionMixin:
         self._refresh_dlc_only_style()
         if self._settings:
             self._settings.setValue(f"dlc_only_mode/{self.app_id}", self._dlc_only_mode)
+            if new_state:
+                self._settings.setValue(
+                    f"dlc_mode_source/{self.app_id}",
+                    "native" if getattr(self, "_is_atom_mode", False) else "assella",
+                )
 
         if self._dlc_only_mode:
             self._start_enrichment_async(force=True)

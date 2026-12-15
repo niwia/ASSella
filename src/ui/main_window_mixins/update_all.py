@@ -326,9 +326,9 @@ class MainWindowUpdateAllMixin:
                     # either preparation path: SmartTask, the classic
                     # fallback lease, and the queued job's parser flag all
                     # carry this same bool (never re-read mid-game).
-                    job_require_proxy = bool(
-                        settings.value("enable_stealth_proxy", False, type=bool)
-                    )
+                    from utils.kuroko.categories import cdn_requires_route
+
+                    job_require_proxy = cdn_requires_route(settings=settings)
 
                     # 1. Try Smart Update Path. It is provider-neutral and
                     # handles missing keys itself; the classic path is only a

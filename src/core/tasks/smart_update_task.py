@@ -59,8 +59,9 @@ def acquire_preparation_proxy(required: Optional[bool] = None):
     if required is False:
         return None, None, False
     if required is None:
-        enabled = bool(get_settings().value("enable_stealth_proxy", False, type=bool))
-        if not enabled:
+        from utils.kuroko.categories import cdn_requires_route
+
+        if not cdn_requires_route(settings=get_settings()):
             return None, None, False
 
     # Join an in-flight warm-up with a bounded wait instead of racing it

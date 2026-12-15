@@ -333,6 +333,7 @@ class TestDLCOnlyUX(unittest.TestCase):
             CHOICE_DLC,
             CHOICE_DETAILS,
             CHOICE_FOLDER,
+            CHOICE_MOVE,
             CHOICE_STEAMDB,
             CHOICE_STORE,
             SteamGameChooserDialog,
@@ -369,8 +370,35 @@ class TestDLCOnlyUX(unittest.TestCase):
         try:
             assert CHOICE_FOLDER in dlg2.buttons, "Existing install path shows folder button"
             assert dlg2.buttons[CHOICE_DLC].text() == "Manage DLCs"
+            assert CHOICE_MOVE not in dlg2.buttons, "Unmanaged rows must not offer a mode move"
         finally:
             dlg2.deleteLater()
+
+        # Managed-by replaces the redundant DLC-Only sub-label, and the move
+        # button points at the other mode.
+        from PyQt6.QtWidgets import QLabel
+
+        for managed_by, move_label in (
+            ("Managed by ASSella", "Move to AT0-M"),
+            ("Managed by AT0-M", "Move to ASSella"),
+        ):
+            dlg3 = SteamGameChooserDialog(
+                None,
+                game,
+                accent_color="#a1c9fd",
+                install_path=str(REPO_ROOT),
+                is_dlc_only=True,
+                managed_by=managed_by,
+            )
+            try:
+                sub_text = next(lbl.text() for lbl in dlg3.findChildren(QLabel) if "AppID:" in lbl.text())
+                assert sub_text == f"AppID: 990010 • Steam Library • {managed_by}", sub_text
+                assert "DLC-Only" not in sub_text
+                assert CHOICE_MOVE in dlg3.buttons, "Managed rows must offer a mode move"
+                assert dlg3.buttons[CHOICE_MOVE].text() == move_label
+                assert CHOICE_FOLDER in dlg3.buttons, "Folder button keeps working alongside move"
+            finally:
+                dlg3.deleteLater()
         print("  [PASS] Steam chooser destinations and frameless styling verified")
 
     def test_08_steam_chooser_routing(self):
@@ -385,6 +413,7 @@ class TestDLCOnlyUX(unittest.TestCase):
             CHOICE_DETAILS,
             CHOICE_DLC,
             CHOICE_FOLDER,
+            CHOICE_MOVE,
             CHOICE_STEAMDB,
             CHOICE_STORE,
         )
@@ -395,6 +424,7 @@ class TestDLCOnlyUX(unittest.TestCase):
             _closing=False,
             _active_tab="steam",
             accent_color="#a1c9fd",
+            _detect_configured_dlc_mode=lambda appid, discovery=None: "assella",
             _show_game_details_dialog=lambda g: calls.append(("details", g["appid"])),
             _handle_steam_tab_game_clicked=lambda g: calls.append(("dlc", g["appid"])),
             _open_folder=lambda p: calls.append(("folder", p)),
@@ -425,6 +455,26 @@ class TestDLCOnlyUX(unittest.TestCase):
         with patch.object(chooser_cls, "ask", return_value=CHOICE_DLC):
             actions_mod.LibraryActionsMixin._show_steam_game_chooser(host, dict(game))
         assert calls == [("dlc", "990020")], f"DLC setup must open once (got {calls})"
+
+        # Move: flipped recorded source, then the normal DLC flow re-detects it.
+        for detected, target in (("assella", "native"), ("native", "assella")):
+            calls.clear()
+            host._detect_configured_dlc_mode = (
+                lambda appid, discovery=None, _d=detected: _d
+            )
+            move_appid = "990021"
+            get_settings().remove(f"dlc_mode_source/{move_appid}")
+            with patch.object(chooser_cls, "ask", return_value=CHOICE_MOVE) as ask:
+                actions_mod.LibraryActionsMixin._show_steam_game_chooser(
+                    host, {"appid": move_appid, "game_name": "Move Test"}
+                )
+            assert calls == [("dlc", move_appid)], f"Move must rerun the DLC flow (got {calls})"
+            assert ask.call_args.kwargs["managed_by"] == (
+                "Managed by ASSella" if detected == "assella" else "Managed by AT0-M"
+            ), f"managed_by must come from detection (got {ask.call_args})"
+            recorded = get_settings().value(f"dlc_mode_source/{move_appid}", "", type=str)
+            assert recorded == target, f"Move to {target} must record that source (got {recorded!r})"
+        host._detect_configured_dlc_mode = lambda appid, discovery=None: "assella"
 
         opened = []
         with patch.object(QDesktopServices, "openUrl", side_effect=lambda u: opened.append(u.toString())):
@@ -521,6 +571,167 @@ class TestDLCOnlyUX(unittest.TestCase):
                 dlg.close()
                 dlg.deleteLater()
         print("  [PASS] Game Details gating verified for catalog, DLC-only and managed")
+
+    def test_10_dlc_only_content_dialog_locked_storage_and_atom_button_hidden(self):
+        """ASSella DLC-only mode routes to ContentDepotSelectionDialog, locks storage, keeps inject, hides Move to AT0-M."""
+        from unittest.mock import patch
+        from ui.dialogs.depot_selection.content_dialog import ContentDepotSelectionDialog
+        from ui.dialogs.depot_selection.dialog import DepotSelectionDialog
+        from utils.settings import get_settings
+
+        lib_dir = Path(_DLC_UX_ROOT) / "SteamLibrary"
+        (lib_dir / "steamapps" / "common" / "Escape Simulator").mkdir(parents=True, exist_ok=True)
+        get_settings().setValue("use_classic_depot_selector", False)
+
+        mock_depots = {
+            "1435791": {"desc": "Escape Simulator Base", "size": 10_000_000, "oslist": "windows"},
+            "2644871": {"desc": "[DLC 2644870] Portal DLC", "dlcappid": "2644870", "size": 5_000_000},
+        }
+        with patch("utils.paths.is_valid_download_directory", return_value=True):
+            dlg = DepotSelectionDialog(
+                app_id="1435790",
+                game_name="Escape Simulator",
+                depots=mock_depots,
+                header_url="",
+                library_path=str(lib_dir),
+                show_storage=True,
+                lock_storage=True,
+                dlc_only_mode=True,
+                lock_dlc_only=True,
+                dlc_catalog={"2644870": "Portal DLC", "999999": "Depotless DLC"},
+            )
+            try:
+                self.assertIsInstance(dlg, ContentDepotSelectionDialog)
+                self.assertEqual(dlg.get_selected_storage(), os.path.realpath(str(lib_dir)))
+                self.assertIsNotNone(getattr(dlg, "_locked_storage_btn", None))
+                self.assertFalse(dlg._locked_storage_btn.isEnabled())
+                self.assertFalse(dlg.inject_btn.isHidden())
+                self.assertTrue(dlg.move_to_atom_btn.isHidden())
+                self.assertFalse(hasattr(dlg, "_drive_combo"))
+            finally:
+                if hasattr(dlg, "_refresh_timer"):
+                    dlg._refresh_timer.stop()
+                dlg.close()
+                dlg.deleteLater()
+
+            # When lock_dlc_only=False (not ASSella-selected chooser flow), Move to AT0-M stays visible.
+            dlg_unlocked = DepotSelectionDialog(
+                app_id="1435790",
+                game_name="Escape Simulator",
+                depots=mock_depots,
+                header_url="",
+                library_path=str(lib_dir),
+                show_storage=True,
+                lock_storage=True,
+                dlc_only_mode=True,
+                lock_dlc_only=False,
+                dlc_catalog={"2644870": "Portal DLC"},
+            )
+            try:
+                self.assertIsInstance(dlg_unlocked, ContentDepotSelectionDialog)
+                self.assertFalse(dlg_unlocked.move_to_atom_btn.isHidden())
+            finally:
+                if hasattr(dlg_unlocked, "_refresh_timer"):
+                    dlg_unlocked._refresh_timer.stop()
+                dlg_unlocked.close()
+                dlg_unlocked.deleteLater()
+
+    def test_11_classic_dlc_only_locked_storage_sets_path(self):
+        """Classic DepotSelectionDialog in locked DLC-only mode must resolve selected_storage_path and hide Move to AT0-M."""
+        from unittest.mock import patch
+        from ui.dialogs.depot_selection.content_dialog import ContentDepotSelectionDialog
+        from ui.dialogs.depot_selection.dialog import DepotSelectionDialog
+        from utils.settings import get_settings
+
+        lib_dir = Path(_DLC_UX_ROOT) / "ClassicSteamLib"
+        (lib_dir / "steamapps" / "common" / "Escape Simulator").mkdir(parents=True, exist_ok=True)
+        get_settings().setValue("use_classic_depot_selector", True)
+        try:
+            mock_depots = {
+                "1435791": {"desc": "Escape Simulator Base", "size": 10_000_000, "oslist": "windows"},
+                "2644871": {"desc": "[DLC 2644870] Portal DLC", "dlcappid": "2644870", "size": 5_000_000},
+            }
+            with patch("utils.paths.is_valid_download_directory", return_value=True):
+                dlg = DepotSelectionDialog(
+                    app_id="1435790",
+                    game_name="Escape Simulator",
+                    depots=mock_depots,
+                    header_url="",
+                    library_path=str(lib_dir),
+                    show_storage=True,
+                    lock_storage=True,
+                    dlc_only_mode=True,
+                    lock_dlc_only=True,
+                    dlc_catalog={"2644870": "Portal DLC"},
+                )
+                try:
+                    self.assertNotIsInstance(dlg, ContentDepotSelectionDialog)
+                    self.assertEqual(dlg.get_selected_storage(), os.path.realpath(str(lib_dir)))
+                    self.assertFalse(dlg.inject_btn.isHidden())
+                    self.assertTrue(dlg.move_to_atom_btn.isHidden())
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+        finally:
+            get_settings().setValue("use_classic_depot_selector", False)
+
+
+    def test_12_dlc_mode_detection_order(self):
+        """Recorded source + ASSella evidence outrank shared DlcData writes.
+
+        Regression: Escape Simulator (1435790) had dlc_only_mode=True and
+        DlcData (written by its own ASSella download) with no recorded
+        source and no .depot, and was misdetected as native.
+        """
+        from unittest.mock import patch
+
+        from ui.dialogs.library.actions import LibraryActionsMixin
+
+        mixin = LibraryActionsMixin()
+
+        class _Settings:
+            def __init__(self, source=""):
+                self._source = source
+
+            def value(self, key, default=None, type=None):
+                if key.startswith("dlc_mode_source/"):
+                    return self._source
+                return default
+
+        def detect(appid, *, source="", is_dlc_only=False, plugin_lib=None, has_dlc_data=False):
+            patches = [
+                patch("utils.helpers.get_base_path", return_value=Path(_DLC_UX_ROOT)),
+                patch("utils.settings.get_settings", return_value=_Settings(source)),
+                patch("utils.dlc_helpers.is_dlc_only_mode", return_value=is_dlc_only),
+                patch("utils.plugin_games.load_plugin_library", return_value=plugin_lib or {}),
+                patch("utils.yaml_config_manager.get_user_config_path", return_value=self.cfg_path),
+                patch(
+                    "utils.yaml_config_manager.get_dlc_data",
+                    return_value={appid: {"1": "DLC"}} if has_dlc_data else {},
+                ),
+            ]
+            for p in patches:
+                p.start()
+            try:
+                return mixin._detect_configured_dlc_mode(appid)
+            finally:
+                for p in patches:
+                    p.stop()
+
+        # Escape regression: DlcData + dlc_only_mode, no recorded source -> assella.
+        assert detect("1435790", is_dlc_only=True, has_dlc_data=True) == "assella"
+
+        # Recorded source wins over DlcData in both directions.
+        assert detect("1435790", source="assella", has_dlc_data=True) == "assella"
+        assert detect("1435790", source="native", is_dlc_only=True, has_dlc_data=True) == "native"
+
+        # Plugin bookkeeping without explicit is_atom is not native evidence.
+        plugin_lib = {"1435790": {"is_dlc_only": True, "dlc_appids": ["2644870"]}}
+        assert detect("1435790", plugin_lib=plugin_lib) is None
+        assert detect(
+            "1435790", plugin_lib={"1435790": {"is_atom": True, **plugin_lib["1435790"]}}
+        ) == "native"
+        print("  [PASS] DLC mode detection order (Escape regression) verified")
 
 
 if __name__ == "__main__":

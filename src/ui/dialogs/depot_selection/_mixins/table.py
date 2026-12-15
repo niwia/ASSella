@@ -128,11 +128,15 @@ class DepotTableMixin:
         """
         if getattr(self, "_release_check_started", False):
             return
-        if getattr(self, "_require_proxy", False):
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if is_category_masked(
+            Category.THIRD_PARTY, settings=getattr(self, "_settings", None)
+        ):
             # Release-state verification needs live PICS/Store lookups:
-            # under a required route the scheduler never starts (no
-            # thread, no network); rows keep their locally cached
-            # release-state UI exactly as-is.
+            # under a masked third-party category the scheduler never
+            # starts (no thread, no network); rows keep their locally
+            # cached release-state UI exactly as-is.
             return
         unverified = [
             d for d in catalog_ids

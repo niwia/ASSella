@@ -76,6 +76,7 @@ TAG_COLORS = {
     "other OS": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.55)"),
     "shared": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.55)"),
     "license": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.55)"),
+    "base locked": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.45)"),
     "windows": ("rgba(80,140,255,0.16)", "#7FB0FF"),
     "linux": ("rgba(245,158,11,0.16)", "#FBBF24"),
     "macos": ("rgba(255,255,255,0.10)", "#E5E7EB"),
@@ -395,6 +396,29 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
 
         self._cs_style_cta(t)
 
+        inject_btn = getattr(self, "inject_btn", None)
+        if inject_btn is not None and not inject_btn.isHidden():
+            inject_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: rgba(22, 166, 199, 0.16);
+                    border: 1px solid #16a6c7;
+                    border-radius: 12px;
+                    color: {t['ink']};
+                    font-size: 8.5pt;
+                    font-weight: 600;
+                    padding: 0 14px;
+                }}
+                QPushButton:hover {{
+                    background-color: rgba(22, 166, 199, 0.28);
+                    border-color: #38bdf8;
+                }}
+                QPushButton:disabled {{
+                    background-color: {t['tint_disabled']} !important;
+                    border: 1px solid {t['border']} !important;
+                    color: {t['ink_disabled']} !important;
+                }}
+            """)
+
         # Keep the controls-only overlay panel raised over the hero.
         if getattr(self, "title_bar", None) is not None:
             self._apply_titlebar_overlay()
@@ -523,7 +547,8 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
             appid_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             appid_btn.setToolTip("Copy AppID")
             sub.addWidget(appid_btn)
-        tail = QLabel("·  Choose what to download")
+        sub_lbl_text = "·  Choose DLCs to download" if getattr(self, "_dlc_only_mode", False) else "·  Choose what to download"
+        tail = QLabel(sub_lbl_text)
         tail.setObjectName("csSub")
         self._header_sub_label = tail
         sub.addWidget(tail)
@@ -901,6 +926,8 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
             return "No key / missing manifest"
         if d.tag == "license":
             return "DLC data (no depot content)"
+        if d.tag == "base locked":
+            return "Base game excluded in DLC-Only mode"
         if d.kind == "hidden_depot":
             return f"Hidden depot ({self._cs_platforms_text(d.platforms)})"
         if d.tag == "shared":
@@ -1196,7 +1223,10 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         """DLC-only actions (inject / AT0-M) stay one click away in the panel."""
         if not getattr(self, "_dlc_only_mode", False):
             return
+        hide_atom = bool(getattr(self, "_is_atom_mode", False)) or bool(getattr(self, "lock_dlc_only", False))
         for attr in ("inject_btn", "move_to_atom_btn"):
+            if attr == "move_to_atom_btn" and hide_atom:
+                continue
             btn = getattr(self, attr, None)
             if btn is None or btn.isHidden():
                 continue
@@ -1765,7 +1795,7 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         lay.addLayout(col, 1)
 
         surface = self._cs_theme_tokens["surface"]
-        if d.tag in ("owned", "unreleased", "no key", "license", "shared"):
+        if d.tag in ("owned", "unreleased", "no key", "license", "shared", "base locked"):
             pill = _tag(d.tag, surface)
             pill.setToolTip(tip)
             lay.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -2024,6 +2054,8 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         if sel:
             if all(d.tag == "owned" for d in g.depots):
                 lay.addWidget(_tag("owned", surface), 0, Qt.AlignmentFlag.AlignVCenter)
+            elif all(d.tag == "license" for d in g.depots):
+                lay.addWidget(_tag("DlcData", surface, key="license"), 0, Qt.AlignmentFlag.AlignVCenter)
             total = g.picked_size or g.total_size
             if total >= 1_000_000:  # sub-MB entries are license stubs, not downloads
                 sz = QLabel(_fmt_size(total))
@@ -2104,7 +2136,7 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
                 lbl.setToolTip(tip)
                 lbl.setStyleSheet(f"color: {t['ink'] if d.selectable else t['muted']}; background: transparent;")
                 hl.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
-                if d.tag in ("owned", "unreleased", "no key", "license", "shared"):
+                if d.tag in ("owned", "unreleased", "no key", "license", "shared", "base locked"):
                     pill = _tag(d.tag, t["surface"])
                     pill.setToolTip(tip)
                     hl.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)

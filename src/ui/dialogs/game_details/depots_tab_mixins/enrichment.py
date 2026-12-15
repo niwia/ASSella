@@ -82,11 +82,14 @@ class DepotsEnrichmentMixin:
         except Exception as e:
             logger.debug(f"[DepotsTab] Cached Hubcap quota read failed: {e}")
 
-        threading.Thread(
-            target=self._check_hubcap_quota_async,
-            daemon=True,
-            name=f"DepotsQuotaCheck-{self.appid_str}",
-        ).start()
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if not is_category_masked(Category.THIRD_PARTY):
+            threading.Thread(
+                target=self._check_hubcap_quota_async,
+                daemon=True,
+                name=f"DepotsQuotaCheck-{self.appid_str}",
+            ).start()
 
     def _check_hubcap_quota_async(self) -> None:
         try:
@@ -114,6 +117,10 @@ class DepotsEnrichmentMixin:
 
     def _schedule_background_tasks(self) -> None:
         """Schedule background Steam release state verification and depot enrichment."""
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if is_category_masked(Category.THIRD_PARTY):
+            return
         try:
             from managers.db_manager import DatabaseManager
 

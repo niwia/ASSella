@@ -792,9 +792,21 @@ class SingleDepotSelectionDialog(QDialog):
         layout.addWidget(combo, 1)
 
     def _fetch_header_image(self, app_id):
-        if getattr(self, "_require_proxy", False):
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if getattr(self, "_require_proxy", False) or is_category_masked(
+            Category.THIRD_PARTY, settings=getattr(self, "_settings", None)
+        ):
             self.fetcher = None
-            self._show_no_image()
+            self._current_app_id = app_id
+            try:
+                cached = ImageFetcher.get_cached_image_bytes(app_id)
+            except Exception:
+                cached = None
+            if cached:
+                self._on_image_fetched(cached)
+            else:
+                self._show_no_image()
             return
         self._current_app_id = app_id
         url = ImageFetcher.get_header_image_url(app_id)
@@ -834,7 +846,11 @@ class SingleDepotSelectionDialog(QDialog):
             pass
 
     def _on_select_files_clicked(self):
-        if getattr(self, "_require_proxy", False):
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if getattr(self, "_require_proxy", False) or is_category_masked(
+            Category.CDN, settings=getattr(self, "_settings", None)
+        ):
             ThemedMessageBox.warning(
                 self,
                 "Browse Files Unavailable",
@@ -893,6 +909,16 @@ class SingleDepotSelectionDialog(QDialog):
     def _start_enrichment_async(self):
         from utils.task_runner import TaskRunner
         from core.steam_api import get_depot_info_from_api
+        from utils.kuroko.categories import Category, is_category_masked
+
+        # Snapshot category masks on the main thread before the worker
+        # starts; each network leg below is guarded by its snapshot bool.
+        _mask_live_api = is_category_masked(
+            Category.LIVE_API, settings=getattr(self, "_settings", None)
+        )
+        _mask_third_party = is_category_masked(
+            Category.THIRD_PARTY, settings=getattr(self, "_settings", None)
+        )
 
         try:
             app_id_int = int(self.app_id)
@@ -913,28 +939,28 @@ class SingleDepotSelectionDialog(QDialog):
             except Exception:
                 pass
 
-            if getattr(self, "_require_proxy", False):
-                # Local DB tiers above are the whole enrichment under a
-                # required route; PICS/SteamDB tiers never start.
+            if _mask_live_api and _mask_third_party:
                 return {}
 
             # 2. Query via steam_api (PICS / SteamCMD)
-            try:
-                info = get_depot_info_from_api(app_id_int)
-                if info and isinstance(info, dict) and info.get("depots"):
-                    return info["depots"]
-            except Exception as e:
-                logger.debug(f"[SingleDepot] API enrichment error: {e}")
+            if not _mask_live_api:
+                try:
+                    info = get_depot_info_from_api(app_id_int)
+                    if info and isinstance(info, dict) and info.get("depots"):
+                        return info["depots"]
+                except Exception as e:
+                    logger.debug(f"[SingleDepot] API enrichment error: {e}")
 
             # 3. Fallback to SteamDB scraper (via Fast-Path race or Byparr)
-            try:
-                from core.steamdb_scraper import SteamDBScraper
-                scraper = SteamDBScraper()
-                depots_info = scraper.get_app_depots(str(self.app_id))
-                if depots_info:
-                    return depots_info
-            except Exception:
-                pass
+            if not _mask_third_party:
+                try:
+                    from core.steamdb_scraper import SteamDBScraper
+                    scraper = SteamDBScraper()
+                    depots_info = scraper.get_app_depots(str(self.app_id))
+                    if depots_info:
+                        return depots_info
+                except Exception:
+                    pass
             return {}
 
         def _on_done(enriched):
@@ -1247,7 +1273,16 @@ class SingleDepotSelectionDialog(QDialog):
         has_branch_manifests = any(
             isinstance(d, dict) and "manifests" in d for d in depots_source.values()
         )
-        if not has_branch_manifests and self.app_id and not getattr(self, "_require_proxy", False):
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if (
+            not has_branch_manifests
+            and self.app_id
+            and not getattr(self, "_require_proxy", False)
+            and not is_category_masked(
+                Category.LIVE_API, settings=getattr(self, "_settings", None)
+            )
+        ):
             try:
                 from core.steam_api import get_depot_info_from_api
                 pics_info = get_depot_info_from_api(self.app_id)
@@ -1364,7 +1399,11 @@ class SingleDepotSelectionDialog(QDialog):
                         logger.info(f"[SingleDepot] Overrode depot {did} manifest to {mid} for build {selected_bid}")
 
     def _on_builds_clicked(self):
-        if getattr(self, "_require_proxy", False):
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if is_category_masked(
+            Category.THIRD_PARTY, settings=getattr(self, "_settings", None)
+        ):
             ThemedMessageBox.warning(
                 self,
                 "Browse Builds Unavailable",

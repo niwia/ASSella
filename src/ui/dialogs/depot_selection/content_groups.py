@@ -29,7 +29,7 @@ _TAG_PREFIX_RE = re.compile(r"^(?:\s*\[[^\]]*\]\s*)+")
 # pills, so only these are lifted out; OS / arch / DLC / language tags stay.
 _STATUS_PREFIX_RE = re.compile(
     r"^(?:\s*\[(?:Steam Owned|Unreleased|No Key|Key Ready|Awaiting Key|Missing|Checking|Recovered|"
-    r"Unavailable|Missing from Hubcap|Unavailable on Hubcap \(404\))\]\s*)+",
+    r"Base Excluded|Unavailable|Missing from Hubcap|Unavailable on Hubcap \(404\))\]\s*)+",
     re.I,
 )
 _SIZE_RE = re.compile(r"([\d.,]+)\s*([KMGT]?i?B)", re.I)
@@ -272,6 +272,8 @@ def group_depots(
             tag = "owned"
         elif kind == "unreleased" or "[Unreleased]" in cfg:
             tag = "unreleased"
+        elif kind == "dlc_base_locked":
+            tag = "base locked"
         elif kind == "missing":
             tag = "no key"
         elif kind == "hidden_depot":

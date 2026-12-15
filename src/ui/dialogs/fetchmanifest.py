@@ -2313,6 +2313,10 @@ class FetchManifestDialog(QDialog):
                     metadata["_dlc_only"] = True
                     if appid:
                         self.settings.setValue(f"dlc_only_mode/{appid}", True)
+                        self.settings.setValue(
+                            f"dlc_mode_source/{appid}",
+                            "native" if getattr(depot_dialog, "_is_atom_mode", False) else "assella",
+                        )
 
                 if parsed_data.get("is_bundle_stale") or getattr(depot_dialog, "is_bundle_stale", False):
                     metadata["is_bundle_stale"] = True
