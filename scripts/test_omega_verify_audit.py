@@ -1227,5 +1227,158 @@ class VerifySessionPinnedTests(unittest.TestCase):
         self.assertEqual(host.warnings[0][0], "Pinned Verify Unavailable")
 
 
+class _StubSettings:
+    def __init__(self, pinned_bid=""):
+        self._pinned_bid = pinned_bid
+        self.sets = {}
+
+    def value(self, key, default=None, type=None):
+        if key == "pin_build/480":
+            return True
+        if key == "pinned_build_id/480":
+            return self._pinned_bid
+        return default
+
+    def setValue(self, key, val):
+        self.sets[key] = val
+
+
+def _actions_instance(pinned_bid=""):
+    fake = object.__new__(library_actions.LibraryActionsMixin)
+    fake.settings = _StubSettings(pinned_bid=pinned_bid)
+    fake._active_fetches = set()
+    fake._dismiss_steam_loading_overlay = lambda: None
+    return fake
+
+
+class PinnedRoutingTests(unittest.TestCase):
+    def test_pinned_verify_routes_to_pinned_session(self):
+        fake = _actions_instance()
+        routed = []
+        fake._start_pinned_verify_session = lambda *a, **k: routed.append((a, k))
+        fake._submit_job = lambda *a, **k: self.fail("classic submit must not run")
+        gd = {
+            "appid": "480",
+            "game_name": "Test",
+            "pinned_build_id": PINNED_BID,
+        }
+        with patch(
+            "utils.kuroko.categories.cdn_requires_route", return_value=False
+        ), patch.object(library_actions.ThemedMessageBox, "warning") as warn:
+            fake._fetch_game_manifest(gd, None, branch="public", is_verify=True)
+        self.assertEqual(len(routed), 1)
+        args, _kwargs = routed[0]
+        self.assertEqual(args[0], "480")
+        self.assertEqual(args[1], "public")
+        self.assertEqual(args[5], PINNED_BID)
+        self.assertTrue(
+            str(args[6]).endswith(f"accela_fetch_480_build_{PINNED_BID}.zip"),
+            args[6],
+        )
+        warn.assert_not_called()
+
+    def test_pinned_not_verify_keeps_classic_path(self):
+        fake = _actions_instance()
+        routed = []
+        downloads = []
+        fake._start_pinned_verify_session = lambda *a, **k: routed.append(a)
+        fake._submit_job = lambda *a, **k: self.fail("unexpected submit")
+        fake._handle_download_manifest = lambda *a, **k: downloads.append(a)
+        fake._is_manifest_fresh = lambda *a, **k: False
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_zip = Path(tmp) / "accela_fetch_480.zip"
+            gd = {
+                "appid": "480",
+                "game_name": "Test",
+                "pinned_build_id": PINNED_BID,
+            }
+            with patch(
+                "utils.kuroko.categories.cdn_requires_route", return_value=False
+            ), patch.object(
+                library_actions.morrenus_api,
+                "get_manifest_zip_path",
+                return_value=missing_zip,
+            ):
+                fake._fetch_game_manifest(gd, None, branch="public", is_verify=False)
+        self.assertEqual(routed, [])
+        self.assertEqual(len(downloads), 1)
+
+    def test_start_pinned_missing_zip_fails_closed(self):
+        fake = _actions_instance()
+        cancelled = []
+        fake._cancel_verify_fetch = lambda app_id, dialog: cancelled.append(app_id)
+        with tempfile.TemporaryDirectory() as tmp:
+            install = Path(tmp) / "Game"
+            install.mkdir()
+            with patch.object(
+                library_actions,
+                "_resolve_verify_install_dir",
+                return_value=str(install),
+            ), patch.object(
+                library_actions.ThemedMessageBox, "warning"
+            ) as warn, patch("core.verify_flow.VerifySession") as session_cls:
+                fake._start_pinned_verify_session(
+                    "480",
+                    "public",
+                    "Test",
+                    {"appid": "480"},
+                    None,
+                    PINNED_BID,
+                    str(Path(tmp) / "nope.zip"),
+                )
+            session_cls.assert_not_called()
+            self.assertEqual(warn.call_count, 1)
+            self.assertEqual(warn.call_args.args[1], "Pinned Verify Unavailable")
+            self.assertEqual(cancelled, ["480"])
+
+    def test_start_pinned_happy_captures_session(self):
+        fake = _actions_instance()
+        fake._cancel_verify_fetch = lambda *a, **k: self.fail(
+            "fail-closed cleanup must not run on the happy path"
+        )
+        captured = {}
+
+        class FakeSession:
+            def __init__(self, *args, **kwargs):
+                captured["args"] = args
+                captured["kwargs"] = kwargs
+
+            def start(self):
+                captured["started"] = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _lib, install = _pinned_layout(Path(tmp))
+            _write_jobspec(install, SNAPSHOT_GIDS)
+            zpath = Path(tmp) / f"accela_fetch_480_build_{PINNED_BID}.zip"
+            _write_bundle(
+                zpath,
+                {"481_222.manifest": b"A", "229006_555.manifest": b"B"},
+            )
+            with patch.object(
+                library_actions,
+                "_resolve_verify_install_dir",
+                return_value=str(install),
+            ), _no_recorded_build(), patch(
+                "core.verify_flow.VerifySession", FakeSession
+            ):
+                fake._start_pinned_verify_session(
+                    "480",
+                    "public",
+                    "Test",
+                    {"appid": "480"},
+                    None,
+                    PINNED_BID,
+                    str(zpath),
+                )
+            self.assertTrue(captured.get("started"))
+            self.assertIs(captured["kwargs"]["auditor"], run_readonly_verify_audit)
+            self.assertEqual(captured["args"][4], str(zpath))
+            resolver = captured["kwargs"]["resolver"]
+            with _no_recorded_build():
+                outcome = resolver("480", "public", str(zpath), str(install))
+            self.assertEqual(outcome.kind, PINNED)
+            self.assertEqual(outcome.target_gids, SNAPSHOT_GIDS)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

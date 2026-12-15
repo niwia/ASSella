@@ -2864,11 +2864,54 @@ class LibraryActionsMixin:
             or bool(game_data.get("_is_rollback"))
         )
         if is_pinned and is_verify:
-            self._active_fetches.discard(app_id)
-            _reset_btn()
-            ThemedMessageBox.warning(
-                self, "Pinned Verify Unavailable",
-                "The pinned build cannot yet be verified safely: its snapshot and installed build identity cannot be confirmed. Unpin only if you intend to verify the latest branch instead."
+            if download_only:
+                # Refetch (download_only) keeps the pre-existing refusal
+                # verbatim; only a real verify routes to the pinned session.
+                self._active_fetches.discard(app_id)
+                _reset_btn()
+                ThemedMessageBox.warning(
+                    self, "Pinned Verify Unavailable",
+                    "The pinned build cannot yet be verified safely: its snapshot and installed build identity cannot be confirmed. Unpin only if you intend to verify the latest branch instead."
+                )
+                return
+            # Pinned verify: offline against the pinned snapshot bundle,
+            # identity-confirmed inside the session resolver. Never falls
+            # through to the classic local/live path below.
+            pinned_bid = ""
+            for _cand in (game_data.get("pinned_build_id"), game_data.get("buildid")):
+                _v = str(_cand or "").strip()
+                if _v and _v != "0":
+                    pinned_bid = _v
+                    break
+            if not pinned_bid:
+                _v = str(
+                    self.settings.value(f"pinned_build_id/{app_id}", "", type=str) or ""
+                ).strip()
+                if _v and _v != "0":
+                    pinned_bid = _v
+            if not pinned_bid:
+                try:
+                    from utils.build_identity import read_installed_build
+
+                    _v = str(read_installed_build(app_id) or "").strip()
+                except Exception as _bid_err:
+                    logger.debug(
+                        f"[LibraryActions] Pinned build-id lookup failed for {app_id}: {_bid_err}"
+                    )
+                    _v = ""
+                if _v and _v != "0":
+                    pinned_bid = _v
+            snapshot_zip = None
+            if local_path_override and Path(local_path_override).is_file():
+                snapshot_zip = str(local_path_override)
+            elif pinned_bid:
+                snapshot_zip = str(
+                    Path(get_base_path())
+                    / "hubcap_manifests"
+                    / f"accela_fetch_{app_id}_build_{pinned_bid}.zip"
+                )
+            self._start_pinned_verify_session(
+                app_id, branch, name, game_data, dialog, pinned_bid, snapshot_zip
             )
             return
         if is_pinned:
@@ -3089,6 +3132,61 @@ class LibraryActionsMixin:
         # unavailable (no binary/state), falling through to normal submit.
         VerifySession(
             app_id, branch, name, game_data, fpath, host=host,
+            auditor=run_readonly_verify_audit,
+        ).start()
+
+    def _start_pinned_verify_session(
+        self, app_id: str, branch: str, name: str,
+        game_data: dict, dialog, pinned_bid: str, snapshot_zip,
+    ) -> None:
+        """Pinned Verify against the pinned snapshot bundle (offline, fail-closed).
+
+        Installed identity is confirmed against the snapshot inside the
+        session resolver (ACF/jobspec GIDs + build ids) and the read-only
+        audit must produce a result; any doubt refuses the verify with an
+        explicit warning instead of falling through to live manifests.
+        """
+        def _fail(detail: str) -> None:
+            self._dismiss_steam_loading_overlay()
+            ThemedMessageBox.warning(self, "Pinned Verify Unavailable", detail)
+            self._cancel_verify_fetch(app_id, dialog)
+
+        verified_dir = _resolve_verify_install_dir(self, app_id, game_data)
+        if not verified_dir:
+            _fail(
+                "Cannot confirm the installed game directory for this pinned verify. "
+                "Rescan the game library and try again."
+            )
+            return
+        if not pinned_bid or not snapshot_zip or not Path(snapshot_zip).is_file():
+            _fail(
+                "The pinned build cannot be verified safely: its snapshot bundle "
+                "cannot be located. Refusing to verify the pinned build against "
+                "live manifests."
+            )
+            return
+        if not game_data.get("install_path") or not os.path.isdir(str(game_data.get("install_path"))):
+            game_data = dict(game_data)
+            game_data["install_path"] = verified_dir
+
+        from core.verify_flow import (
+            VerifySession,
+            resolve_pinned_verify_outcome,
+            run_readonly_verify_audit,
+        )
+
+        host = _LibraryVerifyHost(self, app_id, branch, name, dialog)
+        snapshot_zip_str = str(snapshot_zip)
+        resolved_install = str(game_data.get("install_path") or verified_dir)
+
+        def _pinned_resolver(*_args, **_kwargs):
+            return resolve_pinned_verify_outcome(
+                app_id, pinned_bid, snapshot_zip_str, resolved_install
+            )
+
+        VerifySession(
+            app_id, branch, name, game_data, snapshot_zip_str, host=host,
+            resolver=_pinned_resolver,
             auditor=run_readonly_verify_audit,
         ).start()
 

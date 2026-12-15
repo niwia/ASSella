@@ -345,10 +345,13 @@ class TestLibraryRegressions(unittest.TestCase):
         host.settings.value.return_value = True
         with patch("ui.dialogs.library.actions.ThemedMessageBox.warning") as warning:
             LibraryActionsMixin._fetch_game_manifest(host, {"appid": "42"}, branch="public", is_verify=True)
-        warning.assert_called_once()
+        # Pinned verify routes to the pinned snapshot session (identity-
+        # confirmed offline, fail-closed) — never the classic local-path
+        # submit or the live branch-bundle session.
+        host._start_pinned_verify_session.assert_called_once()
         host._submit_job.assert_not_called()
         host._start_verify_session.assert_not_called()
-        self.assertNotIn("42", host._active_fetches)
+        host._handle_download_manifest.assert_not_called()
 
     def test_locked_target_uses_install_path_and_never_guesses(self):
         with tempfile.TemporaryDirectory() as root:
