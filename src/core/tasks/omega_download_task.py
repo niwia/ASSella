@@ -2376,6 +2376,7 @@ class OmegaDownloadTask(QObject):
             except OSError as e:
                 logger.debug(f"[OmegaTask] Previous union filelist cleanup skipped: {e}")
             self._union_filelist_path = None
+        union_path = None
         try:
             fd, union_path = tempfile.mkstemp(
                 prefix="omega_union_filelist_", suffix=".txt"
@@ -2384,6 +2385,11 @@ class OmegaDownloadTask(QObject):
                 for line in lines:
                     fh.write(line + "\n")
         except OSError as e:
+            if union_path:
+                try:
+                    os.unlink(union_path)
+                except OSError as unlink_err:
+                    logger.debug(f"[OmegaTask] Union filelist cleanup skipped: {unlink_err}")
             logger.warning(
                 f"[OmegaTask] Could not write union filelist: {e}; falling back to first per-depot filelist"
             )
