@@ -112,7 +112,6 @@ pub(super) struct FileTask {
     pub(super) journal_skip_files: Arc<HashSet<String>>,
     pub(super) stat_hints: Arc<HashMap<String, (u64, u128)>>,
     pub(super) verify: bool,
-    pub(super) non_atomic: bool,
     pub(super) available_space_override: Option<u64>,
 }
 
@@ -321,26 +320,20 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
     }
 
     // Prepare output/staging file + reuse plan on blocking pool.
-    let (output_path, idx_path) = if task.non_atomic {
-        (task.dest_path.clone(), None)
-    } else {
-        (
-            task.scope
-                .staging
-                .path()
-                .join(format!("{}.part", task.file_idx)),
-            Some(
-                task.scope
-                    .staging
-                    .path()
-                    .join(format!("{}.idx", task.file_idx)),
-            ),
-        )
-    };
+    let output_path = task
+        .scope
+        .staging
+        .path()
+        .join(format!("{}.part", task.file_idx));
+    let idx_path = task
+        .scope
+        .staging
+        .path()
+        .join(format!("{}.idx", task.file_idx));
 
     struct PreparedFilePlan {
         out_file: Arc<std::fs::File>,
-        idx_file: Option<Arc<std::sync::Mutex<std::fs::File>>>,
+        idx_file: Arc<std::sync::Mutex<std::fs::File>>,
         plan: Vec<ChunkSource>,
     }
 
@@ -373,7 +366,6 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
         let chunks = task.file.chunks.clone();
         let offsets_c = offsets.clone();
         let dest_pos = dest_positional;
-        let non_atomic = task.non_atomic;
         let avail_override = task.available_space_override;
         let max_open_sources = task.max_open_reuse_sources;
         let norm_name_space = task.norm_name.clone();
@@ -381,10 +373,6 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
 
         tokio::task::spawn_blocking(move || -> std::result::Result<PreparedFilePlan, String> {
             let _scope = scope;
-            if non_atomic {
-                remove_stale_symlink(&out_p)
-                    .map_err(|e| format!("unlink {}: {e}", out_p.display()))?;
-            }
             let part_existed = out_p.exists();
             let f = crate::install_root::open_content(
                 &out_p,
@@ -431,7 +419,7 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
 
             // Only use `.idx` hint when staging `.part` already existed AND `.idx` exists.
             let hint = if part_existed {
-                idx_p.as_deref().and_then(load_chunk_idx)
+                load_chunk_idx(&idx_p)
             } else {
                 None
             };
@@ -455,17 +443,12 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
             copy_coalesced_runs_in(&mut reuse, &f, &chunks, &offsets_c, Some(&_scope._root))
                 .map_err(|e| format!("copy reuse {}: {e}", out_p.display()))?;
 
-            let idx_handle = match idx_p {
-                Some(p) => {
-                    let idxf = crate::install_root::open_private(
-                        &p,
-                        OpenOptions::new().create(true).append(true),
-                    )
-                    .map_err(|e| format!("open {}: {e}", p.display()))?;
-                    Some(Arc::new(std::sync::Mutex::new(idxf)))
-                }
-                None => None,
-            };
+            let idxf = crate::install_root::open_private(
+                &idx_p,
+                OpenOptions::new().create(true).append(true),
+            )
+            .map_err(|e| format!("open {}: {e}", idx_p.display()))?;
+            let idx_handle = Arc::new(std::sync::Mutex::new(idxf));
             Ok(PreparedFilePlan {
                 out_file: Arc::new(f),
                 idx_file: idx_handle,
@@ -579,10 +562,8 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
                     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                         let _scope = scope;
                         crate::planner::pwrite_all(&out_file, plain.as_ref(), off)?;
-                        if let Some(ref idx_mtx) = idx_file {
-                            if let Ok(mut f) = idx_mtx.lock() {
-                                let _ = f.write_all(&(i as u32).to_le_bytes());
-                            }
+                        if let Ok(mut f) = idx_file.lock() {
+                            let _ = f.write_all(&(i as u32).to_le_bytes());
                         }
                         Ok(())
                     })
@@ -643,7 +624,6 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
     let scope = task.scope.clone();
     let dest_p = task.dest_path.clone();
     let rel_commit = task.rel_path.clone();
-    let non_atomic = task.non_atomic;
     let name_for_err = task.norm_name.clone();
     let verified_counter = task.verified_bytes.clone();
     let job_verified_counter = task.job_verified_bytes.clone();
@@ -658,9 +638,7 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
                 if !ok {
                     drop(out_file);
                     let _ = std::fs::remove_file(&out_p);
-                    if let Some(ref ip) = idx_p {
-                        let _ = std::fs::remove_file(ip);
-                    }
+                    let _ = std::fs::remove_file(&idx_p);
                     return Err(format!(
                         "assembled file '{name_for_err}' failed SHA-1 verification"
                     ));
@@ -678,17 +656,12 @@ pub(super) async fn process_one_file(task: FileTask) -> std::result::Result<File
                     "destination directory changed while downloading {name_for_err}"
                 ));
             }
-            if !non_atomic {
-                sync_and_rename(&out_p, &dest_p)
-                    .map_err(|e| format!("commit {name_for_err}: {e}"))?;
-                scope
-                    .content
-                    .sync_parent()
-                    .map_err(|e| format!("sync parent {name_for_err}: {e}"))?;
-                if let Some(ref ip) = idx_p {
-                    let _ = std::fs::remove_file(ip);
-                }
-            }
+            sync_and_rename(&out_p, &dest_p).map_err(|e| format!("commit {name_for_err}: {e}"))?;
+            scope
+                .content
+                .sync_parent()
+                .map_err(|e| format!("sync parent {name_for_err}: {e}"))?;
+            let _ = std::fs::remove_file(&idx_p);
             reconcile_executable(&dest_p, flags)
                 .map_err(|e| format!("chmod {name_for_err}: {e}"))?;
             Ok(file_mtime_ns(&dest_p))

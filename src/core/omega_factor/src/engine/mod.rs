@@ -609,7 +609,6 @@ pub async fn run_job(
             job_verified_bytes: job_verified_bytes.clone(),
             available_space_override: req.available_space_override,
             verify: req.verify,
-            non_atomic: req.non_atomic,
         };
         set.spawn(async move { run_depot(ctx).await });
     }

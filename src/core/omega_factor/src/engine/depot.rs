@@ -45,7 +45,6 @@ pub(super) struct DepotCtx {
     pub(super) job_verified_bytes: Arc<AtomicU64>,
     pub(super) available_space_override: Option<u64>,
     pub(super) verify: bool,
-    pub(super) non_atomic: bool,
 }
 
 pub(super) struct DepotRunResult {
@@ -290,7 +289,6 @@ pub(super) async fn run_depot(ctx: DepotCtx) -> DepotRunResult {
                         journal_skip_files: journal_skip_files.clone(),
                         stat_hints: stat_hints.clone(),
                         verify: ctx.verify,
-                        non_atomic: ctx.non_atomic,
                         available_space_override: ctx.available_space_override,
                     };
                     active.spawn(async move { process_one_file(task).await });
