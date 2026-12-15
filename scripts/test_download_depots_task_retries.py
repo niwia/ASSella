@@ -231,8 +231,11 @@ class TestDownloadDepotsTaskRetries(unittest.TestCase):
     def test_05_key_denied_aborts_without_wudrm_or_stealth(self):
         """When a depot fails due to key denial, it must abort immediately without trying wudrm or stealth failover."""
         mock_settings = MagicMock()
+        # Stealth master ON (like test_04): cdn_requires_route() gates the
+        # startup resolve, so with master OFF resolve is never called and
+        # the called-once assertion below cannot hold (see 8df87e6 gate).
         mock_settings.value.side_effect = lambda key, default=None, **kwargs: {
-            "enable_stealth_proxy": False,
+            "enable_stealth_proxy": True,
         }.get(key, default)
 
         temp_dir = tempfile.gettempdir()
