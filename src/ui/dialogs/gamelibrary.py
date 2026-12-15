@@ -468,6 +468,7 @@ class GameLibraryDialog(
                 item.setSizeHint(hint)
 
     def showEvent(self, event) -> None:
+        self._standalone_closing = False
         super().showEvent(event)
         if hasattr(self, "settings") and self.settings:
             self.accent_color = self.settings.value("accent_color", getattr(self, "accent_color", "#a1c9fd"))
