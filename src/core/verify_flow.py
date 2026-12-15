@@ -261,6 +261,9 @@ def refresh_via_provider(
     key_lookup: Optional[Callable[[str], Optional[str]]] = None,
     generate_fn: Optional[Callable[..., Tuple[Optional[bytes], Optional[str]]]] = None,
     manifest_dirs: Optional[List[Any]] = None,
+    *,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Regenerate stale manifests via the user's provider and rewrite the bundle.
 
@@ -296,14 +299,6 @@ def refresh_via_provider(
     new_files: Dict[str, Tuple[str, str, bytes]] = {}
 
     if generate_fn is None:
-        batch_items = [
-            (
-                str(entry["depot_id"]),
-                str(entry["current_manifest_id"]),
-                key_lookup(str(entry["depot_id"])),
-            )
-            for entry in refresh_list
-        ]
         meta_by_depot = {
             str(entry["depot_id"]): (
                 str(entry["current_manifest_id"]),
@@ -311,7 +306,113 @@ def refresh_via_provider(
             )
             for entry in refresh_list
         }
-        succeeded, batch_failed = manifest_provider.generate_manifests_batch(batch_items)
+        succeeded: Dict[str, bytes] = {}
+        batch_failed: List[Tuple[str, str]] = []
+
+        # Rust-first: one batched `omega_factor manifest` fetch (no depotkeys
+        # passed — keys stay local for the Python-side filename decryption,
+        # whose normalized output is what the bundle splice expects).
+        # Depots it cannot serve fall through to the provider batch below.
+        targets = []
+        for entry in refresh_list:
+            try:
+                targets.append(
+                    (int(entry["depot_id"]), int(entry["current_manifest_id"]))
+                )
+            except (TypeError, ValueError, KeyError):
+                continue
+        if targets:
+            try:
+                from core.at0m import unpack_and_process_manifest
+                from core.omega_query import omega_manifest as _omega_manifest
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    res = _omega_manifest(
+                        app_id,
+                        targets,
+                        out_dir=tmpdir,
+                        branch=branch or "public",
+                        proxy=proxy_url,
+                        require_proxy=require_proxy,
+                    )
+                    if res.error_kind == "proxy_rejected":
+                        logger.warning(
+                            "[VerifyFlow] omega manifest fetch refused "
+                            "(proxy route rejected); skipping provider refresh."
+                        )
+                        return (
+                            [],
+                            [
+                                (str(entry["depot_id"]), "omega manifest proxy route rejected")
+                                for entry in refresh_list
+                            ],
+                        )
+                    if res.ok and isinstance(res.data, dict):
+                        entries = {}
+                        for omega_entry in res.data.get("manifests") or []:
+                            if isinstance(omega_entry, dict):
+                                try:
+                                    entries_key = (
+                                        int(omega_entry.get("depot_id")),
+                                        int(omega_entry.get("manifest_id")),
+                                    )
+                                except (TypeError, ValueError):
+                                    continue
+                                entries[entries_key] = omega_entry
+                        for entry in refresh_list:
+                            did = str(entry["depot_id"])
+                            if did in succeeded:
+                                continue
+                            try:
+                                target_key = (
+                                    int(entry["depot_id"]),
+                                    int(entry["current_manifest_id"]),
+                                )
+                            except (TypeError, ValueError, KeyError):
+                                continue
+                            omega_entry = entries.get(target_key)
+                            if omega_entry is None:
+                                continue
+                            key = key_lookup(did)
+                            if not key:
+                                # Never hand encrypted bytes onward; the
+                                # provider batch handles keyless depots.
+                                continue
+                            try:
+                                file_bytes = Path(omega_entry["path"]).read_bytes()
+                                processed = unpack_and_process_manifest(
+                                    file_bytes, depot_key=key
+                                )
+                            except Exception as e:
+                                logger.debug(
+                                    f"[VerifyFlow] omega manifest depot {did} read/decrypt failed: {e}"
+                                )
+                                continue
+                            if processed:
+                                succeeded[did] = processed
+                    else:
+                        logger.debug(
+                            f"[VerifyFlow] omega manifest fetch miss "
+                            f"kind={res.error_kind} detail={res.detail}; "
+                            "falling back to provider batch."
+                        )
+            except Exception as e:
+                logger.debug(f"[VerifyFlow] omega manifest fetch failed: {e}")
+
+        remaining_items = [
+            (
+                str(entry["depot_id"]),
+                str(entry["current_manifest_id"]),
+                key_lookup(str(entry["depot_id"])),
+            )
+            for entry in refresh_list
+            if str(entry["depot_id"]) not in succeeded
+        ]
+        if remaining_items:
+            batch_succeeded, batch_failed = manifest_provider.generate_manifests_batch(
+                remaining_items, proxy_url=proxy_url, require_proxy=require_proxy
+            )
+            succeeded.update(batch_succeeded)
         for did, raw_bytes in succeeded.items():
             mid, old_mid = meta_by_depot[did]
             new_files[did] = (mid, old_mid, raw_bytes)
@@ -471,7 +572,12 @@ class VerifySessionHost(Protocol):
 
 
 def resolve_verify_outcome(
-    app_id: str, branch: str, fpath: Any, install_path: Optional[str] = None
+    app_id: str,
+    branch: str,
+    fpath: Any,
+    install_path: Optional[str] = None,
+    proxy_url: Optional[str] = None,
+    require_proxy: bool = False,
 ) -> VerifyOutcome:
     """Resolve a verify bundle against live PICS and refresh missing manifests.
 
@@ -612,7 +718,10 @@ def resolve_verify_outcome(
     logger.info(
         f"[VerifyFlow] Refreshing {len(refreshable)} depot manifest(s) for AppID {app_id}: {names}"
     )
-    _, failed = refresh_via_provider(app_id, branch, local_zip, refreshable)
+    _, failed = refresh_via_provider(
+        app_id, branch, local_zip, refreshable,
+        proxy_url=proxy_url, require_proxy=require_proxy,
+    )
     return VerifyOutcome(
         REFRESHED,
         target_gids=target_gids,

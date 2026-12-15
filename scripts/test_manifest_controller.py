@@ -114,7 +114,9 @@ class ManifestControllerTests(unittest.TestCase):
                 zf.writestr("10_100.manifest", b"old10")
                 zf.writestr("20_200.manifest", b"old20")
 
-            with patch.object(
+            with patch(
+                "core.omega_query.omega_manifest", return_value=_OMEGA_MISS
+            ), patch.object(
                 self.mp,
                 "generate_manifests_batch",
                 return_value=({"10": b"new10", "20": b"new20"}, []),
