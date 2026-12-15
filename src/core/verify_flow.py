@@ -319,7 +319,8 @@ def refresh_via_provider(
                 targets.append(
                     (int(entry["depot_id"]), int(entry["current_manifest_id"]))
                 )
-            except (TypeError, ValueError, KeyError):
+            except (TypeError, ValueError, KeyError) as e:
+                logger.debug(f"[VerifyFlow] Skipping unparseable refresh entry: {e}")
                 continue
         if targets:
             try:
@@ -368,7 +369,8 @@ def refresh_via_provider(
                                     int(entry["depot_id"]),
                                     int(entry["current_manifest_id"]),
                                 )
-                            except (TypeError, ValueError, KeyError):
+                            except (TypeError, ValueError, KeyError) as e:
+                                logger.debug(f"[VerifyFlow] Skipping unparseable refresh entry: {e}")
                                 continue
                             omega_entry = entries.get(target_key)
                             if omega_entry is None:

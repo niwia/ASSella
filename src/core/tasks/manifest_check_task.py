@@ -98,7 +98,8 @@ def _fetch_new_manifest_bytes(appid, depot_diffs, proxy_url=None, require_proxy=
         for depot_id, _saved_gid, current_gid in depot_diffs or ():
             try:
                 targets.append((int(depot_id), int(current_gid)))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as e:
+                logger.debug(f"[UpdateCheck {appid}] Skipping unparseable depot diff {depot_id}/{current_gid}: {e}")
                 continue
         if targets:
             try:
@@ -130,7 +131,8 @@ def _fetch_new_manifest_bytes(appid, depot_diffs, proxy_url=None, require_proxy=
                                         int(entry.get("depot_id")),
                                         int(entry.get("manifest_id")),
                                     )
-                                except (TypeError, ValueError):
+                                except (TypeError, ValueError) as e:
+                                    logger.debug(f"[UpdateCheck {appid}] Skipping unparseable omega manifest entry: {e}")
                                     continue
                                 entries[key] = entry
                         for depot_id, manifest_id in targets:
