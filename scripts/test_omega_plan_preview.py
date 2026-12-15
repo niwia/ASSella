@@ -273,5 +273,154 @@ class RunPlanPreviewTests(unittest.TestCase):
         self.assertEqual(result.would_remove, ())
 
 
+def _prepared_record(**kw):
+    fields = dict(
+        depot_id="481",
+        manifest_id="222",
+        manifest_file_path="/tmp/manifests/481_222.manifest",
+        depot_keys_path="k.txt",
+        download_dir="/tmp/out",
+        size=1000,
+    )
+    fields.update(kw)
+    return PreparedDepot(**fields)
+
+
+def _prepared_obj(depots):
+    return PreparedDownload(
+        depots=tuple(depots), app_id="480", download_dir="/tmp/out"
+    )
+
+
+PREVIEW_DATA = {
+    "fetch_wire_bytes": 2 * MiB,
+    "total_bytes": 3 * MiB,
+    "reused_bytes": 1 * MiB,
+    "skipped_bytes": 0,
+    "staging_peak_bytes": 2 * MiB,
+    "would_remove": [],
+    "pruning_deferred": False,
+    "unknown_legacy": [],
+}
+
+
+class EmitPlanPreviewTests(unittest.TestCase):
+    """DownloadDepotsTask._emit_plan_preview hook (DDT + ODT shared seam)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PyQt6.QtWidgets import QApplication
+
+        cls._qt_app = QApplication.instance() or QApplication([])
+
+    def _task_and_lines(self):
+        from core.tasks.download_depots_task import DownloadDepotsTask
+
+        task = DownloadDepotsTask()
+        lines = []
+        task.progress.connect(lines.append)
+        return task, lines
+
+    def test_happy_emits_line_and_stores_preview(self):
+        task, lines = self._task_and_lines()
+        with patch(
+            "core.omega_query.omega_plan",
+            return_value=_ok(dict(PREVIEW_DATA)),
+        ) as mock_omega:
+            preview = task._emit_plan_preview(
+                _prepared_obj([_prepared_record()]), app_id="480"
+            )
+        self.assertIsNotNone(preview)
+        self.assertIs(task.last_plan_preview, preview)
+        self.assertEqual(
+            lines, ["Plan: 2.00 MiB to download (1.00 MiB reused locally)"]
+        )
+        mock_omega.assert_called_once()
+
+    def test_unknown_legacy_emits_second_note(self):
+        task, lines = self._task_and_lines()
+        data = dict(PREVIEW_DATA, unknown_legacy=[999])
+        with patch(
+            "core.omega_query.omega_plan", return_value=_ok(data)
+        ):
+            preview = task._emit_plan_preview(
+                _prepared_obj([_prepared_record()]), app_id="480"
+            )
+        self.assertIsNotNone(preview)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(
+            lines[1].startswith("Plan: unknown legacy depots not tracked: 999")
+        )
+
+    def test_validate_depot_skips_omega_and_emit(self):
+        task, lines = self._task_and_lines()
+        with patch("core.omega_query.omega_plan") as mock_omega:
+            preview = task._emit_plan_preview(
+                _prepared_obj([_prepared_record(validate=True)])
+            )
+        self.assertIsNone(preview)
+        self.assertEqual(lines, [])
+        mock_omega.assert_not_called()
+
+    def test_omega_exception_returns_none_no_emit(self):
+        task, lines = self._task_and_lines()
+        with patch(
+            "core.omega_query.omega_plan", side_effect=RuntimeError("boom")
+        ):
+            preview = task._emit_plan_preview(_prepared_obj([_prepared_record()]))
+        self.assertIsNone(preview)
+        self.assertIsNone(task.last_plan_preview)
+        self.assertEqual(lines, [])
+
+    def test_not_running_skips_omega_call(self):
+        task, lines = self._task_and_lines()
+        task._is_running = False
+        with patch("core.omega_query.omega_plan") as mock_omega:
+            preview = task._emit_plan_preview(_prepared_obj([_prepared_record()]))
+        self.assertIsNone(preview)
+        self.assertEqual(lines, [])
+        mock_omega.assert_not_called()
+
+    def test_omega_task_seam_forwards_progress_and_gates_on_own_flag(self):
+        # The exact ODT wiring seam: helper._emit_plan_preview with
+        # is_running bound to the ODT flag; helper.progress is connected
+        # to ODT._emit_progress in run() (omega_download_task.py:1163),
+        # so the formatted line reaches the ODT progress channel.
+        from core.tasks.download_depots_task import DownloadDepotsTask
+        from core.tasks.omega_download_task import OmegaDownloadTask
+
+        task = OmegaDownloadTask()
+        helper = DownloadDepotsTask()
+        lines = []
+        task.progress.connect(lines.append)
+        helper.progress.connect(task._emit_progress)
+        task._is_running = True
+        with patch(
+            "core.omega_query.omega_plan", return_value=_ok(dict(PREVIEW_DATA))
+        ):
+            preview = helper._emit_plan_preview(
+                _prepared_obj([_prepared_record()]),
+                app_id="480",
+                is_running=lambda: task._is_running,
+            )
+        task.last_plan_preview = preview
+        self.assertIsNotNone(preview)
+        self.assertIs(task.last_plan_preview, preview)
+        self.assertEqual(
+            lines, ["Plan: 2.00 MiB to download (1.00 MiB reused locally)"]
+        )
+
+        # ODT flag off -> gated even though the helper's own flag is True.
+        task._is_running = False
+        with patch("core.omega_query.omega_plan") as mock_omega:
+            gated = helper._emit_plan_preview(
+                _prepared_obj([_prepared_record()]),
+                app_id="480",
+                is_running=lambda: task._is_running,
+            )
+        self.assertIsNone(gated)
+        mock_omega.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

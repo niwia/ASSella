@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import List, Tuple, Optional, Dict, Any
 
@@ -66,6 +67,7 @@ class DownloadDepotsTask(QObject):
     def __init__(self):
         super().__init__()
         self._is_running = True
+        self.last_plan_preview = None
         self.percentage_regex = re.compile(r"(\d{1,3}(?:\.\d{1,2})?)%")
         self.last_percentage = -1
         self.process: Optional[subprocess.Popen] = None
@@ -128,6 +130,54 @@ class DownloadDepotsTask(QObject):
             return
         self._terminal_signal_emitted = True
         self.error.emit(payload)
+
+    def _emit_plan_preview(self, prepared, app_id=None, *, is_running=None):
+        """Best-effort read-only plan preview over prepared records.
+
+        Emits the formatted one-line summary (plus an unknown-legacy note)
+        on ``progress`` and stores the result on ``last_plan_preview``.
+        Never raises and emits nothing when no preview is available.
+        ``is_running`` overrides the liveness source (the Omega task's
+        helper instance never runs its own run() loop, so its flag does
+        not track the owning task's cancellation).
+        """
+        running = is_running or (lambda: self._is_running)
+        if not running():
+            return None
+        event = threading.Event()
+
+        def _watch():
+            while running():
+                if event.wait(0.1):
+                    return
+            event.set()
+
+        watcher = threading.Thread(target=_watch, daemon=True)
+        watcher.start()
+        try:
+            from core.tasks.prepared_download import (
+                format_plan_preview_line,
+                run_plan_preview,
+            )
+
+            preview = run_plan_preview(
+                prepared, app_id=app_id, cancel_event=event
+            )
+        except Exception as e:
+            logger.debug(f"[DownloadDepotsTask] Plan preview failed: {e}")
+            preview = None
+        finally:
+            event.set()
+            watcher.join(timeout=2.0)
+        self.last_plan_preview = preview
+        if preview is not None:
+            self.progress.emit(format_plan_preview_line(preview))
+            if preview.unknown_legacy:
+                self.progress.emit(
+                    "Plan: unknown legacy depots not tracked: "
+                    + ", ".join(preview.unknown_legacy)
+                )
+        return preview
 
     def _requested_region_suffix(self) -> str:
         """Region suffix for speed labels (requested cellid only; no cap).
@@ -230,9 +280,15 @@ class DownloadDepotsTask(QObject):
                 self._emit_completed()
                 return
 
-            commands, skipped_depots, depot_sizes = self._prepare_downloads(
+            prepared = self._prepare_downloads(
                 game_data, selected_depots, dest_path, proxy_url=proxy_url
             )
+            commands, skipped_depots, depot_sizes = prepared
+            self._emit_plan_preview(prepared, app_id=game_data.get("appid"))
+            if not self._is_running:
+                logger.info("[DownloadDepotsTask] Download task stopped during plan preview.")
+                self._emit_completed()
+                return
 
             if not commands:
                 if skipped_depots:

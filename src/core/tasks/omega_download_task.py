@@ -1427,6 +1427,19 @@ class OmegaDownloadTask(QObject):
                     self._emit_error((RuntimeError, err_msg, None))
                     return
 
+                # Read-only plan preview (best-effort): helper progress is
+                # already forwarded to this task's channel (:1161-1165);
+                # liveness polls THIS task's flag via the override, since
+                # the helper instance's own _is_running never tracks stop().
+                self.last_plan_preview = helper._emit_plan_preview(
+                    prepared,
+                    app_id=game_data.get("appid"),
+                    is_running=lambda: self._is_running,
+                )
+                if not self._is_running:
+                    self._emit_completed()
+                    return
+
                 # Fresh-launch collision guard: a cancelled/interrupted
                 # bound attempt in this resolved dir must be resumed or
                 # explicitly discarded, never silently superseded by a
