@@ -1877,6 +1877,152 @@ mod tests {
     }
 
     #[test]
+    fn probe_cancellable_interrupts_mid_hash() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let size: u64 = 256 * 1024 * 1024;
+        {
+            let f = File::create(&path).unwrap();
+            f.set_len(size).unwrap();
+        }
+        // Expected whole-file SHA-1 of `size` zero bytes, streamed.
+        let mut hasher = Sha1::new();
+        let zeros = [0u8; 1 << 20];
+        let mut remaining = size;
+        while remaining > 0 {
+            let n = remaining.min(zeros.len() as u64) as usize;
+            hasher.update(&zeros[..n]);
+            remaining -= n as u64;
+        }
+        let sha: [u8; 20] = hasher.finalize().into();
+        let chunks = vec![ManifestChunk::new(
+            ChunkId(sha),
+            0,
+            u32::try_from(size).unwrap(),
+        )];
+        let offsets = vec![0];
+
+        // Calibrate: the uninterrupted probe takes measurably long.
+        let t0 = Instant::now();
+        let probe = probe_file_sha1(&path, size, Some(&sha), &chunks, &offsets).unwrap();
+        assert!(probe.whole_matches);
+        let uninterrupted = t0.elapsed();
+        assert!(
+            uninterrupted > Duration::from_millis(20),
+            "probe finished too fast to test mid-loop cancel: {uninterrupted:?}"
+        );
+
+        let cancel = CancellationToken::new();
+        let (tx, rx) = mpsc::channel();
+        let thread = {
+            let path = path.clone();
+            let chunks = chunks.clone();
+            let offsets = offsets.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                let interrupted = probe_file_sha1_cancellable(
+                    &path,
+                    size,
+                    Some(&sha),
+                    &chunks,
+                    &offsets,
+                    Some(&cancel),
+                )
+                .is_err();
+                let _ = tx.send(interrupted);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        let cancel_at = Instant::now();
+        cancel.cancel();
+        let interrupted = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("probe thread must report within 10s");
+        thread.join().unwrap();
+        assert!(interrupted, "probe must return Err(()) on cancel");
+        assert!(
+            cancel_at.elapsed() < uninterrupted,
+            "cancelled probe took {:?}, not faster than uninterrupted {:?}",
+            cancel_at.elapsed(),
+            uninterrupted
+        );
+    }
+
+    #[test]
+    fn copy_coalesced_cancellable_interrupts_mid_copy() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Sparse 512 MiB source/dest: copy_file_range of 512 MiB cannot
+        // finish within the 20ms pre-cancel delay on any realistic fs.
+        let src_path = dir.path().join("src.bin");
+        let size: u64 = 512 * 1024 * 1024;
+        File::create(&src_path).unwrap().set_len(size).unwrap();
+        let out_path = dir.path().join("out.bin");
+        let out = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&out_path)
+            .unwrap();
+        out.set_len(size).unwrap();
+
+        let chunk_len: u32 = 4 * 1024 * 1024;
+        let n_chunks = (size / u64::from(chunk_len)) as usize;
+        let chunks: Vec<ManifestChunk> = (0..n_chunks)
+            .map(|i| ManifestChunk::new(ChunkId([(i % 251) as u8; 20]), 0, chunk_len))
+            .collect();
+        let offsets: Vec<u64> = (0..n_chunks as u64)
+            .map(|i| i * u64::from(chunk_len))
+            .collect();
+        let mut sources = ReuseSourcePool::new(4);
+        let idx = sources.register_direct(src_path.clone());
+        let mut reuse = ReusePlan {
+            plan: (0..n_chunks)
+                .map(|i| ChunkSource::CopyFrom {
+                    source: idx,
+                    src_offset: i as u64 * u64::from(chunk_len),
+                })
+                .collect(),
+            sources,
+        };
+
+        let cancel = CancellationToken::new();
+        let (tx, rx) = mpsc::channel();
+        let thread = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                let result = copy_coalesced_runs_in(
+                    &mut reuse,
+                    &out,
+                    &chunks,
+                    &offsets,
+                    None,
+                    Some(&cancel),
+                );
+                let kind = result.err().map(|e| e.kind());
+                let _ = tx.send(kind);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        cancel.cancel();
+        let kind = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("copy thread must report within 10s");
+        thread.join().unwrap();
+        assert_eq!(
+            kind,
+            Some(io::ErrorKind::Interrupted),
+            "mid-copy cancel must surface Interrupted"
+        );
+    }
+
+    #[test]
     fn copy_coalesced_runs_pre_cancelled_leaves_dest_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("f.bin");

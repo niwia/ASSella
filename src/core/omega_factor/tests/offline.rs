@@ -6485,3 +6485,323 @@ async fn scattered_reuse_under_low_nofile_avoids_emfile_and_redownload() {
         );
     }
 }
+
+/// Flip one payload byte in the middle of a wire chunk: breaks decrypt/
+/// Adler verification, not HTTP framing.
+fn tampered_wire(wire: &[u8]) -> Vec<u8> {
+    let mut bad = wire.to_vec();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 0xFF;
+    bad
+}
+
+async fn mount_tampered_chunks(server: &MockServer, wires: &[(ChunkId, Vec<u8>)]) {
+    for (id, wire) in wires {
+        let hex_id = id.to_string();
+        Mock::given(method("GET"))
+            .and(path(format!("/depot/{DEPOT_ID}/chunk/{hex_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(tampered_wire(wire)))
+            .mount(server)
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tampered_chunk_wire_fails_over_to_good_server() {
+    let (manifest_bytes, wires, expected) = build_fixture();
+    let bad = MockServer::start().await;
+    let good = MockServer::start().await;
+    mount_tampered_chunks(&bad, &wires).await;
+    mount_chunks(&good, &wires).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.max_concurrency = 2;
+    req.servers = ServerSource::Explicit(vec![
+        Server::parse_explicit(&format!("http://{}", bad.address())).unwrap(),
+        Server::parse_explicit(&format!("http://{}", good.address())).unwrap(),
+    ]);
+
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .expect("job runs");
+    let _ = drain.await.unwrap();
+
+    let bad_hits = bad.received_requests().await.unwrap().len();
+    let good_hits = good.received_requests().await.unwrap().len();
+    assert!(
+        report.success(),
+        "tampered-wire failover failed: {report:?}"
+    );
+    for (name, want) in &expected {
+        assert_eq!(&std::fs::read(out_dir.join(name)).unwrap(), want);
+    }
+    assert!(
+        bad_hits >= 1,
+        "bad server should have been tried (hits={bad_hits})"
+    );
+    assert!(
+        good_hits >= 1,
+        "good server should have served after tamper (hits={good_hits})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn all_servers_tampered_refuses_to_commit() {
+    let (manifest_bytes, wires, _expected) = build_fixture();
+    let bad = MockServer::start().await;
+    mount_tampered_chunks(&bad, &wires).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir
+        .path()
+        .join(format!("{DEPOT_ID}_{MANIFEST_GID}.manifest"));
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out_dir = dir.path().join("out");
+
+    let mut req = JobRequest::new(480, out_dir.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path,
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        bad.address()
+    ))
+    .unwrap()]);
+
+    let (tx, drain) = drain_events();
+    let report = omega_factor::run_job(req, Control::new(2), tx)
+        .await
+        .expect("job runs and reports failure");
+    let _ = drain.await.unwrap();
+
+    assert!(!report.success(), "all-corrupt job must fail: {report:?}");
+    assert!(
+        !out_dir.join("hello.txt").exists(),
+        "destination must not exist when every server serves tampered chunks"
+    );
+    assert!(!out_dir.join("data.bin").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_download_preserves_staging_and_resume_completes() {
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // One file, four chunks, served drip-by-drip over loopback TCP.
+    let mut plaintext = Vec::new();
+    let mut wires_by_hex: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut chunk_metas = Vec::new();
+    let mut offset = 0u64;
+    for i in 0..4u8 {
+        let part = pattern(40 + i, 16 * 1024);
+        let (cid, wire) = make_wire_chunk(&part);
+        wires_by_hex.insert(cid.to_string(), wire);
+        chunk_metas.push((
+            cid,
+            SteamAdler32::compute(&part).0,
+            part.len() as u32,
+            offset,
+        ));
+        offset += part.len() as u64;
+        plaintext.extend_from_slice(&part);
+    }
+    let manifest_bytes = serialize_manifest(&[TestFile {
+        name: "trickle.bin".into(),
+        content: plaintext.clone(),
+        chunks: chunk_metas,
+    }]);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let wires = wires_by_hex.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut req = Vec::new();
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                })
+                .await;
+                let text = String::from_utf8_lossy(&req);
+                let Some(wire) = text.split_whitespace().find_map(|tok| {
+                    wires.get(tok.trim_matches('/').rsplit('/').next().unwrap_or(""))
+                }) else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wire.len()
+                );
+                if sock.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                let pieces = 8usize;
+                let step = wire.len().div_ceil(pieces);
+                for piece in wire.chunks(step) {
+                    if sock.write_all(piece).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mp = tmp.path().join("731.manifest");
+    std::fs::write(&mp, &manifest_bytes).unwrap();
+    let out = tmp.path().join("out");
+
+    let mk_req = || {
+        let mut req = JobRequest::new(480, out.clone());
+        req.depots = vec![DepotSpec {
+            depot_id: DEPOT_ID,
+            manifest_id: MANIFEST_GID,
+            manifest_path: mp.clone(),
+            key_hex: hex(&KEY),
+        }];
+        req.max_concurrency = 2;
+        req.servers =
+            ServerSource::Explicit(vec![
+                Server::parse_explicit(&format!("http://{addr}")).unwrap()
+            ]);
+        req
+    };
+
+    let control = Control::new(2);
+    let (tx, _drain) = drain_events();
+    let job = tokio::spawn(omega_factor::run_job(mk_req(), control.clone(), tx));
+
+    // Poll until staging exists (prepare creates/truncates .part before fetching).
+    let part_path = out
+        .join(".omega")
+        .join("staging")
+        .join(DEPOT_ID.to_string())
+        .join("0.part");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !part_path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "staging .part never appeared"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    control.cancel();
+    let first = tokio::time::timeout(Duration::from_secs(15), job)
+        .await
+        .expect("cancelled job must finish promptly");
+    match first {
+        Ok(Ok(report)) => assert!(!report.success(), "cancelled job must not succeed"),
+        Ok(Err(_)) => {}
+        Err(join_err) => panic!("cancelled job task failed to join: {join_err}"),
+    }
+    assert!(
+        part_path.exists(),
+        "staging .part must survive cancellation"
+    );
+    assert!(
+        !out.join("trickle.bin").exists(),
+        "destination must not exist after cancelled download"
+    );
+
+    // Resume with a fresh control completes from staging.
+    let (tx2, _drain2) = drain_events();
+    let report = omega_factor::run_job(mk_req(), Control::new(2), tx2)
+        .await
+        .expect("resume job runs");
+    srv_task.abort();
+    assert!(report.success(), "resume after cancel failed: {report:?}");
+    assert_eq!(std::fs::read(out.join("trickle.bin")).unwrap(), plaintext);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn staging_write_failure_preserves_existing_destination() {
+    let payload = pattern(77, 4_096);
+    let (cid, wire) = make_wire_chunk(&payload);
+    let manifest_bytes = serialize_manifest(&[TestFile {
+        name: "app.bin".into(),
+        content: payload.clone(),
+        chunks: vec![(
+            cid,
+            SteamAdler32::compute(&payload).0,
+            payload.len() as u32,
+            0,
+        )],
+    }]);
+
+    let srv = MockServer::start().await;
+    mount_chunks(&srv, &[(cid, wire)]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir.path().join("731.manifest");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let out = dir.path().join("install");
+
+    // Pre-existing destination that must survive the failed job untouched.
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("app.bin"), b"OLD-DEST-BYTES").unwrap();
+    // Obstruct staging: a directory where the first file's .part must open.
+    let staging_file = out
+        .join(".omega")
+        .join("staging")
+        .join(DEPOT_ID.to_string())
+        .join("0.part");
+    std::fs::create_dir_all(staging_file.parent().unwrap()).unwrap();
+    std::fs::create_dir(&staging_file).unwrap();
+
+    let mut req = JobRequest::new(480, out.clone());
+    req.depots = vec![DepotSpec {
+        depot_id: DEPOT_ID,
+        manifest_id: MANIFEST_GID,
+        manifest_path: manifest_path.clone(),
+        key_hex: hex(&KEY),
+    }];
+    req.servers = ServerSource::Explicit(vec![Server::parse_explicit(&format!(
+        "http://{}",
+        srv.address()
+    ))
+    .unwrap()]);
+
+    let (tx, drain) = drain_events();
+    let result = omega_factor::run_job(req, Control::new(2), tx).await;
+    let _ = drain.await.unwrap();
+    if let Ok(report) = &result {
+        assert!(!report.success(), "job must fail: {report:?}");
+    }
+    assert_eq!(
+        std::fs::read(out.join("app.bin")).unwrap(),
+        b"OLD-DEST-BYTES",
+        "existing destination must be untouched when staging write fails"
+    );
+}
