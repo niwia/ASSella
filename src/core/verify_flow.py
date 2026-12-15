@@ -1323,6 +1323,10 @@ class VerifySession:
             )
             self._cancel()
 
+    def cancel(self) -> None:
+        """Abort this session from outside (sets the audit cancel event)."""
+        self._cancel()
+
     def _download_full(self) -> None:
         if self._finished:
             return

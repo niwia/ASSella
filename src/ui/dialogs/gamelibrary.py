@@ -1063,6 +1063,21 @@ class GameLibraryDialog(
 
     def _pause_for_embedded_hide(self) -> None:
         """Leaving the embedded page: stop fetchers/executor, keep the widget."""
+        # Cancel in-flight verify sessions only on real shutdown (app quit
+        # sets _shell_shutting_down before pausing us, or this dialog is
+        # really closing) — a plain tab switch away from Library must not
+        # abort a running verify. Checked BEFORE the already-paused early
+        # return: quitting from another tab (library already paused, audit
+        # still running in the background) must still cancel it, or exit
+        # wedges on the executor's atexit join.
+        _mw = getattr(self, "main_window", None)
+        _shutting_down = bool(getattr(_mw, "_shell_shutting_down", False))
+        if _shutting_down or getattr(self, "_standalone_closing", False):
+            for host in list(getattr(self, "_verify_hosts", []) or []):
+                try:
+                    host.request_cancel()
+                except Exception as e:
+                    logger.debug(f"[GameLibrary] Could not cancel verify session on quit: {e}")
         if getattr(self, "_embedded_paused", False):
             return
         self._embedded_paused = True
@@ -1079,7 +1094,7 @@ class GameLibraryDialog(
             except Exception:
                 pass
         self._active_fetchers.clear()
-        self.executor.shutdown(wait=False)
+        self.executor.shutdown(wait=False, cancel_futures=True)
         self._executor_shutdown = True
 
     def _resume_embedded(self) -> None:
@@ -1174,5 +1189,6 @@ class GameLibraryDialog(
         if getattr(self, "_embedded", False) and self._show_home_from_embedded():
             event.accept()
             return
+        self._standalone_closing = True
         self._pause_for_embedded_hide()
         super().closeEvent(event)

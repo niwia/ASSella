@@ -197,6 +197,12 @@ class DepotSelection(NamedTuple):
     auto_skip: bool
 
 
+# Beat interval for the verify host heartbeat: re-touches the dialog's
+# loading button so its 60s safety timer does not reset the spinner
+# while a long audit/resolution step is still running.
+HEARTBEAT_INTERVAL_S = 15.0
+
+
 class _LibraryVerifyHost:
     """Qt adapter for :class:`core.verify_flow.VerifySession`.
 
@@ -212,6 +218,38 @@ class _LibraryVerifyHost:
         self._branch = branch
         self._name = name
         self._dialog = dialog
+        self._session = None
+
+    def attach_session(self, session) -> None:
+        """Bind the live session and register this host for shutdown cancel."""
+        self._session = session
+        reg = getattr(self._library, "_verify_hosts", None)
+        if reg is None:
+            reg = set()
+            self._library._verify_hosts = reg
+        reg.add(self)
+
+    def _unregister(self) -> None:
+        reg = getattr(self._library, "_verify_hosts", None)
+        if reg is not None:
+            reg.discard(self)
+        self._session = None
+
+    def request_cancel(self) -> None:
+        """Cancel the attached session (audit event aborts the worker promptly)."""
+        if self._session is not None:
+            try:
+                self._session.cancel()
+            except Exception as e:
+                logger.debug(f"[VerifyFlow] Session cancel failed: {e}")
+
+    def heartbeat(self) -> None:
+        btn = getattr(self._dialog, "validate_btn", None)
+        if btn is not None:
+            try:
+                btn.set_loading(True)
+            except Exception as e:
+                logger.debug(f"[VerifyFlow] Verify heartbeat failed: {e}")
 
     def ask(self, prompt):
         return ThemedMessageBox.choices(
@@ -224,16 +262,19 @@ class _LibraryVerifyHost:
         )
 
     def submit_local(self, local_zip: str, game_data: dict) -> None:
+        self._unregister()
         if hasattr(self._library, "_active_fetches"):
             self._library._active_fetches.discard(self._app_id)
         self._library._submit_job(local_zip, game_data, self._dialog)
 
     def download_full(self, game_data: dict) -> None:
+        self._unregister()
         self._library._handle_download_manifest(
             self._app_id, self._name, game_data, self._dialog, branch=self._branch
         )
 
     def cancel(self) -> None:
+        self._unregister()
         self._library._cancel_verify_fetch(self._app_id, self._dialog)
 
     def warn(self, title: str, message: str) -> None:
@@ -244,25 +285,49 @@ class _LibraryVerifyHost:
         library = self._library
 
         def _worker():
+            stop_evt = threading.Event()
+
+            def _heartbeat_loop():
+                while not stop_evt.wait(HEARTBEAT_INTERVAL_S):
+                    try:
+                        QMetaObject.invokeMethod(
+                            library,
+                            "_run_on_main_thread",
+                            Qt.ConnectionType.QueuedConnection,
+                            Q_ARG(object, lambda: self.heartbeat()),
+                        )
+                    except Exception as hb_err:
+                        # Heartbeat failure never cancels the session; it
+                        # only stops further beats for this step.
+                        logger.debug(f"[VerifyFlow] Verify heartbeat marshal failed: {hb_err}")
+                        return
+
+            hb_thread = threading.Thread(
+                target=_heartbeat_loop, name="verify-host-heartbeat", daemon=True
+            )
+            hb_thread.start()
             try:
-                result = work()
-            except Exception as e:
-                logger.error(f"[VerifyFlow] Async step failed: {e}", exc_info=True)
-                from core.verify_flow import ERROR, VerifyOutcome
-                result = VerifyOutcome(ERROR, error=str(e))
-            try:
-                QMetaObject.invokeMethod(
-                    library,
-                    "_run_on_main_thread",
-                    Qt.ConnectionType.QueuedConnection,
-                    Q_ARG(object, lambda: done(result)),
-                )
-            except Exception as e:
-                logger.error(f"[VerifyFlow] Failed to marshal verify result: {e}")
                 try:
-                    self.cancel()
-                except Exception as cancel_err:
-                    logger.debug(f"[VerifyFlow] Could not cancel after marshal failure: {cancel_err}")
+                    result = work()
+                except Exception as e:
+                    logger.error(f"[VerifyFlow] Async step failed: {e}", exc_info=True)
+                    from core.verify_flow import ERROR, VerifyOutcome
+                    result = VerifyOutcome(ERROR, error=str(e))
+                try:
+                    QMetaObject.invokeMethod(
+                        library,
+                        "_run_on_main_thread",
+                        Qt.ConnectionType.QueuedConnection,
+                        Q_ARG(object, lambda: done(result)),
+                    )
+                except Exception as e:
+                    logger.error(f"[VerifyFlow] Failed to marshal verify result: {e}")
+                    try:
+                        self.cancel()
+                    except Exception as cancel_err:
+                        logger.debug(f"[VerifyFlow] Could not cancel after marshal failure: {cancel_err}")
+            finally:
+                stop_evt.set()
 
         library.executor.submit(_worker)
 
@@ -3130,10 +3195,12 @@ class LibraryActionsMixin:
         host = _LibraryVerifyHost(self, app_id, branch, name, dialog)
         # Unconditional: the audit is read-only and returns None when
         # unavailable (no binary/state), falling through to normal submit.
-        VerifySession(
+        session = VerifySession(
             app_id, branch, name, game_data, fpath, host=host,
             auditor=run_readonly_verify_audit,
-        ).start()
+        )
+        host.attach_session(session)
+        session.start()
 
     def _start_pinned_verify_session(
         self, app_id: str, branch: str, name: str,
@@ -3184,11 +3251,13 @@ class LibraryActionsMixin:
                 app_id, pinned_bid, snapshot_zip_str, resolved_install
             )
 
-        VerifySession(
+        session = VerifySession(
             app_id, branch, name, game_data, snapshot_zip_str, host=host,
             resolver=_pinned_resolver,
             auditor=run_readonly_verify_audit,
-        ).start()
+        )
+        host.attach_session(session)
+        session.start()
 
     def _cancel_verify_fetch(self, app_id: str, dialog) -> None:
         """Discard an in-flight verify fetch and restore the Verify button."""

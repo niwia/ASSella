@@ -282,6 +282,26 @@ class VerifySessionAuditTests(unittest.TestCase):
         self.assertEqual(host.asked, [])
         self.assertEqual(host.async_calls, 1)  # resolver only
 
+    def test_public_cancel_sets_audit_event_and_stops_promptly(self):
+        host = FakeHost()
+        started = threading.Event()
+
+        def blocking_auditor(app_id, install_path, local_zip, target_gids, cancel_event=None):
+            started.set()
+            cancel_event.wait(timeout=10)
+            return None
+
+        session, _gd = self._session(host, auditor=blocking_auditor)
+        thread = threading.Thread(target=session.start, daemon=True)
+        thread.start()
+        self.assertTrue(started.wait(timeout=5), "auditor never started")
+        session.cancel()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive(), "session did not stop after cancel()")
+        self.assertTrue(session._audit_cancel_event.is_set())
+        self.assertEqual(host.cancelled, 1)
+        self.assertEqual(host.submitted, [])
+
     def test_audit_none_falls_through_to_submit(self):
         host = FakeHost()
         seen = {}

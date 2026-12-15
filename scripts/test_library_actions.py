@@ -142,6 +142,174 @@ def main() -> int:
     check("DepotOperation.INSTALL_UPDATE" in update_all_source,
           "Update All passes the install-update operation")
 
+    # -------------------------------------------------- verify host lifecycle
+    print("=== verify host registry, heartbeat, and pause-cancel ===")
+    import threading as _threading
+    import time as _time
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    from unittest.mock import patch as _patch
+
+    from PyQt6.QtCore import QObject as _QObject, pyqtSlot as _pyqtSlot
+
+    from ui.dialogs.library import actions as _actions
+
+    class _FakeSession:
+        def __init__(self):
+            self.cancel_calls = 0
+
+        def cancel(self):
+            self.cancel_calls += 1
+
+    class _FakeBtn:
+        def __init__(self):
+            self.loading = []
+
+        def set_loading(self, v):
+            self.loading.append(v)
+
+    class _StubDialog:
+        def __init__(self):
+            self.validate_btn = _FakeBtn()
+
+    class _StubLibrary:
+        def __init__(self):
+            self._active_fetches = set()
+            self.submitted = []
+            self.cancelled_fetches = []
+
+        def _submit_job(self, z, gd, dlg):
+            self.submitted.append(z)
+
+        def _handle_download_manifest(self, *a, **k):
+            pass
+
+        def _cancel_verify_fetch(self, app_id, dialog):
+            self.cancelled_fetches.append(app_id)
+
+    _lib = _StubLibrary()
+    _dlg = _StubDialog()
+    _host = _actions._LibraryVerifyHost(_lib, "480", "public", "Test", _dlg)
+    _sess = _FakeSession()
+    _host.attach_session(_sess)
+    check(getattr(_lib, "_verify_hosts", None) == {_host},
+          "attach_session registers host in library registry")
+    _host.request_cancel()
+    check(_sess.cancel_calls == 1, "request_cancel delegates to session.cancel")
+    _host.heartbeat()
+    check(_dlg.validate_btn.loading == [True], "heartbeat re-touches the loading button")
+    _host.submit_local("bundle.zip", {})
+    check(not _lib._verify_hosts and _lib.submitted == ["bundle.zip"],
+          "submit_local unregisters host before submitting")
+
+    _host2 = _actions._LibraryVerifyHost(_lib, "480", "public", "Test", _dlg)
+    _host2.attach_session(_FakeSession())
+    _host2.cancel()
+    check(not _lib._verify_hosts and _lib.cancelled_fetches == ["480"],
+          "cancel unregisters host")
+
+    class _SignalLibrary(_QObject):
+        def __init__(self):
+            super().__init__()
+            self.executor = _TPE(max_workers=2)
+
+        @_pyqtSlot(object)
+        def _run_on_main_thread(self, fn):
+            fn()
+
+    _app = QApplication.instance() or QApplication(["test-library-actions"])
+    _silib = _SignalLibrary()
+    _sidlg = _StubDialog()
+    _sihost = _actions._LibraryVerifyHost(_silib, "480", "public", "Test", _sidlg)
+    _done = _threading.Event()
+    _result = []
+
+    def _slow_work():
+        _time.sleep(0.4)
+        return "ok"
+
+    def _on_done(res):
+        _result.append(res)
+        _done.set()
+
+    with _patch.object(_actions, "HEARTBEAT_INTERVAL_S", 0.05):
+        _sihost.run_async(_slow_work, _on_done)
+        _deadline = _time.time() + 10
+        while not _done.is_set() and _time.time() < _deadline:
+            _app.processEvents()
+            _time.sleep(0.01)
+    check(_done.is_set() and _result == ["ok"], "run_async completes blocking work")
+    check(len(_sidlg.validate_btn.loading) >= 1, "heartbeat fired during blocking work")
+    _time.sleep(0.3)
+    _app.processEvents()
+    _beats = len(_sidlg.validate_btn.loading)
+    _time.sleep(0.3)
+    _app.processEvents()
+    check(len(_sidlg.validate_btn.loading) == _beats, "heartbeat thread stopped after work")
+    _silib.executor.shutdown(wait=True)
+
+    from ui.dialogs.gamelibrary import GameLibraryDialog
+
+    _order = []
+
+    class _FakeHostRec:
+        def request_cancel(self):
+            _order.append("cancel")
+
+    class _ExecSpy:
+        def shutdown(self, wait=False, cancel_futures=False):
+            _order.append(("shutdown", wait, cancel_futures))
+
+    def _make_page():
+        from types import SimpleNamespace
+
+        page = SimpleNamespace()
+        page._active_fetchers = {}
+        page.search_timer = None
+        page.executor = _ExecSpy()
+        page._verify_hosts = {_FakeHostRec()}
+        page._on_rating_updated = lambda *a: None
+        return page
+
+    def _pause(page):
+        GameLibraryDialog._pause_for_embedded_hide(page)
+
+    _order.clear()
+    with _patch("core.ratings.unsubscribe_ratings", lambda fn: None):
+        _pause(_make_page())
+    check(_order == [("shutdown", False, True)],
+          "plain tab-switch pause does NOT cancel verify hosts")
+
+    _order.clear()
+    _page = _make_page()
+    _page.main_window = _StubDialog()
+    _page.main_window._shell_shutting_down = True
+    with _patch("core.ratings.unsubscribe_ratings", lambda fn: None):
+        _pause(_page)
+    check(_order == ["cancel", ("shutdown", False, True)],
+          "app-quit pause cancels verify hosts before executor shutdown")
+
+    _order.clear()
+    _page = _make_page()
+    _page._standalone_closing = True
+    with _patch("core.ratings.unsubscribe_ratings", lambda fn: None):
+        _pause(_page)
+    check(_order == ["cancel", ("shutdown", False, True)],
+          "standalone-close pause cancels verify hosts")
+
+    _order.clear()
+    _page = _make_page()
+    _page._embedded_paused = True
+    _page.main_window = _StubDialog()
+    _page.main_window._shell_shutting_down = True
+    with _patch("core.ratings.unsubscribe_ratings", lambda fn: None):
+        _pause(_page)
+    check(_order == ["cancel"],
+          "quit from another tab (already paused) still cancels verify hosts")
+
+    _gl_source = (SRC_DIR / "ui" / "dialogs" / "gamelibrary.py").read_text()
+    check("_standalone_closing = True" in _gl_source,
+          "standalone closeEvent marks _standalone_closing before pausing")
+
     print()
     if _failures:
         print(f"FAILED ({len(_failures)} of {PASSED + len(_failures)}):")
