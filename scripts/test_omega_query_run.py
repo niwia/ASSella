@@ -67,6 +67,14 @@ elif mode == "cancel":
             sys.exit(3)
     record("eof")
     sys.exit(0)
+elif mode == "flood":
+    # >64KiB pipe-buffer flood on BOTH streams: reader threads must drain
+    # continuously or the child blocks on a full pipe (deadlock regression).
+    sys.stderr.write("x" * 300000)
+    sys.stderr.flush()
+    sys.stdout.write("y" * 300000)
+    sys.stdout.flush()
+    print('{"ok": true}')
 elif mode == "sleep":
     record("pid:%d" % os.getpid())
     time.sleep(30)
@@ -146,6 +154,20 @@ class RunOmegaJsonCancelIoTests(unittest.TestCase):
         self.assertEqual(result.error_kind, "cancelled")
         joined = "\n".join(self._read_events())
         self.assertIn('{"cmd":"cancel"}', joined)
+
+    def test_flood_output_does_not_deadlock(self):
+        # stdout carries 300KB of padding before the JSON line, so the
+        # parse fails closed (invalid_json) — the regression being pinned
+        # is completion without pipe deadlock, measured by wall time.
+        t0 = time.monotonic()
+        with self._env("flood"):
+            res = run_omega_json(
+                ["flood"], cancel_event=threading.Event(), timeout=15, binary=self.fake
+            )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 10)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.error_kind, "invalid_json")
 
     def test_timeout_kills_and_reaps_child(self):
         with self._env("sleep"):

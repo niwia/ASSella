@@ -54,7 +54,7 @@ class OmegaQueryResult:
     ok: bool
     data: Optional[dict] = None
     # One of {"binary_missing", "proxy_rejected", "timeout", "cancelled",
-    # "nonzero_exit", "invalid_json"} when ok is False; None on success.
+    # "nonzero_exit", "invalid_json", "io_error"} when ok is False; None on success.
     error_kind: Optional[str] = None
     detail: str = ""
     returncode: Optional[int] = None
@@ -222,7 +222,12 @@ def run_omega_json(
                 logger.debug("omega_query stdin close after exit failed: %s", exc)
             for reader in readers:
                 reader.join(timeout=2.0)
-            for stream in (proc.stdout, proc.stderr):
+            for stream, reader in zip((proc.stdout, proc.stderr), readers):
+                if reader.is_alive():
+                    # A grandchild inheriting the pipe keeps the reader
+                    # blocked on the stream lock; close() would hang.
+                    # Leave the wrapper for GC/process teardown instead.
+                    continue
                 try:
                     if stream:
                         stream.close()
@@ -234,13 +239,14 @@ def run_omega_json(
             logger.debug("omega_query cancel-mode IO failed: %s", exc)
             try:
                 proc.kill()
+                proc.wait(timeout=2.0)
             except Exception as kill_exc:
                 logger.debug("omega_query kill after IO failure skipped: %s", kill_exc)
             return OmegaQueryResult(
                 ok=False,
                 error_kind="io_error",
                 detail=_scrub(f"omega_query IO failed: {exc}", proxy),
-                returncode=proc.poll(),
+                returncode=proc.returncode,
             )
         if timed_out:
             if watcher is not None:
