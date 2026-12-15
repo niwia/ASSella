@@ -81,7 +81,11 @@ def _watch_cancel(proc: subprocess.Popen, cancel_event) -> None:
     Runs on a daemon thread: write the machine-mode cancel command, flush,
     and close stdin so the worker sees EOF as well.
     """
-    cancel_event.wait()
+    while True:
+        if cancel_event.wait(0.05):
+            break
+        if proc.poll() is not None:
+            return
     stdin = proc.stdin
     if stdin is None:
         return

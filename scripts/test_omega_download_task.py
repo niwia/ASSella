@@ -386,6 +386,34 @@ class TestOmegaDownloadTask(unittest.TestCase):
         self.assertIn("481", argv)
         self.assertIn(self.manifest_file, argv)
 
+    def test_success_path_emits_plan_preview_line(self):
+        from core.omega_query import OmegaQueryResult
+
+        task = self._start("success")
+        plan = OmegaQueryResult(
+            ok=True,
+            data={
+                "fetch_wire_bytes": 2048,
+                "total_bytes": 4096,
+                "reused_bytes": 0,
+                "skipped_bytes": 0,
+                "staging_peak_bytes": 4096,
+                "would_remove": [],
+                "pruning_deferred": False,
+                "unknown_legacy": [],
+            },
+            returncode=0,
+        )
+        with patch("core.omega_query.omega_plan", return_value=plan):
+            task.run(self.game_data, ["481"], self.tmp)
+        self.assertTrue(
+            any(line.startswith("Plan:") for line in self.events["progress"]),
+            f"expected a Plan: preview line, got {self.events['progress']}",
+        )
+        self.assertIsNotNone(task.last_plan_preview)
+        self.assertEqual(self.events["completed"], 1)
+        self.assertTrue(Path(self.fake_dir, "argv.json").exists())
+
     def test_partial_skipped_depots_fail_before_launch(self):
         # Audit bug: one selected depot fails manifest prep while another
         # downloads fine. Omega must fail before launching the worker so a

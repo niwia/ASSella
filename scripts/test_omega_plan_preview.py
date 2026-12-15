@@ -11,9 +11,11 @@ No network, no Qt beyond offscreen import safety.
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -420,6 +422,53 @@ class EmitPlanPreviewTests(unittest.TestCase):
             )
         self.assertIsNone(gated)
         mock_omega.assert_not_called()
+
+
+class WatchCancelRegressionTests(unittest.TestCase):
+    def test_cancel_during_preview_returns_promptly(self):
+        from core.tasks.download_depots_task import DownloadDepotsTask
+
+        task = DownloadDepotsTask()
+        lines = []
+        task.progress.connect(lines.append)
+
+        def blocking_omega(*_a, cancel_event=None, **_kw):
+            if cancel_event is not None:
+                cancel_event.wait(10)
+            return OmegaQueryResult(
+                ok=False, error_kind="cancelled", detail="x"
+            )
+
+        timer = threading.Timer(0.3, lambda: setattr(task, "_is_running", False))
+        start = time.monotonic()
+        with patch("core.omega_query.omega_plan", blocking_omega):
+            timer.start()
+            try:
+                preview = task._emit_plan_preview(
+                    _prepared_obj([_prepared_record()])
+                )
+            finally:
+                timer.cancel()
+        elapsed = time.monotonic() - start
+        self.assertIsNone(preview)
+        self.assertIsNone(task.last_plan_preview)
+        self.assertEqual(lines, [])
+        self.assertLess(elapsed, 5.0)
+
+    def test_watch_cancel_exits_when_proc_ends_without_event(self):
+        from core.omega_query import _watch_cancel
+
+        proc = MagicMock()
+        proc.poll.return_value = 0
+        proc.stdin = MagicMock()
+        event = threading.Event()
+        thread = threading.Thread(
+            target=_watch_cancel, args=(proc, event), daemon=True
+        )
+        thread.start()
+        thread.join(timeout=1.0)
+        self.assertFalse(thread.is_alive())
+        proc.stdin.write.assert_not_called()
 
 
 if __name__ == "__main__":

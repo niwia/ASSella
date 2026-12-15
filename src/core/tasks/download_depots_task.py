@@ -141,6 +141,7 @@ class DownloadDepotsTask(QObject):
         helper instance never runs its own run() loop, so its flag does
         not track the owning task's cancellation).
         """
+        self.last_plan_preview = None
         running = is_running or (lambda: self._is_running)
         if not running():
             return None

@@ -379,6 +379,7 @@ class OmegaDownloadTask(QObject):
     def __init__(self):
         super().__init__()
         self._is_running = True
+        self.last_plan_preview = None
         self._terminal_signal_emitted = False
         self.process: Optional[subprocess.Popen] = None
         self._stdin_lock = threading.Lock()
@@ -1505,6 +1506,9 @@ class OmegaDownloadTask(QObject):
                         logger.debug(f"[OmegaTask] Disk-space pre-check skipped: {disk_err}")
 
                 keys_path = self._extract_keys_path(prepared)
+                if not self._is_running:
+                    self._emit_completed()
+                    return
                 # Publish VALIDATED manifests to the ONE durable cache
                 # BEFORE prep cleanup deletes the per-attempt workspace.
                 self._snapshot_manifests_durable(prepared=prepared)
