@@ -397,6 +397,92 @@ pub(crate) fn fsync_pinned_dir(dir: &Path) -> io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
+/// Typed view of `.omega/finalization-done.json`
+/// (`{intent_id, worker_job_id}`), written by [`ack_finalized`] under the
+/// install lease. Fields are `Option` because acks predating intent
+/// binding (or ack files carrying only one half of the pair) parse with
+/// the missing half as `None` — exactly the `as_str()` semantics the
+/// previous `serde_json::Value` call sites used — so pair comparisons
+/// keep treating absent/non-string fields as "no binding".
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct FinalizationAck {
+    #[serde(default)]
+    pub intent_id: Option<String>,
+    #[serde(default)]
+    pub worker_job_id: Option<String>,
+}
+
+/// Outcome of reading a finalization ack, keeping the three failure
+/// modes the call sites must treat differently explicit instead of
+/// collapsing them into `Option`: a missing/unreadable ack falls
+/// through (the previous `if let Ok(bytes)` behavior), while corrupt
+/// JSON is a hard error at sites that rely on an existing ack.
+pub(crate) enum AckRead {
+    Missing,
+    // Payload retained so callers can distinguish IO failures from a
+    // missing ack; current call sites intentionally fall through on both.
+    #[allow(dead_code)]
+    Io(io::Error),
+    Valid(FinalizationAck),
+    InvalidJson(serde_json::Error),
+}
+
+impl FinalizationAck {
+    /// Parse ack bytes. Parsing goes through `serde_json::Value` first
+    /// so corrupt JSON surfaces the same `serde_json::Error` display the
+    /// previous call sites reported, and non-string field values keep
+    /// mapping to `None` via `as_str()` at every site.
+    pub(crate) fn parse(bytes: &[u8]) -> AckRead {
+        match serde_json::from_slice::<serde_json::Value>(bytes) {
+            Ok(value) => AckRead::Valid(Self {
+                intent_id: value
+                    .get("intent_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                worker_job_id: value
+                    .get("worker_job_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+            }),
+            Err(e) => AckRead::InvalidJson(e),
+        }
+    }
+
+    fn read_with(omega_dir: &Path, read: fn(&Path) -> io::Result<Vec<u8>>) -> AckRead {
+        match read(&omega_dir.join(FINALIZATION_ACK_FILENAME)) {
+            Ok(bytes) => Self::parse(&bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => AckRead::Missing,
+            Err(e) => AckRead::Io(e),
+        }
+    }
+
+    /// Read via the pinned private-state reader (symlink/link-safe,
+    /// size-capped) used by sites holding the install lease.
+    pub(crate) fn read_in(omega_dir: &Path) -> AckRead {
+        Self::read_with(omega_dir, crate::install_root::read_private)
+    }
+
+    /// True when this ack binds exactly the spec's `(intent, job)` pair:
+    /// the spec must carry a job id, the ack's worker job must equal it,
+    /// and intent ids must match as options (both absent also matches,
+    /// mirroring the engine's previous inline suppression check).
+    pub(crate) fn matches_spec(&self, spec: &JobSpecFile) -> bool {
+        let spec_job = spec.job_id.as_deref();
+        let spec_intent = spec
+            .install_intent
+            .as_ref()
+            .map(|intent| intent.intent_id.as_str());
+        spec_job.is_some()
+            && self.worker_job_id.as_deref() == spec_job
+            && self.intent_id.as_deref() == spec_intent
+    }
+
+    pub(crate) fn matches_pair(&self, intent_id: &str, job_id: &str) -> bool {
+        self.intent_id.as_deref() == Some(intent_id)
+            && self.worker_job_id.as_deref() == Some(job_id)
+    }
+}
+
 /// Record ASSella's finalization acknowledgement for one bound
 /// (intent, worker job): writes `.omega/finalization-done.json`
 /// (`{intent_id, worker_job_id}`, 0600 atomic + fsync via the private
@@ -430,22 +516,28 @@ pub fn ack_finalized(output_dir: &Path, intent_id: &str, job_id: &str) -> Result
         )));
     }
     let ack_path = root.omega().join(FINALIZATION_ACK_FILENAME);
-    if let Ok(bytes) = crate::install_root::read_private(&ack_path) {
-        let existing: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|e| OmegaError::Config(format!("invalid existing finalization ack: {e}")))?;
-        if existing.get("intent_id").and_then(|v| v.as_str()) == Some(intent_id)
-            && existing.get("worker_job_id").and_then(|v| v.as_str()) == Some(job_id)
-        {
-            // Idempotent, but only once the ack's directory entry is
-            // proven durable: a merely-visible ack from another process
-            // may not survive a crash. Sync failure propagates (the
-            // valid ack is left untouched for retry — never unlinked).
-            fsync_pinned_dir(root.omega()).map_err(OmegaError::Io)?;
-            return Ok(());
+    match FinalizationAck::read_in(root.omega()) {
+        AckRead::Valid(existing) => {
+            if existing.matches_pair(intent_id, job_id) {
+                // Idempotent, but only once the ack's directory entry is
+                // proven durable: a merely-visible ack from another process
+                // may not survive a crash. Sync failure propagates (the
+                // valid ack is left untouched for retry — never unlinked).
+                fsync_pinned_dir(root.omega()).map_err(OmegaError::Io)?;
+                return Ok(());
+            }
+            return Err(OmegaError::Config(format!(
+                "finalization ack conflict: {FINALIZATION_ACK_FILENAME} already acknowledges a different intent/job"
+            )));
         }
-        return Err(OmegaError::Config(format!(
-            "finalization ack conflict: {FINALIZATION_ACK_FILENAME} already acknowledges a different intent/job"
-        )));
+        AckRead::InvalidJson(e) => {
+            return Err(OmegaError::Config(format!(
+                "invalid existing finalization ack: {e}"
+            )));
+        }
+        // No readable ack yet: fall through to the durable-completion
+        // check and the write below, as before.
+        AckRead::Missing | AckRead::Io(_) => {}
     }
     // Content must actually be complete for this job: every requested
     // depot needs a durable completion for the exact manifest in this
@@ -779,14 +871,14 @@ pub(crate) fn save_job_spec_in_with_filelist(
     // completed job), the stale ack must not linger and block/confuse the
     // new attempt's ack. Same-pair saves (running -> completed) keep it.
     let ack_path = omega_dir.join(FINALIZATION_ACK_FILENAME);
-    if let Ok(bytes) = std::fs::read(&ack_path) {
-        if let Ok(existing) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            let ack_intent = existing.get("intent_id").and_then(|v| v.as_str());
-            let ack_job = existing.get("worker_job_id").and_then(|v| v.as_str());
-            let bound_intent = spec.install_intent.as_ref().map(|i| i.intent_id.as_str());
-            if ack_intent != bound_intent || ack_job != spec.job_id.as_deref() {
-                let _ = std::fs::remove_file(&ack_path);
-            }
+    if let AckRead::Valid(existing) =
+        FinalizationAck::read_with(omega_dir, |path| std::fs::read(path))
+    {
+        let bound_intent = spec.install_intent.as_ref().map(|i| i.intent_id.as_str());
+        if existing.intent_id.as_deref() != bound_intent
+            || existing.worker_job_id.as_deref() != spec.job_id.as_deref()
+        {
+            let _ = std::fs::remove_file(&ack_path);
         }
     }
     let json = serde_json::to_string_pretty(&spec).map_err(io::Error::other)?;
@@ -1189,6 +1281,60 @@ mod tests {
             proxy_required: true,
             is_standalone: false,
         }
+    }
+
+    #[test]
+    fn finalization_ack_parse_and_matches_spec() {
+        let ack =
+            match FinalizationAck::parse(br#"{"intent_id":"intent-1","worker_job_id":"job-1"}"#) {
+                AckRead::Valid(ack) => ack,
+                _ => panic!("valid ack bytes must parse as Valid"),
+            };
+        assert_eq!(ack.intent_id.as_deref(), Some("intent-1"));
+        assert_eq!(ack.worker_job_id.as_deref(), Some("job-1"));
+        assert!(ack.matches_pair("intent-1", "job-1"));
+        assert!(!ack.matches_pair("intent-1", "job-2"));
+
+        // Non-string fields keep the previous Value/as_str semantics:
+        // they parse, but bind nothing.
+        let loose = match FinalizationAck::parse(br#"{"intent_id":1}"#) {
+            AckRead::Valid(ack) => ack,
+            _ => panic!("non-string ack fields must still parse as Valid"),
+        };
+        assert_eq!(loose.intent_id, None);
+        assert_eq!(loose.worker_job_id, None);
+
+        // Corrupt JSON stays distinguishable from a missing ack.
+        assert!(matches!(
+            FinalizationAck::parse(b"{not json"),
+            AckRead::InvalidJson(_)
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            FinalizationAck::read_in(dir.path()),
+            AckRead::Missing
+        ));
+
+        let mut req = sample_req(dir.path());
+        req.install_intent = Some(sample_intent());
+        let spec = JobSpecFile::from_request(&req, "completed", Some("job-1".into()), false);
+        assert!(ack.matches_spec(&spec));
+        let no_intent = FinalizationAck {
+            intent_id: None,
+            worker_job_id: Some("job-1".into()),
+        };
+        assert!(!no_intent.matches_spec(&spec));
+
+        // Both-None intent matches; a spec with no job id never does.
+        let bare_spec = JobSpecFile::from_request(
+            &sample_req(dir.path()),
+            "completed",
+            Some("job-1".into()),
+            false,
+        );
+        assert!(no_intent.matches_spec(&bare_spec));
+        let jobless = JobSpecFile::from_request(&sample_req(dir.path()), "running", None, false);
+        assert!(!no_intent.matches_spec(&jobless));
     }
 
     #[test]

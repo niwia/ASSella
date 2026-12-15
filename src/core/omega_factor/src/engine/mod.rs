@@ -46,7 +46,7 @@ use tokio::task::JoinSet;
 use crate::error::{OmegaError, Result};
 use crate::fetcher::Control;
 use crate::install_root::InstallRoot;
-use crate::jobspec::{save_job_spec_in, save_job_spec_in_with_filelist};
+use crate::jobspec::{save_job_spec_in, save_job_spec_in_with_filelist, AckRead, FinalizationAck};
 use crate::journal::{compact_journal, replay, JournalWriter, Record};
 use crate::planner::{max_open_reuse_handles, prune_removed_files_in, sanitize_rel_path};
 
@@ -167,35 +167,21 @@ pub async fn run_job(
     let is_resume_dispatch =
         req.expected_job_id.is_some() || req.expected_intent_id.is_some() || req.recover_incomplete;
     {
-        let ack_path = root.omega().join(crate::jobspec::FINALIZATION_ACK_FILENAME);
-        if let Ok(bytes) = crate::install_root::read_private(&ack_path) {
-            if let Ok(ack) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                let ack_job = ack.get("worker_job_id").and_then(|v| v.as_str());
-                let ack_intent = ack.get("intent_id").and_then(|v| v.as_str());
-                let spec_job = existing_spec.as_ref().and_then(|s| s.job_id.as_deref());
-                let spec_intent = existing_spec
-                    .as_ref()
-                    .and_then(|s| s.install_intent.as_ref())
-                    .map(|i| i.intent_id.as_str());
-                let matches = spec_job.is_some()
-                    && ack_job == spec_job
-                    && match (ack_intent, spec_intent) {
-                        (None, None) => true,
-                        (Some(a), Some(s)) => a == s,
-                        _ => false,
-                    };
-                if matches && is_resume_dispatch {
-                    // Suppression relies on this ack being durable, not
-                    // merely visible: prove the parent directory entry
-                    // with a pinned-dir fsync first. A sync failure
-                    // propagates as io (not a finalized suppression) and
-                    // the ack is left intact for a later retry.
-                    crate::jobspec::fsync_pinned_dir(root.omega()).map_err(OmegaError::Io)?;
-                    return Err(OmegaError::Config(format!(
-                        "attempt already finalized (ack on disk for job '{}'); refusing to rerun it",
-                        spec_job.unwrap_or_default()
-                    )));
-                }
+        if let (Some(spec), AckRead::Valid(ack)) = (
+            existing_spec.as_ref(),
+            FinalizationAck::read_in(root.omega()),
+        ) {
+            if ack.matches_spec(spec) && is_resume_dispatch {
+                // Suppression relies on this ack being durable, not
+                // merely visible: prove the parent directory entry
+                // with a pinned-dir fsync first. A sync failure
+                // propagates as io (not a finalized suppression) and
+                // the ack is left intact for a later retry.
+                crate::jobspec::fsync_pinned_dir(root.omega()).map_err(OmegaError::Io)?;
+                return Err(OmegaError::Config(format!(
+                    "attempt already finalized (ack on disk for job '{}'); refusing to rerun it",
+                    spec.job_id.as_deref().unwrap_or_default()
+                )));
             }
         }
     }
