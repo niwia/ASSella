@@ -79,6 +79,10 @@ def write_accela_metadata(
 
         if selected:
             meta["selected_depots_list"] = selected
+            # Per-install evidence shared by DDM and Omega. A cache can contain many builds.
+            manifests = {str(k): str(v) for k, v in (game_data.get("manifests") or {}).items()}
+            if all(manifests.get(str(d), "").isdigit() and int(manifests[str(d)]) > 0 for d in selected):
+                meta["installed_manifests"] = {str(d): manifests[str(d)] for d in selected}
             
         # Atomic write: write to temp file, flush/sync, then rename to prevent truncation on crash/suspend
         tmp_metadata_path = f"{metadata_path}.tmp.{os.getpid()}"

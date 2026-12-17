@@ -1540,6 +1540,16 @@ class DownloadDepotsTask(QObject):
 
         from utils.game_modes import resolve_install_layout
         is_standalone, download_dir = resolve_install_layout(dest_path, game_data)
+        verify_targets = game_data.get("_verify_target_gids") or {}
+        if verify_targets and (game_data.get("selected_files_list") or game_data.get("selected_files_by_depot")):
+            # Shared DDM/Omega boundary: never let a queued subset upgrade a depot.
+            from core.verify_flow import read_installed_gids
+
+            installed = read_installed_gids(appid_str, download_dir)
+            if game_data.get("_update_and_verify") or any(
+                installed.get(str(d)) != str(gid) for d, gid in verify_targets.items()
+            ):
+                raise RuntimeError("Selective repair cannot change builds. Run Update & Verify instead.")
         if is_standalone:
             game_data["is_standalone"] = True
         self.download_dir = download_dir
@@ -1590,6 +1600,11 @@ class DownloadDepotsTask(QObject):
             if not manifest_id and depot_id_str.isdigit():
                 manifest_id = (game_data.get("manifest_overrides") or {}).get(int(depot_id_str))
 
+            if verify_targets:
+                expected = verify_targets.get(depot_id_str)
+                if not expected or (manifest_id and str(manifest_id) != str(expected)):
+                    raise RuntimeError(f"Verify target changed for depot {depot_id_str}; refusing a different build.")
+                manifest_id = str(expected)
             # 2. Check game_data manifests
             if not manifest_id:
                 manifest_id = game_data.get("manifests", {}).get(depot_id_str)

@@ -543,6 +543,7 @@ class TaskManager(
                 # adopt the fresh buildid from the zip package over stale metadata
                 if (
                     game_data.get("buildid")
+                    and not merged.get("_verify_installed")
                     and not merged.get("pin_build")
                     and not merged.get("is_rollback")
                     and not merged.get("_is_rollback")

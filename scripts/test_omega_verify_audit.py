@@ -546,6 +546,74 @@ def _make_manifest_bytes(depot_id: int, manifest_id: int) -> bytes:
     )
 
 
+class VersionAwareVerifyTests(unittest.TestCase):
+    def _run(self, root, answers, *, offline=False, no_old=False):
+        from utils.assella_metadata import write_accela_metadata
+        from core.tasks.depot_reconcile import reconcile_saved_depots
+
+        game = root / "steamapps/common/game"
+        state = game / ".DepotDownloader"
+        gd = {"appid": "480", "installdir": "game", "install_path": str(game), "buildid": "100",
+              "selected_depots_list": ["481"], "manifests": {"481": "222"},
+              "selected_files_list": ["old-filter"], "_verify_local_only": offline}
+        self.assertTrue(write_accela_metadata(str(root), gd, 0))
+        if not no_old:
+            (state / "481_222.manifest").write_bytes(_make_manifest_bytes(481, 222))
+        (state / "481_333.manifest").write_bytes(_make_manifest_bytes(481, 333))
+        self.assertEqual(reconcile_saved_depots({"481": "333"}, str(game))[0], {"481": "222"})
+        live = _write_bundle(root / "live.zip", {"481_333.manifest": _make_manifest_bytes(481, 333)})
+        host = FakeHost(answers)
+        auditor = MagicMock(return_value=VerifyAuditResult(intact=True, ok_files=1, total_files=1, verified_bytes=0))
+        with (_fake_dkm({"481": DKM_KEY_481}),
+              patch("core.verify_flow.get_live_depots", return_value=({"481": {"manifests": {"public": {"gid": "333"}}}}, {})) as lookup,
+              patch("core.verify_flow.refresh_via_provider") as refresh):
+            VerifySession("480", "public", "Game", gd, live, host, auditor=auditor).start()
+            refresh.assert_not_called()
+            if offline:
+                lookup.assert_not_called()
+        self.assertEqual(read_snapshot_zip_gids(live), {"481": "333"})
+        return host, auditor
+
+    def test_installed_audit_uses_old_gid_even_with_newer_cached_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host, audit = self._run(Path(tmp), ["installed", "done"])
+            self.assertEqual([p.kind for p in host.asked], ["version_choice", "audit_intact"])
+            self.assertEqual(audit.call_args.args[3], {"481": "222"})
+            self.assertEqual(read_snapshot_zip_gids(audit.call_args.args[2]), {"481": "222"})
+            self.assertFalse(host.submitted)
+
+    def test_update_is_full_and_never_shows_corruption_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host, audit = self._run(Path(tmp), ["update"])
+            audit.assert_not_called()
+            self.assertEqual(len(host.submitted), 1, host.warnings)
+            job = host.submitted[0][1]
+            self.assertNotIn("selected_files_list", job)
+            self.assertEqual(job["_verify_target_gids"], {"481": "333"})
+
+    def test_offline_installed_audit_never_substitutes_a_newer_manifest(self):
+        for missing in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                host, audit = self._run(Path(tmp), ["done"], offline=True, no_old=missing)
+                self.assertEqual(audit.call_count, int(not missing))
+                self.assertEqual(bool(host.warnings), missing)
+                self.assertFalse(host.submitted)
+
+    def test_queued_subset_cannot_upgrade_either_backend(self):
+        from core.tasks.download_depots_task import DownloadDepotsTask
+
+        for omega in (False, True):
+            task = DownloadDepotsTask()
+            gd = {"appid": "480", "job_type": "verify", "_verify_target_gids": {"481": "333"},
+                  "depots": {"481": {"key": DKM_KEY_481}}, "selected_files_list": ["one"]}
+            try:
+                with tempfile.TemporaryDirectory() as tmp, patch("core.verify_flow.read_installed_gids", return_value={"481": "222"}):
+                    with self.assertRaisesRegex(RuntimeError, "cannot change builds"):
+                        task._prepare_downloads(gd, ["481"], tmp, for_omega=omega, require_dotnet=False)
+            finally:
+                task._cleanup_temp_files()
+
+
 class SelectedFilesForwardingTests(unittest.TestCase):
     """selected_files_list stamped by the audit must reach PreparedDepot.
 

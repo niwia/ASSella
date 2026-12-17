@@ -3323,7 +3323,8 @@ class LibraryActionsMixin:
         if not hasattr(self, "_smart_key_retry_apps"):
             self._smart_key_retry_apps = set()
 
-        task = SmartUpdateTask(app_id, name, branch=branch, require_proxy=require_proxy)
+        task = SmartUpdateTask(app_id, name, branch=branch, require_proxy=require_proxy,
+                               install_path=game_data.get("install_path"))
         self._smart_runners[app_id] = task
 
         terminal_seen = threading.Event()
@@ -3868,7 +3869,10 @@ class LibraryActionsMixin:
             "job_type": "verify" if is_verify else "download",
             "branch": target_branch,
         })
-        if isinstance(parsed_data, dict) and parsed_data.get("buildid") and not game_data.get("_is_rollback"):
+        if game_data.get("_verify_installed"):
+            # Enrichment may describe the live branch, not this installed snapshot.
+            parsed_data = dict(parsed_data, buildid=game_data.get("buildid", ""))
+        elif isinstance(parsed_data, dict) and parsed_data.get("buildid") and not game_data.get("_is_rollback"):
             metadata["buildid"] = str(parsed_data["buildid"])
 
         if game_data.get("_is_rollback"):
@@ -4371,6 +4375,21 @@ class LibraryActionsMixin:
                     metadata.setdefault("manifest_overrides", {}).update(_rec_patch_depots)
                 elif game_data.get("_rec_overrides"):
                     metadata.setdefault("manifest_overrides", {}).update(game_data["_rec_overrides"])
+
+            if selected_depots and parsed_data.get("_smart_discovered") and not (
+                _snapshot_applied or metadata.get("pin_build") or metadata.get("_pin_build")
+            ):
+                # New choices were not part of the pre-generated update ZIP. Bind
+                # their exact live GIDs for the normal per-depot acquisition path.
+                added = set(map(str, selected_depots)).intersection(parsed_data["_smart_discovered"])
+                for did in added:
+                    info = depots.get(did) or parsed_data.get("missing_depots_info", {}).get(did, {})
+                    gid = str(info.get("manifest_id") or "")
+                    if not gid.isdecimal() or not int(gid):
+                        self._smart_update_failed(name=game_data.get("game_name", appid), dialog=dialog,
+                                                  message=f"No manifest for selected depot {did}.", app_id=appid)
+                        return
+                    metadata.setdefault("manifest_overrides", {})[did] = gid
 
             if selected_depots and verify_targets:
                 if set(map(str, selected_depots)) != set(verify_targets):

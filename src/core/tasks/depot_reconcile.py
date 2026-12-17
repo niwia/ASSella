@@ -51,20 +51,28 @@ def installed_manifest_id(install_path: Optional[str], depot_id: str) -> Optiona
     return None
 
 
-def _selected_depots(install_path: str) -> Optional[set]:
-    """Depot ids recorded in metadata.json, or None when it cannot narrow us down."""
+def read_install_metadata(install_path: str) -> dict:
+    """Read ASSella's per-install selection; never use a different library's record."""
     meta_json = Path(install_path) / ".DepotDownloader" / "metadata.json"
-    if not meta_json.exists():
-        return None
     try:
+        if meta_json.parent.is_symlink() or meta_json.is_symlink() or not meta_json.is_file():
+            return {}
         data = json.loads(meta_json.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError) as e:
         logger.debug(f"[DepotReconcile] Could not read metadata.json: {e}")
-        return None
-    selected = data.get("selected_depots_list")
-    if not isinstance(selected, list) or not selected:
-        return None
-    return {str(d) for d in selected}
+        return {}
+
+
+def recorded_gids(metadata: dict) -> Dict[str, str]:
+    selected = metadata.get("selected_depots_list")
+    recorded = metadata.get("installed_manifests")
+    if not isinstance(selected, list) or not selected or not isinstance(recorded, dict):
+        return {}
+    gids = {str(d): str(recorded.get(str(d), "")) for d in selected}
+    if not all(n.isdecimal() and 0 < int(n) < 2**64 for pair in gids.items() for n in pair):
+        return {}
+    return gids
 
 
 def reconcile_saved_depots(
@@ -82,7 +90,11 @@ def reconcile_saved_depots(
     reconciled = dict(saved_depots)
     changed = False
 
-    selected = _selected_depots(install_path)
+    metadata = read_install_metadata(install_path)
+    recorded = recorded_gids(metadata)
+    if recorded:
+        return recorded, recorded != saved_depots
+    selected = {str(d) for d in metadata.get("selected_depots_list") or []}
     if selected:
         kept = {did: mid for did, mid in reconciled.items() if did in selected}
         if kept and kept != reconciled:

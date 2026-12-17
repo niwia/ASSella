@@ -135,7 +135,7 @@ class SmartUpdateTask(QObject):
     error = pyqtSignal(str)
 
     def __init__(self, appid: str, game_name: str = "", branch: str = "public",
-                 *, require_proxy: Optional[bool] = None):
+                 *, require_proxy: Optional[bool] = None, install_path: Optional[str] = None):
         super().__init__()
         self.appid = str(appid)
         self.game_name = game_name or f"App {appid}"
@@ -145,6 +145,7 @@ class SmartUpdateTask(QObject):
         # True/False pin the dispatch-time decision for every leg of this
         # logical job, including needs_keys/key-repair/retry continuations.
         self._job_require_proxy = require_proxy
+        self.install_path = install_path
 
     @staticmethod
     def _extract_manifest_gid(manifests_dict: Optional[dict], branch: str = "public") -> Optional[str]:
@@ -541,7 +542,15 @@ class SmartUpdateTask(QObject):
         self.finished.emit(game_data)
 
     def _read_saved_depot_ids(self) -> set:
-        """Depot ids from depots/{appid}.depot, or an empty set."""
+        """Prefer the selected installation over the global AppID fallback."""
+        if self.install_path:
+            from core.tasks.depot_reconcile import read_install_metadata
+
+            meta = read_install_metadata(self.install_path)
+            if meta.get("appid") and str(meta["appid"]) != self.appid:
+                raise ValueError("Installed metadata belongs to a different app. Rescan the library.")
+            if meta.get("selected_depots_list"):
+                return {str(d) for d in meta["selected_depots_list"]}
         saved: set = set()
         depot_file = get_base_path() / "depots" / f"{self.appid}.depot"
         if not depot_file.exists():

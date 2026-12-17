@@ -53,6 +53,8 @@ HUBCAP_FULL = KEY_BUNDLE_REQUIRED
 # user-visible step. Kept separate from the policy constants above because one
 # policy can produce more than one continuation (refresh success/failure).
 LOCAL = "local"
+VERSION_CHOICE = "version_choice"
+INSTALLED = "installed"
 REFRESHED = "refreshed"
 PINNED = "pinned"
 KEY_BUNDLE = "key_bundle"
@@ -159,21 +161,49 @@ def _generator_source_label() -> str:
 def read_installed_gids(app_id: str, install_path: Optional[str]) -> Dict[str, str]:
     """Installed GIDs from depots/{appid}.depot and .DepotDownloader, reconciled."""
     try:
-        from core.tasks.depot_reconcile import (
-            read_depot_file,
-            read_installed_manifests,
-            reconcile_saved_depots,
-        )
+        from core.tasks.depot_reconcile import read_depot_file, recorded_gids
         from utils.helpers import get_base_path
 
-        saved = read_depot_file(Path(get_base_path()) / "depots" / f"{app_id}.depot")
-        manifests = read_installed_manifests(install_path)
-        for did, mid in manifests.items():
-            if not saved.get(did):
-                saved[did] = mid
         if install_path:
-            saved, _ = reconcile_saved_depots(saved, install_path)
-        return saved
+            meta = json.loads(_read_depot_state(install_path, "metadata.json") or b"{}")
+            if meta.get("appid") and str(meta["appid"]) != str(app_id):
+                return {}
+            recorded = recorded_gids(meta)
+            if "installed_manifests" in meta:
+                return recorded
+            config = json.loads(_read_depot_state(install_path, "depot.json") or b"{}")
+            depots = config.get("depots") or {}
+            selected = meta.get("selected_depots_list") or list(depots)
+            if depots and selected and all(str(d) in depots for d in selected):
+                if any(depots[str(d)].get("installing") is not None for d in selected):
+                    return {}
+                return recorded_gids({
+                    "selected_depots_list": selected,
+                    "installed_manifests": {d: info["manifest_id"] for d, info in depots.items()},
+                })
+        saved = read_depot_file(Path(get_base_path()) / "depots" / f"{app_id}.depot")
+        if not install_path:
+            return saved
+        # Legacy DDM: cache mtimes do not establish the installed version. A
+        # global AppID record cannot disambiguate two copies in different libraries.
+        candidates = {}
+        for dirname in (".DepotDownloader", ".depotdownloader"):
+            directory = Path(install_path) / dirname
+            if not directory.exists():
+                continue
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                for name in os.listdir(fd):
+                    match = re.fullmatch(r"([1-9][0-9]*)_([1-9][0-9]*)\.manifest", name)
+                    if match:
+                        candidates.setdefault(match[1], set()).add(match[2])
+            finally:
+                os.close(fd)
+            break
+        scope = meta.get("selected_depots_list") or list(saved) or list(candidates)
+        if any(len(candidates.get(str(d), ())) != 1 for d in scope):
+            return {}
+        return {str(d): next(iter(candidates[str(d)])) for d in scope}
     except Exception as e:
         logger.debug(f"[VerifyFlow] Could not read installed manifests for {app_id}: {e}")
         return {}
@@ -633,6 +663,7 @@ class VerifyOutcome:
     hubcap_needed: List[Tuple[str, str, str]] = field(default_factory=list)
     source_label: str = ""
     error: str = ""
+    installed_build: str = ""
 
 
 class VerifySessionHost(Protocol):
@@ -670,6 +701,8 @@ def resolve_verify_outcome(
     install_path: Optional[str] = None,
     proxy_url: Optional[str] = None,
     require_proxy: bool = False,
+    *,
+    check_version: bool = False,
 ) -> VerifyOutcome:
     """Resolve a verify bundle against live PICS and refresh missing manifests.
 
@@ -718,6 +751,11 @@ def resolve_verify_outcome(
         return VerifyOutcome(
             OFFLINE, local_zip=local_zip, source_label=_bundle_source_label(fpath)
         )
+
+    if check_version and any(live_gids.get(did) != gid for did, gid in installed_gids.items()):
+        # Ask before replacing a potentially useful old bundle or fetching new content.
+        return VerifyOutcome(VERSION_CHOICE, local_zip=local_zip, target_gids=installed_gids,
+                             live_gids=live_gids)
 
     zip_gids = read_bundle_gids(fpath) if zip_exists else {}
 
@@ -906,6 +944,42 @@ def _read_depot_state(install_path, name):
                 raise ValueError("depot state changed during read")
             return data
     return None
+
+
+def _installed_outcome(app_id, install_path, local_zip):
+    """Snapshot exactly the installed manifests without overwriting the live bundle."""
+    import hashlib
+    from utils.manifest_resolver import validate_manifest_identity
+
+    targets = read_installed_gids(app_id, install_path)
+    if not targets or not install_path or not str(app_id).isdigit():
+        return VerifyOutcome(ERROR, error="Cannot confirm the installed depot selection.")
+    if not all(n.isdecimal() and 0 < int(n) < 2**64 for pair in targets.items() for n in pair):
+        return VerifyOutcome(ERROR, error="Invalid installed depot identity.")
+    meta = json.loads(_read_depot_state(install_path, "metadata.json") or b"{}")
+    identity = json.dumps([str(Path(install_path).resolve()), targets], sort_keys=True).encode()
+    cache = Path(local_zip).parent / "installed" / hashlib.sha256(identity).hexdigest()
+    cache.mkdir(parents=True, exist_ok=True)
+    dest = cache / f"accela_fetch_{app_id}.zip"
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        staging = Path(tmp) / dest.name
+        with zipfile.ZipFile(staging, "w") as archive:
+            for did, gid in targets.items():
+                name = f"{did}_{gid}.manifest"
+                raw = _read_depot_state(install_path, name)
+                if raw is None and Path(local_zip).is_file():
+                    with zipfile.ZipFile(local_zip) as bundle:
+                        if bundle.namelist().count(name) == 1:
+                            raw = bundle.read(name)
+                if not raw or not validate_manifest_identity(
+                    raw, expected_depot_id=did, expected_manifest_id=gid
+                ).valid:
+                    return VerifyOutcome(ERROR, error=f"Installed manifest {name} unavailable or invalid. "
+                                         "Use Update & Verify to install the current version.")
+                archive.writestr(name, raw)
+        staging.replace(dest)
+    return VerifyOutcome(INSTALLED, local_zip=str(dest), target_gids=targets,
+                         installed_build=str(meta.get("buildid") or ""))
 
 
 def run_readonly_verify_audit(
@@ -1372,7 +1446,9 @@ class VerifySession:
         self._local_zip = str(fpath)
         self._host = host
         self._resolver = resolver or resolve_verify_outcome
+        self._live_session = resolver is None
         self._local_only = resolver is None and bool(game_data.get("_verify_local_only"))
+        self._update = False
         self._route_live = resolver is None and bool(game_data.get("_require_proxy"))
         self._auditor = auditor
         self._audit_fail_closed = False
@@ -1429,7 +1505,11 @@ class VerifySession:
         try:
             install_path = self._game_data.get("install_path")
             if self._local_only:
-                return VerifyOutcome(ERROR, error="Live Steam metadata is disabled by Stealth settings.")
+                outcome = _installed_outcome(self._app_id, install_path, self._local_zip)
+                if self._outcome and self._outcome.kind == VERSION_CHOICE and outcome.kind == INSTALLED:
+                    if outcome.target_gids != self._outcome.target_gids:
+                        return VerifyOutcome(ERROR, error="Installed version changed. Start Verify again.")
+                return outcome
             if self._route_live:
                 from core.tasks.smart_update_task import acquire_preparation_proxy, release_preparation_proxy
 
@@ -1439,10 +1519,13 @@ class VerifySession:
                         return VerifyOutcome(ERROR, error="Verify route unavailable or cancelled.")
                     return self._resolver(
                         self._app_id, self._branch, self._local_zip, install_path,
-                        proxy_url=proxy, require_proxy=True,
+                        proxy_url=proxy, require_proxy=True, check_version=not self._update,
                     )
                 finally:
                     release_preparation_proxy(manager)
+            if self._live_session:
+                return self._resolver(self._app_id, self._branch, self._local_zip, install_path,
+                                      check_version=not self._update)
             try:
                 params = inspect.signature(self._resolver).parameters
                 accepts_install_path = len(params) >= 4 or any(
@@ -1499,7 +1582,35 @@ class VerifySession:
 
     def _advance(self, outcome: VerifyOutcome) -> None:
         kind = outcome.kind
-        if kind == OFFLINE:
+        if kind == VERSION_CHOICE:
+            choice = self._host.ask(VerifyPrompt(
+                kind=VERSION_CHOICE, title="Update Available",
+                message=f"The installed manifests for {self._name} differ from branch {self._branch}. "
+                        "Verify the installed version without updating, or install and verify the entire update. "
+                        "Version differences are not evidence of corruption.",
+                choices=(("Verify Installed Version", "installed"), ("Update & Verify", "update"), ("Cancel", "cancel")),
+                default="installed", severity="question",
+            ))
+            if choice == "installed":
+                self._local_only = True
+                self._game_data["is_bundle_stale"] = True
+            elif choice == "update":
+                self._update = True
+                self._game_data["_update_and_verify"] = True
+                self._game_data.pop("selected_files_list", None)
+                self._game_data.pop("selected_files_by_depot", None)
+            else:
+                self._cancel()
+                return
+            self._resolve_async()
+        elif kind == INSTALLED:
+            self._game_data["_verify_installed"] = True
+            if self._game_data.get("update_status") == "update_available":
+                self._game_data["is_bundle_stale"] = True
+            self._game_data["_verify_target_gids"] = dict(outcome.target_gids)
+            self._game_data["buildid"] = outcome.installed_build or self._game_data.get("buildid", "")
+            self._submit_or_audit(outcome)
+        elif kind == OFFLINE:
             self._ask_offline()
         elif kind == LOCAL:
             targets = self._require_targets(outcome)
@@ -1568,7 +1679,10 @@ class VerifySession:
             self._cancel()
             return
         choice = self._host.ask(self._offline_prompt())
-        if choice == "retry":
+        if choice == "installed" and self._live_session and not self._update:
+            self._local_only = True
+            self._resolve_async()
+        elif choice == "retry":
             logger.info(f"[VerifyFlow] Retrying live lookup for AppID {self._app_id}")
             self._resolve_async()
         else:
@@ -1649,6 +1763,10 @@ class VerifySession:
         ``fail_closed_on_audit_unavailable`` (pinned verify), where an
         unavailable audit refuses the verify instead of submitting.
         """
+        if self._update:
+            # New-build differences are expected. Never offer a subset of an update.
+            self._submit_local(outcome.local_zip)
+            return
         self._audit_fail_closed = fail_closed_on_audit_unavailable
         if self._auditor is None:
             if fail_closed_on_audit_unavailable:
@@ -1698,6 +1816,10 @@ class VerifySession:
             return
         try:
             if not isinstance(result, VerifyAuditResult):
+                if self._local_only:
+                    self._host.warn("Verify Unavailable", "Could not verify the installed manifests. No update was started.")
+                    self._cancel()
+                    return
                 if self._audit_fail_closed:
                     logger.warning(
                         f"[VerifyFlow] Pinned verify audit unavailable for AppID {self._app_id} "
@@ -1773,6 +1895,7 @@ class VerifySession:
                 message=(
                     f"All {audit.ok_files} of {audit.total_files} file(s) match the "
                     f"installed manifests ({audit.verified_bytes:,} bytes verified)."
+                    + ("\n\nAn update is still available." if self._local_only and self._game_data.get("is_bundle_stale") else "")
                 ),
                 choices=(("Done", "done"), ("Force Full Verify", "full")),
                 default="done",
@@ -1955,9 +2078,10 @@ class VerifySession:
             message=(
                 "Could not reach Steam PICS or SteamCMD to check for manifest updates, "
                 "so ASSella cannot confirm your local manifests are the latest.\n\n"
-                "Retry the lookup or cancel; latest verification requires live manifests."
+                "Checking the latest version requires a connection."
             ),
-            choices=(("Retry", "retry"), ("Cancel", "cancel")),
+            choices=((("Verify Installed Version", "installed"),) if self._live_session and not self._update else ())
+                    + (("Retry", "retry"), ("Cancel", "cancel")),
             default="retry",
             severity="warning",
         )
