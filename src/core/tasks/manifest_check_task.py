@@ -325,8 +325,27 @@ class ManifestCheckTask(QObject):
         self.games_list = games_list
         self.trigger = trigger
         self.estimate_patch = estimate_patch
+        if estimate_patch:
+            from utils.kuroko.categories import cdn_requires_route
+
+            self._require_patch_proxy = any(g.get("_require_proxy") for g in games_list) or cdn_requires_route()
         self.patch_size_estimates = {}  # appid -> patch bytes (None when unknown)
         self._is_running = False
+
+    def _estimate_patch(self, appid, depot_diffs):
+        if not self._require_patch_proxy:
+            return _estimate_patch_bytes(appid, depot_diffs)
+        from core.tasks.smart_update_task import acquire_preparation_proxy, release_preparation_proxy
+
+        try:
+            proxy, manager, _ = acquire_preparation_proxy(True)
+        except RuntimeError:
+            logger.info("Skipping patch estimate: required proxy unavailable")
+            return None
+        try:
+            return _estimate_patch_bytes(appid, depot_diffs, proxy_url=proxy, require_proxy=True)
+        finally:
+            release_preparation_proxy(manager)
 
     def run(self):
         """Run the update checks asynchronously using batched API calls"""
@@ -688,7 +707,7 @@ class ManifestCheckTask(QObject):
                     # Estimate download size only for the opt-in single-game path.
                     patch_size = None
                     if self.estimate_patch and update_status == "update_available":
-                        patch_size = _estimate_patch_bytes(appid, depot_diffs)
+                        patch_size = self._estimate_patch(appid, depot_diffs)
                     if patch_size is not None:
                         self.patch_size_estimates[str(appid)] = patch_size
                     # Emit signal with results

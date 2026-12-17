@@ -224,6 +224,22 @@ def _patch_estimate_seams(new_bytes, old_by_key):
 
 
 class EstimatePatchBytesWithOmegaDiffTests(unittest.TestCase):
+    def test_patch_estimate_requires_dispatch_route_or_skips(self):
+        with patch("utils.kuroko.categories.cdn_requires_route", return_value=True):
+            task = ManifestCheckTask([{"appid": "480"}], estimate_patch=True)
+        proxy = "http://127.0.0.1:9999"
+        with (
+            patch("core.tasks.smart_update_task.acquire_preparation_proxy", return_value=(proxy, "lease", True)) as acquire,
+            patch("core.tasks.smart_update_task.release_preparation_proxy") as release,
+            patch("core.tasks.manifest_check_task._estimate_patch_bytes", return_value=100) as estimate,
+        ):
+            self.assertEqual(task._estimate_patch(480, ESTIMATE_DIFFS), 100)
+            estimate.assert_called_once_with(480, ESTIMATE_DIFFS, proxy_url=proxy, require_proxy=True)
+            release.assert_called_once_with("lease")
+            acquire.side_effect = RuntimeError("unavailable")
+            self.assertIsNone(task._estimate_patch(480, ESTIMATE_DIFFS))
+            self.assertEqual(estimate.call_count, 1)
+
     def test_multi_depot_omega_hit_skips_fallback(self):
         p_fetch, p_read = _patch_estimate_seams(
             ESTIMATE_NEW, {(481, 100): OLD_481, (229006, 200): OLD_229006}
