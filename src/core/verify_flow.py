@@ -191,21 +191,21 @@ def ensure_bundle_zip(app_id: str, branch: str, install_path: Optional[str], gid
         return str(zip_path)
     if not install_path:
         return None
-    ddm = Path(install_path) / ".DepotDownloader"
-    found = []
-    for did, mid in (gids or {}).items():
-        src = ddm / f"{did}_{mid}.manifest"
-        if src.is_file():
-            found.append((f"{did}_{mid}.manifest", src))
-    if not found:
-        return None
     try:
         zip_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = zip_path.with_suffix(".tmp.zip")
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
-            for name, src in found:
-                zf.write(src, name)
-        tmp.replace(zip_path)
+        with tempfile.TemporaryDirectory(dir=zip_path.parent) as tmpdir:
+            tmp = Path(tmpdir) / "bundle.zip"
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+                for did, mid in (gids or {}).items():
+                    if not str(did).isdigit() or not str(mid).isdigit():
+                        return None
+                    name = f"{did}_{mid}.manifest"
+                    data = _read_depot_state(install_path, name)
+                    if data is not None:
+                        zf.writestr(name, data)
+                if not zf.namelist():
+                    return None
+            tmp.replace(zip_path)
         logger.info(f"[VerifyFlow] Built manifest-only bundle {zip_path.name} from installed manifests")
         return str(zip_path)
     except Exception as e:
@@ -898,7 +898,13 @@ def _read_depot_state(install_path, name):
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError("unsafe depot state file")
-            return fh.read()
+            limit = 128 * 1024 * 1024 if name == "depot.json" else 512 * 1024 * 1024
+            if info.st_size > limit:
+                raise ValueError("oversized depot state file")
+            data = fh.read(info.st_size + 1)
+            if len(data) != info.st_size:
+                raise ValueError("depot state changed during read")
+            return data
     return None
 
 

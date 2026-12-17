@@ -1238,6 +1238,20 @@ class PinnedIdentityTests(unittest.TestCase):
                 )
                 self.assertFalse(ok)
 
+    def test_rebuilding_bundle_rejects_redirected_cache(self):
+        from core.verify_flow import ensure_bundle_zip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install = root / "game"
+            install.mkdir()
+            (root / "481_222.manifest").write_bytes(b"outside")
+            (install / ".DepotDownloader").symlink_to(root)
+            bundle = root / "cache.zip"
+            with patch("core.morrenus_api.get_manifest_zip_path", return_value=bundle):
+                self.assertIsNone(ensure_bundle_zip("480", "public", install, SNAPSHOT_GIDS))
+                self.assertFalse(bundle.exists())
+
     def test_snapshot_zip_gids_basename_and_garbage(self):
         with tempfile.TemporaryDirectory() as tmp:
             zpath = Path(tmp) / "accela_fetch_480_build_12345.zip"
