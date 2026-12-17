@@ -87,6 +87,18 @@ class MainWindow(
     # Using a typed signal instead of Q_ARG(object, fn) avoids PyQt6 GIL/metatype crashes.
     _main_thread_callable = pyqtSignal(object)
 
+    def _emit_to_main(self, fn) -> None:
+        """Queue ``fn`` on the main thread, tolerating a window already torn down.
+
+        Daemon workers can finish after shutdown, when emitting on the
+        deleted C++ window raises RuntimeError. The work they post is moot
+        then: the widget it would update is gone too.
+        """
+        try:
+            self._main_thread_callable.emit(fn)
+        except RuntimeError:
+            pass
+
     def __init__(self):
         super().__init__()
         self.refresh_system_status_signal.connect(self.refresh_system_status)

@@ -84,8 +84,8 @@ class JobQueueManager(QObject):
                 "selected_depots": list(selected_depots),
                 "dest_path": dest_path,
             }
-            if self.main_window and hasattr(self.main_window, "_main_thread_callable"):
-                self.main_window._main_thread_callable.emit(
+            if self.main_window and hasattr(self.main_window, "_emit_to_main"):
+                self.main_window._emit_to_main(
                     lambda p=payload: self.add_resume_job(
                         p["game_data"], p["selected_depots"], p["dest_path"]
                     )

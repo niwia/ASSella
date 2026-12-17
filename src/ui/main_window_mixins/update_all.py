@@ -163,7 +163,7 @@ class MainWindowUpdateAllMixin:
             except Exception as e:
                 logger.error(f"[AT0-M] Key sync failed for {appid}: {e}", exc_info=True)
                 ok, message = False, str(e)
-            self._main_thread_callable.emit(
+            self._emit_to_main(
                 lambda: self._on_at0m_key_sync_finished(appid, ok, message, name)
             )
 
@@ -678,7 +678,7 @@ class MainWindowUpdateAllMixin:
                                     finally:
                                         _done_event.set()
 
-                                self._main_thread_callable.emit(_show_depot_dialog)
+                                self._emit_to_main(_show_depot_dialog)
                                 # The dialog is modal and needs real user
                                 # interaction, so this must wait far longer than
                                 # a dispatch timeout. A short wait here returned

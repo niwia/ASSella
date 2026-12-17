@@ -974,10 +974,10 @@ class MainWindowSystemStatusMixin:
                 else:
                     ok, provider = verify_steamdb_status(timeout_seconds=5)
                 logger.info(f"[SteamDB Visor] verify_steamdb_status result: {ok} ({provider})")
-                self._main_thread_callable.emit(lambda: self._on_steamdb_status_result(ok, provider, has_solver))
+                self._emit_to_main(lambda: self._on_steamdb_status_result(ok, provider, has_solver))
             except Exception as e:
                 logger.debug(f"[SteamDB] Error during SteamDB status verification: {e}")
-                self._main_thread_callable.emit(lambda: self._on_steamdb_status_result(False, "Offline", True))
+                self._emit_to_main(lambda: self._on_steamdb_status_result(False, "Offline", True))
             finally:
                 self._steamdb_check_running = False
 
