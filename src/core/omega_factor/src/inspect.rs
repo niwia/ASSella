@@ -2,8 +2,7 @@
 //! verification.
 //!
 //! Strictly read-only guarantee: no directory/file creation, no `.omega`
-//! creation, no install-lock acquisition (`InstallRoot::open_readonly` only;
-//! when it returns `None` ownership/destinations are lexical), no chmod
+//! creation, no install-lock acquisition (existing directories are pinned), no chmod
 //! (`reconcile_executable` is never called), no staging files, and no
 //! deletes (`candidate_removals` reports what pruning *would* remove).
 
@@ -19,7 +18,9 @@ use crate::depot_config::DepotConfig;
 use crate::engine::DepotSpec;
 use crate::filter::FileFilter;
 use crate::install_plan::InstallPlan;
+#[cfg(test)]
 use crate::install_root::InstallRoot;
+use crate::install_root::{ContentPath, ReadRoot};
 use crate::manifest::{DepotManifest, ManifestFile};
 use crate::planner::{
     build_cas, candidate_removals, chunk_offsets, load_previous_manifest, max_open_reuse_handles,
@@ -89,9 +90,9 @@ fn load_spec(spec: &DepotSpec) -> Result<LoadedDepot, String> {
 
 /// Shared ownership resolution for `plan_install`/`verify_install`:
 /// loads every spec manifest, then resolves installed-tree ownership
-/// read-only (lexical first-depot-wins when no install state exists).
+/// read-only (last requested depot wins on a new tree).
 struct OwnedInputs {
-    root: Option<InstallRoot>,
+    root: Option<ReadRoot>,
     depots: Vec<LoadedDepot>,
     owners: HashMap<PathBuf, u32>,
     keep_files: HashSet<PathBuf>,
@@ -107,10 +108,16 @@ fn load_ownership(
     for spec in depots {
         loaded.push(load_spec(spec)?);
     }
-    let root = InstallRoot::open_readonly(output_dir).map_err(|e| e.to_string())?;
+    let root = ReadRoot::open(output_dir).map_err(|e| e.to_string())?;
     match root {
         Some(root) => {
-            let installed = DepotConfig::load_in(root.config()).unwrap_or_default();
+            let installed = root
+                .config
+                .as_ref()
+                .map(|d| DepotConfig::load_in(d.path()))
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
             let inputs: Vec<(u32, &DepotManifest)> = loaded
                 .iter()
                 .map(|l| (l.spec.depot_id, &l.manifest))
@@ -142,9 +149,8 @@ fn load_ownership(
                             continue;
                         }
                     }
-                    if let Ok(rel) = sanitize_rel_path(&file.filename) {
-                        owners.entry(rel).or_insert(loaded_depot.spec.depot_id);
-                    }
+                    let rel = sanitize_rel_path(&file.filename).map_err(|e| e.to_string())?;
+                    owners.insert(rel, loaded_depot.spec.depot_id);
                 }
             }
             Ok(OwnedInputs {
@@ -158,28 +164,20 @@ fn load_ownership(
     }
 }
 
-fn resolve_dest(
-    root: Option<&InstallRoot>,
-    output_dir: &Path,
-    rel: &Path,
-) -> Result<PathBuf, String> {
-    // With a root, `content()` performs the containment/identity check;
-    // the returned ContentPath is deliberately dropped here because its
-    // path may be an `/proc/self/fd/N/...` handle valid only while the
-    // ContentPath lives. The usable destination is the real lexical path
-    // under `output_dir` (same construction the engine uses for dest).
-    if let Some(root) = root {
-        match root.content(rel, false) {
-            Ok(_) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
-            Err(e) => return Err(e.to_string()),
+fn resolve_dest(root: Option<&ReadRoot>, rel: &Path) -> Result<Option<ContentPath>, String> {
+    let Some(root) = root else { return Ok(None) };
+    match root.content(rel, false) {
+        Ok(path) => Ok(Some(path)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
         }
+        Err(e) => Err(e.to_string()),
     }
-    Ok(output_dir.join(rel))
 }
 
 fn planner_threads() -> usize {
@@ -391,8 +389,8 @@ pub async fn plan_install(
     // Journal hints only when not verifying (mirrors engine/depot.rs);
     // metadata reads only — no reconcile/chmod on hint hits.
     let journal_records: Vec<crate::journal::Record> = if !verify {
-        match &ownership.root {
-            Some(root) => crate::journal::replay(&root.omega().join("journal.log"))
+        match ownership.root.as_ref().and_then(|r| r.omega.as_ref()) {
+            Some(omega) => crate::journal::replay(&omega.path().join("journal.log"))
                 .map(|(records, _)| records)
                 .unwrap_or_default(),
             None => Vec::new(),
@@ -418,10 +416,18 @@ pub async fn plan_install(
             fetch_wire_bytes: 0,
         };
 
-        let previous = match (&ownership.root, &loaded.key) {
-            (Some(root), Some(key)) => load_previous_manifest(
-                root.config(),
-                root.manifests(),
+        let previous = match (
+            ownership.root.as_ref().and_then(|r| r.config.as_ref()),
+            &loaded.key,
+        ) {
+            (Some(config), Some(key)) => load_previous_manifest(
+                config.path(),
+                ownership
+                    .root
+                    .as_ref()
+                    .and_then(|r| r.manifests.as_ref())
+                    .unwrap_or(config)
+                    .path(),
                 DepotId(spec.depot_id),
                 ManifestId(spec.manifest_id),
                 key,
@@ -478,7 +484,12 @@ pub async fn plan_install(
                 continue;
             }
 
-            let dest = resolve_dest(ownership.root.as_ref(), output_dir, &rel)?;
+            let pinned = resolve_dest(ownership.root.as_ref(), &rel)?;
+            // A missing parent has no destination to open; CAS reuse is still possible.
+            let dest = pinned
+                .as_ref()
+                .map(ContentPath::path)
+                .unwrap_or(Path::new(""));
             let norm = file.normalized_path();
             let offsets = chunk_offsets(file);
 
@@ -489,7 +500,7 @@ pub async fn plan_install(
             let mut positional: Option<Vec<bool>> = None;
             if !verify {
                 if journal_skip.contains(&norm) {
-                    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                    if let Ok(meta) = std::fs::symlink_metadata(dest) {
                         if meta.file_type().is_file() && meta.len() == file.size {
                             whole_skipped = true;
                         }
@@ -498,7 +509,7 @@ pub async fn plan_install(
                 if !whole_skipped {
                     if let Some((hint_size, hint_mtime)) = stat_hints.get(&norm) {
                         if *hint_size == file.size {
-                            if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                            if let Ok(meta) = std::fs::symlink_metadata(dest) {
                                 if meta.file_type().is_file()
                                     && meta.len() == file.size
                                     && metadata_mtime_ns(&meta) == Some(*hint_mtime)
@@ -512,7 +523,7 @@ pub async fn plan_install(
             }
             if !whole_skipped {
                 match probe_file_sha1_cancellable(
-                    &dest,
+                    dest,
                     file.size,
                     file.sha_content.as_ref(),
                     &file.chunks,
@@ -525,7 +536,7 @@ pub async fn plan_install(
                     Ok(Some(probe)) => positional = Some(probe.positional),
                     Ok(None) => {
                         match verify_file_sha1_counted_cancellable(
-                            &dest,
+                            dest,
                             file.size,
                             file.sha_content.as_ref(),
                             Some(&cancel),
@@ -548,12 +559,11 @@ pub async fn plan_install(
                 continue;
             }
 
-            let out_len = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
             let req = ReuseRequest {
                 out: None,
-                out_len,
-                dest_path: &dest,
-                output_path: &dest,
+                out_len: 0,
+                dest_path: dest,
+                output_path: Path::new(""),
                 install_dir: output_dir,
                 cas: &cas,
                 chunks: &file.chunks,
@@ -562,14 +572,7 @@ pub async fn plan_install(
                 dest_positional_hint: positional.as_deref(),
                 max_open_sources: Some(max_open),
             };
-            // With a root, CAS sources resolve through InstallRoot
-            // containment. Rootless (no install state), plan_file_reuse
-            // opens CAS sources by absolute path directly — acceptable
-            // here because CAS rel paths are sanitize_rel_path'd output
-            // of build_cas joined onto install_dir, and planning only reads.
-            // The rootless pub entry point has no cancel parameter; the
-            // per-file cancel check at the top of this loop already bounds
-            // the stall to one file's planning reads.
+            // A nonexistent installation has no CAS or destination to read.
             let reuse = match &ownership.root {
                 Some(root) => match plan_file_reuse_in(&req, root, Some(&cancel)) {
                     Ok(reuse) => reuse,
@@ -662,6 +665,7 @@ pub struct VerifyReport {
     pub size_mismatch: Vec<String>,
     pub corrupt: Vec<String>,
     pub symlink_mismatch: Vec<String>,
+    pub finding_depots: HashMap<String, u32>,
 }
 
 fn verify_content(
@@ -724,6 +728,7 @@ pub async fn verify_install(
         size_mismatch: Vec::new(),
         corrupt: Vec::new(),
         symlink_mismatch: Vec::new(),
+        finding_depots: HashMap::new(),
     };
 
     for loaded in &ownership.depots {
@@ -745,10 +750,19 @@ pub async fn verify_install(
             }
             let norm = file.normalized_path();
             report.total_files += 1;
-            let dest = resolve_dest(ownership.root.as_ref(), output_dir, &rel)?;
+            let Some(pinned) = resolve_dest(ownership.root.as_ref(), &rel)? else {
+                report.missing_files += 1;
+                report.missing.push(norm);
+                continue;
+            };
+            let dest = pinned.path();
 
             if is_directory_file(file) {
-                if dest.is_dir() {
+                if ownership
+                    .root
+                    .as_ref()
+                    .is_some_and(|root| root.content_directory(&rel, false).is_ok())
+                {
                     report.ok_files += 1;
                 } else {
                     report.missing_files += 1;
@@ -758,7 +772,7 @@ pub async fn verify_install(
             }
 
             if is_link_file(file) {
-                match std::fs::symlink_metadata(&dest) {
+                match std::fs::symlink_metadata(dest) {
                     Err(_) => {
                         report.missing_files += 1;
                         report.missing.push(norm);
@@ -769,7 +783,7 @@ pub async fn verify_install(
                             .clone()
                             .unwrap_or_default()
                             .replace('\\', "/");
-                        match std::fs::read_link(&dest) {
+                        match std::fs::read_link(dest) {
                             Ok(target) if target.to_string_lossy().replace('\\', "/") == want => {
                                 report.ok_files += 1;
                             }
@@ -787,7 +801,7 @@ pub async fn verify_install(
                 continue;
             }
 
-            match std::fs::symlink_metadata(&dest) {
+            match std::fs::symlink_metadata(dest) {
                 Err(_) => {
                     report.missing_files += 1;
                     report.missing.push(norm);
@@ -801,7 +815,7 @@ pub async fn verify_install(
                     report.size_mismatch.push(norm);
                 }
                 Ok(_) => {
-                    let (matched, read_bytes) = verify_content(&dest, file, &cancel)?;
+                    let (matched, read_bytes) = verify_content(dest, file, &cancel)?;
                     report.verified_bytes = report.verified_bytes.saturating_add(read_bytes);
                     if matched {
                         report.ok_files += 1;
@@ -814,6 +828,18 @@ pub async fn verify_install(
         }
     }
 
+    for path in report
+        .missing
+        .iter()
+        .chain(&report.size_mismatch)
+        .chain(&report.corrupt)
+        .chain(&report.symlink_mismatch)
+    {
+        let rel = sanitize_rel_path(path).map_err(|e| e.to_string())?;
+        report
+            .finding_depots
+            .insert(path.clone(), ownership.owners[&rel]);
+    }
     report.missing.sort();
     report.size_mismatch.sort();
     report.corrupt.sort();
@@ -1294,6 +1320,42 @@ mod tests {
         files[0].name = "../test".into();
         std::fs::write(&spec.manifest_path, manifest_bytes(1, 10, &files, false)).unwrap();
         assert!(check().await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_inspection_pins_parents_and_uses_install_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("install");
+        std::fs::create_dir_all(out.join("real")).unwrap();
+        std::fs::write(out.join("real/test"), b"good").unwrap();
+        let specs: Vec<_> = [1, 2]
+            .into_iter()
+            .map(|id| {
+                let sha = sha_of(if id == 2 { b"good" } else { b"bad!" });
+                let files = [TFile::new("link/test", 4, vec![tc(1, 4, 4)]).with_sha(sha)];
+                write_spec(
+                    dir.path(),
+                    id,
+                    10,
+                    &manifest_bytes(id, 10, &files, false),
+                    "",
+                )
+            })
+            .collect();
+        let check = || verify_install(&out, &specs, None, CancellationToken::new());
+        assert_eq!(check().await.unwrap().finding_depots["link/test"], 2);
+        std::os::unix::fs::symlink("real", out.join("link")).unwrap();
+        assert!(check().await.unwrap().intact);
+        std::fs::remove_file(out.join("link")).unwrap();
+        std::os::unix::fs::symlink("..", out.join("link")).unwrap();
+        assert!(check().await.is_err());
+        assert!(
+            plan_install(&out, &specs, None, false, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(!out.join(".omega").exists());
     }
 
     #[tokio::test]

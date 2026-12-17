@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use crate::depot_config::DepotConfig;
 use crate::error::{OmegaError, Result};
 use crate::filter::FileFilter;
-use crate::install_root::InstallRoot;
+use crate::install_root::{InstallRoot, ReadRoot};
 use crate::manifest::DepotManifest;
 use crate::planner::sanitize_rel_path;
 use crate::types::{DepotId, ManifestId};
@@ -38,7 +38,7 @@ impl InstallPlan {
     /// relative) destinations, so owners/keep_files/orders still compute
     /// deterministically for a not-yet-created tree.
     pub(crate) fn build_readonly(
-        root: &InstallRoot,
+        root: &ReadRoot,
         installed: &DepotConfig,
         requested: &[(u32, &DepotManifest)],
         filter: &FileFilter,
@@ -48,7 +48,7 @@ impl InstallPlan {
     }
 
     fn build_inner(
-        root: &InstallRoot,
+        root: &ReadRoot,
         installed: &DepotConfig,
         requested: &[(u32, &DepotManifest)],
         filter: &FileFilter,
@@ -57,7 +57,12 @@ impl InstallPlan {
     ) -> Result<Self> {
         let requested_ids: HashSet<_> = requested.iter().map(|(id, _)| *id).collect();
         let mut unknown_legacy = HashSet::new();
-        for entry in std::fs::read_dir(root.config())? {
+        let entries = root
+            .config
+            .as_ref()
+            .map(|d| std::fs::read_dir(d.path()))
+            .transpose()?;
+        for entry in entries.into_iter().flatten() {
             let entry = entry?;
             let name = entry.file_name();
             let Some((depot, gid)) = name
@@ -121,8 +126,13 @@ impl InstallPlan {
                     .get_installed(DepotId(id))
                     .ok_or_else(|| recovery_error("missing or invalid saved depot key".into()))?;
                 let name = format!("{id}_{}.manifest", info.manifest_id);
-                let bytes = crate::install_root::read_private(&root.manifests().join(&name))
-                    .or_else(|_| crate::install_root::read_private(&root.config().join(&name)))
+                let config = root
+                    .config
+                    .as_ref()
+                    .ok_or_else(|| recovery_error("missing configuration directory".into()))?;
+                let manifests = root.manifests.as_ref().unwrap_or(config);
+                let bytes = crate::install_root::read_private(&manifests.path().join(&name))
+                    .or_else(|_| crate::install_root::read_private(&config.path().join(&name)))
                     .map_err(|e| recovery_error(format!("cannot read cached {name}: {e}")))?;
                 let manifest = crate::engine::load_manifest(&bytes, &key)
                     .map_err(|e| recovery_error(format!("cannot decode cached {name}: {e}")))?;
@@ -235,7 +245,7 @@ impl InstallPlan {
                         )
                     }
                     // run_depot reports this path as a depot-local failure.
-                    Err(_) if requested_ids.contains(&id) => {
+                    Err(_) if create_dirs && requested_ids.contains(&id) => {
                         (PathBuf::from("!unresolved"), rel.as_os_str().to_os_string())
                     }
                     Err(e) => return Err(e.into()),

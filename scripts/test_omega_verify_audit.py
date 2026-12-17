@@ -779,6 +779,7 @@ class AttributionTests(unittest.TestCase):
             return OmegaQueryResult(
                 ok=True,
                 data={
+                    "finding_depots": {"gone.txt": 101, "data.bin": 101},
                     "intact": False,
                     "total_files": 5,
                     "ok_files": 3,
@@ -813,8 +814,9 @@ class AttributionTests(unittest.TestCase):
                     "480", install, bundle, {"101": "1", "102": "2", "103": "3"}
                 )
         self.assertIsNotNone(result)
-        # data.bin belongs to LAST matching depot (102, size 333).
-        self.assertEqual(result.file_sizes, {"gone.txt": 111, "data.bin": 333})
+        # Durable ownership beats the last matching manifest (102, size 333).
+        self.assertEqual(result.corrupt_by_depot["101"], ("data.bin",))
+        self.assertEqual(result.file_sizes, {"gone.txt": 111, "data.bin": 222})
 
     def test_unattributed_path_falls_back_to_all_targets(self):
         def fake_omega(*_a, **_kw):

@@ -194,7 +194,7 @@ impl JournalWriter {
 /// Replay a journal file, stopping at the first incomplete/corrupt frame.
 pub fn replay(path: &Path) -> io::Result<(Vec<Record>, u64)> {
     let mut data = Vec::new();
-    match File::open(path) {
+    match crate::install_root::open_private(path, OpenOptions::new().read(true)) {
         Ok(mut f) => {
             f.read_to_end(&mut data)?;
         }

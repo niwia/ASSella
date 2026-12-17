@@ -99,14 +99,25 @@ impl Directory {
     }
 }
 
-pub(crate) struct InstallRoot {
+pub(crate) struct ReadRoot {
     directory: Directory,
     canonical: PathBuf,
-    omega: Directory,
-    config: Directory,
-    manifests: Directory,
+    pub(crate) omega: Option<Directory>,
+    pub(crate) config: Option<Directory>,
+    pub(crate) manifests: Option<Directory>,
+}
+
+pub(crate) struct InstallRoot {
+    view: ReadRoot,
     staging: Directory,
     _lock: File,
+}
+
+impl std::ops::Deref for InstallRoot {
+    type Target = ReadRoot;
+    fn deref(&self) -> &ReadRoot {
+        &self.view
+    }
 }
 
 impl InstallRoot {
@@ -140,75 +151,38 @@ impl InstallRoot {
         let manifests = config.private_child("manifests")?;
         let staging = omega.private_child("staging")?;
         Ok(Self {
-            directory,
-            canonical,
-            omega,
-            config,
-            manifests,
+            view: ReadRoot {
+                directory,
+                canonical,
+                omega: Some(omega),
+                config: Some(config),
+                manifests: Some(manifests),
+            },
             staging,
             _lock: lock,
         })
     }
 
-    /// Strictly non-creating open for read-only inspection (plan/diff):
-    /// `Ok(None)` when there is no install state to read — `path/.omega/
-    /// install.lock` absent, or any of `.omega`/config/`manifests`/
-    /// `staging` missing. When present, existing directories are opened
-    /// read-only and the lock file is held read-only without `try_lock`;
-    /// nothing is created and nothing is locked exclusively.
-    pub(crate) fn open_readonly(path: &Path) -> io::Result<Option<Self>> {
-        let canonical = match std::fs::canonicalize(path) {
-            Ok(p) => p,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let directory = Directory::from_file(File::open(&canonical)?, canonical.clone());
-        let Some(omega) = directory.existing_child(".omega")? else {
-            return Ok(None);
-        };
-        let lock = match open_private(
-            &omega.path().join("install.lock"),
-            OpenOptions::new().read(true),
-        ) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let config_name = if std::fs::symlink_metadata(canonical.join(".DepotDownloader")).is_ok() {
-            ".DepotDownloader"
-        } else if std::fs::symlink_metadata(canonical.join(".depotdownloader")).is_ok() {
-            ".depotdownloader"
-        } else {
-            return Ok(None);
-        };
-        let Some(config) = directory.existing_child(config_name)? else {
-            return Ok(None);
-        };
-        let Some(manifests) = config.existing_child("manifests")? else {
-            return Ok(None);
-        };
-        let Some(staging) = omega.existing_child("staging")? else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            directory,
-            canonical,
-            omega,
-            config,
-            manifests,
-            staging,
-            _lock: lock,
-        }))
-    }
-
     pub(crate) fn omega(&self) -> &Path {
-        self.omega.path()
+        self.view
+            .omega
+            .as_ref()
+            .expect("locked omega directory")
+            .path()
     }
     pub(crate) fn config(&self) -> &Path {
-        self.config.path()
+        self.view
+            .config
+            .as_ref()
+            .expect("locked config directory")
+            .path()
     }
     pub(crate) fn manifests(&self) -> &Path {
-        self.manifests.path()
+        self.view
+            .manifests
+            .as_ref()
+            .expect("locked manifests directory")
+            .path()
     }
     pub(crate) fn staging(&self, depot: u32) -> io::Result<Directory> {
         self.staging.private_child(&depot.to_string())
@@ -219,6 +193,34 @@ impl InstallRoot {
         // held open, and only this completed depot's scratch state is retired.
         std::fs::remove_dir_all(self.staging.path().join(depot.to_string()))?;
         self.staging.file.sync_all()
+    }
+}
+
+impl ReadRoot {
+    /// Even an existing legacy tree without private state must pin its content root.
+    pub(crate) fn open(path: &Path) -> io::Result<Option<Self>> {
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let directory = Directory::from_file(File::open(&canonical)?, canonical.clone());
+        let omega = directory.existing_child(".omega")?;
+        let config = match directory.existing_child(".DepotDownloader")? {
+            Some(dir) => Some(dir),
+            None => directory.existing_child(".depotdownloader")?,
+        };
+        let manifests = match &config {
+            Some(dir) => dir.existing_child("manifests")?,
+            None => None,
+        };
+        Ok(Some(Self {
+            directory,
+            canonical,
+            omega,
+            config,
+            manifests,
+        }))
     }
 
     /// A content parent resolved beneath the root, held open for the entire
@@ -430,11 +432,9 @@ mod tests {
     #[test]
     fn open_readonly_creates_nothing_and_reads_existing_state() {
         let dir = tempfile::tempdir().unwrap();
-        // No install state yet: None, and the tree stays empty.
-        assert!(InstallRoot::open_readonly(dir.path()).unwrap().is_none());
+        assert!(ReadRoot::open(dir.path()).unwrap().unwrap().omega.is_none());
         assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
         drop(InstallRoot::open(dir.path()).unwrap());
-        // State exists: opens read-only (held lock file, no exclusive lock).
-        assert!(InstallRoot::open_readonly(dir.path()).unwrap().is_some());
+        assert!(ReadRoot::open(dir.path()).unwrap().unwrap().omega.is_some());
     }
 }

@@ -423,7 +423,7 @@ impl ReuseSourcePool {
     fn with_file<R>(
         &mut self,
         idx: usize,
-        root: Option<&crate::install_root::InstallRoot>,
+        root: Option<&crate::install_root::ReadRoot>,
         f: impl FnOnce(&File) -> R,
     ) -> io::Result<R> {
         if self.open.contains_key(&idx) {
@@ -450,7 +450,7 @@ impl ReuseSourcePool {
         &mut self,
         abs: &Path,
         rel: &Path,
-        root: Option<&crate::install_root::InstallRoot>,
+        root: Option<&crate::install_root::ReadRoot>,
     ) -> Option<usize> {
         if let Some(&idx) = self.by_key.get(abs) {
             return Some(idx);
@@ -533,7 +533,7 @@ pub fn plan_file_reuse(req: &ReuseRequest<'_>) -> ReusePlan {
 
 pub(crate) fn plan_file_reuse_in(
     req: &ReuseRequest<'_>,
-    root: &crate::install_root::InstallRoot,
+    root: &crate::install_root::ReadRoot,
     cancel: Option<&CancellationToken>,
 ) -> io::Result<ReusePlan> {
     plan_file_reuse_with(req, Some(root), cancel)
@@ -541,7 +541,7 @@ pub(crate) fn plan_file_reuse_in(
 
 fn plan_file_reuse_with(
     req: &ReuseRequest<'_>,
-    root: Option<&crate::install_root::InstallRoot>,
+    root: Option<&crate::install_root::ReadRoot>,
     cancel: Option<&CancellationToken>,
 ) -> io::Result<ReusePlan> {
     let ReuseRequest {
@@ -680,7 +680,7 @@ pub(crate) fn copy_coalesced_runs_in(
     out: &File,
     chunks: &[ManifestChunk],
     offsets: &[u64],
-    root: Option<&crate::install_root::InstallRoot>,
+    root: Option<&crate::install_root::ReadRoot>,
     cancel: Option<&CancellationToken>,
 ) -> io::Result<u64> {
     struct Run {
@@ -1417,7 +1417,7 @@ pub fn prune_removed_files(
 /// absent from `keep_files`, and not aliasing a retained (kept) identity.
 /// Pure computation over directory entries — deletes nothing.
 pub(crate) fn candidate_removals(
-    root: &crate::install_root::InstallRoot,
+    root: &crate::install_root::ReadRoot,
     old_manifests: &[(u32, DepotManifest)],
     keep_files: &HashSet<PathBuf>,
 ) -> io::Result<Vec<(u32, PathBuf)>> {

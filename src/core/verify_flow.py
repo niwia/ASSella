@@ -985,11 +985,9 @@ def run_readonly_verify_audit(
             by_depot = {name: {} for name in flat}
             file_sizes: Dict[str, int] = {}
             if not intact:
-                # Reconstruct depot attribution from the extracted target
-                # manifests (Rust VerifyReport is flat-only): a reported
-                # path belongs to the LAST target (overlay precedence)
-                # whose manifest contains it; unattributed paths fail
-                # safe onto every target so no finding is dropped.
+                # Only the worker knows durable overlay precedence and physical aliases.
+                # Older workers provide flat findings, so retain their manifest fallback.
+                owners = data.get("finding_depots")
                 path_sizes = {
                     did: _manifest_path_sizes(mpath, keys, did, app_id)
                     for (did, _gid), mpath in zip(targets, manifest_files)
@@ -997,6 +995,13 @@ def run_readonly_verify_audit(
                 for name, paths in flat.items():
                     attributed = {did: [] for did, _gid in targets}
                     for path in paths:
+                        if owners is not None:
+                            owner = str(owners.get(path))
+                            if owner not in attributed:
+                                raise ValueError("audit finding has no valid owner")
+                            attributed[owner].append(path)
+                            file_sizes[path] = path_sizes[owner].get(path, 0)
+                            continue
                         matches = [
                             did for did, _gid in targets if path in path_sizes[did]
                         ]
