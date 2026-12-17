@@ -31,6 +31,7 @@ from core.omega_query import (  # noqa: E402
     omega_plan,
     omega_verify,
     omega_workshop_info,
+    run_omega_json,
 )
 
 FAKE_SCRIPT = r'''#!/usr/bin/env python3
@@ -60,6 +61,8 @@ elif mode == "sleep":
     time.sleep(10)
 elif mode == "echo_args":
     print(json.dumps({"argv": sys.argv[1:]}))
+elif mode == "echo_stdin_args":
+    print(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read()}))
 elif mode == "verify_bad":
     print(json.dumps({"intact": False, "corrupt": ["x"]}))
 elif mode == "verify_stream":
@@ -187,6 +190,92 @@ class OmegaQueryTest(unittest.TestCase):
             )
         self.assertTrue(result.ok, result.detail)
         self.assertIn("-no-depotfromapp", self._recorded_argv())
+
+    # 1b. Package ids: -package replaces -app when only packages are given.
+    def test_pics_packages_only_argv(self):
+        with self._env("echo_args"):
+            result = omega_pics([], packages=[1001, 1002], binary=self.fake)
+        self.assertTrue(result.ok, result.detail)
+        argv = self._recorded_argv()
+        self.assertEqual(argv[:2], ["pics", "-package"])
+        self.assertIn("1001,1002", argv)
+        self.assertNotIn("-app", argv)
+
+    def test_pics_apps_and_packages_argv(self):
+        with self._env("echo_args"):
+            result = omega_pics(
+                [480, 481],
+                packages=[1001],
+                follow_depotfromapp=False,
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        argv = self._recorded_argv()
+        self.assertEqual(argv[argv.index("-app") + 1], "480,481")
+        self.assertEqual(argv[argv.index("-package") + 1], "1001")
+        self.assertIn("-no-depotfromapp", argv)
+
+    # 1c. Access tokens travel via stdin only, never in argv.
+    def test_pics_access_tokens_only_on_stdin(self):
+        secret = 987654321
+        with self._env("echo_stdin_args"):
+            result = omega_pics(
+                [480, 481],
+                access_tokens={480: secret, "481": "42"},
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        self.assertEqual(
+            result.data["stdin"], f'{{"apps": {{"480": {secret}, "481": 42}}}}'
+        )
+        argv = result.data["argv"]
+        self.assertIn("--tokens-stdin", argv)
+        joined = " ".join(argv)
+        self.assertNotIn(str(secret), joined)
+        self.assertNotIn("42", joined)
+
+    def test_pics_unusable_access_tokens_skipped(self):
+        # Tokens that are not non-negative integers are skipped, never sent.
+        with self._env("echo_args"):
+            result = omega_pics(
+                [480, 481],
+                access_tokens={480: "abc", 481: -5, 730: None},
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        self.assertNotIn("--tokens-stdin", self._recorded_argv())
+        # A mix keeps only the usable entries.
+        with self._env("echo_stdin_args"):
+            result = omega_pics(
+                [480, 481],
+                access_tokens={480: "abc", 481: " 42 "},
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        self.assertEqual(result.data["stdin"], '{"apps": {"481": 42}}')
+
+    def test_pics_requires_app_or_package(self):
+        with self.assertRaises(ValueError):
+            omega_pics([], binary=self.fake)
+        with self.assertRaises(ValueError):
+            omega_pics([], packages=(), binary=self.fake)
+
+    def test_run_omega_json_stdin_json_with_cancel_event_kills(self):
+        cancel_event = threading.Event()
+        timer = threading.Timer(0.3, cancel_event.set)
+        with self._env("sleep"):
+            timer.start()
+            try:
+                result = run_omega_json(
+                    ["pics", "-app", "480", "--tokens-stdin"],
+                    stdin_json={"apps": {}},
+                    cancel_event=cancel_event,
+                    binary=self.fake,
+                )
+            finally:
+                timer.cancel()
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_kind, "cancelled")
 
     # 2. Missing binary.
     def test_binary_missing(self):

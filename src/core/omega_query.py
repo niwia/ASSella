@@ -167,6 +167,7 @@ def run_omega_json(
     cancel_event=None,
     binary=None,
     on_event: Optional[Callable[[dict], None]] = None,
+    stdin_json: Optional[dict] = None,
 ) -> OmegaQueryResult:
     """Run a read-only omega_factor subcommand and parse its JSON stdout.
 
@@ -179,7 +180,16 @@ def run_omega_json(
     are logged, never fatal) and the final ``verify_result`` object's
     ``report`` becomes ``data``. Without it the whole stdout is parsed as
     one JSON document, exactly as before.
+
+    ``stdin_json``, when given, is written to the child's stdin as JSON and
+    the pipe is closed immediately, for one-shot stdin readers such as
+    ``pics --tokens-stdin``. Its content is never echoed into details or
+    logs. With a ``cancel_event`` as well, stdin is already consumed, so the
+    machine cancel protocol cannot use it: the worker is killed on cancel
+    instead and reported as ``cancelled``.
     """
+    stdin_text = json.dumps(stdin_json) if stdin_json is not None else None
+
     resolved = binary or find_omega_binary()
     if not resolved:
         return OmegaQueryResult(
@@ -216,7 +226,11 @@ def run_omega_json(
     try:
         proc = subprocess.Popen(
             argv,
-            stdin=subprocess.PIPE if cancel_event is not None else subprocess.DEVNULL,
+            stdin=(
+                subprocess.PIPE
+                if cancel_event is not None or stdin_text is not None
+                else subprocess.DEVNULL
+            ),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -228,8 +242,17 @@ def run_omega_json(
             detail=_scrub(f"failed to launch omega_factor binary: {exc}", proxy),
         )
 
+    if stdin_text is not None:
+        # One-shot stdin payload (e.g. --tokens-stdin): write and close now
+        # so the worker's read-to-EOF returns. Never log the payload itself.
+        try:
+            proc.stdin.write(stdin_text)
+            proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            logger.debug("omega_query stdin payload write failed: %s", exc)
+
     watcher = None
-    if cancel_event is not None:
+    if cancel_event is not None and stdin_text is None:
         watcher = threading.Thread(
             target=_watch_cancel, args=(proc, cancel_event), daemon=True
         )
@@ -267,8 +290,20 @@ def run_omega_json(
             readers.append(stderr_reader)
             deadline = None if timeout is None else time.monotonic() + timeout
             timed_out = False
+            killed_on_cancel = False
             while True:
                 if proc.poll() is not None:
+                    break
+                if (
+                    cancel_event is not None
+                    and stdin_text is not None
+                    and cancel_event.is_set()
+                ):
+                    # stdin was consumed by the payload, so the machine
+                    # cancel protocol is unavailable: kill like a timeout.
+                    killed_on_cancel = True
+                    proc.kill()
+                    proc.wait()
                     break
                 if deadline is not None and time.monotonic() >= deadline:
                     timed_out = True
@@ -309,12 +344,13 @@ def run_omega_json(
                 detail=_scrub(f"omega_query IO failed: {exc}", proxy),
                 returncode=proc.returncode,
             )
-        if timed_out:
+        if timed_out or killed_on_cancel:
             if watcher is not None:
                 watcher.join(timeout=2.0)
             kind = (
                 "cancelled"
-                if cancel_event is not None and cancel_event.is_set()
+                if killed_on_cancel
+                or (cancel_event is not None and cancel_event.is_set())
                 else "timeout"
             )
             return OmegaQueryResult(
@@ -325,6 +361,8 @@ def run_omega_json(
             )
     else:
         try:
+            # stdin (when a payload was supplied) is already written and
+            # closed above; communicate() only drains stdout/stderr here.
             stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
@@ -411,15 +449,59 @@ def run_omega_json(
     return OmegaQueryResult(ok=True, data=parsed, returncode=0)
 
 
-def omega_pics(app_ids, *, follow_depotfromapp=True, **kw) -> OmegaQueryResult:
-    """Fetch PICS product info for ``app_ids`` (non-empty; ValueError if empty)."""
+def _token_payload(access_tokens) -> dict:
+    """Collect usable app access tokens for ``pics --tokens-stdin``.
+
+    Keys must be int-able app ids; values are non-negative ints or decimal
+    strings. Entries whose token is not parseable or is negative are
+    skipped. Error messages name only the app id, never the token value.
+    """
+    apps = {}
+    for key, value in access_tokens.items():
+        app_id = int(key)
+        try:
+            token = int(str(value).strip())
+        except (TypeError, ValueError):
+            continue
+        if token < 0:
+            continue
+        apps[str(app_id)] = token
+    return apps
+
+
+def omega_pics(
+    app_ids,
+    *,
+    packages=None,
+    access_tokens=None,
+    follow_depotfromapp=True,
+    **kw,
+) -> OmegaQueryResult:
+    """Fetch PICS product info for app ids and/or package ids.
+
+    At least one id across ``app_ids``/``packages`` is required (ValueError
+    if both are empty). ``access_tokens`` maps app id -> access token; usable
+    tokens travel to the worker via stdin (``--tokens-stdin``) only and
+    never appear in argv. Package access tokens are not supported: the
+    worker requests packages with token 0, matching the Python PICS path.
+    """
     ids = [int(i) for i in app_ids]
-    if not ids:
-        raise ValueError("app_ids must not be empty")
-    args = ["pics", "-app", ",".join(str(i) for i in ids)]
+    pkg_ids = [int(p) for p in (packages or ())]
+    if not ids and not pkg_ids:
+        raise ValueError("app_ids or packages must not be empty")
+    args = ["pics"]
+    if ids:
+        args += ["-app", ",".join(str(i) for i in ids)]
+    if pkg_ids:
+        args += ["-package", ",".join(str(p) for p in pkg_ids)]
     if not follow_depotfromapp:
         args.append("-no-depotfromapp")
-    return run_omega_json(args, **kw)
+    token_apps = _token_payload(access_tokens or {})
+    stdin_json = None
+    if token_apps:
+        args.append("--tokens-stdin")
+        stdin_json = {"apps": token_apps}
+    return run_omega_json(args, stdin_json=stdin_json, **kw)
 
 
 def omega_workshop_info(pubfile_ids, **kw) -> OmegaQueryResult:
