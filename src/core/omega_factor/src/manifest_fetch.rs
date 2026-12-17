@@ -115,27 +115,36 @@ async fn attempt_once(
         _ = cancel.cancelled() => return Err(AttemptFailure::Cancelled),
         r = req.send() => r,
     }
-    .map_err(|e| AttemptFailure::Network(e.to_string()))?;
+    .map_err(|e| AttemptFailure::Network(e.without_url().to_string()))?;
+    read_response(resp, cancel, MAX_MANIFEST_BYTES).await
+}
+
+async fn read_response(
+    mut resp: reqwest::Response,
+    cancel: &CancellationToken,
+    limit: u64,
+) -> Result<Vec<u8>, AttemptFailure> {
     let status = resp.status();
     if !status.is_success() {
         return Err(AttemptFailure::Http(status.as_u16()));
     }
-    if resp
-        .content_length()
-        .is_some_and(|len| len > MAX_MANIFEST_BYTES)
-    {
+    if resp.content_length().is_some_and(|len| len > limit) {
         return Err(AttemptFailure::TooLarge);
     }
-    let bytes = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(AttemptFailure::Cancelled),
-        r = resp.bytes() => r,
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AttemptFailure::Cancelled),
+            r = resp.chunk() => r,
+        }
+        .map_err(|e| AttemptFailure::Network(e.without_url().to_string()))?;
+        let Some(chunk) = chunk else { return Ok(bytes) };
+        if chunk.len() as u64 > limit - bytes.len() as u64 {
+            return Err(AttemptFailure::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    .map_err(|e| AttemptFailure::Network(e.to_string()))?;
-    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(AttemptFailure::TooLarge);
-    }
-    Ok(bytes.to_vec())
 }
 
 fn too_large_msg(depot_id: u32, manifest_id: u64) -> String {
@@ -230,9 +239,11 @@ async fn resolve_directory_servers(
 struct Prepared {
     depot_id: u32,
     manifest_id: u64,
-    mrc: u64,
+    mrc_used: bool,
     cdn_bytes: Vec<u8>,
-    parsed: DepotManifest,
+    filenames_encrypted: bool,
+    file_count: usize,
+    total_uncompressed_bytes: u64,
 }
 
 /// Fetch (and validate) manifests for `(depot_id, manifest_id)` targets of
@@ -293,6 +304,7 @@ pub async fn fetch_manifests(
     // is IO-free — the CM login happens on the first 401/403 mint.
     let mut broker: Option<Arc<AnonymousTokenBroker>> = None;
     let mut prepared: Vec<Prepared> = Vec::new();
+    let mut remaining = MAX_MANIFEST_BYTES;
     for &(depot_id, manifest_id) in targets {
         let (outcome, _) = session
             .call_with_reconnect(
@@ -352,25 +364,35 @@ pub async fn fetch_manifests(
         )
         .await?;
 
+        remaining = remaining
+            .checked_sub(cdn_bytes.len() as u64)
+            .ok_or("manifest batch exceeds size cap; split the request")?;
         let parsed = validate_manifest(&cdn_bytes, depot_id, manifest_id)?;
+        let info = Prepared {
+            depot_id,
+            manifest_id,
+            mrc_used: mrc != 0,
+            cdn_bytes,
+            filenames_encrypted: parsed.filenames_encrypted,
+            file_count: parsed.files.len(),
+            total_uncompressed_bytes: parsed
+                .files
+                .iter()
+                .map(|f| f.size)
+                .fold(0, u64::saturating_add),
+        };
+        drop(parsed);
         if let Some(hex) = keys.get(&depot_id) {
             let key = crate::engine::parse_depot_key(hex).map_err(|e| e.to_string())?;
             // Decrypt-names verification only; the saved bytes are unchanged.
-            crate::engine::load_manifest(&cdn_bytes, &key).map_err(|e| e.to_string())?;
+            crate::engine::load_manifest(&info.cdn_bytes, &key).map_err(|e| e.to_string())?;
         }
-
-        prepared.push(Prepared {
-            depot_id,
-            manifest_id,
-            mrc,
-            cdn_bytes,
-            parsed,
-        });
+        prepared.push(info);
     }
 
     // Phase 2: write the unwrapped manifests.
     let mut entries = Vec::new();
-    for p in &prepared {
+    for p in prepared {
         let unwrapped =
             crate::manifest::unwrap_cdn_manifest(&p.cdn_bytes).map_err(|e| e.to_string())?;
         let path = match dest {
@@ -385,21 +407,15 @@ pub async fn fetch_manifests(
             }
         }
         crate::depot_config::write_atomic(&path, &unwrapped).map_err(|e| e.to_string())?;
-        let total_uncompressed_bytes: u64 = p
-            .parsed
-            .files
-            .iter()
-            .map(|f| f.size)
-            .fold(0u64, |acc, size| acc.saturating_add(size));
         entries.push(json!({
             "depot_id": p.depot_id,
             "manifest_id": p.manifest_id,
             "path": path.to_string_lossy(),
             "bytes": unwrapped.len() as u64,
-            "mrc_used": p.mrc,
-            "filenames_encrypted": p.parsed.filenames_encrypted,
-            "file_count": p.parsed.files.len(),
-            "total_uncompressed_bytes": total_uncompressed_bytes,
+            "mrc_used": p.mrc_used,
+            "filenames_encrypted": p.filenames_encrypted,
+            "file_count": p.file_count,
+            "total_uncompressed_bytes": p.total_uncompressed_bytes,
         }));
     }
 
@@ -527,6 +543,43 @@ mod tests {
         assert_eq!(crate::manifest::unwrap_cdn_manifest(&raw).unwrap(), raw);
         let zipped = zip_wrap(&raw, "481_111.manifest");
         assert_eq!(crate::manifest::unwrap_cdn_manifest(&zipped).unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn stops_chunked_body_before_eof_and_omits_request_secrets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = Server::parse_explicit(&base).unwrap();
+        let url = format!("{base}/secret-mrc?token=secret-token");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n",
+                )
+                .await
+                .unwrap();
+            let _ = stream.read(&mut [0; 1]).await;
+        });
+        let resp = client.get(&url).send().await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                read_response(resp, &cancel, 4)
+            )
+            .await,
+            Ok(Err(AttemptFailure::TooLarge))
+        ));
+        task.await.unwrap();
+        let Err(AttemptFailure::Network(msg)) = attempt_once(&client, &url, &server, &cancel).await
+        else {
+            panic!("expected connection error")
+        };
+        assert!(!msg.contains("secret"));
     }
 
     struct CountingBroker {
