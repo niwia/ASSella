@@ -87,6 +87,9 @@ class TestDLCOnlyUX(unittest.TestCase):
 
         from unittest.mock import patch
         from core.steam_helpers import SteamEnv
+        ratings = patch("core.ratings._enqueue_fetch")
+        ratings.start()
+        self.addCleanup(ratings.stop)
         self._sls_patcher = patch.object(SteamEnv, "sls_installed", return_value=True)
         self._sls_patcher.start()
 

@@ -309,6 +309,8 @@ jobs:
                        test_omega_manifest_identity test_omega_filelist_compat test_omega_diagnostics \
                        test_omega_query test_omega_pics_wiring test_omega_workshop_wiring \
                        test_omega_manifest_check_wiring test_omega_verify_refresh_wiring \
+                       test_omega_plan_preview test_omega_query_run test_omega_verify_audit \
+                       test_verify_findings_dialog test_stealth_categories \
                        test_download_policy_settings test_omega_launch_policy \
                        test_omega_proxy_preparation test_omega_intent_contract \
                        test_omega_finalize_transaction test_omega_recovery_e2e \
