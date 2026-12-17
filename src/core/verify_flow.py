@@ -1031,6 +1031,7 @@ def run_readonly_verify_audit(
     target_gids,
     *,
     cancel_event=None,
+    on_progress=None,
 ) -> Optional[VerifyAuditResult]:
     """Run the Rust read-only verify audit; ``None`` when unavailable.
 
@@ -1038,7 +1039,9 @@ def run_readonly_verify_audit(
     or proxy problems, unexpected errors): every failure path logs at
     debug level and returns ``None`` so callers fall through to the
     normal verify launch. ``target_gids`` is a Mapping depot_id -> gid
-    (as on ``VerifyOutcome.target_gids``).
+    (as on ``VerifyOutcome.target_gids``). ``on_progress``, when given, is
+    forwarded to :func:`omega_verify` for live progress (it runs on the
+    omega reader thread; its exceptions never fail the audit).
     """
     try:
         if not install_path or not Path(install_path).is_dir():
@@ -1114,6 +1117,7 @@ def run_readonly_verify_audit(
                 manifest_files=manifest_files,
                 cancel_event=cancel_event,
                 timeout=600,
+                on_progress=on_progress,
                 **kw,
             )
             if not (res.ok and isinstance(res.data, dict) and "intact" in res.data):

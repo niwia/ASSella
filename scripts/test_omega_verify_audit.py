@@ -195,6 +195,38 @@ class RunReadonlyAuditTests(unittest.TestCase):
         self.assertIsNone(result)
         mock_omega.assert_not_called()
 
+    def test_on_progress_forwarded_to_omega_verify(self):
+        captured = {}
+
+        def fake_omega(*_a, **kw):
+            captured["on_progress"] = kw.get("on_progress")
+            return OmegaQueryResult(
+                ok=True,
+                data={
+                    "intact": True,
+                    "total_files": 1,
+                    "ok_files": 1,
+                    "verified_bytes": 1,
+                    "missing": [],
+                    "size_mismatch": [],
+                    "corrupt": [],
+                    "symlink_mismatch": [],
+                },
+                returncode=0,
+            )
+
+        def cb(_event):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            install, bundle = self._fixture(Path(tmp))
+            with _fake_dkm({}), patch("core.omega_query.omega_verify", fake_omega):
+                result = run_readonly_verify_audit(
+                    "480", install, bundle, {"481": "222"}, on_progress=cb
+                )
+        self.assertIsNotNone(result)
+        self.assertIs(captured["on_progress"], cb)
+
     def test_missing_zip_path_returns_none(self):
         with tempfile.TemporaryDirectory() as tmp:
             install = Path(tmp) / "install"
@@ -502,12 +534,25 @@ class StartVerifySessionAuditorTests(unittest.TestCase):
             library_actions,
             "_resolve_verify_install_dir",
             return_value="/tmp/install",
-        ), patch("core.verify_flow.VerifySession", FakeSession):
+        ), patch("core.verify_flow.VerifySession", FakeSession), patch(
+            "core.verify_flow.run_readonly_verify_audit", return_value=None
+        ) as audit:
             fake_self._start_verify_session(
                 "480", "public", "Test Game", game_data, None, "bundle.zip"
             )
         self.assertTrue(captured.get("started"))
-        self.assertIs(captured["kwargs"]["auditor"], run_readonly_verify_audit)
+        # The injected auditor is the progress-forwarding wrapper around the
+        # real audit, not the bare function.
+        self.assertTrue(callable(captured["kwargs"]["auditor"]))
+        result = captured["kwargs"]["auditor"](
+            "480", "/tmp/install", "bundle.zip", {"481": "222"}, cancel_event=None
+        )
+        self.assertIsNone(result)
+        audit.assert_called_once()
+        args, kwargs = audit.call_args
+        self.assertEqual(args, ("480", "/tmp/install", "bundle.zip", {"481": "222"}))
+        self.assertIsNone(kwargs["cancel_event"])
+        self.assertTrue(callable(kwargs["on_progress"]))
 
 
 def _make_manifest_bytes(depot_id: int, manifest_id: int) -> bytes:
@@ -1695,7 +1740,9 @@ class PinnedRoutingTests(unittest.TestCase):
                 return_value=str(install),
             ), _no_recorded_build(), patch(
                 "core.verify_flow.VerifySession", FakeSession
-            ):
+            ), patch(
+                "core.verify_flow.run_readonly_verify_audit", return_value=None
+            ) as audit:
                 fake._start_pinned_verify_session(
                     "480",
                     "public",
@@ -1706,13 +1753,72 @@ class PinnedRoutingTests(unittest.TestCase):
                     str(zpath),
                 )
             self.assertTrue(captured.get("started"))
-            self.assertIs(captured["kwargs"]["auditor"], run_readonly_verify_audit)
+            self.assertTrue(callable(captured["kwargs"]["auditor"]))
+            captured["kwargs"]["auditor"](
+                "480", str(install), str(zpath), SNAPSHOT_GIDS, cancel_event=None
+            )
+            audit.assert_called_once()
+            _args, kwargs = audit.call_args
+            self.assertIsNone(kwargs["cancel_event"])
+            self.assertTrue(callable(kwargs["on_progress"]))
             self.assertEqual(captured["args"][4], str(zpath))
             resolver = captured["kwargs"]["resolver"]
             with _no_recorded_build():
                 outcome = resolver("480", "public", str(zpath), str(install))
             self.assertEqual(outcome.kind, PINNED)
             self.assertEqual(outcome.target_gids, SNAPSHOT_GIDS)
+
+
+class VerifyProgressFormatTests(unittest.TestCase):
+    GIB = 1024 ** 3
+
+    def test_percent_capped_at_99_and_file_fallback(self):
+        fmt = library_actions._format_verify_progress
+        self.assertEqual(fmt({"bytes_checked": 512, "bytes_total": 1024})[0], 50)
+        self.assertEqual(fmt({"bytes_checked": 1024, "bytes_total": 1024})[0], 99)
+        self.assertEqual(
+            fmt(
+                {
+                    "bytes_checked": 0,
+                    "bytes_total": 0,
+                    "files_checked": 1,
+                    "files_total": 4,
+                }
+            )[0],
+            25,
+        )
+        self.assertEqual(fmt({})[0], 0)
+
+    def test_label_reports_size_files_speed_eta_and_findings(self):
+        event = {
+            "files_checked": 10,
+            "files_total": 20,
+            "bytes_checked": self.GIB,
+            "bytes_total": 4 * self.GIB,
+            "hashed_bytes": self.GIB,
+            "missing": 2,
+            "corrupt": 1,
+            "elapsed_ms": 1000,
+        }
+        percent, label = library_actions._format_verify_progress(
+            event, speed_bps=100 * 1024 ** 2
+        )
+        self.assertEqual(percent, 25)
+        self.assertIn("10 / 20 files", label)
+        self.assertIn("1.00 GiB / 4.00 GiB", label)
+        self.assertIn("100 MiB/s", label)
+        self.assertIn("ETA ", label)
+        self.assertIn("2 missing", label)
+        self.assertIn("1 corrupt", label)
+
+    def test_label_omits_unknown_speed_and_zero_findings(self):
+        _percent, label = library_actions._format_verify_progress(
+            {"files_checked": 1, "files_total": 2, "bytes_checked": 1, "bytes_total": 2}
+        )
+        self.assertNotIn("MiB/s", label)
+        self.assertNotIn("ETA", label)
+        self.assertNotIn("missing", label)
+        self.assertNotIn("corrupt", label)
 
 
 if __name__ == "__main__":

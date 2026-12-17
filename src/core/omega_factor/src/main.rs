@@ -21,7 +21,10 @@ use omega_factor::cdn::Server;
 use omega_factor::engine::{DepotSpec, JobRequest, OmegaEvent, ServerSource, NON_ATOMIC_REJECTED};
 use omega_factor::fetcher::Control;
 use omega_factor::filter::FileFilter;
-use omega_factor::inspect::{diff_manifests, plan_install, verify_install};
+use omega_factor::inspect::{
+    diff_manifests, plan_install, verify_install, verify_install_with_progress, VerifyProgress,
+    VerifyReport,
+};
 use omega_factor::manifest_fetch::{fetch_manifests, ManifestDest, ManifestFetchOptions};
 use omega_factor::pics::{fetch_pics, parse_app_ids, PicsOptions};
 use omega_factor::workshop::{fetch_workshop_info, parse_pubfile_ids, WorkshopOptions};
@@ -41,7 +44,7 @@ USAGE:
   omega_factor manifest -app <id> -depot <id> -manifest <gid> [-depot <id> -manifest <gid> ...] [-out <path>|-dir <outdir>] [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-cellid <n>] [-loginid <n>] [-branch <name>] [-cdn-server <addr> ...] [-use-lancache] [--machine] [--ignore-stdin-eof]
   omega_factor diff -old <file> -new <file> [-filelist <path>] [-depotkeys <file>|-depotkey <hex>]
   omega_factor plan -app <id> -depot <id> -manifestfile <file> [-manifestfile <file> ...] [-dir <outdir>] [-filelist <path>] [-depotkeys <file>|-depotkey <hex>] [-validate] [--machine] [--ignore-stdin-eof]
-  omega_factor verify -app <id> -depot <id> -manifestfile <file> [-manifestfile <file> ...] [-dir <outdir>] [-filelist <path>] [-depotkeys <file>|-depotkey <hex>] [--check-only] [--machine] [--ignore-stdin-eof]
+  omega_factor verify -app <id> -depot <id> -manifestfile <file> [-manifestfile <file> ...] [-dir <outdir>] [-filelist <path>] [-depotkeys <file>|-depotkey <hex>] [--check-only] [--progress] [--machine] [--ignore-stdin-eof]
   omega_factor servers [-cellid <n>]
   omega_factor resume -dir <outdir> [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-validate] [-speed-limit <bytes/sec>] [-cdn-server <addr>] [--machine] [-intent <file>] [-expected-intent <id>] [-expected-job <id>] [-remaining-only] [--resume-manifest <depot>=<path> ...]
   omega_factor ack-finalized -dir <outdir> -intent <intent_id> -job <worker_job_id>
@@ -84,6 +87,9 @@ DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
   -remaining-only        Resume only: execute only depots lacking a durable completion for the previous job+manifest; completed siblings stay in the reported/persisted scope (plain resume/-validate still validates everything)
   --resume-manifest depot=path  Resume only (repeatable): read that depot's manifest from this existing local file instead of the saved (possibly deleted temp) path; the file's own depot/GID must match the saved spec
   --ignore-stdin-eof     Do not auto-cancel in --machine mode when stdin closes (EOF)
+  --progress             `verify` only: stream NDJSON progress on stdout (throttled
+                         `verify_progress` objects, then one `verify_result` object
+                         carrying the unchanged report)
   --json                 JSON output for list/servers
 
 EXAMPLE:
@@ -118,6 +124,9 @@ struct Cli {
     /// `verify` subcommand: accepted for explicitness; verify is always
     /// check-only (no downloads), so this is currently a no-op.
     check_only: bool,
+    /// `verify` subcommand: stream NDJSON progress events on stdout
+    /// (`verify_progress` lines, then one `verify_result` line).
+    progress: bool,
     max_downloads: usize,
     auto_downloads: bool,
     /// Initial global speed cap in bytes/sec (0 = unlimited). Suppliedness
@@ -225,6 +234,7 @@ fn parse_cli() -> Result<Cli, String> {
             "manifest_only",
             "no-depotfromapp",
             "check-only",
+            "progress",
         ];
         if BOOL_FLAGS.contains(&name) {
             if let Some(v) = &inline_val {
@@ -277,6 +287,7 @@ fn parse_cli() -> Result<Cli, String> {
             }
             "no-depotfromapp" => cli.no_depotfromapp = true,
             "check-only" => cli.check_only = true,
+            "progress" => cli.progress = true,
             "old" => cli.old_manifest = Some(PathBuf::from(take_value(&mut i)?)),
             "new" => cli.new_manifest = Some(PathBuf::from(take_value(&mut i)?)),
             "app" => {
@@ -941,6 +952,30 @@ async fn cmd_plan(cli: &Cli) -> ExitCode {
     }
 }
 
+/// NDJSON line shapes for `verify --progress`.
+#[derive(serde::Serialize)]
+struct VerifyProgressEvent<'a> {
+    event: &'static str,
+    #[serde(flatten)]
+    progress: &'a VerifyProgress,
+}
+
+#[derive(serde::Serialize)]
+struct VerifyResultEvent<'a> {
+    event: &'static str,
+    report: &'a VerifyReport,
+}
+
+/// Print one NDJSON object and flush immediately: --progress consumers read
+/// stdout line by line, so a buffered line would look like a stalled verify.
+fn write_json_line<T: serde::Serialize>(value: &T) {
+    println!(
+        "{}",
+        serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned())
+    );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+}
+
 async fn cmd_verify(cli: &Cli) -> ExitCode {
     // Verify is always check-only (hashes and reports; never downloads or
     // writes), so `--check-only` is accepted as a no-op and `-validate`
@@ -960,7 +995,38 @@ async fn cmd_verify(cli: &Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    match verify_install(&cli.dir, &specs, filter.as_ref(), machine_cancel_token(cli)).await {
+    let cancel = machine_cancel_token(cli);
+    if cli.progress {
+        let progress = |p: VerifyProgress| {
+            write_json_line(&VerifyProgressEvent {
+                event: "verify_progress",
+                progress: &p,
+            });
+        };
+        let progress_cb: &(dyn Fn(VerifyProgress) + Send + Sync) = &progress;
+        return match verify_install_with_progress(
+            &cli.dir,
+            &specs,
+            filter.as_ref(),
+            cancel,
+            Some(progress_cb),
+        )
+        .await
+        {
+            Ok(report) => {
+                write_json_line(&VerifyResultEvent {
+                    event: "verify_result",
+                    report: &report,
+                });
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    match verify_install(&cli.dir, &specs, filter.as_ref(), cancel).await {
         Ok(report) => {
             println!("{}", serde_json::to_string(&report).unwrap());
             ExitCode::SUCCESS
@@ -1726,5 +1792,32 @@ mod tests {
             "-speed-limit must be an allowed resume override, got {:?}",
             unsupported_resume_flags(&cli)
         );
+    }
+
+    #[test]
+    fn verify_progress_event_serializes_flat() {
+        let progress = VerifyProgress {
+            files_checked: 1,
+            files_total: 2,
+            bytes_checked: 3,
+            bytes_total: 4,
+            hashed_bytes: 5,
+            missing: 6,
+            corrupt: 7,
+            elapsed_ms: 8,
+        };
+        let line = serde_json::to_value(VerifyProgressEvent {
+            event: "verify_progress",
+            progress: &progress,
+        })
+        .unwrap();
+        assert_eq!(line["event"], "verify_progress");
+        assert_eq!(line["files_checked"], 1);
+        assert_eq!(line["bytes_total"], 4);
+        assert_eq!(line["hashed_bytes"], 5);
+        assert_eq!(line["missing"], 6);
+        assert_eq!(line["corrupt"], 7);
+        assert_eq!(line["elapsed_ms"], 8);
+        assert!(line.get("progress").is_none(), "progress must flatten flat");
     }
 }

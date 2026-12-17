@@ -28,7 +28,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 from core.download_engine import find_omega_binary
 
@@ -113,6 +113,49 @@ def _drain_stream(stream, parts) -> None:
         logger.debug("omega_query output drain stopped: %s", exc)
 
 
+def _stream_events(stream, on_event, state) -> None:
+    """Read NDJSON event lines from one pipe stream (reader thread).
+
+    ``verify_progress`` events are forwarded to ``on_event``; a callback
+    exception is logged and never fails the verify. The ``verify_result``
+    report and the first protocol error are stored in ``state``. The pipe
+    is always drained to EOF so the worker can never block on a full pipe.
+    """
+
+    def _record_error(message: str) -> None:
+        if state.get("error") is None:
+            state["error"] = message
+
+    try:
+        for line in stream:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                value = json.loads(line)
+            except (ValueError, json.JSONDecodeError) as exc:
+                _record_error(f"malformed event line: {exc}")
+                continue
+            if not isinstance(value, dict):
+                _record_error("non-object event line")
+                continue
+            event = value.get("event")
+            if event == "verify_progress":
+                try:
+                    on_event(value)
+                except Exception as exc:
+                    # UI callbacks are best-effort: never fail the verify.
+                    logger.debug("omega_query progress callback failed: %s", exc)
+            elif event == "verify_result":
+                report = value.get("report")
+                if isinstance(report, dict):
+                    state["report"] = report
+                else:
+                    _record_error("verify_result without an object report")
+    except (BrokenPipeError, OSError, ValueError) as exc:
+        logger.debug("omega_query event stream drain stopped: %s", exc)
+
+
 def run_omega_json(
     args: list[str],
     *,
@@ -123,12 +166,19 @@ def run_omega_json(
     timeout=60.0,
     cancel_event=None,
     binary=None,
+    on_event: Optional[Callable[[dict], None]] = None,
 ) -> OmegaQueryResult:
     """Run a read-only omega_factor subcommand and parse its JSON stdout.
 
     Expected failures return ``OmegaQueryResult(ok=False, ...)`` and never
     raise. ``proxy`` is validated fail-closed before spawn; its exact value
     is scrubbed from every captured-detail string.
+
+    ``on_event`` switches stdout parsing to NDJSON: each ``verify_progress``
+    object is passed to the callback on the reader thread (its exceptions
+    are logged, never fatal) and the final ``verify_result`` object's
+    ``report`` becomes ``data``. Without it the whole stdout is parsed as
+    one JSON document, exactly as before.
     """
     resolved = binary or find_omega_binary()
     if not resolved:
@@ -185,25 +235,36 @@ def run_omega_json(
         )
         watcher.start()
 
-    if cancel_event is not None:
+    events = {"report": None, "error": None}
+    if cancel_event is not None or on_event is not None:
         # Manual IO branch: communicate() would close stdin immediately,
         # and the Rust --machine token cancels itself on stdin EOF — so
         # with a cancel_event the pipe must stay open for the whole call.
         # Reader threads drain stdout/stderr while we poll for exit or
         # deadline (bounded by `timeout` exactly like communicate()).
+        # Streaming progress (on_event) also needs the manual branch: the
+        # stdout reader parses NDJSON line by line instead of buffering.
         try:
             stdout_parts: list[str] = []
             stderr_parts: list[str] = []
             readers = []
-            for stream, parts in (
-                (proc.stdout, stdout_parts),
-                (proc.stderr, stderr_parts),
-            ):
-                reader = threading.Thread(
-                    target=_drain_stream, args=(stream, parts), daemon=True
+            if on_event is not None:
+                stdout_reader = threading.Thread(
+                    target=_stream_events,
+                    args=(proc.stdout, on_event, events),
+                    daemon=True,
                 )
-                reader.start()
-                readers.append(reader)
+            else:
+                stdout_reader = threading.Thread(
+                    target=_drain_stream, args=(proc.stdout, stdout_parts), daemon=True
+                )
+            stdout_reader.start()
+            readers.append(stdout_reader)
+            stderr_reader = threading.Thread(
+                target=_drain_stream, args=(proc.stderr, stderr_parts), daemon=True
+            )
+            stderr_reader.start()
+            readers.append(stderr_reader)
             deadline = None if timeout is None else time.monotonic() + timeout
             timed_out = False
             while True:
@@ -251,7 +312,11 @@ def run_omega_json(
         if timed_out:
             if watcher is not None:
                 watcher.join(timeout=2.0)
-            kind = "cancelled" if cancel_event.is_set() else "timeout"
+            kind = (
+                "cancelled"
+                if cancel_event is not None and cancel_event.is_set()
+                else "timeout"
+            )
             return OmegaQueryResult(
                 ok=False,
                 error_kind=kind,
@@ -293,6 +358,30 @@ def run_omega_json(
         return OmegaQueryResult(
             ok=False, error_kind=kind, detail=detail, returncode=proc.returncode
         )
+
+    if on_event is not None:
+        if events["error"] is not None:
+            return OmegaQueryResult(
+                ok=False,
+                error_kind="invalid_json",
+                detail=_scrub(
+                    f"{events['error']}; stderr: {_stderr_tail(stderr, proxy)}",
+                    proxy,
+                ),
+                returncode=0,
+            )
+        if events["report"] is None:
+            return OmegaQueryResult(
+                ok=False,
+                error_kind="invalid_json",
+                detail=_scrub(
+                    "omega_factor emitted no verify_result event; "
+                    f"stderr: {_stderr_tail(stderr, proxy)}",
+                    proxy,
+                ),
+                returncode=0,
+            )
+        return OmegaQueryResult(ok=True, data=events["report"], returncode=0)
 
     text = (stdout or "").strip()
     try:
@@ -503,12 +592,18 @@ def omega_verify(
     timeout=600.0,
     cancel_event=None,
     binary=None,
+    on_progress: Optional[Callable[[dict], None]] = None,
 ) -> OmegaQueryResult:
     """Verify the installed tree under ``out_dir`` read-only (offline).
 
     Same spec contract as :func:`omega_plan` minus ``validate`` (never
     passed; binary verify always hashes). Findings (``intact=False``) are
     data, not errors: the binary exits 0 and ``ok`` stays True.
+
+    ``on_progress``, when given, asks the binary for NDJSON ``--progress``
+    output: each ``verify_progress`` event dict is passed to the callback on
+    the reader thread (callback exceptions are logged, never failing the
+    verify) and the final ``verify_result`` report becomes ``data``.
     """
     if out_dir is None or not str(out_dir).strip():
         raise ValueError("out_dir must not be empty")
@@ -519,4 +614,12 @@ def omega_verify(
             depots, manifest_files, app_id, depotkeys_file, depotkey, filelist
         ),
     ]
-    return run_omega_json(args, timeout=timeout, cancel_event=cancel_event, binary=binary)
+    if on_progress is not None:
+        args.append("--progress")
+    return run_omega_json(
+        args,
+        timeout=timeout,
+        cancel_event=cancel_event,
+        binary=binary,
+        on_event=on_progress,
+    )

@@ -203,6 +203,77 @@ class DepotSelection(NamedTuple):
 HEARTBEAT_INTERVAL_S = 15.0
 
 
+def _as_int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _verify_progress_percent(event: dict) -> int:
+    """0..99 percent for a verify_progress event (100 waits for the result)."""
+    bytes_total = _as_int(event.get("bytes_total"))
+    if bytes_total > 0:
+        raw = _as_int(event.get("bytes_checked")) * 100 // bytes_total
+    else:
+        files_total = _as_int(event.get("files_total"))
+        raw = _as_int(event.get("files_checked")) * 100 // files_total if files_total else 0
+    return max(0, min(99, raw))
+
+
+def _fmt_gib(n: int) -> str:
+    return f"{n / (1024 ** 3):.2f} GiB"
+
+
+def _fmt_speed(bytes_per_sec: Optional[float]) -> str:
+    if not bytes_per_sec or bytes_per_sec <= 0:
+        return ""
+    mib = bytes_per_sec / (1024 ** 2)
+    if mib >= 1:
+        return f"{mib:.0f} MiB/s"
+    return f"{bytes_per_sec / 1024:.0f} KiB/s"
+
+
+def _fmt_eta(seconds: Optional[float]) -> str:
+    if seconds is None or seconds != seconds or seconds < 0:  # also NaN
+        return ""
+    minutes, secs = divmod(int(seconds), 60)
+    if minutes >= 60:
+        hours, minutes = divmod(minutes, 60)
+        return f"ETA {hours}h {minutes:02d}m"
+    return f"ETA {minutes}m {secs:02d}s"
+
+
+def _format_verify_progress(
+    event: dict, speed_bps: Optional[float] = None
+) -> Tuple[int, str]:
+    """(percent capped at 99, compact label) for one verify_progress event.
+
+    Pure and Qt-free so the dialog update stays trivial and testable.
+    """
+    percent = _verify_progress_percent(event)
+    files_checked = _as_int(event.get("files_checked"))
+    files_total = _as_int(event.get("files_total"))
+    bytes_checked = _as_int(event.get("bytes_checked"))
+    bytes_total = _as_int(event.get("bytes_total"))
+    line1 = f"Verifying files… {percent}% · {files_checked:,} / {files_total:,} files"
+    details = [f"{_fmt_gib(bytes_checked)} / {_fmt_gib(bytes_total)}"]
+    speed = _fmt_speed(speed_bps)
+    if speed:
+        details.append(speed)
+        if bytes_total > bytes_checked:
+            eta = _fmt_eta((bytes_total - bytes_checked) / speed_bps)
+            if eta:
+                details.append(eta)
+    missing = _as_int(event.get("missing"))
+    corrupt = _as_int(event.get("corrupt"))
+    if missing:
+        details.append(f"{missing:,} missing")
+    if corrupt:
+        details.append(f"{corrupt:,} corrupt")
+    return percent, line1 + "\n" + " · ".join(details)
+
+
 class _LibraryVerifyHost:
     """Qt adapter for :class:`core.verify_flow.VerifySession`.
 
@@ -219,6 +290,10 @@ class _LibraryVerifyHost:
         self._name = name
         self._dialog = dialog
         self._session = None
+        # Live audit progress (lazy ThemedProgressDialog + speed deltas).
+        self._progress_dialog = None
+        self._progress_last = None
+        self._progress_done = False
 
     def attach_session(self, session) -> None:
         """Bind the live session and register this host for shutdown cancel."""
@@ -234,9 +309,11 @@ class _LibraryVerifyHost:
         if reg is not None:
             reg.discard(self)
         self._session = None
+        post_to_main_thread(self._close_progress)
 
     def request_cancel(self) -> None:
         """Cancel the attached session (audit event aborts the worker promptly)."""
+        post_to_main_thread(self._close_progress)
         if self._session is not None:
             try:
                 self._session.cancel()
@@ -250,6 +327,79 @@ class _LibraryVerifyHost:
                 btn.set_loading(True)
             except Exception as e:
                 logger.debug(f"[VerifyFlow] Verify heartbeat failed: {e}")
+
+    # ── live audit progress ──────────────────────────────────────────────
+
+    def begin_progress(self) -> None:
+        """Main thread: arm progress rendering for a new audit run."""
+        self._progress_done = False
+        self._progress_last = None
+
+    def on_progress(self, event: dict) -> None:
+        """Worker-thread audit progress callback; marshals to the GUI thread."""
+        try:
+            post_to_main_thread(self._update_progress, dict(event or {}))
+        except Exception as e:
+            logger.debug(f"[VerifyFlow] Verify progress marshal failed: {e}")
+
+    def _progress_speed(self, event: dict) -> Optional[float]:
+        """Read speed in bytes/s from event deltas (average as fallback)."""
+        prev = self._progress_last
+        self._progress_last = dict(event)
+        hashed = float(_as_int(event.get("hashed_bytes")))
+        elapsed = _as_int(event.get("elapsed_ms")) / 1000.0
+        if prev:
+            delta_bytes = hashed - float(_as_int(prev.get("hashed_bytes")))
+            delta_s = elapsed - _as_int(prev.get("elapsed_ms")) / 1000.0
+            if delta_bytes > 0 and delta_s > 0:
+                return delta_bytes / delta_s
+        if hashed > 0 and elapsed > 0:
+            return hashed / elapsed
+        return None
+
+    def _update_progress(self, event: dict) -> None:
+        """Main-thread dialog update; never raises into the Qt event loop."""
+        try:
+            from PyQt6 import sip
+
+            if self._progress_done:
+                return
+            if sip.isdeleted(self._library):
+                self._close_progress()
+                return
+            speed = self._progress_speed(event)
+            percent, label = _format_verify_progress(event, speed)
+            dlg = self._progress_dialog
+            if dlg is None:
+                dlg = ThemedProgressDialog(
+                    "Verifying files…", "Cancel", 0, 100, self._library
+                )
+                dlg.canceled.connect(self.request_cancel)
+                self._progress_dialog = dlg
+                dlg.show()
+            if sip.isdeleted(dlg):
+                self._progress_dialog = None
+                return
+            dlg.setLabelText(label)
+            dlg.setValue(percent)
+        except Exception as e:
+            logger.debug(f"[VerifyFlow] Verify progress update failed: {e}")
+
+    def _close_progress(self) -> None:
+        """Main thread: finish and forget the progress dialog (idempotent)."""
+        self._progress_done = True
+        self._progress_last = None
+        dlg = self._progress_dialog
+        self._progress_dialog = None
+        if dlg is None:
+            return
+        try:
+            from PyQt6 import sip
+
+            if not sip.isdeleted(dlg):
+                dlg.finish()
+        except Exception as e:
+            logger.debug(f"[VerifyFlow] Verify progress dialog close failed: {e}")
 
     def ask(self, prompt):
         return ThemedMessageBox.choices(
@@ -323,11 +473,17 @@ class _LibraryVerifyHost:
                     from core.verify_flow import ERROR, VerifyOutcome
                     result = VerifyOutcome(ERROR, error=str(e))
                 try:
+                    def _deliver():
+                        # Close the live-progress card before the continuation
+                        # (findings dialog / submit flow) can open over it.
+                        self._close_progress()
+                        done(result)
+
                     QMetaObject.invokeMethod(
                         library,
                         "_run_on_main_thread",
                         Qt.ConnectionType.QueuedConnection,
-                        Q_ARG(object, lambda: done(result)),
+                        Q_ARG(object, _deliver),
                     )
                 except Exception as e:
                     logger.error(f"[VerifyFlow] Failed to marshal verify result: {e}")
@@ -3216,11 +3372,20 @@ class LibraryActionsMixin:
         from core.verify_flow import VerifySession, run_readonly_verify_audit
 
         host = _LibraryVerifyHost(self, app_id, branch, name, dialog)
+
+        def _audit(*args, **kwargs):
+            # Wrapper keeps VerifySession's auditor contract unchanged while
+            # routing live progress into the host's progress dialog.
+            post_to_main_thread(host.begin_progress)
+            return run_readonly_verify_audit(
+                *args, on_progress=host.on_progress, **kwargs
+            )
+
         # Unconditional: the audit is read-only and returns None when
         # unavailable (no binary/state), falling through to normal submit.
         session = VerifySession(
             app_id, branch, name, game_data, fpath, host=host,
-            auditor=run_readonly_verify_audit,
+            auditor=_audit,
         )
         host.attach_session(session)
         session.start()
@@ -3274,10 +3439,16 @@ class LibraryActionsMixin:
                 app_id, pinned_bid, snapshot_zip_str, resolved_install
             )
 
+        def _audit(*args, **kwargs):
+            post_to_main_thread(host.begin_progress)
+            return run_readonly_verify_audit(
+                *args, on_progress=host.on_progress, **kwargs
+            )
+
         session = VerifySession(
             app_id, branch, name, game_data, snapshot_zip_str, host=host,
             resolver=_pinned_resolver,
-            auditor=run_readonly_verify_audit,
+            auditor=_audit,
         )
         host.attach_session(session)
         session.start()

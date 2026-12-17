@@ -8,6 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
 
 use serde::Serialize;
 #[cfg(test)]
@@ -668,10 +670,122 @@ pub struct VerifyReport {
     pub finding_depots: HashMap<String, u32>,
 }
 
+/// One throttled progress snapshot of a read-only verify.
+///
+/// `bytes_checked` counts the logical manifest bytes of every file examined
+/// so far (missing and size-mismatched files included); `hashed_bytes` counts
+/// only bytes actually read and hashed, so it never includes missing files
+/// and never exceeds `bytes_checked`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct VerifyProgress {
+    pub files_checked: u64,
+    pub files_total: u64,
+    pub bytes_checked: u64,
+    pub bytes_total: u64,
+    pub hashed_bytes: u64,
+    pub missing: u64,
+    pub corrupt: u64,
+    pub elapsed_ms: u64,
+}
+
+/// Minimum spacing between non-final progress callbacks.
+const VERIFY_PROGRESS_INTERVAL_MS: u128 = 250;
+
+#[derive(Default)]
+struct VerifyProgressState {
+    files_checked: u64,
+    bytes_checked: u64,
+    hashed_bytes: u64,
+    /// Last findings snapshot; refreshed at file boundaries so the hashing
+    /// callbacks can report them without borrowing the report.
+    missing: u64,
+    corrupt: u64,
+    last_emit_ms: Option<u128>,
+}
+
+/// Progress sink shared by the verify loop and the hashing callbacks.
+///
+/// The hashing callbacks only accept `Fn(u64)` closures, so the mutable
+/// counters live behind a mutex (cheap next to hashing the same bytes).
+struct VerifyProgressSink<'a> {
+    cb: &'a (dyn Fn(VerifyProgress) + Send + Sync),
+    started: Instant,
+    files_total: u64,
+    bytes_total: u64,
+    state: Mutex<VerifyProgressState>,
+}
+
+impl<'a> VerifyProgressSink<'a> {
+    fn new(
+        cb: &'a (dyn Fn(VerifyProgress) + Send + Sync),
+        files_total: u64,
+        bytes_total: u64,
+    ) -> Self {
+        Self {
+            cb,
+            started: Instant::now(),
+            files_total,
+            bytes_total,
+            state: Mutex::new(VerifyProgressState::default()),
+        }
+    }
+
+    fn update(&self, report: &VerifyReport, f: impl FnOnce(&mut VerifyProgressState)) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut state);
+        state.missing = report.missing_files;
+        state.corrupt = report
+            .corrupt_files
+            .saturating_add(report.size_mismatch_files);
+        self.maybe_emit(&mut state, false);
+    }
+
+    fn add_hashed(&self, delta: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.hashed_bytes = state.hashed_bytes.saturating_add(delta);
+        self.maybe_emit(&mut state, false);
+    }
+
+    fn maybe_emit(&self, state: &mut VerifyProgressState, force: bool) {
+        let elapsed_ms = self.started.elapsed().as_millis();
+        if !force {
+            if let Some(last) = state.last_emit_ms {
+                if elapsed_ms.saturating_sub(last) < VERIFY_PROGRESS_INTERVAL_MS {
+                    return;
+                }
+            }
+        }
+        state.last_emit_ms = Some(elapsed_ms);
+        (self.cb)(VerifyProgress {
+            files_checked: state.files_checked,
+            files_total: self.files_total,
+            bytes_checked: state.bytes_checked,
+            bytes_total: self.bytes_total,
+            hashed_bytes: state.hashed_bytes,
+            missing: state.missing,
+            corrupt: state.corrupt,
+            elapsed_ms: elapsed_ms as u64,
+        });
+    }
+
+    /// Emit the initial snapshot immediately.
+    fn emit_initial(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.maybe_emit(&mut state, true);
+    }
+
+    /// Emit the final snapshot regardless of the throttle.
+    fn finish(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.maybe_emit(&mut state, true);
+    }
+}
+
 fn verify_content(
     path: &Path,
     file: &ManifestFile,
     cancel: &CancellationToken,
+    progress: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> Result<(bool, u64), String> {
     if file.sha_content.is_some() {
         return verify_file_sha1_counted_cancellable(
@@ -679,7 +793,7 @@ fn verify_content(
             file.size,
             file.sha_content.as_ref(),
             Some(cancel),
-            None,
+            progress,
         )
         .map_err(|()| "cancelled".to_owned());
     }
@@ -693,7 +807,7 @@ fn verify_content(
         &file.chunks,
         &chunk_offsets(file),
         Some(cancel),
-        None,
+        progress,
     )
     .map_err(|()| "cancelled".to_owned())?
     .ok_or_else(|| {
@@ -713,7 +827,53 @@ pub async fn verify_install(
     filter: Option<&FileFilter>,
     cancel: CancellationToken,
 ) -> Result<VerifyReport, String> {
+    verify_install_with_progress(output_dir, depots, filter, cancel, None).await
+}
+
+/// [`verify_install`] with an optional throttled progress callback.
+///
+/// The callback runs synchronously on the verify thread: it receives an
+/// initial snapshot immediately, further snapshots at most every ~250 ms
+/// (file boundaries and the hashing read loop), and a final snapshot before
+/// the report is returned.
+pub async fn verify_install_with_progress(
+    output_dir: &Path,
+    depots: &[DepotSpec],
+    filter: Option<&FileFilter>,
+    cancel: CancellationToken,
+    progress: Option<&(dyn Fn(VerifyProgress) + Send + Sync)>,
+) -> Result<VerifyReport, String> {
     let ownership = load_ownership(output_dir, depots, filter)?;
+
+    // Scope predicate shared by the totals pre-pass and the main loop, so
+    // files_total/bytes_total can never drift from what is actually checked.
+    let in_scope = |spec: &DepotSpec, file: &ManifestFile| -> Option<PathBuf> {
+        let rel = sanitize_rel_path(&file.filename).ok()?;
+        if ownership.owners.get(&rel) != Some(&spec.depot_id) {
+            return None;
+        }
+        if let Some(f) = filter {
+            if !f.matches(&file.filename) {
+                return None;
+            }
+        }
+        Some(rel)
+    };
+    let mut files_total = 0u64;
+    let mut bytes_total = 0u64;
+    for loaded in &ownership.depots {
+        for file in &loaded.manifest.files {
+            if in_scope(&loaded.spec, file).is_some() {
+                files_total += 1;
+                bytes_total = bytes_total.saturating_add(file.size);
+            }
+        }
+    }
+
+    let sink = progress.map(|cb| VerifyProgressSink::new(cb, files_total, bytes_total));
+    if let Some(sink) = &sink {
+        sink.emit_initial();
+    }
 
     let mut report = VerifyReport {
         intact: false,
@@ -737,22 +897,23 @@ pub async fn verify_install(
             if cancel.is_cancelled() {
                 return Err("cancelled".to_owned());
             }
-            let Ok(rel) = sanitize_rel_path(&file.filename) else {
+            let Some(rel) = in_scope(spec, file) else {
                 continue;
             };
-            if ownership.owners.get(&rel) != Some(&spec.depot_id) {
-                continue;
-            }
-            if let Some(f) = filter {
-                if !f.matches(&file.filename) {
-                    continue;
-                }
-            }
             let norm = file.normalized_path();
             report.total_files += 1;
+            if let Some(sink) = &sink {
+                sink.update(&report, |state| {
+                    state.files_checked += 1;
+                    state.bytes_checked = state.bytes_checked.saturating_add(file.size);
+                });
+            }
             let Some(pinned) = resolve_dest(ownership.root.as_ref(), &rel)? else {
                 report.missing_files += 1;
                 report.missing.push(norm);
+                if let Some(sink) = &sink {
+                    sink.update(&report, |_| {});
+                }
                 continue;
             };
             let dest = pinned.path();
@@ -767,6 +928,9 @@ pub async fn verify_install(
                 } else {
                     report.missing_files += 1;
                     report.missing.push(norm);
+                }
+                if let Some(sink) = &sink {
+                    sink.update(&report, |_| {});
                 }
                 continue;
             }
@@ -798,6 +962,9 @@ pub async fn verify_install(
                         report.symlink_mismatch.push(norm);
                     }
                 }
+                if let Some(sink) = &sink {
+                    sink.update(&report, |_| {});
+                }
                 continue;
             }
 
@@ -815,7 +982,15 @@ pub async fn verify_install(
                     report.size_mismatch.push(norm);
                 }
                 Ok(_) => {
-                    let (matched, read_bytes) = verify_content(dest, file, &cancel)?;
+                    let hash_cb = |delta: u64| {
+                        if let Some(sink) = &sink {
+                            sink.add_hashed(delta);
+                        }
+                    };
+                    let hash_progress: Option<&(dyn Fn(u64) + Send + Sync)> =
+                        if sink.is_some() { Some(&hash_cb) } else { None };
+                    let (matched, read_bytes) =
+                        verify_content(dest, file, &cancel, hash_progress)?;
                     report.verified_bytes = report.verified_bytes.saturating_add(read_bytes);
                     if matched {
                         report.ok_files += 1;
@@ -824,6 +999,9 @@ pub async fn verify_install(
                         report.corrupt.push(norm);
                     }
                 }
+            }
+            if let Some(sink) = &sink {
+                sink.update(&report, |_| {});
             }
         }
     }
@@ -849,6 +1027,9 @@ pub async fn verify_install(
         && report.corrupt.is_empty()
         && report.symlink_mismatch.is_empty();
 
+    if let Some(sink) = &sink {
+        sink.finish();
+    }
     Ok(report)
 }
 
@@ -1375,5 +1556,64 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn verify_progress_counts_missing_files_without_hashing_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join("ok.bin"), b"aaaa").unwrap();
+        let files = vec![
+            TFile::new("ok.bin", 4, vec![tc(1, 4, 4)]).with_sha(sha_of(b"aaaa")),
+            TFile::new("missing.bin", 6, vec![tc(2, 6, 6)]).with_sha(sha_of(b"zzzzzz")),
+        ];
+        let spec = write_spec(
+            &dir.path().join("inputs"),
+            481,
+            222,
+            &manifest_bytes(481, 222, &files, false),
+            &"ab".repeat(32),
+        );
+        let events = std::sync::Mutex::new(Vec::new());
+        let report = {
+            let cb = |p: VerifyProgress| events.lock().unwrap().push(p);
+            verify_install_with_progress(
+                &install,
+                &[spec],
+                None,
+                CancellationToken::new(),
+                Some(&cb),
+            )
+            .await
+            .unwrap()
+        };
+        let events = events.into_inner().unwrap();
+        assert!(events.len() >= 2, "expected initial + final events");
+        let first = events.first().unwrap();
+        assert_eq!((first.files_checked, first.files_total), (0, 2));
+        assert_eq!((first.bytes_checked, first.bytes_total), (0, 10));
+        assert_eq!(first.hashed_bytes, 0);
+        for pair in events.windows(2) {
+            assert!(pair[1].files_checked >= pair[0].files_checked);
+            assert!(pair[1].bytes_checked >= pair[0].bytes_checked);
+            assert!(pair[1].hashed_bytes >= pair[0].hashed_bytes);
+            assert!(pair[1].elapsed_ms >= pair[0].elapsed_ms);
+        }
+        for event in &events {
+            assert!(event.hashed_bytes <= event.bytes_checked);
+        }
+        let last = events.last().unwrap();
+        assert_eq!((last.files_checked, last.files_total), (2, 2));
+        assert_eq!((last.bytes_checked, last.bytes_total), (10, 10));
+        assert_eq!(last.missing, 1);
+        assert_eq!(last.corrupt, 0);
+        // Only ok.bin was hashed; the missing file's logical bytes are not.
+        assert_eq!(last.hashed_bytes, 4);
+        // The returned report is unchanged by progress reporting.
+        assert!(!report.intact);
+        assert_eq!(report.total_files, 2);
+        assert_eq!(report.missing, vec!["missing.bin"]);
+        assert_eq!(report.verified_bytes, 4);
     }
 }

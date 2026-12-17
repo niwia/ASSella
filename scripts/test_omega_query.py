@@ -62,6 +62,41 @@ elif mode == "echo_args":
     print(json.dumps({"argv": sys.argv[1:]}))
 elif mode == "verify_bad":
     print(json.dumps({"intact": False, "corrupt": ["x"]}))
+elif mode == "verify_stream":
+    for i in range(3):
+        print(json.dumps({
+            "event": "verify_progress",
+            "files_checked": i,
+            "files_total": 3,
+            "bytes_checked": i * 10,
+            "bytes_total": 30,
+            "hashed_bytes": i * 10,
+            "missing": 0,
+            "corrupt": 0,
+            "elapsed_ms": i * 100,
+        }), flush=True)
+        time.sleep(0.05)
+    print(json.dumps({
+        "event": "verify_result",
+        "report": {"intact": True, "ok_files": 3},
+    }), flush=True)
+elif mode == "verify_stream_no_result":
+    print(json.dumps({
+        "event": "verify_progress", "files_checked": 1, "files_total": 1,
+        "bytes_checked": 1, "bytes_total": 1, "hashed_bytes": 1,
+        "missing": 0, "corrupt": 0, "elapsed_ms": 1,
+    }), flush=True)
+elif mode == "verify_stream_bad_line":
+    print(json.dumps({
+        "event": "verify_progress", "files_checked": 0, "files_total": 1,
+        "bytes_checked": 0, "bytes_total": 1, "hashed_bytes": 0,
+        "missing": 0, "corrupt": 0, "elapsed_ms": 0,
+    }), flush=True)
+    print("{not json", flush=True)
+elif mode == "verify_stream_partial":
+    print(json.dumps({"event": "verify_result", "report": {"intact": True}}), flush=True)
+    sys.stdout.write('{"event": "verify_progress", "files_checked":')
+    sys.stdout.flush()
 elif mode == "read_stdin_until_cancel":
     for line in sys.stdin:
         try:
@@ -447,6 +482,99 @@ class OmegaQueryTest(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.error_kind, "cancelled")
         self.assertIn("--machine", self._recorded_argv())
+
+    def test_verify_streaming_progress_and_result(self):
+        seen = []
+        with self._env("verify_stream"):
+            result = omega_verify(
+                "/tmp/out",
+                [481],
+                manifest_files=["/tmp/481_222.manifest"],
+                on_progress=seen.append,
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        self.assertEqual(result.data, {"intact": True, "ok_files": 3})
+        self.assertEqual([e["files_checked"] for e in seen], [0, 1, 2])
+        self.assertTrue(all(e["event"] == "verify_progress" for e in seen))
+        self.assertIn("--progress", self._recorded_argv())
+
+    def test_verify_streaming_callback_exception_does_not_fail(self):
+        calls = []
+
+        def boom(event):
+            calls.append(event)
+            raise RuntimeError("ui exploded")
+
+        with self._env("verify_stream"):
+            result = omega_verify(
+                "/tmp/out",
+                [481],
+                manifest_files=["/tmp/481_222.manifest"],
+                on_progress=boom,
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        self.assertEqual(result.data, {"intact": True, "ok_files": 3})
+        self.assertEqual(len(calls), 3)
+
+    def test_verify_streaming_protocol_errors_are_invalid_json(self):
+        for mode in (
+            "verify_stream_no_result",
+            "verify_stream_bad_line",
+            "verify_stream_partial",
+        ):
+            with self._env(mode):
+                result = omega_verify(
+                    "/tmp/out",
+                    [481],
+                    manifest_files=["/tmp/481_222.manifest"],
+                    on_progress=lambda event: None,
+                    binary=self.fake,
+                )
+            self.assertFalse(result.ok, mode)
+            self.assertEqual(result.error_kind, "invalid_json", mode)
+
+    def test_verify_streaming_cancel_forwards_and_terminates(self):
+        cancel_event = threading.Event()
+        timer = threading.Timer(0.3, cancel_event.set)
+        with self._env("read_stdin_until_cancel"):
+            timer.start()
+            try:
+                result = omega_verify(
+                    "/tmp/out",
+                    [481],
+                    manifest_files=["/tmp/481_222.manifest"],
+                    cancel_event=cancel_event,
+                    on_progress=lambda event: None,
+                    binary=self.fake,
+                )
+            finally:
+                timer.cancel()
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_kind, "cancelled")
+        argv = self._recorded_argv()
+        self.assertIn("--machine", argv)
+        self.assertIn("--progress", argv)
+
+    def test_verify_without_progress_keeps_plain_json(self):
+        with self._env("verify_bad"):
+            result = omega_verify(
+                "/tmp/out",
+                [481],
+                manifest_files=["/tmp/481_222.manifest"],
+                binary=self.fake,
+            )
+        self.assertTrue(result.ok, result.detail)
+        self.assertEqual(result.data, {"intact": False, "corrupt": ["x"]})
+        with self._env("echo_args"):
+            omega_verify(
+                "/tmp/out",
+                [481],
+                manifest_files=["/tmp/481_222.manifest"],
+                binary=self.fake,
+            )
+        self.assertNotIn("--progress", self._recorded_argv())
 
     def test_plan_verify_timeout_defaults_and_override(self):
         import inspect
