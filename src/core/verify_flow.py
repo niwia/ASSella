@@ -244,19 +244,20 @@ def extract_bundle_token(zip_path: Any) -> Optional[str]:
     return None
 
 
-def get_live_depots(app_id: str, app_token: Optional[str] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def get_live_depots(app_id: str, app_token: Optional[str] = None, *, proxy_url=None, require_proxy=False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Live depot map via PICS with steamcmd fallback (force_refresh=True).
 
     Returns (depots, full_data). Both empty on total failure (OFFLINE).
     """
     try:
         from core.steam_api import get_depot_info_from_api
-        data = get_depot_info_from_api(str(app_id), app_token, force_refresh=True)
+        route = dict(proxy_url=proxy_url, require_proxy=require_proxy) if proxy_url or require_proxy else {}
+        data = get_depot_info_from_api(str(app_id), app_token, force_refresh=True, **route)
         if isinstance(data, dict) and isinstance(data.get("depots"), dict) and data["depots"]:
             return data["depots"], data
         logger.warning(f"[VerifyFlow] Live PICS+steamcmd returned no depots for AppID {app_id}")
     except Exception as e:
-        logger.warning(f"[VerifyFlow] Live depot lookup failed for AppID {app_id}: {e}")
+        logger.warning(f"[VerifyFlow] Live depot lookup failed for AppID {app_id}: {type(e).__name__}")
     return {}, {}
 
 
@@ -699,7 +700,8 @@ def resolve_verify_outcome(
         except Exception:
             token = None
 
-    live_depots, live_data = get_live_depots(app_id, token)
+    route = dict(proxy_url=proxy_url, require_proxy=require_proxy) if proxy_url or require_proxy else {}
+    live_depots, live_data = get_live_depots(app_id, token, **route)
     if not live_depots:
         return VerifyOutcome(
             OFFLINE, local_zip=local_zip, source_label=_bundle_source_label(fpath)
@@ -1364,6 +1366,8 @@ class VerifySession:
         self._local_zip = str(fpath)
         self._host = host
         self._resolver = resolver or resolve_verify_outcome
+        self._local_only = resolver is None and bool(game_data.get("_verify_local_only"))
+        self._route_live = resolver is None and bool(game_data.get("_require_proxy"))
         self._auditor = auditor
         self._audit_fail_closed = False
         self._audit_cancel_event: Optional[threading.Event] = None
@@ -1418,6 +1422,21 @@ class VerifySession:
     def _resolve_once(self) -> VerifyOutcome:
         try:
             install_path = self._game_data.get("install_path")
+            if self._local_only:
+                return VerifyOutcome(ERROR, error="Live Steam metadata is disabled by Stealth settings.")
+            if self._route_live:
+                from core.tasks.smart_update_task import acquire_preparation_proxy, release_preparation_proxy
+
+                proxy, manager, _ = acquire_preparation_proxy(True)
+                try:
+                    if self._finished or not proxy:
+                        return VerifyOutcome(ERROR, error="Verify route unavailable or cancelled.")
+                    return self._resolver(
+                        self._app_id, self._branch, self._local_zip, install_path,
+                        proxy_url=proxy, require_proxy=True,
+                    )
+                finally:
+                    release_preparation_proxy(manager)
             try:
                 params = inspect.signature(self._resolver).parameters
                 accepts_install_path = len(params) >= 4 or any(
@@ -1431,6 +1450,8 @@ class VerifySession:
                 )
             return self._resolver(self._app_id, self._branch, self._local_zip)
         except Exception as e:
+            if self._route_live:
+                return VerifyOutcome(ERROR, error="Proxied verification failed; no direct retry was attempted.")
             logger.error(
                 f"[VerifyFlow] Resolution failed for AppID {self._app_id}: {e}",
                 exc_info=True,

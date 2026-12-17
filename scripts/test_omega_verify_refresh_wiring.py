@@ -66,6 +66,27 @@ REFRESH_481 = [
 
 
 class VerifyRefreshWiringTests(unittest.TestCase):
+    def test_required_session_routes_metadata_and_releases_even_on_failure(self):
+        from core.verify_flow import VerifySession, OFFLINE, ERROR
+
+        proxy = "http://127.0.0.1:9999"
+        session = VerifySession("480", "public", "test", {"_require_proxy": True}, "missing.zip", host=None)
+        with (
+            patch("core.tasks.smart_update_task.acquire_preparation_proxy", return_value=(proxy, "lease", True)) as acquire,
+            patch("core.tasks.smart_update_task.release_preparation_proxy") as release,
+            patch("core.verify_flow.read_installed_gids", return_value={"481": "222"}),
+            patch("managers.depot_key_manager.DepotKeyManager.get_app_token", return_value=None),
+            patch("core.steam_api.get_depot_info_from_api", side_effect=RuntimeError("offline")) as lookup,
+        ):
+            self.assertEqual(session._resolve_once().kind, OFFLINE)
+            acquire.assert_called_once_with(True)
+            lookup.assert_called_once_with("480", None, force_refresh=True, proxy_url=proxy, require_proxy=True)
+            release.assert_called_once_with("lease")
+            acquire.side_effect = RuntimeError("no route")
+            self.assertEqual(session._resolve_once().kind, ERROR)
+            self.assertEqual(lookup.call_count, 1)
+            self.assertEqual(release.call_count, 1)
+
     def test_full_rust_refresh_splices_zip(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

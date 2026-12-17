@@ -2914,13 +2914,15 @@ class LibraryActionsMixin:
 
         game_data = dict(game_data)
         game_data["branch"] = branch
-        if job_require_proxy and not is_verify:
-            # Normal-update job snapshot (bool only, never a URL): the
-            # local-ZIP reuse branch below submits this game_data to the
-            # queue, whose parser reacquires under this flag. Verify keeps
-            # its own session policy and is deliberately not stamped here.
+        if job_require_proxy:
+            # Carry policy, never a tunnel URL, through Verify and queued repairs.
             game_data["_require_proxy"] = True
         if is_verify:
+            from utils.kuroko.categories import Category, is_category_masked
+
+            game_data["_verify_local_only"] = is_category_masked(
+                Category.LIVE_API, settings=getattr(self, "settings", None)
+            )
             game_data["_is_verify"] = True
             game_data["_operation"] = "verify"
         else:
@@ -3656,7 +3658,18 @@ class LibraryActionsMixin:
     def _download_manifest_async(self, app_id: str, game_data: dict, branch: str = "public") -> None:
         """Background task to download manifest."""
         try:
-            fpath, error = morrenus_api.download_manifest(app_id, branch=branch)
+            if game_data.get("_require_proxy"):
+                from core.tasks.smart_update_task import acquire_preparation_proxy, release_preparation_proxy
+
+                proxy, manager, _ = acquire_preparation_proxy(True)
+                try:
+                    fpath, error = morrenus_api.download_manifest(
+                        app_id, branch=branch, proxy_url=proxy, require_proxy=True
+                    )
+                finally:
+                    release_preparation_proxy(manager)
+            else:
+                fpath, error = morrenus_api.download_manifest(app_id, branch=branch)
             self.manifest_download_complete.emit(
                 str(fpath) if fpath else "", str(error) if error else "", game_data
             )
