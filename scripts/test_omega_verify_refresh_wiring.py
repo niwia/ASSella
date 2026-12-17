@@ -66,6 +66,21 @@ REFRESH_481 = [
 
 
 class VerifyRefreshWiringTests(unittest.TestCase):
+    def test_selector_lua_lookup_imports_only_requested_missing_keys(self):
+        from ui.dialogs.depot_selection._mixins.metadata import _refresh_missing_keys
+
+        old = "ab" * 32
+        new = "cd" * 32
+        lua = f'addappid(480)\naddappid(481,1,"{new}")\naddappid(482,1,"{new}")\naddappid(483,1,"{new}")'
+        with (patch("managers.depot_key_manager.DepotKeyManager") as manager,
+              patch("core.manifest_provider.download_lua", return_value=(lua, None)) as fetch):
+            db = manager.return_value
+            db.get_depot_keys.side_effect = [{"481": old}, {"481": old, "482": new}]
+            self.assertEqual(_refresh_missing_keys("480", "beta", {"481": "1", "482": "2"}),
+                             {"481": "1", "482": "2"})
+            fetch.assert_called_once_with("480", branch="beta", use_cache=False)
+            db.save_depot_keys.assert_called_once_with("480", {"482": new})
+
     def test_required_session_routes_metadata_and_releases_even_on_failure(self):
         from core.verify_flow import VerifySession, OFFLINE, ERROR
 

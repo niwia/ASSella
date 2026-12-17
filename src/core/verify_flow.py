@@ -929,6 +929,7 @@ def _read_depot_state(install_path, name):
         try:
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         except FileNotFoundError:
+            logger.debug("[VerifyFlow] No local %s in %s", name, dirname)
             return None
         finally:
             os.close(directory)

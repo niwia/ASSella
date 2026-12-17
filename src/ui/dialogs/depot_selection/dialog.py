@@ -266,27 +266,6 @@ class DepotSelectionDialog(
         self._kick_off_enrichment_check()
         self._start_edition_prefetch()
 
-    def get_selected_depots(self):
-        if getattr(self, "_injection_only", False):
-            return []
-        selected = []
-        for i in range(self.table_widget.rowCount()):
-            id_item = self.table_widget.item(i, 0)
-            if id_item is None:
-                continue
-            role = id_item.data(Qt.ItemDataRole.UserRole + 2)
-            if role in ("missing", "expander", "unreleased", "dlc_base_locked"):
-                continue
-            # Exclude depotless DlcData items from download queue
-            is_depotless = bool(id_item.data(Qt.ItemDataRole.UserRole + 21))
-            if is_depotless:
-                continue
-            if id_item.checkState() == Qt.CheckState.Checked:
-                depot_id = str(id_item.data(Qt.ItemDataRole.UserRole) or "").strip()
-                if depot_id and depot_id not in selected:
-                    selected.append(depot_id)
-        return selected
-
     def get_selected_dlc_data(self) -> Dict[str, str]:
         """Returns {dlc_app_id: dlc_name} for checked DLC rows in Col 0."""
         checked = {}

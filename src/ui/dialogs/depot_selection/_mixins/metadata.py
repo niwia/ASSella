@@ -19,6 +19,32 @@ from ui.dialogs.themed_message_box import ThemedMessageBox
 logger = logging.getLogger(__name__)
 
 
+def _refresh_missing_keys(app_id, branch, targets):
+    """User-requested lookup for providers without a searchable key index."""
+    from core.manifest_provider import download_lua
+    from core.tasks.process_zip_task import ProcessZipTask
+    from core.verify_flow import _has_usable_key
+    from managers.depot_key_manager import DepotKeyManager
+
+    manager = DepotKeyManager()
+    before = manager.get_depot_keys(app_id) or {}
+    missing = {did for did in targets if not _has_usable_key(before, did)}
+    if missing:
+        text, error = download_lua(app_id, branch=branch, use_cache=False)
+        if error or not text:
+            raise ValueError("Provider key lookup unavailable")
+        parsed = {}
+        ProcessZipTask._parse_lua(text, parsed, expected_appid=app_id)
+        if str(parsed.get("appid")) != app_id:
+            raise ValueError("Mismatched provider response")
+        candidates = {did: info.get("key") for did, info in parsed.get("depots", {}).items()}
+        new = {did: candidates[did] for did in missing if _has_usable_key(candidates, did)}
+        if new and not manager.save_depot_keys(app_id, new):
+            raise ValueError("Could not save depot keys")
+    keys = manager.get_depot_keys(app_id) or {}
+    return {did: gid for did, gid in targets.items() if _has_usable_key(keys, did)}
+
+
 class DepotMetadataMixin:
     """Cached and background depot metadata, plus recovery of depots missing from the bundle."""
 
@@ -173,6 +199,36 @@ class DepotMetadataMixin:
         if hasattr(self, "table_widget") and self.table_widget:
             self.table_widget.viewport().update()
 
+    def _refresh_missing_keys_async(self):
+        import threading
+        from utils.kuroko.categories import Category, is_category_masked
+
+        if self._require_proxy or is_category_masked(Category.THIRD_PARTY, settings=self._settings):
+            return
+        targets = {}
+        for did in self.missing_hubcap_depots:
+            info = self.missing_depots_info.get(str(did), {})
+            gid = str(info.get("manifest_id") or info.get("gid") or "")
+            if gid.isdecimal() and 0 < int(gid) < 2**64:
+                targets[str(did)] = gid
+        app_id, branch = str(self.app_id), self.branch or "public"
+        self.refresh_keys_btn.setEnabled(False)
+        self.refresh_keys_btn.setText("Checking keys…")
+
+        def work():
+            try:
+                recovered = _refresh_missing_keys(app_id, branch, targets)
+                result = "Keys refreshed" if recovered else "No new keys"
+            except Exception as exc:
+                logger.warning("Depot key refresh failed for %s: %s", app_id, type(exc).__name__)
+                recovered, result = {}, "Key lookup failed"
+            try:
+                self._missing_contents_checked_signal.emit({"recovered": recovered, "refresh": result})
+            except RuntimeError:
+                logger.debug("Selector closed before key refresh completed")
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _check_missing_contents_async(self):
         """Asynchronously checks provider /contents (0-quota) in the background to see if missing depots are now available."""
         if not self.missing_hubcap_depots:
@@ -180,7 +236,7 @@ class DepotMetadataMixin:
 
         from utils.kuroko.categories import Category, is_category_masked
 
-        if is_category_masked(
+        if getattr(self, "_require_proxy", False) or is_category_masked(
             Category.THIRD_PARTY, settings=getattr(self, "_settings", None)
         ):
             # Optional recovery discovery stays local-only under a masked
@@ -192,11 +248,8 @@ class DepotMetadataMixin:
                 self._spinner_timer.stop()
             return
 
-        from core.manifest_provider import providers_with, Capability
-        # Ask the registry, not the configured id: `auto` resolves to the bundle
-        # provider, which may have no /contents endpoint even though the facade
-        # would happily answer from another one (or from the cached ZIP).
-        if not providers_with(Capability.CONTENTS):
+        from core.manifest_provider import active_provider_supports, Capability
+        if not active_provider_supports(Capability.CONTENTS):
             return
 
         self._is_checking_missing_contents = True
@@ -274,7 +327,9 @@ class DepotMetadataMixin:
                                     for f_did, f_ddata in parsed_fresh["depots"].items():
                                         f_did_str = str(f_did)
                                         if f_did_str in target_dids:
-                                            self.depots[f_did_str] = f_ddata
+                                            from core.verify_flow import _has_usable_key
+                                            if not _has_usable_key(cached_keys, f_did_str):
+                                                continue
                                             f_mid = f_ddata.get("manifest_id")
                                             if not f_mid and isinstance(f_ddata.get("manifests"), dict):
                                                 f_mid = (f_ddata["manifests"].get(branch_str) or f_ddata["manifests"].get("public") or {}).get("gid")
@@ -335,6 +390,8 @@ class DepotMetadataMixin:
             recovered = payload or {}
             key_states = {}
 
+        if isinstance(payload, dict) and payload.get("refresh"):
+            self.refresh_keys_btn.setText(payload["refresh"])
         if recovered:
             self._on_missing_depots_recovered(recovered)
 
@@ -371,10 +428,10 @@ class DepotMetadataMixin:
                         )
                     elif hubcap_status == "missing_key":
                         tag = "[No Key]"
-                        tip = f"Depot {did_str} has a manifest on Hubcap but lacks an AES decryption key. It cannot be downloaded."
+                        tip = f"Depot {did_str} has no usable cached key. It cannot be downloaded."
                     else:
                         tag = "[Missing]"
-                        tip = "Checked: Hubcap does not know this depot yet"
+                        tip = "The configured provider did not supply this depot."
 
                     base_cfg = self._build_config_text(did_str, minfo)
                     cfg_text = f"{tag}  {base_cfg}"

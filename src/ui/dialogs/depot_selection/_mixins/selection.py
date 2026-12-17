@@ -61,6 +61,27 @@ class _EditionResolveThread(QThread):
 class SelectionMixin:
     """Everything that ticks or unticks rows, including the presets and DLC-only mode."""
 
+    def get_selected_depots(self):
+        if getattr(self, "_injection_only", False):
+            return []
+        selected = []
+        for i in range(self.table_widget.rowCount()):
+            id_item = self.table_widget.item(i, 0)
+            if id_item is None:
+                continue
+            role = id_item.data(Qt.ItemDataRole.UserRole + 2)
+            if role in ("missing", "expander", "unreleased", "dlc_base_locked"):
+                continue
+            # Exclude depotless DlcData items from download queue
+            is_depotless = bool(id_item.data(Qt.ItemDataRole.UserRole + 21))
+            if is_depotless:
+                continue
+            if id_item.checkState() == Qt.CheckState.Checked:
+                depot_id = str(id_item.data(Qt.ItemDataRole.UserRole) or "").strip()
+                if depot_id and depot_id not in selected:
+                    selected.append(depot_id)
+        return selected
+
     def _apply_dlc_auto_selection(self):
         """
         Auto-selects DLC depots when DLC-only mode is active.

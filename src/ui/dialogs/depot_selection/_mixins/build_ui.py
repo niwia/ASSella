@@ -384,6 +384,17 @@ class BuildUIMixin:
         if self.missing_hubcap_depots:
             self._resolve_missing_depots_info()
             self._check_missing_contents_async()
+            if not getattr(self, "_require_proxy", False):
+                from core.manifest_provider import active_provider_supports, Capability
+                from utils.kuroko.categories import Category, is_category_masked
+
+                if (not is_category_masked(Category.THIRD_PARTY, settings=getattr(self, "_settings", None))
+                        and not active_provider_supports(Capability.CONTENTS)
+                        and active_provider_supports(Capability.LUA_SCRIPT)):
+                    self.refresh_keys_btn = QPushButton("Check missing keys")
+                    self.refresh_keys_btn.setToolTip("Ask the configured provider once for missing depot keys.")
+                    self.refresh_keys_btn.clicked.connect(self._refresh_missing_keys_async)
+                    layout.addWidget(self.refresh_keys_btn)
 
         self._fetch_header_image(self.app_id)
 
