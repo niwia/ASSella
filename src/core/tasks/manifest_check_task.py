@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 # to trust for update comparison. Default: 7 days.
 _LUA_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
 
+# End-to-end budget for the hybrid (auto) PICS leg: one Rust omega attempt,
+# no Python worker wait or fallback.
+_HYBRID_PICS_BUDGET_S = 20.0
+
 
 def _is_network_available() -> bool:
     """Attempt the check unless connectivity is confirmed hard-down.
@@ -516,13 +520,6 @@ class ManifestCheckTask(QObject):
                     if batched_get_product_info is None:
                         return {}
                     try:
-                        from core.steam_api import STEAM_WORKER_STARTUP_TIMEOUT, get_steam_worker
-                        _worker = get_steam_worker()
-                        _ready = _worker._started_evt.wait(timeout=STEAM_WORKER_STARTUP_TIMEOUT)
-                        if not (_ready and getattr(_worker.client, "connected", False) and getattr(_worker.client, "logged_on", False)):
-                            logger.debug("Auto-hybrid Steam PICS worker not logged on; relying silently on SteamCMD.")
-                            return {}
-
                         def on_pics_progress(current_fetched, total_to_fetch):
                             progress_val = min(total_games, int(current_fetched * total_games / max(1, total_to_fetch)))
                             self.progress.emit(progress_val, total_games)
@@ -535,6 +532,8 @@ class ManifestCheckTask(QObject):
                             is_cancelled=lambda: not self._is_running,
                             request_timeout=10,
                             on_progress=on_pics_progress,
+                            total_timeout=_HYBRID_PICS_BUDGET_S,
+                            omega_only=True,
                         )
                     except Exception as pics_err:
                         logger.debug(f"Auto-hybrid Steam PICS fetch error: {pics_err}")
@@ -630,48 +629,26 @@ class ManifestCheckTask(QObject):
             else:
                 # Primary: Live Steam PICS client (Direct from Valve, authoritative, zero stale cache)
                 if batched_get_product_info is not None:
-                    _worker_ok = False
                     try:
-                        from core.steam_api import STEAM_WORKER_STARTUP_TIMEOUT, get_steam_worker
-                        _worker = get_steam_worker()
-                        _ready = _worker._started_evt.wait(timeout=STEAM_WORKER_STARTUP_TIMEOUT)
-                        _worker_ok = (
-                            _ready
-                            and _worker.client is not None
-                            and getattr(_worker.client, "connected", False)
-                            and getattr(_worker.client, "logged_on", False)
+                        logger.info(f"Starting live Steam PICS primary batch check for {len(appid_list)} games...")
+                        def on_pics_progress(current_fetched, total_to_fetch):
+                            progress_val = min(total_games, int(current_fetched * total_games / max(1, total_to_fetch)))
+                            self.progress.emit(progress_val, total_games)
+
+                        batched_results = batched_get_product_info(
+                            appid_list,
+                            access_tokens=access_tokens,
+                            batch_size=50,
+                            rate_limit_delay=0.15,
+                            is_cancelled=lambda: not self._is_running,
+                            request_timeout=10,
+                            on_progress=on_pics_progress,
                         )
-                        if _worker_ok:
-                            logger.info("Steam PICS worker pre-warmed and logged on — starting batch check.")
-                        else:
-                            logger.debug(
-                                "Steam PICS worker not logged on; seamlessly falling back to SteamCMD REST API."
-                            )
-                    except Exception as _pw_err:
-                        logger.debug(f"Steam PICS worker pre-warm failed: {_pw_err}")
-                        _worker_ok = False
-
-                    if _worker_ok:
-                        try:
-                            logger.info(f"Starting live Steam PICS primary batch check for {len(appid_list)} games...")
-                            def on_pics_progress(current_fetched, total_to_fetch):
-                                progress_val = min(total_games, int(current_fetched * total_games / max(1, total_to_fetch)))
-                                self.progress.emit(progress_val, total_games)
-
-                            batched_results = batched_get_product_info(
-                                appid_list,
-                                access_tokens=access_tokens,
-                                batch_size=50,
-                                rate_limit_delay=0.15,
-                                is_cancelled=lambda: not self._is_running,
-                                request_timeout=10,
-                                on_progress=on_pics_progress,
-                            )
-                        except BaseException as pics_err:
-                            if isinstance(pics_err, (KeyboardInterrupt, SystemExit)):
-                                raise
-                            logger.debug(f"Steam PICS batch fetch error: {pics_err}")
-                            batched_results = {}
+                    except BaseException as pics_err:
+                        if isinstance(pics_err, (KeyboardInterrupt, SystemExit)):
+                            raise
+                        logger.debug(f"Steam PICS batch fetch error: {pics_err}")
+                        batched_results = {}
 
                 # Robust Fallback: SteamCMD REST API for any missing, unresolved, or failed games
                 missing_appids = [aid for aid in appid_list if str(aid) not in batched_results]
