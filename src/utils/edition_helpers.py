@@ -274,6 +274,33 @@ def fetch_store_packages(app_id: str, timeout: float = 6.0) -> List[Dict[str, An
 _PACKAGE_CONTENTS_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
+def _cache_package_contents(pid_key: Any, pdata: Any) -> None:
+    """Store one PICS package payload (appids/depotids) in the contents cache."""
+    if not isinstance(pdata, dict):
+        return
+    pid_str = str(pid_key)
+    # Extract appids
+    raw_apps = pdata.get("appids", {})
+    appids_set = set()
+    if isinstance(raw_apps, dict):
+        appids_set = {str(a) for a in raw_apps.values() if str(a).isdigit()}
+    elif isinstance(raw_apps, (list, tuple)):
+        appids_set = {str(a) for a in raw_apps if str(a).isdigit()}
+
+    # Extract depotids
+    raw_depots = pdata.get("depotids", {})
+    depotids_set = set()
+    if isinstance(raw_depots, dict):
+        depotids_set = {str(d) for d in raw_depots.values() if str(d).isdigit()}
+    elif isinstance(raw_depots, (list, tuple)):
+        depotids_set = {str(d) for d in raw_depots if str(d).isdigit()}
+
+    _PACKAGE_CONTENTS_CACHE[pid_str] = {
+        "appids": appids_set,
+        "depotids": depotids_set,
+    }
+
+
 def fetch_package_contents_batch(package_ids: List[int], timeout: float = 6.0) -> Dict[str, Dict[str, Any]]:
     """Query Steam PICS for package details (appids and depotids) for a list of package IDs.
 
@@ -287,47 +314,51 @@ def fetch_package_contents_batch(package_ids: List[int], timeout: float = 6.0) -
 
     missing_pids = [int(p) for p in package_ids if str(p) not in _PACKAGE_CONTENTS_CACHE]
     if missing_pids:
+        # Rust-first: one omega pics call can fill several packages without
+        # the shared Python CM client. Any failure falls through to it.
         try:
-            from core.steam_api import _execute_pics_product_info, get_steam_worker
-            worker = get_steam_worker()
-            res = _execute_pics_product_info(worker, packages=missing_pids, timeout=timeout)
-            _pics_timeout_logged = False
-            if res and isinstance(res, dict):
-                pkgs_data = res.get("packages", {})
-                for pid_key, pdata in pkgs_data.items():
-                    if not isinstance(pdata, dict):
-                        continue
-                    pid_str = str(pid_key)
-                    # Extract appids
-                    raw_apps = pdata.get("appids", {})
-                    appids_set = set()
-                    if isinstance(raw_apps, dict):
-                        appids_set = {str(a) for a in raw_apps.values() if str(a).isdigit()}
-                    elif isinstance(raw_apps, (list, tuple)):
-                        appids_set = {str(a) for a in raw_apps if str(a).isdigit()}
+            from core.omega_query import omega_pics
 
-                    # Extract depotids
-                    raw_depots = pdata.get("depotids", {})
-                    depotids_set = set()
-                    if isinstance(raw_depots, dict):
-                        depotids_set = {str(d) for d in raw_depots.values() if str(d).isdigit()}
-                    elif isinstance(raw_depots, (list, tuple)):
-                        depotids_set = {str(d) for d in raw_depots if str(d).isdigit()}
-
-                    _PACKAGE_CONTENTS_CACHE[pid_str] = {
-                        "appids": appids_set,
-                        "depotids": depotids_set,
-                    }
+            omega_res = omega_pics(
+                [],
+                packages=missing_pids,
+                follow_depotfromapp=False,
+                timeout=max(float(timeout), 8.0),
+            )
         except (KeyboardInterrupt, SystemExit):
             raise
-        except _PICS_TIMEOUT_TYPES as e:
-            _degrade_on_pics_timeout(e, missing_pids)
-        except Exception as e:
-            logger.debug(f"[EditionHelpers] Failed to query PICS for package contents {missing_pids}: {e}")
         except BaseException as e:
-            # Other BaseException-derived timeouts (gevent variants that are
-            # not Exception subclasses): same degrade-to-partial path.
-            _degrade_on_pics_timeout(e, missing_pids)
+            logger.debug(f"[EditionHelpers] omega package query failed for {missing_pids}: {e}")
+            omega_res = None
+        if omega_res is not None and omega_res.ok and isinstance(omega_res.data, dict):
+            _pics_timeout_logged = False
+            pkgs_data = omega_res.data.get("packages", {})
+            if isinstance(pkgs_data, dict):
+                for pid_key, pdata in pkgs_data.items():
+                    _cache_package_contents(pid_key, pdata)
+            missing_pids = [p for p in missing_pids if str(p) not in _PACKAGE_CONTENTS_CACHE]
+
+        if missing_pids:
+            try:
+                from core.steam_api import _execute_pics_product_info, get_steam_worker
+
+                worker = get_steam_worker()
+                res = _execute_pics_product_info(worker, packages=missing_pids, timeout=timeout)
+                _pics_timeout_logged = False
+                if res and isinstance(res, dict):
+                    pkgs_data = res.get("packages", {})
+                    for pid_key, pdata in pkgs_data.items():
+                        _cache_package_contents(pid_key, pdata)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except _PICS_TIMEOUT_TYPES as e:
+                _degrade_on_pics_timeout(e, missing_pids)
+            except Exception as e:
+                logger.debug(f"[EditionHelpers] Failed to query PICS for package contents {missing_pids}: {e}")
+            except BaseException as e:
+                # Other BaseException-derived timeouts (gevent variants that are
+                # not Exception subclasses): same degrade-to-partial path.
+                _degrade_on_pics_timeout(e, missing_pids)
 
     result = {}
     for p in package_ids:

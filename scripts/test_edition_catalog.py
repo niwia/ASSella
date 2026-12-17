@@ -330,6 +330,16 @@ def main() -> int:
     else:
         print("  [skip] raw PICS proto unavailable in this environment")
 
+    # The package-contents sections below mock the Python PICS worker; stub
+    # the Rust omega attempt so no subprocess or network is touched (a miss
+    # simply degrades to the mocked worker path).
+    import core.omega_query as _omega_query
+    from core.omega_query import OmegaQueryResult as _OmegaQueryResult
+
+    _omega_query.omega_pics = lambda *args, **kwargs: _OmegaQueryResult(
+        ok=False, error_kind="binary_missing", detail="omega disabled in test"
+    )
+
     class _FakeWorker:
         def __init__(self):
             self.calls = []
