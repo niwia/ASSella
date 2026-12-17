@@ -155,16 +155,22 @@ class TestRustFirst(WorkerPathMixin, unittest.TestCase):
         self.assertEqual(out, {})
         mock_exec.assert_not_called()
 
-    def test_access_token_skips_rust_entirely(self):
+    def test_numeric_access_token_queries_rust_first(self):
         sentinel, execute = self._patch_worker()
         with patch.object(sa, "SteamClient", object()), \
              patch.object(sa, "get_steam_worker", return_value=sentinel), \
              patch.object(sa, "_execute_pics_product_info", execute), \
-             patch.object(sa, "omega_pics") as mock_omega:
+             patch.object(
+                 sa, "omega_pics",
+                 return_value=OmegaQueryResult(ok=False, error_kind="timeout"),
+             ) as mock_omega:
             out = sa._fetch_with_steam_client(480, access_token="12345")
-        mock_omega.assert_not_called()
+        mock_omega.assert_called_once()
+        self.assertEqual(
+            mock_omega.call_args.kwargs["access_tokens"], {480: 12345}
+        )
         execute.assert_called_once()
-        args, kwargs = execute.call_args
+        args, _kwargs = execute.call_args
         self.assertIs(args[0], sentinel)
         self.assertEqual(args[1], [{"appid": 480, "access_token": 12345}])
         self.assertEqual(out["name"], "Spacewar")

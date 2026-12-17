@@ -1407,8 +1407,9 @@ def _fetch_with_steam_client(
     The shared client connection cannot be routed per-request, so under an
     explicit proxy route this refuses (returns {}) instead of querying CM
     outside the job's proxy — callers use the SteamCMD HTTP path instead.
-    The Rust ``pics`` subcommand (proxy-capable, anonymous) is tried first
-    for tokenless calls; only a miss falls through to the refusal above.
+    The Rust ``pics`` subcommand (proxy-capable, anonymous) is tried first;
+    a numeric access token is forwarded to it over stdin. Only a miss falls
+    through to the refusal/Python path above.
     """
     try:
         proxy_url = _normalize_route(proxy_url, require_proxy, "live Steam CM/PICS lookup")
@@ -1425,17 +1426,26 @@ def _fetch_with_steam_client(
             return {}
 
         app_data = None
-        # Rust-first: the omega_factor `pics` subcommand needs no access
-        # token and can honor proxy routes the shared Python CM client
-        # cannot. Token callers keep the Python path untouched below.
-        if not access_token:
+        # Rust-first: the omega_factor `pics` subcommand can honor proxy
+        # routes the shared Python CM client cannot; a numeric access token
+        # is forwarded to it over stdin. Non-numeric tokens keep the Python
+        # path below, which is the only one that can send them.
+        token_int = None
+        if access_token:
             try:
-                res = omega_pics(
-                    [int_app_id],
-                    proxy=proxy_url,
-                    require_proxy=require_proxy,
-                    timeout=45,
-                )
+                token_int = int(access_token)
+            except (ValueError, TypeError):
+                token_int = None
+        if not access_token or token_int is not None:
+            omega_kwargs = {
+                "proxy": proxy_url,
+                "require_proxy": require_proxy,
+                "timeout": 45,
+            }
+            if token_int is not None:
+                omega_kwargs["access_tokens"] = {int_app_id: token_int}
+            try:
+                res = omega_pics([int_app_id], **omega_kwargs)
             except Exception as e:
                 logger.debug(
                     f"[SteamAPI] omega pics helper failed ({_redact(e)}); "
@@ -1771,6 +1781,92 @@ def _parse_web_api_response(app_id, data):
     }
 
 
+def _summarize_product_info_result(cleaned_result, int_appids) -> Dict[str, dict]:
+    """Map parsed PICS product info onto the per-app summary callers consume.
+
+    Shared by the Python worker loop and the Rust omega path so both
+    transports produce identical fields - including the empty/missing
+    ``app_data`` edge behavior (an entry with empty fields, not a skipped app).
+    """
+    apps_data = cleaned_result.get("apps", {}) if isinstance(cleaned_result, dict) else {}
+    summary: Dict[str, dict] = {}
+    for int_appid in int_appids:
+        appid_str = str(int_appid)
+        app_data = apps_data.get(appid_str, {})
+        build_id = None
+        app_name = None
+        time_updated = None
+
+        # Parse the app data
+        depot_info = {}
+        depots = {}
+        branches = {}
+        if app_data:
+            app_name = app_data.get("common", {}).get("name")
+            try:
+                public_branch = (
+                    app_data.get("depots", {})
+                    .get("branches", {})
+                    .get("public", {})
+                )
+                if isinstance(public_branch, dict):
+                    build_id = public_branch.get("buildid")
+                    time_updated = public_branch.get("timeupdated")
+            except AttributeError:
+                pass
+
+            depots = app_data.get("depots", {}) if isinstance(app_data.get("depots"), dict) else {}
+            branches = depots.get("branches", {}) if isinstance(depots.get("branches"), dict) else {}
+
+            for depot_id, depot_data in depots.items():
+                if not isinstance(depot_data, dict):
+                    continue
+                config = depot_data.get("config", {})
+                manifests = depot_data.get("manifests", {})
+                manifest_public = manifests.get("public", {})
+
+                manifest_id = (
+                    manifest_public.get("gid")
+                    if isinstance(manifest_public, dict)
+                    else manifest_public
+                )
+
+                dlc_appid = depot_data.get("dlcappid")
+                depot_info[depot_id] = {
+                    "name": depot_data.get("name"),
+                    "oslist": config.get("oslist"),
+                    "osarch": config.get("osarch") or depot_data.get("osarch"),
+                    "language": config.get("language"),
+                    "steamdeck": config.get("steamdeck") == "1",
+                    "size": None,
+                    "manifest_id": manifest_id,
+                    "manifests": depot_data.get("manifests"),
+                    "dlcappid": str(dlc_appid) if dlc_appid is not None else None,
+                    "is_dlc": bool(dlc_appid),
+                }
+
+        summary[appid_str] = {
+            "depots": depot_info,
+            "branches": branches,
+            "installdir": app_data.get("config", {}).get("installdir") if app_data else None,
+            "header_url": (
+                ImageFetcher.get_header_image_url(int_appid)
+                if app_data
+                else None
+            ),
+            "buildid": build_id,
+            "timeupdated": time_updated,
+            "name": app_name,
+            "listofdlc": (
+                app_data.get("extended", {}).get("listofdlc", "")
+                or app_data.get("common", {}).get("listofdlc", "")
+                or app_data.get("listofdlc", "")
+            ) if app_data else "",
+            "hasdepotsindlc": depots.get("hasdepotsindlc") in (1, "1", True),
+        }
+    return summary
+
+
 def batched_get_product_info(
     appid_list,
     access_tokens=None,
@@ -1782,12 +1878,20 @@ def batched_get_product_info(
     *,
     proxy_url: Optional[str] = None,
     require_proxy: bool = False,
+    total_timeout: Optional[float] = None,
+    omega_only: bool = False,
 ):
     """Batched live CM/PICS lookup on the shared client.
 
     The shared client cannot be routed per-request, so under an explicit
     proxy route this refuses before any CM traffic and returns {} — callers
     use :func:`batched_fetch_steamcmd_info` with the same kwargs instead.
+
+    The Rust ``omega_factor pics`` path is tried first (one call for the
+    whole list; access tokens go over stdin) and needs no shared client.
+    ``total_timeout`` bounds that call (default: twice ``request_timeout``,
+    at least 20s) and ``omega_only`` returns {} instead of falling back to
+    the Python worker when it misses.
     """
     try:
         proxy_url = _normalize_route(proxy_url, require_proxy, "batched live Steam CM/PICS lookup")
@@ -1808,6 +1912,81 @@ def batched_get_product_info(
 
     if not appid_list:
         logger.warning("Empty appid_list provided to batched_get_product_info")
+        return {}
+
+    # Omega-first: one Rust PICS call for the whole list needs no shared
+    # Python client. Any miss falls through to the batched Python loop below
+    # unchanged (or returns {} when the caller asked for omega only).
+    if is_cancelled and is_cancelled():
+        return {}
+
+    omega_int_appids = []
+    for appid in appid_list:
+        try:
+            omega_int_appids.append(int(appid))
+        except (ValueError, TypeError):
+            logger.error(f"Invalid AppID: '{appid}'")
+
+    if omega_int_appids:
+        omega_tokens = {}
+        tokens_usable = True
+        for int_appid in omega_int_appids:
+            token = access_tokens.get(str(int_appid))
+            if token is None:
+                continue
+            try:
+                token_int = int(token)
+            except (ValueError, TypeError):
+                tokens_usable = False
+                break
+            if isinstance(token, bool) or token_int < 0:
+                tokens_usable = False
+                break
+            omega_tokens[int_appid] = token_int
+
+        if not tokens_usable:
+            logger.debug(
+                "[SteamAPI] Unusable access token for omega pics batch; "
+                "using the Python PICS path."
+            )
+        else:
+            omega_timeout = (
+                total_timeout
+                if total_timeout is not None
+                else max(20.0, float(request_timeout or 15) * 2)
+            )
+            res = None
+            try:
+                res = omega_pics(
+                    omega_int_appids,
+                    access_tokens=omega_tokens or None,
+                    follow_depotfromapp=False,
+                    timeout=omega_timeout,
+                )
+            except Exception as e:
+                logger.debug(
+                    f"[SteamAPI] omega pics batch failed ({_redact(e)}); "
+                    "falling back to Python PICS."
+                )
+            if res is not None and res.ok and isinstance(res.data, dict):
+                logger.debug(
+                    f"[SteamAPI] omega pics batch resolved {len(omega_int_appids)} appid(s)."
+                )
+                summary = _summarize_product_info_result(res.data, omega_int_appids)
+                if on_progress:
+                    try:
+                        on_progress(len(appid_list), len(appid_list))
+                    except Exception:
+                        pass
+                return summary
+            if res is not None:
+                logger.debug(
+                    f"[SteamAPI] omega pics batch miss kind={res.error_kind} "
+                    f"detail={res.detail}; falling back to Python PICS."
+                )
+        if omega_only:
+            return {}
+    elif omega_only:
         return {}
 
     logger.info(
@@ -1871,83 +2050,9 @@ def batched_get_product_info(
                 # Process results
                 if result and isinstance(result, dict):
                     cleaned_result = json.loads(json.dumps(result, default=str))
-                    apps_data = cleaned_result.get("apps", {})
-
-                    for int_appid in int_appids:
-                        appid_str = str(int_appid)
-                        app_data = apps_data.get(appid_str, {})
-                        build_id = None
-                        app_name = None
-                        time_updated = None
-
-                        # Parse the app data
-                        depot_info = {}
-                        depots = {}
-                        branches = {}
-                        if app_data:
-                            app_data.get("config", {}).get("installdir")
-                            app_name = app_data.get("common", {}).get("name")
-                            try:
-                                public_branch = (
-                                    app_data.get("depots", {})
-                                    .get("branches", {})
-                                    .get("public", {})
-                                )
-                                if isinstance(public_branch, dict):
-                                    build_id = public_branch.get("buildid")
-                                    time_updated = public_branch.get("timeupdated")
-                            except AttributeError:
-                                pass
-
-                            depots = app_data.get("depots", {}) if isinstance(app_data.get("depots"), dict) else {}
-                            branches = depots.get("branches", {}) if isinstance(depots.get("branches"), dict) else {}
-
-                            for depot_id, depot_data in depots.items():
-                                if not isinstance(depot_data, dict):
-                                    continue
-                                config = depot_data.get("config", {})
-                                manifests = depot_data.get("manifests", {})
-                                manifest_public = manifests.get("public", {})
-
-                                manifest_id = (
-                                    manifest_public.get("gid")
-                                    if isinstance(manifest_public, dict)
-                                    else manifest_public
-                                )
-
-                                dlc_appid = depot_data.get("dlcappid")
-                                depot_info[depot_id] = {
-                                    "name": depot_data.get("name"),
-                                    "oslist": config.get("oslist"),
-                                    "osarch": config.get("osarch") or depot_data.get("osarch"),
-                                    "language": config.get("language"),
-                                    "steamdeck": config.get("steamdeck") == "1",
-                                    "size": None,
-                                    "manifest_id": manifest_id,
-                                    "manifests": depot_data.get("manifests"),
-                                    "dlcappid": str(dlc_appid) if dlc_appid is not None else None,
-                                    "is_dlc": bool(dlc_appid),
-                                }
-
-                        all_results[appid_str] = {
-                            "depots": depot_info,
-                            "branches": branches,
-                            "installdir": app_data.get("config", {}).get("installdir") if app_data else None,
-                            "header_url": (
-                                ImageFetcher.get_header_image_url(int_appid)
-                                if app_data
-                                else None
-                            ),
-                            "buildid": build_id,
-                            "timeupdated": time_updated,
-                            "name": app_name,
-                            "listofdlc": (
-                                app_data.get("extended", {}).get("listofdlc", "")
-                                or app_data.get("common", {}).get("listofdlc", "")
-                                or app_data.get("listofdlc", "")
-                            ) if app_data else "",
-                            "hasdepotsindlc": depots.get("hasdepotsindlc") in (1, "1", True),
-                        }
+                    all_results.update(
+                        _summarize_product_info_result(cleaned_result, int_appids)
+                    )
                 batch_success = True
                 break
 
