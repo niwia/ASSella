@@ -26,7 +26,9 @@ render its prompts and submit the resulting bundle.
 """
 
 import inspect
+import json
 import logging
+import stat
 import os
 import re
 import tempfile
@@ -877,6 +879,27 @@ def _audit_strs(value) -> Tuple[str, ...]:
     return ()
 
 
+def _read_depot_state(install_path, name):
+    """Read a private cache member without following directory or leaf symlinks."""
+    for dirname in (".DepotDownloader", ".depotdownloader"):
+        try:
+            directory = os.open(Path(install_path) / dirname, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except FileNotFoundError:
+            return None
+        finally:
+            os.close(directory)
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("unsafe depot state file")
+            return fh.read()
+    return None
+
+
 def run_readonly_verify_audit(
     app_id,
     install_path,
@@ -917,14 +940,16 @@ def run_readonly_verify_audit(
                 return None
             manifest_files = []
             with zipfile.ZipFile(local_zip) as zf:
-                names = set(zf.namelist())
+                members = {}
+                for entry in zf.infolist():
+                    base = entry.filename.rsplit("/", 1)[-1]
+                    if base.endswith(".manifest"):
+                        if base in members:
+                            raise ValueError("duplicate manifest in audit bundle")
+                        members[base] = entry
                 for did, gid in targets:
                     member = f"{did}_{gid}.manifest"
-                    data = zf.read(member) if member in names else None
-                    if data is None:
-                        fallback = Path(install_path) / ".DepotDownloader" / member
-                        if fallback.is_file():
-                            data = fallback.read_bytes()
+                    data = zf.read(members[member]) if member in members else _read_depot_state(install_path, member)
                     if data is None:
                         logger.debug(
                             f"[VerifyFlow] Audit unavailable for AppID {app_id}: "
@@ -1041,8 +1066,8 @@ def run_readonly_verify_audit(
 def read_snapshot_zip_gids(zip_path) -> Dict[str, str]:
     """Map depot_id -> manifest GID from a pinned snapshot bundle's members.
 
-    Members are matched by basename (``{did}_{gid}.manifest``), first
-    member wins per depot. Missing/unreadable/non-zip input yields ``{}``
+    Members are matched by basename (``{did}_{gid}.manifest``). Ambiguous,
+    missing/unreadable/non-zip input yields ``{}``
     (the caller fails closed); never raises.
     """
     try:
@@ -1053,7 +1078,9 @@ def read_snapshot_zip_gids(zip_path) -> Dict[str, str]:
             for name in zf.namelist():
                 base = name.rsplit("/", 1)[-1]
                 m = re.match(r"^(\d+)_(\d+)\.manifest$", base)
-                if m and m.group(1) not in gids:
+                if m:
+                    if m.group(1) in gids:
+                        return {}
                     gids[m.group(1)] = m.group(2)
         return gids
     except Exception as e:
@@ -1095,6 +1122,8 @@ def _pinned_acf_identity(app_id, install_path) -> Tuple[Optional[Dict[str, str]]
         state = data.get("AppState") if isinstance(data, dict) else None
         if not isinstance(state, dict):
             return None, None
+        if str(state.get("appid")) != str(app_id):
+            raise ValueError("ACF belongs to a different application")
         raw_depots = state.get("InstalledDepots")
         gids: Dict[str, str] = {}
         if isinstance(raw_depots, dict):
@@ -1112,35 +1141,39 @@ def _pinned_acf_identity(app_id, install_path) -> Tuple[Optional[Dict[str, str]]
         return gids, (bid if bid and bid != "0" else None)
     except Exception as e:
         logger.debug(f"[VerifyFlow] Pinned ACF identity read failed for AppID {app_id}: {e}")
-        return None, None
+        raise
 
 
-def _pinned_omega_gids(install_path) -> Optional[Dict[str, str]]:
-    """Per-depot GIDs from the omega jobspec at ``{install}/.omega`` (or None)."""
-    try:
-        from core.omega_resume import load_job_spec_file
+def _pinned_omega_gids(app_id, install_path) -> Optional[Dict[str, str]]:
+    """A request identifies the app; committed depot state includes intact siblings."""
+    from core.omega_resume import load_job_spec_file
 
-        spec = load_job_spec_file(install_path)
-    except Exception as e:
-        logger.debug(f"[VerifyFlow] Omega jobspec read failed for pinned identity: {e}")
+    spec = load_job_spec_file(install_path)
+    if spec is None:
         return None
-    try:
-        req = spec.get("request") if isinstance(spec, dict) else None
-        entries = req.get("depots") if isinstance(req, dict) else None
-        if not isinstance(entries, list):
-            return None
-        gids: Dict[str, str] = {}
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            did = entry.get("depot_id")
-            gid = entry.get("manifest_id")
-            if did is not None and gid is not None and str(did).isdigit() and str(gid).isdigit():
-                gids[str(did)] = str(gid)
-        return gids or None
-    except Exception as e:
-        logger.debug(f"[VerifyFlow] Omega jobspec parse failed for pinned identity: {e}")
-        return None
+    req = spec.get("request") or {}
+    if spec.get("status") != "completed" or str(req.get("app_id")) != str(app_id):
+        raise ValueError("Omega job is incomplete or belongs to a different app")
+    requested = {}
+    for item in req["depots"]:
+        did, gid = str(item["depot_id"]), str(item["manifest_id"])
+        if did in requested or not did.isdigit() or not gid.isdigit() or not int(did) or not int(gid):
+            raise ValueError("invalid Omega depot identity")
+        requested[did] = gid
+    if not requested:
+        raise ValueError("empty Omega job")
+    raw = _read_depot_state(install_path, "depot.json")
+    if raw is None:
+        # A selective job alone does not attest to the entire installation.
+        return None if req.get("filelist") else requested
+    installed = {}
+    for did, info in json.loads(raw)["depots"].items():
+        if info.get("installing") is not None:
+            raise ValueError("Omega has an unfinished depot update")
+        installed[did] = str(info["manifest_id"])
+    if not requested.items() <= installed.items():
+        raise ValueError("Omega job conflicts with committed depot state")
+    return installed
 
 
 def _present_build_id(value) -> Optional[str]:
@@ -1188,12 +1221,12 @@ def verify_pinned_install_identity(
         acf_gids, acf_bid = _pinned_acf_identity(app_id, install_path)
     except Exception as e:
         logger.debug(f"[VerifyFlow] Pinned ACF identity failed for AppID {app_id}: {e}")
-        acf_gids, acf_bid = None, None
+        return False, "Pinned build identity cannot be confirmed: invalid Steam appmanifest."
     try:
-        omega_gids = _pinned_omega_gids(install_path)
+        omega_gids = _pinned_omega_gids(app_id, install_path)
     except Exception as e:
         logger.debug(f"[VerifyFlow] Pinned omega identity failed for AppID {app_id}: {e}")
-        omega_gids = None
+        return False, "Pinned build identity cannot be confirmed: incomplete or conflicting Omega installation state."
 
     per_depot_sources = [
         ("the Steam appmanifest (ACF)", acf_gids),
@@ -1234,6 +1267,8 @@ def verify_pinned_install_identity(
         from utils.assella_metadata import load_accela_metadata
 
         meta = load_accela_metadata(str(install_path))
+        if meta and meta.get("appid") and str(meta["appid"]) != str(app_id):
+            return False, "Pinned build mismatch: installed metadata belongs to another app."
         build_ids.append(
             ("the installed metadata buildid", _present_build_id(meta.get("buildid")) if meta else None)
         )

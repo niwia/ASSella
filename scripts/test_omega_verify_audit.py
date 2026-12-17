@@ -1065,7 +1065,9 @@ def _write_jobspec(install: Path, gids):
     spec = {
         "schema_version": 1,
         "job_id": "j1",
+        "status": "completed",
         "request": {
+            "app_id": 480,
             "depots": [
                 {"depot_id": int(did), "manifest_id": int(gid)}
                 for did, gid in gids.items()
@@ -1110,6 +1112,35 @@ class PinnedIdentityTests(unittest.TestCase):
                     "480", str(install), PINNED_BID, SNAPSHOT_GIDS
                 )
             self.assertTrue(ok, reason)
+
+    def test_failed_wrong_app_and_selective_job_identity(self):
+        with tempfile.TemporaryDirectory() as tmp, _no_recorded_build():
+            _lib, install = _pinned_layout(Path(tmp))
+            _write_jobspec(install, SNAPSHOT_GIDS)
+            path = install / ".omega/job.json"
+            spec = json.loads(path.read_text())
+
+            def accepted():
+                path.write_text(json.dumps(spec))
+                return verify_pinned_install_identity("480", install, PINNED_BID, SNAPSHOT_GIDS)[0]
+
+            spec["status"] = "failed"
+            self.assertFalse(accepted())
+            spec["status"] = "completed"
+            spec["request"]["app_id"] = 999
+            self.assertFalse(accepted())
+            spec["request"]["app_id"] = 480
+            spec["request"]["filelist"] = "selective.txt"
+            self.assertFalse(accepted())
+            spec["request"]["depots"].pop()
+            state = install / ".DepotDownloader/depot.json"
+            state.parent.mkdir()
+            depots = {d: {"manifest_id": int(g)} for d, g in SNAPSHOT_GIDS.items()}
+            state.write_text(json.dumps({"depots": depots}))
+            self.assertTrue(accepted())
+            depots["481"]["installing"] = 999
+            state.write_text(json.dumps({"depots": depots}))
+            self.assertFalse(accepted())
 
     def test_acf_drift_caught_even_when_jobspec_matches(self):
         with tempfile.TemporaryDirectory() as tmp:
