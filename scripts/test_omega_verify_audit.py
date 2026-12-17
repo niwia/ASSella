@@ -599,6 +599,66 @@ class VersionAwareVerifyTests(unittest.TestCase):
                 self.assertEqual(bool(host.warnings), missing)
                 self.assertFalse(host.submitted)
 
+    def test_legacy_ddm_record_disambiguates_history_and_pin(self):
+        import zlib
+        from core.verify_flow import read_installed_gids, _installed_outcome, INSTALLED
+
+        with tempfile.TemporaryDirectory() as tmp, _no_recorded_build():
+            _, game = _pinned_layout(Path(tmp))
+            state = game / '.DepotDownloader'
+            state.mkdir()
+            for gid in (222, 333):
+                (state / f'481_{gid}.manifest').write_bytes(_make_manifest_bytes(481, gid))
+            # protobuf-net map entries 481:222 and 482:333, raw DEFLATE
+            raw = bytes.fromhex('0a0608e10310de010a0608e20310cd02')
+            config = state / 'depot.config'
+            compressor = zlib.compressobj(wbits=-15)
+            config.write_bytes(compressor.compress(raw) + compressor.flush())
+            self.assertEqual(read_installed_gids('480', game), {'481': '222', '482': '333'})
+            (state / 'metadata.json').write_text(json.dumps(dict(appid='480', selected_depots_list=['481'])))
+            self.assertEqual(_installed_outcome('480', game, Path(tmp) / 'live.zip').kind, INSTALLED)
+            for gid, expected in [('222', True), ('333', False)]:
+                self.assertEqual(verify_pinned_install_identity('480', game, PINNED_BID, {'481': gid})[0], expected)
+            config.write_bytes(config.read_bytes()[:-1])
+            self.assertFalse(read_installed_gids('480', game))
+            self.assertFalse(verify_pinned_install_identity('480', game, PINNED_BID, {'481': '222'})[0])
+
+    def test_damaged_metadata_needs_committed_state_for_installed_snapshot(self):
+        from core.verify_flow import _installed_outcome, ERROR, INSTALLED
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _, game = _pinned_layout(Path(tmp))
+            state = game / '.DepotDownloader'
+            state.mkdir()
+            (state / 'metadata.json').write_bytes(b'{')
+            (state / '481_222.manifest').write_bytes(_make_manifest_bytes(481, 222))
+            live = Path(tmp) / 'live.zip'
+            self.assertEqual(_installed_outcome('480', game, live).kind, ERROR)
+            (state / 'depot.json').write_text(json.dumps({'depots': {'481': {'manifest_id': 222}}}))
+            self.assertEqual(_installed_outcome('480', game, live).kind, INSTALLED)
+
+    def test_snapshot_cleanup_respects_installed_games_and_other_apps(self):
+        from utils import game_cache
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(game_cache, '_base', return_value=Path(tmp)), \
+                patch.object(game_cache, '_data', side_effect=lambda name: Path(tmp) / name), \
+                patch('utils.helpers.get_cache_dir', return_value=tmp), patch.object(game_cache, '_protected_appids') as protected:
+            snapshots = Path(tmp) / 'hubcap_manifests/installed'
+            archive = snapshots / ('a' * 64) / 'accela_fetch_480.zip'
+            archive.parent.mkdir(parents=True)
+            archive.touch()
+            other = snapshots / ('b' * 64) / 'accela_fetch_481.zip'
+            other.parent.mkdir()
+            other.touch()
+            protected.return_value = {'480'}
+            game_cache.clear_game_cache('480')
+            self.assertTrue(archive.exists())
+            protected.return_value = set()
+            self.assertIn('480', game_cache._cached_appids())
+            game_cache.clear_game_cache('480')
+            self.assertFalse(archive.parent.exists())
+            self.assertTrue(other.exists())
+
     def test_queued_subset_cannot_upgrade_either_backend(self):
         from core.tasks.download_depots_task import DownloadDepotsTask
 
@@ -685,6 +745,7 @@ class PerDepotPrepTests(unittest.TestCase):
                 "481": {"size": "1000", "key": "ab" * 32},
                 "229006": {"size": "1000", "key": "cd" * 32},
             },
+            "_verify_target_gids": {"481": "222", "229006": "555"},
             # Flat list must be ignored while the by-depot mapping is active.
             "selected_files_list": ["union.dll"],
             "selected_files_by_depot": {"481": ["a.dll"], "229006": []},
@@ -699,7 +760,7 @@ class PerDepotPrepTests(unittest.TestCase):
                     _make_manifest_bytes(int(d), int(g)),
                     None,
                 ),
-            ):
+            ), patch("core.verify_flow.read_installed_gids", return_value=game_data["manifests"]):
                 prepared = task._prepare_downloads(
                     game_data, ["481", "229006"], "/tmp"
                 )

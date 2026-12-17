@@ -1453,7 +1453,8 @@ class DownloadDepotsTask(QObject):
         verify_targets = game_data.get("_verify_target_gids") or {}
         selective = bool(game_data.get("selected_files_list") or game_data.get("selected_files_by_depot"))
         if verify_targets and (selective or game_data.get("_verify_installed")):
-            # Recheck a queued repair before fetching keys or creating the destination.
+            # Targets describe the whole audited selection; only selected_files_by_depot
+            # narrows execution. A changed sibling set invalidates ownership and finalization.
             from core.verify_flow import read_installed_gids
 
             installed = read_installed_gids(appid_str, download_dir)

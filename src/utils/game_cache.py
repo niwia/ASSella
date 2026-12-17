@@ -130,6 +130,7 @@ def _cached_appids() -> Set[str]:
     ids |= _file_ids(base / "metadata", "*.json", r"^(\d+)\.json$")
     downloads = _row_ids([("depot_keys.db", "depot_keys", "appid")])
     downloads |= _file_ids(base / "hubcap_manifests", "accela_fetch_*.zip", r"^accela_fetch_(\d+)")
+    downloads |= _file_ids(base / "hubcap_manifests" / "installed", "*/accela_fetch_*.zip", r"^accela_fetch_(\d+)\.zip$")
     downloads |= _file_ids(base / "cached_luas", "*.lua", r"^(?:accela_)?(\d+)\.lua$")
     downloads |= _file_ids(base / "depots", "*.depot", r"^(\d+)\.depot$")
     ids |= downloads - _protected_appids()
@@ -301,6 +302,17 @@ def clear_game_cache(appid: str) -> Dict[str, object]:
             dl.extend(hz.glob(f"accela_fetch_{appid}.zip"))
             dl.extend(hz.glob(f"accela_fetch_{appid}_*.zip"))
         _unlink(dl, removed, "manifests and lua")
+        # Installed snapshots may still back queued repairs. Only clear them with unprotected downloads.
+        snapshots = hz / "installed"
+        if snapshots.is_dir() and not hz.is_symlink() and not snapshots.is_symlink():
+            for archive in snapshots.glob(f"*/accela_fetch_{appid}.zip"):
+                if archive.parent.is_symlink() or not re.fullmatch(r"[0-9a-f]{64}", archive.parent.name):
+                    continue
+                _unlink([archive], removed, "installed snapshot")
+                try:
+                    archive.parent.rmdir()
+                except OSError as exc:
+                    logger.debug("[GameCache] Snapshot folder retained: %s", exc)
 
     logger.info(f"[GameCache] Cleared cache for {appid}: {', '.join(removed) or 'nothing'}"
                 + (" (kept keys: installed or in the AT0-M library)" if kept_keys else ""))

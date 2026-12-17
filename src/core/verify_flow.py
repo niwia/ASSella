@@ -159,13 +159,14 @@ def _generator_source_label() -> str:
 
 
 def read_installed_gids(app_id: str, install_path: Optional[str]) -> Dict[str, str]:
-    """Installed GIDs from depots/{appid}.depot and .DepotDownloader, reconciled."""
+    """Prefer per-install committed records over historical cache filenames."""
     try:
         from core.tasks.depot_reconcile import read_depot_file, recorded_gids
         from utils.helpers import get_base_path
 
         if install_path:
-            meta = json.loads(_read_depot_state(install_path, "metadata.json") or b"{}")
+            metadata = _verify_metadata(install_path)
+            meta = metadata or {}
             if meta.get("appid") and str(meta["appid"]) != str(app_id):
                 return {}
             recorded = recorded_gids(meta)
@@ -181,6 +182,11 @@ def read_installed_gids(app_id: str, install_path: Optional[str]) -> Dict[str, s
                     "selected_depots_list": selected,
                     "installed_manifests": {d: info["manifest_id"] for d, info in depots.items()},
                 })
+            if depots:
+                return {}
+            ddm = _legacy_ddm_gids(install_path, meta)
+            if ddm or metadata is None:
+                return ddm  # Corrupt metadata cannot fall back to cache filenames.
         saved = read_depot_file(Path(get_base_path()) / "depots" / f"{app_id}.depot")
         if not install_path:
             return saved
@@ -943,6 +949,8 @@ def _read_depot_state(install_path, name):
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError("unsafe depot state file")
             limit = 128 * 1024 * 1024 if name == "depot.json" else 512 * 1024 * 1024
+            if name == "depot.config":
+                limit = 1024 * 1024
             if info.st_size > limit:
                 raise ValueError("oversized depot state file")
             data = fh.read(info.st_size + 1)
@@ -952,7 +960,35 @@ def _read_depot_state(install_path, name):
     return None
 
 
+def _legacy_ddm_gids(install_path, meta):
+    from core.tasks.depot_reconcile import ddm_installed_gids
+
+    raw = _read_depot_state(install_path, "depot.config")
+    return ddm_installed_gids(raw, meta.get("selected_depots_list")) if raw is not None else {}
+
+
+def _verify_metadata(install_path):
+    raw = _read_depot_state(install_path, "metadata.json")
+    if raw is None:
+        return {}
+    try:
+        meta = json.loads(raw)
+        if isinstance(meta, dict):
+            return meta
+    except ValueError as exc:
+        logger.debug("[VerifyFlow] Invalid metadata.json: %s", exc)
+    return None
+
+
 def _installed_outcome(app_id, install_path, local_zip):
+    try:
+        return _snapshot_installed(app_id, install_path, local_zip)
+    except (ValueError, OSError, zipfile.BadZipFile) as exc:
+        logger.debug("[VerifyFlow] Installed snapshot unavailable: %s", exc)
+        return VerifyOutcome(ERROR, error="Cannot read the installed manifests or save the verification snapshot.")
+
+
+def _snapshot_installed(app_id, install_path, local_zip):
     """Snapshot exactly the installed manifests without overwriting the live bundle."""
     import hashlib
     from utils.manifest_resolver import validate_manifest_identity
@@ -962,7 +998,7 @@ def _installed_outcome(app_id, install_path, local_zip):
         return VerifyOutcome(ERROR, error="Cannot confirm the installed depot selection.")
     if not all(n.isdecimal() and 0 < int(n) < 2**64 for pair in targets.items() for n in pair):
         return VerifyOutcome(ERROR, error="Invalid installed depot identity.")
-    meta = json.loads(_read_depot_state(install_path, "metadata.json") or b"{}")
+    meta = _verify_metadata(install_path) or {}
     identity = json.dumps([str(Path(install_path).resolve()), targets], sort_keys=True).encode()
     cache = Path(local_zip).parent / "installed" / hashlib.sha256(identity).hexdigest()
     cache.mkdir(parents=True, exist_ok=True)
@@ -1328,7 +1364,17 @@ def verify_pinned_install_identity(
     except (OSError, ValueError, TypeError, AttributeError) as exc:
         logger.debug("[VerifyFlow] Invalid pinned metadata for %s: %s", app_id, exc)
         return False, "Pinned build identity cannot be confirmed: unreadable installation metadata."
+    # DDM's record survives a switch to Omega and can then be stale.
+    ddm_gids = {}
+    if not recorded and not omega_gids:
+        try:
+            if _read_depot_state(install_path, "depot.json") is None:
+                ddm_gids = _legacy_ddm_gids(install_path, meta)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.debug("[VerifyFlow] Invalid DDM record: %s", exc)
+            return False, "Pinned build identity cannot be confirmed: invalid DDM installation record."
     per_depot_sources = [
+        ("the DDM installation record", ddm_gids),
         ("the installation metadata", recorded),
         ("the Steam appmanifest (ACF)", acf_gids),
         ("the omega install record", omega_gids),
@@ -1337,7 +1383,7 @@ def verify_pinned_install_identity(
     if not present:
         return False, (
             "Pinned build identity cannot be confirmed: no per-depot manifest "
-            "record (installation metadata, Steam appmanifest or Omega record) was found for "
+            "record (installation metadata, DDM, Steam appmanifest or Omega record) was found for "
             "the installed game."
         )
     for label, gids in present:

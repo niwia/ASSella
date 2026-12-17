@@ -25,6 +25,41 @@ from typing import Dict, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 
+def ddm_installed_gids(raw: bytes, selected=None) -> Dict[str, str]:
+    """DDM depot.config: raw DEFLATE of protobuf field 1 (map<uint32, uint64>)."""
+    import zlib
+    from utils.manifest_resolver import _read_varint
+
+    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+    try:
+        data = decoder.decompress(raw, 1024 * 1024)
+    except zlib.error as exc:
+        raise ValueError("invalid DDM depot.config compression") from exc
+    if not decoder.eof or decoder.unused_data:
+        raise ValueError("incomplete or oversized DDM depot.config")
+    gids = {}
+    pos = 0
+    while pos < len(data):
+        tag, pos = _read_varint(data, pos, len(data))
+        size, pos = _read_varint(data, pos, len(data))
+        end = pos + size
+        if tag != 10 or end > len(data):
+            raise ValueError("invalid DDM depot entry")
+        key_tag, pos = _read_varint(data, pos, end)
+        did, pos = _read_varint(data, pos, end)
+        value_tag, pos = _read_varint(data, pos, end)
+        gid, pos = _read_varint(data, pos, end)
+        if (key_tag, value_tag) != (8, 16) or pos != end or str(did) in gids:
+            raise ValueError("ambiguous DDM depot entry")
+        # DDM uses ulong.MaxValue for an unfinished installation.
+        if not 0 < did < 2**32 or not 0 < gid < 2**64 - 1:
+            raise ValueError("invalid or unfinished DDM depot identity")
+        gids[str(did)] = str(gid)
+    if not gids or (selected and not set(map(str, selected)).issubset(gids)):
+        raise ValueError("incomplete DDM depot selection")
+    return {str(d): gids[str(d)] for d in selected} if selected else gids
+
+
 def installed_manifest_id(install_path: Optional[str], depot_id: str) -> Optional[str]:
     """Return the manifest id of the newest ``{depot_id}_*.manifest`` on disk."""
     if not install_path:
