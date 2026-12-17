@@ -1278,7 +1278,7 @@ def verify_pinned_install_identity(
     """Confirm the install at ``install_path`` is exactly ``pinned_bid``.
 
     Fail-closed: every present per-depot GID source (ACF InstalledDepots,
-    omega jobspec) must equal ``snapshot_gids`` exactly, and every
+    Omega state, per-install manifest map) must equal ``snapshot_gids`` exactly, and every
     present build-level id (ACF buildid, metadata.json buildid, recorded
     installed build) must equal ``pinned_bid``. At least one per-depot
     source must exist. Returns ``(ok, reason)``; never raises.
@@ -1316,7 +1316,20 @@ def verify_pinned_install_identity(
         logger.debug(f"[VerifyFlow] Pinned omega identity failed for AppID {app_id}: {e}")
         return False, "Pinned build identity cannot be confirmed: incomplete or conflicting Omega installation state."
 
+    try:
+        from core.tasks.depot_reconcile import recorded_gids
+
+        meta = json.loads(_read_depot_state(install_path, "metadata.json") or b"{}")
+        if meta.get("appid") and str(meta["appid"]) != str(app_id):
+            return False, "Pinned build mismatch: installed metadata belongs to another app."
+        recorded = recorded_gids(meta)
+        if "installed_manifests" in meta and (not recorded or not meta.get("appid")):
+            return False, "Pinned build identity cannot be confirmed: invalid installed manifest map."
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        logger.debug("[VerifyFlow] Invalid pinned metadata for %s: %s", app_id, exc)
+        return False, "Pinned build identity cannot be confirmed: unreadable installation metadata."
     per_depot_sources = [
+        ("the installation metadata", recorded),
         ("the Steam appmanifest (ACF)", acf_gids),
         ("the omega install record", omega_gids),
     ]
@@ -1324,7 +1337,7 @@ def verify_pinned_install_identity(
     if not present:
         return False, (
             "Pinned build identity cannot be confirmed: no per-depot manifest "
-            "record (Steam appmanifest or omega install record) was found for "
+            "record (installation metadata, Steam appmanifest or Omega record) was found for "
             "the installed game."
         )
     for label, gids in present:
@@ -1350,18 +1363,10 @@ def verify_pinned_install_identity(
                 )
         return False, f"Pinned build mismatch: {label} does not match the pinned snapshot."
 
-    build_ids = [("the Steam appmanifest buildid", acf_bid)]
-    try:
-        from utils.assella_metadata import load_accela_metadata
-
-        meta = load_accela_metadata(str(install_path))
-        if meta and meta.get("appid") and str(meta["appid"]) != str(app_id):
-            return False, "Pinned build mismatch: installed metadata belongs to another app."
-        build_ids.append(
-            ("the installed metadata buildid", _present_build_id(meta.get("buildid")) if meta else None)
-        )
-    except Exception as e:
-        logger.debug(f"[VerifyFlow] Pinned metadata buildid read failed for AppID {app_id}: {e}")
+    build_ids = [
+        ("the Steam appmanifest buildid", acf_bid),
+        ("the installed metadata buildid", _present_build_id(meta.get("buildid"))),
+    ]
     try:
         from utils.build_identity import read_installed_build
 

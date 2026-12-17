@@ -1239,6 +1239,19 @@ class PinnedIdentityTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("999", reason)
 
+    def test_ddm_per_install_manifest_record_can_confirm_a_pin_without_omega(self):
+        with tempfile.TemporaryDirectory() as tmp, _no_recorded_build():
+            _, install = _pinned_layout(Path(tmp))
+            _write_metadata(install, PINNED_BID)
+            path = install / ".DepotDownloader/metadata.json"
+            meta = dict(appid="480", buildid=PINNED_BID, selected_depots_list=list(SNAPSHOT_GIDS),
+                        installed_manifests=dict(SNAPSHOT_GIDS))
+            path.write_text(json.dumps(meta))
+            self.assertEqual(verify_pinned_install_identity("480", install, PINNED_BID, SNAPSHOT_GIDS), (True, ""))
+            meta["installed_manifests"]["481"] = "999"
+            path.write_text(json.dumps(meta))
+            self.assertFalse(verify_pinned_install_identity("480", install, PINNED_BID, SNAPSHOT_GIDS)[0])
+
     def test_metadata_only_cannot_confirm(self):
         with tempfile.TemporaryDirectory() as tmp:
             _lib, install = _pinned_layout(Path(tmp))
