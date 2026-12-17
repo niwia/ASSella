@@ -8,10 +8,10 @@
 //! deletes (`candidate_removals` reports what pruning *would* remove).
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+#[cfg(test)]
 use sha1::{Digest, Sha1};
 use tokio_util::sync::CancellationToken;
 
@@ -40,6 +40,9 @@ fn load_manifest_bytes(
             format!("manifest for {label} has encrypted filenames but no depot key was provided")
         })?;
         manifest.decrypt_filenames(key).map_err(|e| e.to_string())?;
+    }
+    for file in &manifest.files {
+        sanitize_rel_path(&file.filename).map_err(|e| e.to_string())?;
     }
     Ok(manifest)
 }
@@ -71,6 +74,12 @@ fn load_spec(spec: &DepotSpec) -> Result<LoadedDepot, String> {
         )
     })?;
     let manifest = load_manifest_bytes(&bytes, key.as_ref(), &format!("depot {}", spec.depot_id))?;
+    if !manifest.matches_identity(DepotId(spec.depot_id), ManifestId(spec.manifest_id)) {
+        return Err(format!(
+            "manifest identity mismatch for depot {} manifest {}",
+            spec.depot_id, spec.manifest_id
+        ));
+    }
     Ok(LoadedDepot {
         spec: spec.clone(),
         key,
@@ -655,28 +664,41 @@ pub struct VerifyReport {
     pub symlink_mismatch: Vec<String>,
 }
 
-fn hash_file(path: &Path, cancel: &CancellationToken) -> Result<(Option<[u8; 20]>, u64), String> {
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return Ok((None, 0)),
-    };
-    let mut hasher = Sha1::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut read_total: u64 = 0;
-    loop {
-        if cancel.is_cancelled() {
-            return Err("cancelled".to_owned());
-        }
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                hasher.update(&buf[..n]);
-                read_total = read_total.saturating_add(n as u64);
-            }
-            Err(_) => return Ok((None, read_total)),
-        }
+fn verify_content(
+    path: &Path,
+    file: &ManifestFile,
+    cancel: &CancellationToken,
+) -> Result<(bool, u64), String> {
+    if file.sha_content.is_some() {
+        return verify_file_sha1_counted_cancellable(
+            path,
+            file.size,
+            file.sha_content.as_ref(),
+            Some(cancel),
+            None,
+        )
+        .map_err(|()| "cancelled".to_owned());
     }
-    Ok((Some(hasher.finalize().into()), read_total))
+    if file.size == 0 {
+        return Ok((true, 0));
+    }
+    let probe = probe_file_sha1_cancellable(
+        path,
+        file.size,
+        None,
+        &file.chunks,
+        &chunk_offsets(file),
+        Some(cancel),
+        None,
+    )
+    .map_err(|()| "cancelled".to_owned())?
+    .ok_or_else(|| {
+        format!(
+            "cannot verify '{}': missing file or chunk digest",
+            file.filename
+        )
+    })?;
+    Ok((probe.whole_matches, probe.hashed_bytes))
 }
 
 /// Read-only verification of the installed tree against the given manifests:
@@ -778,24 +800,16 @@ pub async fn verify_install(
                     report.size_mismatch_files += 1;
                     report.size_mismatch.push(norm);
                 }
-                Ok(_) => match &file.sha_content {
-                    // Size matched; no whole-file digest to check against.
-                    // Documented: verified_bytes stays 0 for such files.
-                    None => report.ok_files += 1,
-                    Some(expected_sha) => {
-                        let (digest, read_bytes) = hash_file(&dest, &cancel)?;
-                        report.verified_bytes = report.verified_bytes.saturating_add(read_bytes);
-                        match digest {
-                            Some(digest) if &digest == expected_sha => {
-                                report.ok_files += 1;
-                            }
-                            _ => {
-                                report.corrupt_files += 1;
-                                report.corrupt.push(norm);
-                            }
-                        }
+                Ok(_) => {
+                    let (matched, read_bytes) = verify_content(&dest, file, &cancel)?;
+                    report.verified_bytes = report.verified_bytes.saturating_add(read_bytes);
+                    if matched {
+                        report.ok_files += 1;
+                    } else {
+                        report.corrupt_files += 1;
+                        report.corrupt.push(norm);
                     }
-                },
+                }
             }
         }
     }
@@ -1247,6 +1261,39 @@ mod tests {
         assert!(report.intact);
         assert_eq!(report.ok_files, 1);
         assert_eq!(report.verified_bytes, 4);
+    }
+
+    #[tokio::test]
+    async fn inspection_binds_identity_paths_and_chunk_only_integrity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chunk = tc(1, 4, 4);
+        chunk.id = sha_of(b"good");
+        let mut files = [TFile::new("test", 4, vec![chunk])];
+        let spec = write_spec(dir.path(), 1, 10, &manifest_bytes(1, 10, &files, false), "");
+        let check = || {
+            verify_install(
+                dir.path(),
+                std::slice::from_ref(&spec),
+                None,
+                CancellationToken::new(),
+            )
+        };
+        std::fs::write(dir.path().join("test"), b"bad!").unwrap();
+        let result = check().await.unwrap();
+        assert_eq!(result.corrupt, ["test"]);
+        assert_eq!(result.verified_bytes, 4);
+        std::fs::write(dir.path().join("test"), b"good").unwrap();
+        assert!(check().await.unwrap().intact);
+        for (did, gid) in [(2, 10), (1, 11)] {
+            std::fs::write(&spec.manifest_path, manifest_bytes(did, gid, &files, false)).unwrap();
+            assert!(check().await.unwrap_err().contains("identity mismatch"));
+        }
+        files[0].chunks[0].id = [0; 20];
+        std::fs::write(&spec.manifest_path, manifest_bytes(1, 10, &files, false)).unwrap();
+        assert!(check().await.unwrap_err().contains("digest"));
+        files[0].name = "../test".into();
+        std::fs::write(&spec.manifest_path, manifest_bytes(1, 10, &files, false)).unwrap();
+        assert!(check().await.is_err());
     }
 
     #[tokio::test]

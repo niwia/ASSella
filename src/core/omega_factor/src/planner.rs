@@ -954,7 +954,7 @@ pub struct Sha1Probe {
 /// local-disk reads for changed-but-mostly-reusable files on updates.
 ///
 /// Returns `None` when the caller should fall back to `file_matches_sha1`
-/// (no expected whole-file SHA, or a non-contiguous chunk layout).
+/// (incomplete digest evidence or a non-contiguous chunk layout).
 /// A missing/unreadable/short destination yields an all-`false` positional
 /// vector rather than `None`: it is still a definitive "no reuse" answer
 /// for the chunks that could not be read.
@@ -992,9 +992,9 @@ pub(crate) fn probe_file_sha1_cancellable(
     cancel: Option<&CancellationToken>,
     progress: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> std::result::Result<Option<Sha1Probe>, ()> {
-    let Some(expected_sha) = sha_content else {
+    if sha_content.is_none() && (chunks.is_empty() || chunks.iter().any(|c| c.id.0 == [0; 20])) {
         return Ok(None);
-    };
+    }
     if chunks.len() != offsets.len() {
         return Ok(None);
     }
@@ -1051,7 +1051,9 @@ pub(crate) fn probe_file_sha1_cancellable(
                     break;
                 }
                 Ok(n) => {
-                    whole_hasher.update(&buf[..n]);
+                    if sha_content.is_some() {
+                        whole_hasher.update(&buf[..n]);
+                    }
                     chunk_hasher.update(&buf[..n]);
                     hashed_bytes = hashed_bytes.saturating_add(n as u64);
                     if let Some(cb) = progress {
@@ -1069,7 +1071,10 @@ pub(crate) fn probe_file_sha1_cancellable(
     let whole_matches = !read_failed
         && file_len == expected_size
         && total_planned == expected_size
-        && <[u8; 20]>::from(whole_hasher.finalize()) == *expected_sha;
+        && match sha_content {
+            Some(expected) => <[u8; 20]>::from(whole_hasher.finalize()) == *expected,
+            None => positional.iter().all(|&matched| matched),
+        };
     Ok(Some(Sha1Probe {
         whole_matches,
         positional,
@@ -1652,9 +1657,13 @@ mod tests {
         assert_eq!(probe.positional, vec![true, true, true]);
         assert_eq!(probe.hashed_bytes, 12);
 
-        // Non-contiguous layout and missing expected SHA fall back (None).
+        // A full set of chunk digests suffices even without a whole-file SHA.
         assert!(probe_file_sha1(&path, 12, Some(&whole_sha), &chunks, &[0, 8, 16]).is_none());
-        assert!(probe_file_sha1(&path, 12, None, &chunks, &offsets).is_none());
+        assert!(
+            probe_file_sha1(&path, 12, None, &chunks, &offsets)
+                .unwrap()
+                .whole_matches
+        );
         // Missing file: definitive all-false probe, 0 bytes hashed.
         let missing = dir.path().join("missing.bin");
         let probe = probe_file_sha1(&missing, 12, Some(&whole_sha), &chunks, &offsets).unwrap();
