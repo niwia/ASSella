@@ -259,11 +259,21 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         apply_titlebar_overlay(self)
+
+        def _load_logo() -> None:
+            # A quick close can outlive this timer; the widget is then gone.
+            if not sip.isdeleted(self):
+                from ui.dialogs.game_details.hero_header import load_title_logo
+                load_title_logo(self)
+
+        def _fit() -> None:
+            if not sip.isdeleted(self):
+                self._fit_height_for_tab(self.stacked.currentIndex(), animate=False)
+
         if not getattr(self, "_logo_scheduled", False):
             # After the page has drawn, so a network lookup never delays opening it.
             self._logo_scheduled = True
-            from ui.dialogs.game_details.hero_header import load_title_logo
-            QTimer.singleShot(400, lambda: load_title_logo(self))
+            QTimer.singleShot(400, _load_logo)
 
         if not getattr(self, "_fitted_once", False):
             self._fitted_once = True
@@ -276,7 +286,7 @@ class GameDetailsDialogV2(CoverScrollMixin, QDialog):
             # Fit now, and again once late content (branches, EOS, badges) has
             # settled; the window manager may also resize the window on map.
             for delay in (300, 1200):
-                QTimer.singleShot(delay, lambda: self._fit_height_for_tab(self.stacked.currentIndex(), animate=False))
+                QTimer.singleShot(delay, _fit)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

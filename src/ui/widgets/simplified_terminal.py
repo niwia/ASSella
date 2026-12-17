@@ -808,6 +808,7 @@ class SimplifiedTerminalWidget(QWidget):
                 from ui.dialogs.gamelibrary import GameLibraryDialog
                 dialog = GameLibraryDialog(self.main_window, show_details_for_appid=str(appid))
                 dialog.exec()
+                dialog.deleteLater()
             except Exception as e:
                 logger.error(f"Failed to open game details from recent activity for {appid}: {e}")
 

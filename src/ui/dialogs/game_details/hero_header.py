@@ -615,8 +615,15 @@ def init_hero_v2(dialog, root) -> None:
     def _copy_appid():
         QApplication.clipboard().setText(str(dialog.appid))
         dialog.appid_lbl.setText(f"{dialog.appid}  copied")
+        from PyQt6 import sip
         from PyQt6.QtCore import QTimer
-        QTimer.singleShot(1200, lambda: dialog.appid_lbl.setText(str(dialog.appid)))
+
+        def _restore() -> None:
+            # The dialog may be closed and freed before the label resets.
+            if not sip.isdeleted(dialog):
+                dialog.appid_lbl.setText(str(dialog.appid))
+
+        QTimer.singleShot(1200, _restore)
 
     dialog.appid_lbl.clicked.connect(_copy_appid)
 

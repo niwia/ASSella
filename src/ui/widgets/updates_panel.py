@@ -467,6 +467,7 @@ class UpdateItemWidget(QFrame):
                             from ui.dialogs.gamelibrary import GameLibraryDialog
                             dlg = GameLibraryDialog(main_win, show_details_for_appid=str(appid))
                             dlg.exec()
+                            dlg.deleteLater()
                 except Exception as e:
                     logger.error(f"Failed to open game library/details for update item {appid}: {e}")
 

@@ -3832,6 +3832,16 @@ class LibraryActionsMixin:
     ) -> None:
         """Slot called on the main thread when background zip parsing is done."""
         appid = str(game_data.get("appid"))
+        # The user may close (and free) the details window while this runs;
+        # every later branch only needs to know it is gone.
+        if dialog is not None:
+            try:
+                from PyQt6 import sip
+                deleted = sip.isdeleted(dialog)
+            except Exception:
+                deleted = False
+            if deleted:
+                dialog = None
         if hasattr(self, "_active_fetches"):
             self._active_fetches.discard(appid)
         if parse_progress is not None:

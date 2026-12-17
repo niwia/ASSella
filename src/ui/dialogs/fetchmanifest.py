@@ -918,6 +918,7 @@ class FetchManifestDialog(QDialog):
                 from ui.dialogs.gamelibrary import GameLibraryDialog
                 dialog = GameLibraryDialog(self.parent_window, show_details_for_appid=query)
                 dialog.exec()
+                dialog.deleteLater()
                 return
 
             logger.info(f"Numeric AppID query '{query}' — handling game selection...")
@@ -1458,6 +1459,7 @@ class FetchManifestDialog(QDialog):
             from ui.dialogs.gamelibrary import GameLibraryDialog
             dialog = GameLibraryDialog(self.parent_window, show_details_for_appid=app_id)
             dialog.exec()
+            dialog.deleteLater()
             return
 
         widget = self.results_list.itemWidget(item)
@@ -1493,6 +1495,7 @@ class FetchManifestDialog(QDialog):
                 from ui.dialogs.gamelibrary import GameLibraryDialog
                 dialog = GameLibraryDialog(self.parent_window, show_details_for_appid=aid_str)
                 dialog.exec()
+                dialog.deleteLater()
                 return
 
         # For non-Hubcap providers (e.g. Ryu, LuaTools), there is no guaranteed pre-search

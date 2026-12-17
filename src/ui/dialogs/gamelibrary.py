@@ -939,6 +939,9 @@ class GameLibraryDialog(
             self._details_dialog = dialog
             dialog.exec()
             self._details_dialog = None
+            # Parented dialogs are not freed on close; release the widget and
+            # its stale connections to the main window when the page ends.
+            dialog.deleteLater()
         except Exception as e:
             logger.error(f"Failed to load Game Details V2: {e}", exc_info=True)
 
