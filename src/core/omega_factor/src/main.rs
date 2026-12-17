@@ -12,7 +12,7 @@
 //! 1 = usage/config/engine error.
 
 use std::collections::HashMap;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use omega_factor::inspect::{
     VerifyReport,
 };
 use omega_factor::manifest_fetch::{fetch_manifests, ManifestDest, ManifestFetchOptions};
-use omega_factor::pics::{fetch_pics, parse_app_ids, PicsOptions};
+use omega_factor::pics::{fetch_pics_request, parse_app_ids, PicsOptions};
 use omega_factor::workshop::{fetch_workshop_info, parse_pubfile_ids, WorkshopOptions};
 use omega_factor::{list_manifest, run_job};
 use tokio_util::sync::CancellationToken;
@@ -39,7 +39,7 @@ USAGE:
                -manifestfile <file> [-manifestfile <file> ...]
                -depotkeys <file> -dir <outdir> [options]
   omega_factor list -depot <id> -manifestfile <file> -depotkeys <file> [--json]
-  omega_factor pics -app <id>[,<id> ...] [-proxy <url>] [-cellid <n>] [-loginid <n>] [--machine] [--ignore-stdin-eof] [-no-depotfromapp]
+  omega_factor pics -app <id>[,<id> ...] [-package <id>[,<id> ...]] [--tokens-stdin] [-proxy <url>] [-cellid <n>] [-loginid <n>] [--machine] [--ignore-stdin-eof] [-no-depotfromapp]
   omega_factor workshop-info -pubfile <id>[,<id> ...] [-pubfile <id> ...] [-proxy <url>] [-cellid <n>] [-loginid <n>] [--machine] [--ignore-stdin-eof]
   omega_factor manifest -app <id> -depot <id> -manifest <gid> [-depot <id> -manifest <gid> ...] [-out <path>|-dir <outdir>] [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-cellid <n>] [-loginid <n>] [-branch <name>] [-cdn-server <addr> ...] [-use-lancache] [--machine] [--ignore-stdin-eof]
   omega_factor diff -old <file> -new <file> [-filelist <path>] [-depotkeys <file>|-depotkey <hex>]
@@ -73,6 +73,11 @@ DOWNLOAD OPTIONS (DepotDownloaderMod-compatible names):
   -proxy <url>           SOCKS5/HTTP proxy for CDN + directory traffic (use socks5h:// for remote DNS)
   -validate              Verify every chunk/file by SHA-1 on disk (bypasses journal size/mtime fast-skip)
   -no-depotfromapp       `pics` only: do not follow depots' depotfromapp refs (one hop, max 16 follow-ups, otherwise on)
+  -package <id>          `pics` only: package ID(s) to fetch (repeatable/comma-separated)
+  --tokens-stdin         `pics` only: read supplied app access tokens from stdin as
+                         {\"apps\":{\"<appid>\":<token>}} JSON (package tokens are not
+                         supported). Consumes stdin, so the --machine stdin cancel
+                         watcher is not started for that invocation
   -pubfile <id>          Published file ID for workshop-info (repeatable/comma-separated)
   -filelist <path>       Only download files listed (supports `regex:` prefixes)
   -manifest-only         List manifest files instead of downloading (DDM format, or --json)
@@ -105,6 +110,10 @@ struct Cli {
     /// all of them, download keeps using the single `app` above.
     apps: Vec<u32>,
     no_depotfromapp: bool,
+    /// Every parsed `-package` id (repeatable/comma-separated) for `pics`.
+    packages: Vec<u32>,
+    /// `pics --tokens-stdin`: supplied app access tokens are read from stdin.
+    tokens_stdin: bool,
     /// Every parsed `-pubfile` id (repeatable/comma-separated) for
     /// `workshop-info`.
     pubfiles: Vec<u64>,
@@ -182,13 +191,64 @@ where
         .map_err(|e| format!("invalid value for {flag}: '{s}' ({e})"))
 }
 
+/// Parse the `--tokens-stdin` payload: one JSON object
+/// `{"apps": {"<appid>": <token>}}` where `<appid>` is a decimal u32 string
+/// and `<token>` a JSON integer (u64) or decimal string. Unknown top-level
+/// keys are ignored; a missing/empty `"apps"` means no supplied tokens.
+/// Errors never echo token values.
+fn parse_app_tokens(input: &str) -> Result<HashMap<u32, u64>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(input).map_err(|e| format!("invalid --tokens-stdin JSON: {e}"))?;
+    if !value.is_object() {
+        return Err("invalid --tokens-stdin: expected a JSON object".to_owned());
+    }
+    let Some(apps) = value.get("apps") else {
+        return Ok(HashMap::new());
+    };
+    let Some(apps) = apps.as_object() else {
+        return Err("invalid --tokens-stdin: \"apps\" must be a JSON object".to_owned());
+    };
+    let mut tokens = HashMap::new();
+    for (app_id, token) in apps {
+        let id: u32 = app_id.parse().map_err(|_| {
+            "invalid --tokens-stdin: app ids must be decimal u32 strings".to_owned()
+        })?;
+        let parsed = match token {
+            serde_json::Value::Number(n) => n.as_u64(),
+            serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            format!(
+                "invalid --tokens-stdin: token for app {id} must be a non-negative integer or decimal string"
+            )
+        })?;
+        tokens.insert(id, parsed);
+    }
+    Ok(tokens)
+}
+
+/// Read all of stdin (to EOF) as the `--tokens-stdin` JSON payload.
+fn read_app_tokens_stdin() -> Result<HashMap<u32, u64>, String> {
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|e| format!("cannot read --tokens-stdin from stdin: {e}"))?;
+    parse_app_tokens(&input)
+}
+
 fn parse_cli() -> Result<Cli, String> {
+    parse_cli_from(std::env::args().skip(1).collect())
+}
+
+/// Parse CLI arguments (without the program name); split from [`parse_cli`]
+/// so tests can exercise flag parsing without touching the process env.
+fn parse_cli_from(args: Vec<String>) -> Result<Cli, String> {
     let mut cli = Cli {
         dir: PathBuf::from("."),
         max_downloads: 16,
         ..Default::default()
     };
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0usize;
     while i < args.len() {
         let raw = &args[i];
@@ -233,6 +293,7 @@ fn parse_cli() -> Result<Cli, String> {
             "manifest-only",
             "manifest_only",
             "no-depotfromapp",
+            "tokens-stdin",
             "check-only",
             "progress",
         ];
@@ -286,6 +347,7 @@ fn parse_cli() -> Result<Cli, String> {
                 }
             }
             "no-depotfromapp" => cli.no_depotfromapp = true,
+            "tokens-stdin" => cli.tokens_stdin = true,
             "check-only" => cli.check_only = true,
             "progress" => cli.progress = true,
             "old" => cli.old_manifest = Some(PathBuf::from(take_value(&mut i)?)),
@@ -295,6 +357,7 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.app = parsed.first().copied();
                 cli.apps.extend(parsed);
             }
+            "package" => cli.packages.extend(parse_app_ids(&take_value(&mut i)?)?),
             "pubfile" => cli
                 .pubfiles
                 .extend(parse_pubfile_ids(&take_value(&mut i)?)?),
@@ -651,8 +714,10 @@ fn machine_cancel_token(cli: &Cli) -> CancellationToken {
 }
 
 async fn cmd_pics(cli: &Cli) -> ExitCode {
-    if cli.apps.is_empty() {
-        eprintln!("error: pics requires -app <id> (comma-separated ids allowed)");
+    if cli.apps.is_empty() && cli.packages.is_empty() {
+        eprintln!(
+            "error: pics requires -app <id> or -package <id> (comma-separated ids allowed)"
+        );
         return ExitCode::from(1);
     }
     let login_id = match &cli.loginid {
@@ -665,7 +730,20 @@ async fn cmd_pics(cli: &Cli) -> ExitCode {
         },
         None => None,
     };
-    let cancel = machine_cancel_token(cli);
+    // --tokens-stdin consumes stdin, so the --machine cancel watcher (which
+    // reads stdin lines and cancels on EOF) must not be spawned for this
+    // invocation; read the tokens before building PicsOptions/network work.
+    let (cancel, app_tokens) = if cli.tokens_stdin {
+        match read_app_tokens_stdin() {
+            Ok(tokens) => (CancellationToken::new(), tokens),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        (machine_cancel_token(cli), HashMap::new())
+    };
     let opts = PicsOptions {
         proxy: cli.proxy.clone(),
         cell_id: cli.cell_id,
@@ -673,7 +751,7 @@ async fn cmd_pics(cli: &Cli) -> ExitCode {
         follow_depotfromapp: !cli.no_depotfromapp,
         cancel,
     };
-    match fetch_pics(&cli.apps, &opts).await {
+    match fetch_pics_request(&cli.apps, &cli.packages, &app_tokens, &opts).await {
         Ok(v) => {
             println!("{}", serde_json::to_string(&v).unwrap());
             ExitCode::SUCCESS
@@ -1819,5 +1897,81 @@ mod tests {
         assert_eq!(line["corrupt"], 7);
         assert_eq!(line["elapsed_ms"], 8);
         assert!(line.get("progress").is_none(), "progress must flatten flat");
+    }
+
+    #[test]
+    fn parses_app_tokens_stdin_payload() {
+        let tokens = parse_app_tokens(r#"{"apps": {"480": 111, "730": "222"}}"#).unwrap();
+        assert_eq!(tokens, HashMap::from([(480, 111), (730, 222)]));
+        // Missing/empty apps and unknown top-level keys are fine.
+        assert!(parse_app_tokens("{}").unwrap().is_empty());
+        assert!(parse_app_tokens(r#"{"apps": {}, "other": 1}"#)
+            .unwrap()
+            .is_empty());
+        // String tokens are trimmed before parsing.
+        assert_eq!(
+            parse_app_tokens(r#"{"apps": {"480": " 7 "}}"#).unwrap(),
+            HashMap::from([(480, 7)])
+        );
+    }
+
+    #[test]
+    fn rejects_bad_app_tokens_without_echoing_values() {
+        for bad in [
+            "{",
+            "[]",
+            r#"{"apps": []}"#,
+            r#"{"apps": {"480": "secret-token"}}"#,
+            r#"{"apps": {"480": -1}}"#,
+            r#"{"apps": {"480": 1.5}}"#,
+            r#"{"apps": {"480": true}}"#,
+            r#"{"apps": {"not-an-id": 1}}"#,
+        ] {
+            let err = parse_app_tokens(bad).unwrap_err();
+            assert!(!err.contains("secret-token"), "token leaked: {err}");
+        }
+    }
+
+    #[test]
+    fn parses_pics_package_and_tokens_stdin_flags() {
+        let cli = parse_cli_from(vec![
+            "pics".to_owned(),
+            "-app".to_owned(),
+            "480,481".to_owned(),
+            "-package".to_owned(),
+            "1001, 1002".to_owned(),
+            "--tokens-stdin".to_owned(),
+        ])
+        .expect("flags must parse");
+        assert_eq!(cli.subcommand, "pics");
+        assert_eq!(cli.apps, vec![480, 481]);
+        assert_eq!(cli.app, Some(480));
+        assert_eq!(cli.packages, vec![1001, 1002]);
+        assert!(cli.tokens_stdin);
+        // -package is repeatable like -app.
+        let cli = parse_cli_from(vec![
+            "pics".to_owned(),
+            "-package".to_owned(),
+            "1".to_owned(),
+            "-package".to_owned(),
+            "2".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(cli.packages, vec![1, 2]);
+    }
+
+    #[test]
+    fn package_flag_rejects_bad_ids_like_app_flag() {
+        for bad in ["", "1001,", "abc"] {
+            assert!(
+                parse_cli_from(vec![
+                    "pics".to_owned(),
+                    "-package".to_owned(),
+                    bad.to_owned()
+                ])
+                .is_err(),
+                "expected Err for {bad:?}"
+            );
+        }
     }
 }

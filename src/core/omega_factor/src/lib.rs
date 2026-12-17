@@ -48,7 +48,7 @@ pub use jobspec::{
     IncompleteDepot, InstallIntent, JobSpecFile,
 };
 pub use manifest_fetch::{fetch_manifests, ManifestDest, ManifestFetchOptions};
-pub use pics::{fetch_pics, PicsOptions};
+pub use pics::{fetch_pics, fetch_pics_request, PicsOptions};
 pub use session::{AnonymousTokenBroker, TokenBroker};
 pub use workshop::{fetch_workshop_info, WorkshopOptions};
 

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 use sha1::{Digest, Sha1};
 use steamroom::apps::AccessToken;
-use steamroom::depot::AppId;
+use steamroom::depot::{AppId, PackageId};
 use steamroom::types::{KeyValue, KvValue};
 use tokio_util::sync::CancellationToken;
 
@@ -29,6 +29,9 @@ use crate::session::{validate_proxy_url, AnonymousCmSession, RpcOutcome};
 const PICS_RPC_DEADLINE: Duration = Duration::from_secs(45);
 /// Maximum number of `depotfromapp` follow-up apps fetched in the second hop.
 const MAX_FOLLOWUP_APPS: usize = 16;
+/// Maximum ids per PICS RPC (apps or packages): the server accepts at most
+/// 50 product-info entries per request, so longer lists are split internally.
+const PICS_CHUNK_SIZE: usize = 50;
 
 #[derive(Debug, Clone)]
 pub struct PicsOptions {
@@ -114,6 +117,40 @@ fn app_object_from_kv(kv: &KeyValue) -> Value {
     }
 }
 
+/// True when a KV children map looks like a package object itself (used as a
+/// lenient fallback when the expected package-id child is absent).
+fn looks_like_package_object(map: &BTreeMap<String, KeyValue>) -> bool {
+    ["packageid", "appids", "depotids", "billingtype", "name"]
+        .iter()
+        .any(|key| map.contains_key(*key))
+}
+
+/// Decode one package's binary KV blob, mirroring Python's
+/// `vdf.binary_loads(pkg.buffer[4:]).get(str(pkg.packageid), {})`: skip the
+/// 4-byte prefix (try the whole buffer when shorter), select the child keyed
+/// by the decimal package id, and fall back to the root children only when
+/// they look like a package object. Undecodable/empty data yields `{}`.
+fn decode_package_kv(bytes: &[u8], package_id: u32) -> Value {
+    let body = if bytes.len() >= 4 { &bytes[4..] } else { bytes };
+    let Ok(root) = KeyValue::from_binary(body) else {
+        return json!({});
+    };
+    let KvValue::Children(map) = &root.value else {
+        return json!({});
+    };
+    if let Some(child) = map.get(&package_id.to_string()) {
+        return match &child.value {
+            KvValue::Children(child_map) => Value::Object(children_to_json(child_map)),
+            _ => json!({}),
+        };
+    }
+    if looks_like_package_object(map) {
+        Value::Object(children_to_json(map))
+    } else {
+        json!({})
+    }
+}
+
 /// Attach PICS metadata keys (overwriting any decoded keys of the same name).
 ///
 /// Divergence: steamroom's `AppInfo` drops the server's `missing_token`,
@@ -171,6 +208,39 @@ fn collect_depotfromapp_refs(
     out
 }
 
+/// Split requested ids into PICS request chunks of at most
+/// [`PICS_CHUNK_SIZE`], preserving request order.
+fn chunk_ids(ids: &[u32]) -> Vec<&[u32]> {
+    ids.chunks(PICS_CHUNK_SIZE).collect()
+}
+
+/// Requested ids still needing a minted access token (no caller-supplied
+/// token covers them).
+fn ids_needing_tokens(ids: &[u32], supplied: &HashMap<u32, u64>) -> Vec<u32> {
+    ids.iter()
+        .copied()
+        .filter(|id| !supplied.contains_key(id))
+        .collect()
+}
+
+/// Merge server-minted access tokens with caller-supplied ones: supplied
+/// tokens win and always count as granted. Returns the merged map plus the
+/// ids still missing a token, in request order.
+fn merge_token_view(
+    ids: &[u32],
+    minted: &HashMap<u32, u64>,
+    supplied: &HashMap<u32, u64>,
+) -> (HashMap<u32, u64>, Vec<u32>) {
+    let mut granted = minted.clone();
+    granted.extend(supplied.iter().map(|(id, token)| (*id, *token)));
+    let missing = ids
+        .iter()
+        .copied()
+        .filter(|id| !granted.contains_key(id))
+        .collect();
+    (granted, missing)
+}
+
 struct RoundOutcome {
     /// Decoded app objects (with metadata) keyed by stringified app id.
     apps: Map<String, Value>,
@@ -180,31 +250,41 @@ struct RoundOutcome {
     returned_ids: HashSet<u32>,
 }
 
-/// One PICS round: access tokens for `ids`, then product info for every id
-/// (granted token, or 0 for denied/free apps), decoded + metadata-attached.
-async fn fetch_round(session: &AnonymousCmSession, ids: &[u32]) -> Result<RoundOutcome, String> {
-    let steam_ids: Vec<AppId> = ids.iter().map(|&id| AppId(id)).collect();
-    let (tokens_outcome, _) = session
-        .call_with_reconnect(
-            "pics_get_access_tokens",
-            Instant::now() + PICS_RPC_DEADLINE,
-            "CM pics_get_access_tokens failed after bounded retries",
-            None,
-            |c| {
-                let req = steam_ids.clone();
-                Box::pin(async move { c.pics_get_access_tokens(&req).await })
-            },
-        )
-        .await?;
-    let granted: HashMap<u32, u64> = match tokens_outcome {
-        RpcOutcome::Success(tokens) => tokens.into_iter().map(|t| (t.app_id.0, t.token)).collect(),
-        RpcOutcome::DefinitiveNegative => HashMap::new(),
+/// One PICS round for at most [`PICS_CHUNK_SIZE`] ids: access tokens for
+/// the ids not covered by `supplied`, then product info for every id
+/// (granted/supplied token, or 0 for denied/free apps), decoded +
+/// metadata-attached.
+async fn fetch_round(
+    session: &AnonymousCmSession,
+    ids: &[u32],
+    supplied: &HashMap<u32, u64>,
+) -> Result<RoundOutcome, String> {
+    let needing = ids_needing_tokens(ids, supplied);
+    let minted: HashMap<u32, u64> = if needing.is_empty() {
+        // Every id already has a caller-supplied token: no token RPC needed.
+        HashMap::new()
+    } else {
+        let steam_ids: Vec<AppId> = needing.iter().map(|&id| AppId(id)).collect();
+        let (tokens_outcome, _) = session
+            .call_with_reconnect(
+                "pics_get_access_tokens",
+                Instant::now() + PICS_RPC_DEADLINE,
+                "CM pics_get_access_tokens failed after bounded retries",
+                None,
+                |c| {
+                    let req = steam_ids.clone();
+                    Box::pin(async move { c.pics_get_access_tokens(&req).await })
+                },
+            )
+            .await?;
+        match tokens_outcome {
+            RpcOutcome::Success(tokens) => {
+                tokens.into_iter().map(|t| (t.app_id.0, t.token)).collect()
+            }
+            RpcOutcome::DefinitiveNegative => HashMap::new(),
+        }
     };
-    let missing_tokens: Vec<u32> = ids
-        .iter()
-        .copied()
-        .filter(|id| !granted.contains_key(id))
-        .collect();
+    let (granted, missing_tokens) = merge_token_view(ids, &minted, supplied);
 
     let request_tokens: Vec<AccessToken> = ids
         .iter()
@@ -240,22 +320,7 @@ async fn fetch_round(session: &AnonymousCmSession, ids: &[u32]) -> Result<RoundO
             Some(bytes) if bytes.is_empty() => json!({}),
             Some(bytes) => decode_kv_bytes(bytes).unwrap_or_else(|| json!({})),
         };
-        let (sha, size) = match &info.kv_data {
-            Some(bytes) if !bytes.is_empty() => {
-                // Server `_sha` covers the buffer without its trailing NUL
-                // terminator (verified live against app 480); `_size` is
-                // the full buffer length including the terminator.
-                let hashable = bytes.strip_suffix(&[0]).unwrap_or(bytes);
-                (
-                    Sha1::digest(hashable)
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>(),
-                    bytes.len() as u64,
-                )
-            }
-            _ => (String::new(), 0),
-        };
+        let (sha, size) = kv_sha_and_size(info.kv_data.as_deref());
         let obj = with_metadata(
             decoded,
             !granted.contains_key(&id),
@@ -274,29 +339,157 @@ async fn fetch_round(session: &AnonymousCmSession, ids: &[u32]) -> Result<RoundO
     })
 }
 
+/// `(_sha, _size)` for one PICS buffer: SHA-1 hex without the trailing NUL
+/// terminator (verified live against app 480) and the full buffer length
+/// including it. Empty/absent data yields `("", 0)`.
+fn kv_sha_and_size(bytes: Option<&[u8]>) -> (String, u64) {
+    match bytes {
+        Some(bytes) if !bytes.is_empty() => {
+            let hashable = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+            (
+                Sha1::digest(hashable)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                bytes.len() as u64,
+            )
+        }
+        _ => (String::new(), 0),
+    }
+}
+
+/// Fetch app PICS info in bounded chunks over the shared session, merging
+/// per-chunk results while preserving request order for the id lists.
+async fn fetch_apps(
+    session: &AnonymousCmSession,
+    ids: &[u32],
+    supplied: &HashMap<u32, u64>,
+) -> Result<RoundOutcome, String> {
+    let mut merged = RoundOutcome {
+        apps: Map::new(),
+        missing_tokens: Vec::new(),
+        returned_ids: HashSet::new(),
+    };
+    for chunk in chunk_ids(ids) {
+        let round = fetch_round(session, chunk, supplied).await?;
+        merged.apps.extend(round.apps);
+        merged.missing_tokens.extend(round.missing_tokens);
+        merged.returned_ids.extend(round.returned_ids);
+    }
+    Ok(merged)
+}
+
+/// Fetch package PICS info in bounded chunks over the shared session.
+///
+/// NOTE: steamroom's `pics_get_package_info` hardcodes access token 0, so
+/// minted package tokens cannot be sent with the info request (parity with
+/// the Python caller, which also sends token 0). They are still requested so
+/// `_missing_token` reflects the server's granted-token view.
+async fn fetch_packages(
+    session: &AnonymousCmSession,
+    ids: &[u32],
+) -> Result<Map<String, Value>, String> {
+    let mut packages = Map::new();
+    for chunk in chunk_ids(ids) {
+        let steam_ids: Vec<PackageId> = chunk.iter().map(|&id| PackageId(id)).collect();
+        let (tokens_outcome, _) = session
+            .call_with_reconnect(
+                "pics_get_package_access_tokens",
+                Instant::now() + PICS_RPC_DEADLINE,
+                "CM pics_get_package_access_tokens failed after bounded retries",
+                None,
+                |c| {
+                    let req = steam_ids.clone();
+                    Box::pin(async move { c.pics_get_package_access_tokens(&req).await })
+                },
+            )
+            .await?;
+        let granted: HashMap<u32, u64> = match tokens_outcome {
+            RpcOutcome::Success(tokens) => tokens
+                .into_iter()
+                .map(|(package, token)| (package.0, token))
+                .collect(),
+            RpcOutcome::DefinitiveNegative => HashMap::new(),
+        };
+        let (info_outcome, _) = session
+            .call_with_reconnect(
+                "pics_get_package_info",
+                Instant::now() + PICS_RPC_DEADLINE,
+                "CM pics_get_package_info failed after bounded retries",
+                None,
+                |c| {
+                    let req = steam_ids.clone();
+                    Box::pin(async move { c.pics_get_package_info(&req).await })
+                },
+            )
+            .await?;
+        let infos = match info_outcome {
+            RpcOutcome::Success(infos) => infos,
+            RpcOutcome::DefinitiveNegative => Vec::new(),
+        };
+        for info in &infos {
+            let Some(package_id) = info.package_id else {
+                continue;
+            };
+            let pid = package_id.0;
+            let bytes = info.kv_data.as_deref().unwrap_or(&[]);
+            let (sha, size) = kv_sha_and_size(info.kv_data.as_deref());
+            packages.insert(
+                pid.to_string(),
+                with_metadata(
+                    decode_package_kv(bytes, pid),
+                    !granted.contains_key(&pid),
+                    info.change_number.unwrap_or(0),
+                    &sha,
+                    size,
+                ),
+            );
+        }
+    }
+    Ok(packages)
+}
+
+/// Deduplicate ids preserving first-seen order.
+fn dedup_ids(ids: &[u32]) -> Vec<u32> {
+    let mut seen = HashSet::new();
+    ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+}
+
 /// Fetch PICS product info for `app_ids` over one anonymous CM session.
 ///
-/// Returns `{"apps": {"<id>": {...}}, "packages": {}, "missing_tokens": [...],
-/// "unknown_apps": [...]}` where `missing_tokens`/`unknown_apps` describe the
-/// original request only (`unknown_apps` = requested ids absent from the
-/// product-info response). With `follow_depotfromapp`, depot-referencing apps
-/// are fetched one extra hop (max 16) and merged into `apps`.
+/// App-only convenience wrapper over [`fetch_pics_request`] (no packages,
+/// no caller-supplied tokens), kept backward compatible for existing callers.
 pub async fn fetch_pics(app_ids: &[u32], opts: &PicsOptions) -> Result<Value, String> {
+    fetch_pics_request(app_ids, &[], &HashMap::new(), opts).await
+}
+
+/// Fetch PICS product info for `app_ids` and/or `package_ids` over one
+/// anonymous CM session (single login; requests are chunked internally).
+///
+/// `supplied_app_tokens` (`appid -> token`) override minted anonymous tokens
+/// for those app ids and are never reported in `missing_tokens`.
+///
+/// Returns `{"apps": {"<id>": {...}}, "packages": {"<id>": {...}},
+/// "missing_tokens": [...], "unknown_apps": [...]}` where
+/// `missing_tokens`/`unknown_apps` describe the original app request only
+/// (`unknown_apps` = requested ids absent from the product-info response).
+/// With `follow_depotfromapp`, depot-referencing apps are fetched one extra
+/// hop (max 16) and merged into `apps`.
+pub async fn fetch_pics_request(
+    app_ids: &[u32],
+    package_ids: &[u32],
+    supplied_app_tokens: &HashMap<u32, u64>,
+    opts: &PicsOptions,
+) -> Result<Value, String> {
     // Validate proxy configuration before any network activity; the error
     // string passes through unchanged.
     if let Some(proxy_url) = &opts.proxy {
         validate_proxy_url(proxy_url, true)?;
     }
 
-    // Dedup requested ids preserving order.
-    let mut requested: Vec<u32> = Vec::new();
-    let mut seen: HashSet<u32> = HashSet::new();
-    for &id in app_ids {
-        if seen.insert(id) {
-            requested.push(id);
-        }
-    }
-    if requested.is_empty() {
+    let requested = dedup_ids(app_ids);
+    let requested_packages = dedup_ids(package_ids);
+    if requested.is_empty() && requested_packages.is_empty() {
         return Ok(json!({
             "apps": {},
             "packages": {},
@@ -309,31 +502,42 @@ pub async fn fetch_pics(app_ids: &[u32], opts: &PicsOptions) -> Result<Value, St
     session.with_proxy(opts.proxy.clone());
     session.with_cancel(opts.cancel.clone());
 
-    let round1 = fetch_round(&session, &requested).await?;
-    let missing_tokens = round1.missing_tokens.clone();
-    let unknown_apps: Vec<u32> = requested
-        .iter()
-        .copied()
-        .filter(|id| !round1.returned_ids.contains(id))
-        .collect();
-    let mut apps = round1.apps;
+    let mut apps = Map::new();
+    let mut missing_tokens = Vec::new();
+    let mut unknown_apps = Vec::new();
+    if !requested.is_empty() {
+        let round1 = fetch_apps(&session, &requested, supplied_app_tokens).await?;
+        missing_tokens = round1.missing_tokens;
+        unknown_apps = requested
+            .iter()
+            .copied()
+            .filter(|id| !round1.returned_ids.contains(id))
+            .collect();
+        apps = round1.apps;
 
-    if opts.follow_depotfromapp {
-        let mut already: HashSet<u32> = requested.iter().copied().collect();
-        already.extend(round1.returned_ids.iter().copied());
-        let refs = collect_depotfromapp_refs(&apps, &already, MAX_FOLLOWUP_APPS);
-        if !refs.is_empty() {
-            // One hop only: refs found in follow-up apps are not chased.
-            let round2 = fetch_round(&session, &refs).await?;
-            for (id, obj) in round2.apps {
-                apps.entry(id).or_insert(obj);
+        if opts.follow_depotfromapp {
+            let mut already: HashSet<u32> = requested.iter().copied().collect();
+            already.extend(round1.returned_ids.iter().copied());
+            let refs = collect_depotfromapp_refs(&apps, &already, MAX_FOLLOWUP_APPS);
+            if !refs.is_empty() {
+                // One hop only: refs found in follow-up apps are not chased.
+                let round2 = fetch_apps(&session, &refs, supplied_app_tokens).await?;
+                for (id, obj) in round2.apps {
+                    apps.entry(id).or_insert(obj);
+                }
             }
         }
     }
 
+    let packages = if requested_packages.is_empty() {
+        Map::new()
+    } else {
+        fetch_packages(&session, &requested_packages).await?
+    };
+
     Ok(json!({
         "apps": apps,
-        "packages": {},
+        "packages": packages,
         "missing_tokens": missing_tokens,
         "unknown_apps": unknown_apps,
     }))
@@ -519,5 +723,133 @@ mod tests {
         ] {
             assert!(parse_app_ids(bad).is_err(), "expected Err for {bad:?}");
         }
+    }
+
+    #[test]
+    fn chunks_split_at_most_50_and_preserve_order() {
+        let ids: Vec<u32> = (1..=120).collect();
+        let chunks = chunk_ids(&ids);
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks.iter().all(|c| c.len() <= PICS_CHUNK_SIZE));
+        assert_eq!(chunks[0].len(), 50);
+        assert_eq!(chunks[1].len(), 50);
+        assert_eq!(chunks[2].len(), 20);
+        let flat: Vec<u32> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+        assert_eq!(flat, ids);
+        // Exactly 50 stays one chunk; nothing yields no chunks.
+        assert_eq!(chunk_ids(&ids[..50]).len(), 1);
+        assert!(chunk_ids(&[]).is_empty());
+    }
+
+    #[test]
+    fn supplied_tokens_overlay_and_missing_order() {
+        let ids = [5, 6, 7, 8];
+        let supplied = HashMap::from([(6, 60), (8, 80)]);
+        assert_eq!(ids_needing_tokens(&ids, &supplied), vec![5, 7]);
+        // Supplied ids skip minting entirely when every id is covered.
+        assert!(ids_needing_tokens(&[6], &supplied).is_empty());
+
+        let minted = HashMap::from([(5, 50)]);
+        let (granted, missing) = merge_token_view(&ids, &minted, &supplied);
+        assert_eq!(granted, HashMap::from([(5, 50), (6, 60), (8, 80)]));
+        assert_eq!(missing, vec![7]);
+
+        // Supplied tokens win over minted ones and count as granted.
+        let (granted, missing) =
+            merge_token_view(&[6], &HashMap::from([(6, 1)]), &HashMap::from([(6, 2)]));
+        assert_eq!(granted[&6], 2);
+        assert!(missing.is_empty());
+
+        // No tokens at all: everything missing, in request order.
+        let (_, missing) = merge_token_view(&ids, &HashMap::new(), &HashMap::new());
+        assert_eq!(missing, ids.to_vec());
+    }
+
+    /// Append one binary KV node (tag, cstring key, value/children, end).
+    fn push_binary_kv(out: &mut Vec<u8>, key: &str, value: &KvValue) {
+        match value {
+            KvValue::Children(map) => {
+                out.push(0);
+                out.extend_from_slice(key.as_bytes());
+                out.push(0);
+                for (child_key, child) in map {
+                    push_binary_kv(out, child_key, &child.value);
+                }
+                out.push(8);
+            }
+            KvValue::String(s) => {
+                out.push(1);
+                out.extend_from_slice(key.as_bytes());
+                out.push(0);
+                out.extend_from_slice(s.as_bytes());
+                out.push(0);
+            }
+            KvValue::Int32(n) => {
+                out.push(2);
+                out.extend_from_slice(key.as_bytes());
+                out.push(0);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            other => panic!("unsupported test KV value {other:?}"),
+        }
+    }
+
+    /// A PICS package buffer: 4-byte prefix + binary KV root with `children`.
+    fn package_buffer(children_pairs: Vec<(&str, KvValue)>) -> Vec<u8> {
+        let map: BTreeMap<String, KeyValue> = children_pairs
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), kv(k, v)))
+            .collect();
+        let mut out = vec![0u8; 4];
+        push_binary_kv(&mut out, "root", &KvValue::Children(map));
+        out
+    }
+
+    #[test]
+    fn decodes_package_buffer_with_prefix_and_id_child() {
+        let buf = package_buffer(vec![(
+            "1001",
+            children(vec![
+                ("packageid", KvValue::Int32(1001)),
+                ("name", KvValue::String("Test Package".into())),
+                ("appids", children(vec![("0", KvValue::Int32(480))])),
+                ("depotids", children(vec![("0", KvValue::Int32(481))])),
+            ]),
+        )]);
+        assert_eq!(
+            decode_package_kv(&buf, 1001),
+            json!({
+                "packageid": 1001,
+                "name": "Test Package",
+                "appids": {"0": 480},
+                "depotids": {"0": 481},
+            })
+        );
+        // Another requested id: no matching child and the root does not
+        // look like a package object.
+        assert_eq!(decode_package_kv(&buf, 9999), json!({}));
+    }
+
+    #[test]
+    fn decodes_package_buffer_root_fallback_only_when_package_shaped() {
+        let buf = package_buffer(vec![
+            ("packageid", KvValue::Int32(1001)),
+            ("name", KvValue::String("Root Shaped".into())),
+        ]);
+        assert_eq!(
+            decode_package_kv(&buf, 1001),
+            json!({"packageid": 1001, "name": "Root Shaped"})
+        );
+        let not_package = package_buffer(vec![("something", KvValue::String("else".into()))]);
+        assert_eq!(decode_package_kv(&not_package, 1001), json!({}));
+    }
+
+    #[test]
+    fn package_decode_failures_yield_empty_object() {
+        assert_eq!(decode_package_kv(&[], 1001), json!({}));
+        // Shorter than the 4-byte prefix: the whole buffer is tried.
+        assert_eq!(decode_package_kv(&[0, 1], 1001), json!({}));
+        // Malformed body after the prefix.
+        assert_eq!(decode_package_kv(&[0, 0, 0, 0, 0xFF], 1001), json!({}));
     }
 }
