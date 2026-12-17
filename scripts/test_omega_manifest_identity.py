@@ -94,6 +94,37 @@ class TestManifestIdentityValidation(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="omega-mf-id-")
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
 
+    def test_patch_estimate_reused_by_verify_only_for_exact_identity(self):
+        from unittest.mock import patch
+        from core.tasks.manifest_check_task import _fetch_new_manifest_bytes
+        from core.verify_flow import refresh_via_provider
+        from utils.manifest_resolver import cached_target_manifest
+
+        root = Path(self.tmp)
+        bundle = root / "cached.zip"
+        with zipfile.ZipFile(bundle, "w") as zf:
+            zf.writestr("481_10.manifest", make_v4_manifest(481, 10))
+        raw = make_v4_manifest(481, 11)
+        with (patch("utils.helpers.get_base_path", return_value=root),
+              patch("core.tasks.manifest_check_task.get_base_path", return_value=root),
+              patch("managers.depot_key_manager.DepotKeyManager") as keys,
+              patch("core.omega_query.omega_manifest") as worker,
+              patch("core.morrenus_api.generate_single_manifest", return_value=(raw, None)),
+              patch("core.manifest_provider.generate_manifests_batch") as provider):
+            keys.return_value.get_depot_keys.return_value = {"481": "ab" * 32}
+            worker.return_value.ok = False
+            _fetch_new_manifest_bytes(480, [(481, 10, 11)])
+            self.assertEqual(cached_target_manifest(481, 11), raw)
+            worker.reset_mock()
+            result = refresh_via_provider("480", "public", bundle, [
+                {"depot_id": "481", "cached_manifest_id": "10", "current_manifest_id": "11"}
+            ], manifest_dirs=[])
+            self.assertEqual(result, (["481"], []))
+            worker.assert_not_called()
+            provider.assert_not_called()
+            (root / "manifests/481_11.manifest").write_bytes(make_v4_manifest(481, 10))
+            self.assertIsNone(cached_target_manifest(481, 11))
+
     def test_valid_v4_v5_and_uint64_gid_accepted(self):
         from utils.manifest_resolver import validate_manifest_identity, manifest_gid_of
 

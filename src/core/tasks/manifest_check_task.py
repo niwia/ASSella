@@ -187,6 +187,20 @@ def _fetch_new_manifest_bytes(appid, depot_diffs, proxy_url=None, require_proxy=
                 )
     except Exception as e:
         logger.debug(f"[UpdateCheck {appid}] Patch estimate manifest fetch failed: {e}")
+    # A subsequent Verify or Smart Update can consume these exact GIDs. Never
+    # publish estimate inputs inside the installation or as installed evidence.
+    from utils.manifest_resolver import write_validated_manifest_bytes
+
+    for did, _old, gid in depot_diffs or ():
+        raw = fetched.get(str(did))
+        if raw and str(did).isdecimal() and str(gid).isdecimal():
+            try:
+                write_validated_manifest_bytes(
+                    Path(get_base_path()) / "manifests" / f"{did}_{gid}.manifest",
+                    raw, did, gid, allow_zip=False, require_identity=True,
+                )
+            except OSError as exc:
+                logger.debug("Cannot cache patch manifest for depot %s: %s", did, exc)
     return fetched
 
 

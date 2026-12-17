@@ -811,6 +811,25 @@ def atomic_write_bytes(dest_path: Union[str, Path], payload: bytes) -> None:
         raise
 
 
+def cached_target_manifest(depot_id, manifest_id):
+    """Reuse a validated acquisition, never as evidence of the installed build."""
+    from utils.helpers import get_base_path
+
+    if not all(str(n).isdecimal() and 0 < int(n) < 2**64 for n in (depot_id, manifest_id)):
+        return None
+    path = Path(get_base_path()) / "manifests" / f"{depot_id}_{manifest_id}.manifest"
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 512 * 1024 * 1024:
+            return None
+        raw = path.read_bytes()
+    except OSError as exc:
+        logger.debug("Cannot read cached manifest for depot %s: %s", depot_id, exc)
+        return None
+    if validate_manifest_identity(raw, depot_id, manifest_id, allow_zip=False, require_identity=True).valid:
+        return raw
+    return None
+
+
 def write_validated_manifest_bytes(
     dest_path: Union[str, Path],
     raw_bytes: Union[bytes, bytearray],

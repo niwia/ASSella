@@ -352,12 +352,17 @@ def refresh_via_provider(
         # passed — keys stay local for the Python-side filename decryption,
         # whose normalized output is what the bundle splice expects).
         # Depots it cannot serve fall through to the provider batch below.
+        from utils.manifest_resolver import cached_target_manifest
+
         targets = []
         for entry in refresh_list:
             try:
-                targets.append(
-                    (int(entry["depot_id"]), int(entry["current_manifest_id"]))
-                )
+                did, gid = str(entry["depot_id"]), str(entry["current_manifest_id"])
+                cached = cached_target_manifest(did, gid)
+                if cached:
+                    succeeded[did] = cached
+                else:
+                    targets.append((int(did), int(gid)))
             except (TypeError, ValueError, KeyError) as e:
                 logger.debug(f"[VerifyFlow] Skipping unparseable refresh entry: {e}")
                 continue

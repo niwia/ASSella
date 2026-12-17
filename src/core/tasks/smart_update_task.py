@@ -407,10 +407,14 @@ class SmartUpdateTask(QObject):
                 for d_id, d_gid in target_depots.items():
                     logger.info(f"[SmartUpdate] Generating Depot {d_id} (GID {d_gid})...")
                     d_key = cached_keys.get(d_id)
-                    raw_bytes, s_err = morrenus_api.generate_single_manifest(
-                        d_id, d_gid, depot_key=d_key,
-                        proxy_url=proxy_url, require_proxy=require_proxy,
-                    )
+                    from utils.manifest_resolver import cached_target_manifest
+
+                    raw_bytes, s_err = cached_target_manifest(d_id, d_gid), None
+                    if not raw_bytes:
+                        raw_bytes, s_err = morrenus_api.generate_single_manifest(
+                            d_id, d_gid, depot_key=d_key,
+                            proxy_url=proxy_url, require_proxy=require_proxy,
+                        )
                     if raw_bytes and not s_err:
                         from utils.manifest_resolver import sanitize_manifest_bytes, validate_manifest_identity
                         clean_bytes = sanitize_manifest_bytes(raw_bytes)
