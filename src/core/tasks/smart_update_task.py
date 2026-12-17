@@ -196,9 +196,10 @@ class SmartUpdateTask(QObject):
 
         # ── STEP 1: Check cached depot keys ────────────────────────────────────
         self.progress.emit(f"[Smart Update] Step 1/4: Checking depot key cache for AppID {self.appid}...")
-        cached_keys = {
-            str(k): v for k, v in (dkm.get_depot_keys(self.appid) or {}).items()
-        }
+        from core.verify_flow import _has_usable_key
+
+        keys = dkm.get_depot_keys(self.appid) or {}
+        cached_keys = {str(k): v for k, v in keys.items() if _has_usable_key(keys, k)}
 
         if not cached_keys:
             reason = f"AppID {self.appid} has no cached depot keys."
@@ -321,18 +322,20 @@ class SmartUpdateTask(QObject):
         # ── STEP 3: Build the target set from PICS + saved selection ──────────
         self.progress.emit("[Smart Update] Step 3/4: Building the live depot target set...")
         saved_depot_ids = self._read_saved_depot_ids()
-        target_depots, new_depot_ids = self._build_target_depots(
+        target_depots, missing_keys = self._build_target_depots(
             pics_depots, pics_data, saved_depot_ids, cached_keys
         )
 
-        if new_depot_ids:
-            reason = (
-                f"Steam reports {len(new_depot_ids)} new depot(s) for AppID {self.appid} "
-                f"that are not in the cached key set: {sorted(new_depot_ids)}"
+        if missing_keys:
+            self.progress.emit("[Smart Update] Selected depots need keys before they can be generated.")
+            self.needs_keys.emit(sorted(missing_keys))
+            return
+        unresolved = saved_depot_ids.difference(target_depots)
+        if unresolved:
+            self.provider_error.emit(
+                f"No live manifest for selected depots {sorted(unresolved)} on branch '{self.branch}'. "
+                "Review your depot selection before updating."
             )
-            logger.info(f"[SmartUpdate] {reason}")
-            self.progress.emit("[Smart Update] New depots need keys before they can be generated.")
-            self.needs_keys.emit(sorted(new_depot_ids))
             return
 
         if not target_depots:
@@ -492,6 +495,14 @@ class SmartUpdateTask(QObject):
                     depot_info["oslist"] = pics_depot["oslist"]
             enriched_depots[str(depot_id)] = depot_info
 
+        # Discovery is not consent. Only the selector can add these to the job.
+        unavailable = {}
+        for did, info in self._discovered.items():
+            if did in cached_keys:
+                enriched_depots[did] = dict(info, key=cached_keys[did])
+            else:
+                unavailable[did] = dict(info, hubcap_status="missing_key")
+
         save_path = morrenus_api.get_manifest_zip_path(self.appid, self.branch)
 
         game_data = {
@@ -505,6 +516,10 @@ class SmartUpdateTask(QObject):
             "branch": self.branch,
             "zip_path": str(save_path),
             "_smart_update": True,
+            "_smart_saved_depots": sorted(saved_depot_ids),
+            "_smart_discovered": list(self._discovered),
+            "missing_depots_from_hubcap": list(unavailable),
+            "missing_depots_info": unavailable,
             "_live_gids": dict(manifest_mapping),
             # Job-snapshot policy flag ONLY (never the credentialed URL):
             # the queued zip parse reacquires its own lease under this
@@ -569,15 +584,9 @@ class SmartUpdateTask(QObject):
         saved_depot_ids: set,
         cached_keys: dict,
     ):
-        """Return (target_gids, new_depot_ids).
-
-        Existing saved depots are authoritative for an update: only depots in
-        the saved selection are kept. New live content depots are reported so
-        the caller can fetch their keys instead of silently omitting them.
-        A game with no saved depot file keeps the old cached-key-only scope;
-        broadening fresh installs is a separate change.
-        """
+        """Return selected targets and missing selected keys; offer discoveries separately."""
         target: dict = {}
+        self._discovered = {}
 
         for depot_id in cached_keys:
             did = str(depot_id)
@@ -587,9 +596,9 @@ class SmartUpdateTask(QObject):
             if gid:
                 target[did] = gid
 
-        new_ids: set = set()
+        missing_keys = saved_depot_ids.difference(cached_keys)
         if not saved_depot_ids:
-            return target, new_ids
+            return target, missing_keys
 
         try:
             from utils.depot_utils import check_hubcap_vs_steam_depots
@@ -604,7 +613,7 @@ class SmartUpdateTask(QObject):
             )
         except Exception as e:
             logger.warning(f"[SmartUpdate] New-depot detection failed for AppID {self.appid}: {e}")
-            return target, new_ids
+            return target, missing_keys
 
         for entry in check.get("missing_for_fetch", []) or []:
             try:
@@ -612,14 +621,14 @@ class SmartUpdateTask(QObject):
             except (TypeError, ValueError):
                 continue
             did = str(did)
-            if did == self.appid:
+            if did == self.appid or did in saved_depot_ids:
                 continue
-            if did not in cached_keys:
-                new_ids.add(did)
-            elif str(gid):
-                target[did] = str(gid)
+            info = self._pics_entry(pics_depots, did)
+            live_gid = self._gid_for_depot(info)
+            if live_gid and live_gid == str(gid) and live_gid != "0":
+                self._discovered[did] = dict(info, manifest_id=live_gid, name=_name)
 
-        return target, new_ids
+        return target, missing_keys
     def _save_generate_zip(self, zip_bytes: io.BytesIO, buildid: str) -> None:
         """
         Saves the generate endpoint bundle as accela_fetch_{appid}.zip.

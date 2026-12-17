@@ -349,6 +349,24 @@ def main() -> int:
           "provider error message redacts the proxy secret")
     check(case["mgr"].stop_calls == 1, "owned proxy manager stopped exactly once (provider failure)")
 
+    print("=== a discovered DLC is a choice, not a mandatory update target ===")
+    for keyed in (False, True):
+        keys = {"10": "ab" * 32}
+        if keyed:
+            keys["11"] = "bc" * 32
+        case = _run_case(
+            saved_ids={"10"}, depot_keys=keys,
+            pics_result=_pics({"11": {"dlcappid": "11", "manifests": {"public": {"gid": "555"}}}}),
+            check_result={"missing_for_fetch": [("11", "555", "New DLC")]},
+            gen_result=(_make_manifest_bytes(10, 999), None),
+        )
+        result = case["signals"]["finished"][0]
+        check(result["manifests"] == {"10": "999"} and result["_smart_discovered"] == ["11"]
+              and result["_smart_saved_depots"] == ["10"] and not case["signals"]["needs_keys"],
+              "DLC discovery never expands or blocks the installed selection")
+        check(("11" in result["depots"]) == keyed and ("11" in result["missing_depots_info"]) != keyed,
+              "new DLC appears in the correct selector tier")
+
     print("=== needs_keys after PICS: terminal once, released, no generation ===")
     case = _run_case(
         enabled=True,

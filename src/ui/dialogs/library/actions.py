@@ -1946,6 +1946,15 @@ class LibraryActionsMixin:
         cached_selected: Optional[List[str]] = None
         should_prompt = True
 
+        saved = parsed_data.get("_smart_saved_depots")
+        if saved and not is_dlc_only and not is_verify:
+            discovered = set(parsed_data.get("_smart_discovered") or [])
+            review = bool(discovered.difference(selection.all_available)) or not smart_active
+            return DepotSelection(
+                selected_depots=None if review else list(saved), cached_selected=list(saved),
+                should_prompt=review, auto_skip=not review,
+            )
+
         if selection.selected and not is_dlc_only:
             cached_selected = list(selection.selected)
             has_new_depot = any(str(d) not in selection.all_available for d in depots)
@@ -3458,7 +3467,11 @@ class LibraryActionsMixin:
             overlay.set_label(f"Fetching depot keys from {provider_label}...")
 
         def _worker():
+            from managers.depot_key_manager import DepotKeyManager
+            from core.verify_flow import _has_usable_key
+
             fpath, error = None, ""
+            refreshed = set()
             proxy_mgr = None
             _release = None
             try:
@@ -3495,8 +3508,9 @@ class LibraryActionsMixin:
                             "[Smart Update] Key repair routing through stealth proxy "
                             f"({redact_proxy_url(proxy_url)}) for AppID {app_id}"
                         )
+                    before = DepotKeyManager().get_depot_keys(app_id) or {}
                     fpath, error = morrenus_api.download_manifest(
-                        app_id, branch=branch,
+                        app_id, branch=branch, force_update=True,
                         proxy_url=proxy_url, require_proxy=acquired_require,
                     )
                     if error:
@@ -3509,6 +3523,14 @@ class LibraryActionsMixin:
                             ProcessZipTask().run(
                                 fpath, proxy_url=proxy_url, require_proxy=acquired_require
                             )
+                            after = DepotKeyManager().get_depot_keys(app_id) or {}
+                            refreshed = {
+                                str(did) for did, value in after.items()
+                                if _has_usable_key(after, did)
+                                and str(value).strip().lower() != str(before.get(did, "")).strip().lower()
+                            }
+                            if not refreshed:
+                                error = "The provider returned no new usable depot keys."
                         except Exception as e:
                             logger.error(
                                 f"[Smart Update] Could not import keys from {provider_label} bundle: "
@@ -3527,18 +3549,11 @@ class LibraryActionsMixin:
             finally:
                 if _release is not None:
                     _release(proxy_mgr)
-            post_to_main_thread(_on_keys_ready, fpath, error)
+            post_to_main_thread(_on_keys_ready, refreshed, error)
 
-        def _on_keys_ready(fpath: str, error: str) -> None:
-            keys = {}
-            try:
-                from managers.depot_key_manager import DepotKeyManager
-                keys = DepotKeyManager().get_depot_keys(app_id) or {}
-            except Exception as e:
-                logger.debug(f"[Smart Update] Could not re-read depot keys: {e}")
-
-            still_missing = [did for did in missing_ids if str(did) not in keys]
-            if (not keys) or still_missing:
+        def _on_keys_ready(refreshed: set, error: str) -> None:
+            still_missing = [did for did in missing_ids if str(did) not in refreshed]
+            if not refreshed or still_missing:
                 missing_text = ", ".join(str(d) for d in still_missing)
                 detail = f"\n\nMissing depot(s): {missing_text}" if still_missing else ""
                 reason = error or (
@@ -4222,7 +4237,7 @@ class LibraryActionsMixin:
                     manifest_targets=_dialog_targets,
                     branches=parsed_data.get("branches") or game_data.get("branches"),
                     selected_depots=cached_selected,
-                    is_single_depot=(len(depots) == 1),
+                    is_single_depot=(len(depots) == 1 and not parsed_data.get("_smart_discovered")),
                     missing_hubcap_depots=parsed_data.get("missing_depots_from_hubcap"),
                     missing_depots_info=parsed_data.get("missing_depots_info"),
                     library_path=_dlg_lib_path,
