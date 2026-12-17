@@ -312,8 +312,9 @@ class _SteamClientWorker(threading.Thread):
             raise ConnectionError(
                 "steam[client] unavailable; live Steam PICS disabled in this environment"
             )
-        # Wait up to 10s for initial worker thread readiness
-        if not self._started_evt.wait(timeout=10):
+        # Initial connect + anonymous login can try several CM servers and
+        # wait on logon; never time out while it is still legitimately running.
+        if not self._started_evt.wait(timeout=STEAM_WORKER_STARTUP_TIMEOUT):
             raise TimeoutError("SteamClientWorker startup timed out")
         if not self.is_alive():
             raise ConnectionError("SteamClientWorker thread is dead")
@@ -328,6 +329,12 @@ class _SteamClientWorker(threading.Thread):
         except queue.Empty:
             raise TimeoutError(f"SteamClientWorker query '{func_name}' timed out after {timeout}s")
 
+
+# First connect + anonymous login can span up to 4 CM attempts (~9s each
+# with the 4s TCP timeout and retry spacing) plus the channel/logon waits
+# (10s + 30s). Callers waiting for initial readiness must cover that budget
+# instead of giving up mid-login.
+STEAM_WORKER_STARTUP_TIMEOUT = 60
 
 _steam_worker_instance = None
 _steam_worker_lock = threading.Lock()

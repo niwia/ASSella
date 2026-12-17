@@ -516,10 +516,10 @@ class ManifestCheckTask(QObject):
                     if batched_get_product_info is None:
                         return {}
                     try:
-                        from core.steam_api import get_steam_worker
+                        from core.steam_api import STEAM_WORKER_STARTUP_TIMEOUT, get_steam_worker
                         _worker = get_steam_worker()
-                        _worker._started_evt.wait(timeout=10)
-                        if not (getattr(_worker.client, "connected", False) and getattr(_worker.client, "logged_on", False)):
+                        _ready = _worker._started_evt.wait(timeout=STEAM_WORKER_STARTUP_TIMEOUT)
+                        if not (_ready and getattr(_worker.client, "connected", False) and getattr(_worker.client, "logged_on", False)):
                             logger.debug("Auto-hybrid Steam PICS worker not logged on; relying silently on SteamCMD.")
                             return {}
 
@@ -632,11 +632,12 @@ class ManifestCheckTask(QObject):
                 if batched_get_product_info is not None:
                     _worker_ok = False
                     try:
-                        from core.steam_api import get_steam_worker
+                        from core.steam_api import STEAM_WORKER_STARTUP_TIMEOUT, get_steam_worker
                         _worker = get_steam_worker()
-                        _worker._started_evt.wait(timeout=10)
+                        _ready = _worker._started_evt.wait(timeout=STEAM_WORKER_STARTUP_TIMEOUT)
                         _worker_ok = (
-                            _worker.client is not None
+                            _ready
+                            and _worker.client is not None
                             and getattr(_worker.client, "connected", False)
                             and getattr(_worker.client, "logged_on", False)
                         )
