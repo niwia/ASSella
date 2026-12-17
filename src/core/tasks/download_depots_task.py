@@ -1446,6 +1446,21 @@ class DownloadDepotsTask(QObject):
         # Stash for cleanup/copy helpers (run() sets it too; direct prep
         # callers rely on this so job cleanup removes the handoff dir).
         self.game_data = game_data
+        from utils.game_modes import resolve_install_layout
+
+        is_standalone, download_dir = resolve_install_layout(dest_path, game_data)
+        appid_str = str(game_data.get("appid", ""))
+        verify_targets = game_data.get("_verify_target_gids") or {}
+        selective = bool(game_data.get("selected_files_list") or game_data.get("selected_files_by_depot"))
+        if verify_targets and (selective or game_data.get("_verify_installed")):
+            # Recheck a queued repair before fetching keys or creating the destination.
+            from core.verify_flow import read_installed_gids
+
+            installed = read_installed_gids(appid_str, download_dir)
+            if game_data.get("_update_and_verify") or installed != {
+                str(d): str(gid) for d, gid in verify_targets.items()
+            }:
+                raise RuntimeError("Repair cannot change builds. Run Verify again or choose Update & Verify.")
         temp_dir = tempfile.gettempdir()
         # Per-attempt exclusive keys file (mkstemp: O_EXCL, 0600): a fixed
         # shared name let concurrent/leftover processes truncate each
@@ -1461,7 +1476,6 @@ class DownloadDepotsTask(QObject):
         self._prep_manifest_dir = manifest_dir
 
         self.progress.emit(f"Generating depot keys file at {keys_path}")
-        appid_str = str(game_data.get("appid", ""))
         cached_dkm_keys = None
 
         with open(fd, "w", encoding="utf-8") as f:
@@ -1538,18 +1552,6 @@ class DownloadDepotsTask(QObject):
                         f"Warning: No decryption key found for depot {depot_id}. Download may fail or be skipped."
                     )
 
-        from utils.game_modes import resolve_install_layout
-        is_standalone, download_dir = resolve_install_layout(dest_path, game_data)
-        verify_targets = game_data.get("_verify_target_gids") or {}
-        if verify_targets and (game_data.get("selected_files_list") or game_data.get("selected_files_by_depot")):
-            # Shared DDM/Omega boundary: never let a queued subset upgrade a depot.
-            from core.verify_flow import read_installed_gids
-
-            installed = read_installed_gids(appid_str, download_dir)
-            if game_data.get("_update_and_verify") or any(
-                installed.get(str(d)) != str(gid) for d, gid in verify_targets.items()
-            ):
-                raise RuntimeError("Selective repair cannot change builds. Run Update & Verify instead.")
         if is_standalone:
             game_data["is_standalone"] = True
         self.download_dir = download_dir

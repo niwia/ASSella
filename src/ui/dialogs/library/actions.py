@@ -3090,9 +3090,10 @@ class LibraryActionsMixin:
         fpath = morrenus_api.get_manifest_zip_path(app_id, branch)
         is_fresh = self._is_manifest_fresh(app_id, branch)
 
-        # Check if Hubcap has recovered any previously missing depots/keys for this app
+        # Verify resolves only installed targets on its worker. Do not probe optional
+        # depot providers on the GUI thread before an offline or live audit.
         has_recovered_missing = False
-        if not is_rollback and not download_only:
+        if not is_verify and not is_rollback and not download_only:
             try:
                 from managers.db_manager import DatabaseManager
                 db_missing = DatabaseManager().get_missing_hubcap_depots(app_id)
