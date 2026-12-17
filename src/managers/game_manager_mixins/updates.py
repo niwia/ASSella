@@ -511,7 +511,8 @@ class GameManagerUpdatesMixin:
             was_changed_from_prior = pre_check is not None and pre_check != update_status
             # Leaving 'checking' is itself a visible change, even when the
             # resolved status matches the pre-check status.
-            should_emit = old_status != update_status and update_status != _checking
+            # A worker can already have updated the shared game dict before this slot runs.
+            should_emit = (pre_check is not None or old_status != update_status) and update_status != _checking
             prior_changed = was_changed_from_prior or (pre_check is None and should_emit)
             if prior_changed:
                 if update_status == UPDATE_STATUS["CANNOT_DETERMINE"]:

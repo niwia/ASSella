@@ -196,6 +196,15 @@ class TestGameManagerMixins(unittest.TestCase):
         self.assertEqual(game["update_status"], "up_to_date")
         self.assertNotIn("12345", self.gm._pre_check_status)
 
+    def test_unpin_check_emits_even_if_shared_game_already_has_result(self):
+        self._setup_game(status="update_available")
+        self.gm._pre_check_status = {"12345": "up_to_date"}
+        emitted = self._capture_status_emits()
+        self._mock_settings_for_cache()
+        with patch("managers.game_manager_mixins.updates.get_update_cache"):
+            self.gm._on_game_update_checked("12345", "update_available")
+        self.assertEqual(emitted, [("12345", "update_available")])
+
     def test_10_checking_to_update_available_emits(self):
         """checking -> update_available emits and clears the fresh-manifest flag."""
         game = self._setup_game(status="checking")

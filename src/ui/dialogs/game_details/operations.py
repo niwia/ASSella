@@ -83,8 +83,7 @@ def validate_operation_label(
     if op is ValidateOperation.VERIFY_PINNED:
         return "Verify Pinned Build"
     if op is ValidateOperation.DOWNLOAD_UPDATE:
-        bid = latest_bid or branch_bid
-        return f"Download Update ({bid})" if bid else "Download Update"
+        return "Download Update"
     if op is ValidateOperation.REFRESH_MANIFESTS:
         return "Refresh Manifests"
     # Button display text: Qt reads a single '&' as a mnemonic, which used to

@@ -3093,7 +3093,9 @@ class LibraryActionsMixin:
         # Verify resolves only installed targets on its worker. Do not probe optional
         # depot providers on the GUI thread before an offline or live audit.
         has_recovered_missing = False
-        if not is_verify and not is_rollback and not download_only:
+        # Smart Update discovers depots on its worker; don't block Qt probing the provider first.
+        smart_update = status == "update_available" and (not is_fresh or not fpath.exists())
+        if not is_verify and not is_rollback and not download_only and not smart_update:
             try:
                 from managers.db_manager import DatabaseManager
                 db_missing = DatabaseManager().get_missing_hubcap_depots(app_id)
@@ -3288,8 +3290,9 @@ class LibraryActionsMixin:
             if dialog and hasattr(dialog, "validate_btn") and dialog.validate_btn:
                 dialog.validate_btn.set_loading(False)
                 dialog.validate_btn.setEnabled(True)
-                if hasattr(dialog, "_update_validate_button_state"):
-                    dialog._update_validate_button_state()
+                dialog._validate_click_pending = False
+                dialog.validate_btn.setToolTip("")
+                dialog._update_validate_button()
         except Exception as e:
             logger.debug(f"[Library] Could not reset the validate button: {e}")
 
@@ -3935,13 +3938,7 @@ class LibraryActionsMixin:
                     )
                     if btn != ThemedMessageBox.StandardButton.Yes:
                         logger.info("User aborted task due to post-download manifest mismatch")
-                        if hasattr(self, "_active_fetches"):
-                            self._active_fetches.discard(appid)
-                        if dialog and hasattr(dialog, "validate_btn") and dialog.validate_btn:
-                            dialog.validate_btn.set_loading(False)
-                            dialog.validate_btn.setEnabled(True)
-                            if hasattr(dialog, "_update_validate_button_state"):
-                                dialog._update_validate_button_state()
+                        self._cancel_verify_fetch(appid, dialog)
                         return
 
         # A rebuilt manifest-only bundle has no LUA/depot list, so there is no
@@ -4417,15 +4414,7 @@ class LibraryActionsMixin:
                     logger.info("DLC mode saved for %s without a download.", appid)
                 else:
                     logger.info("User cancelled depot selection.")
-                if hasattr(self, "_active_fetches"):
-                    self._active_fetches.discard(appid)
-                if dialog and hasattr(dialog, "validate_btn") and dialog.validate_btn:
-                    dialog.validate_btn.set_loading(False)
-                    dialog.validate_btn.setEnabled(True)
-                    if hasattr(dialog, "_update_validate_button_state"):
-                        dialog._update_validate_button_state()
-                    elif hasattr(dialog, "_update_validate_button"):
-                        dialog._update_validate_button()
+                self._cancel_verify_fetch(appid, dialog)
                 return
 
         if verify_targets:

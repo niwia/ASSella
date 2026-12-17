@@ -633,7 +633,7 @@ def main() -> int:
                 "handle": handle_calls, "submit": submit_calls,
                 "settings": settings}
 
-    case = _fetch_case(enabled=True, flip_in_preflight=True)
+    case = _fetch_case(enabled=True, flip_in_preflight=True, fresh_zip=True, recovered=True)
     check(len(case["keys_calls"]) == 1
           and case["keys_calls"][0][1].get("allow_network") is False,
           "required preflight: key index asked local-only (allow_network=False)")
@@ -649,9 +649,8 @@ def main() -> int:
           "local fresh-ZIP branch queues game_data with _require_proxy=True")
 
     case = _fetch_case(enabled=False, recovered=True)
-    check(case["keys_calls"][0][1].get("allow_network") is True
-          and len(case["contents_calls"]) == 1,
-          "Stealth off: preflight keeps legacy remote index+contents calls")
+    check(not case["keys_calls"] and not case["contents_calls"],
+          "Smart Update skips synchronous provider probes on the GUI thread")
     check(len(case["handle"]) == 1
           and case["handle"][0][1].get("require_proxy") is False,
           "Stealth off: SmartTask gets require_proxy=False (legacy)")

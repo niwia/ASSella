@@ -2563,9 +2563,9 @@ def on_status_btn_clicked(dialog) -> None:
         dialog.status_tile.setEnabled(False)
         update_status_ui(dialog, "checking")
         load_branches_async(dialog, force_refresh=True)
-        dialog.parent_window.game_manager.check_single_game_update(dialog.appid)
         dialog._check_click_pending = True
         _arm_stuck_header_failsafe(dialog)
+        dialog.parent_window.game_manager.check_single_game_update(dialog.appid)
 
 
 def update_status_ui(dialog, status) -> None:
@@ -2689,7 +2689,7 @@ def update_status_ui(dialog, status) -> None:
 
 
 def on_status_changed(dialog, changed_appid, new_status) -> None:
-    if changed_appid != dialog.appid:
+    if str(changed_appid) != str(dialog.appid):
         return
     if _is_vapor_mode(dialog, new_status):
         new_status = "at0m"

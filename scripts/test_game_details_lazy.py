@@ -225,7 +225,7 @@ def check_validate_operations():
     op = decide_validate_operation(
         is_installed=True, has_cache=True, has_keys=True, update_available=True)
     check(op is ValidateOperation.DOWNLOAD_UPDATE
-          and validate_operation_label(op, latest_bid="999") == "Download Update (999)"
+          and validate_operation_label(op, latest_bid="999") == "Download Update"
           and validate_operation_label(op) == "Download Update"
           and busy_operation_label(op) == "Preparing Update..."
           and not is_verify_operation(op),
@@ -1453,7 +1453,14 @@ def main():
         check(not getattr(dlg, "_check_click_pending", False)
               and _failsafe_timer.isActive(),
               "status signal keeps failsafe armed while a validate click is pending")
-        dlg._validate_click_pending = False
+        from ui.dialogs.library.actions import LibraryActionsMixin
+        dlg.validate_btn.set_loading(True)
+        dlg.validate_btn.setText("Verifying...")
+        owner = _types_hdr.SimpleNamespace(_active_fetches={str(dlg.appid)})
+        LibraryActionsMixin._cancel_verify_fetch(owner, dlg.appid, dlg)
+        check(not dlg._validate_click_pending and not owner._active_fetches
+              and not dlg.validate_btn._is_loading and dlg.validate_btn.text() != "Verifying...",
+              "completed audit refreshes the actual details button immediately")
         _failsafe_timer.stop()
     finally:
         try:
