@@ -1593,6 +1593,34 @@ async fn run_offline(req: JobRequest) -> omega_factor::Result<omega_factor::JobR
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn filtered_verify_cannot_promote_a_different_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("install");
+    let mut req = empty_request(dir.path(), &out, 100, 10, &["keep", "other"]);
+    assert!(run_offline(req.clone()).await.unwrap().success());
+    let list = dir.path().join("files.txt");
+    std::fs::write(&list, "keep\n").unwrap();
+    req.filelist = Some(list.clone());
+    req.verify = true;
+    assert!(run_offline(req).await.unwrap().success());
+    let job = out.join(".omega/job.json");
+    let before = std::fs::read(&job).unwrap();
+    let mut update = empty_request(dir.path(), &out, 100, 11, &["keep", "added"]);
+    update.verify = true;
+    update.filelist = Some(list);
+    let err = run_offline(update.clone()).await.unwrap_err();
+    assert!(err.to_string().contains("selective repair"));
+    assert_eq!(before, std::fs::read(job).unwrap());
+    assert_eq!(
+        omega_factor::depot_config::DepotConfig::load(&out).depots[&100].manifest_id,
+        10
+    );
+    update.filelist = None;
+    assert!(run_offline(update).await.unwrap().success());
+    assert!(out.join("added").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn selective_updates_defer_deletions_until_a_full_reconciliation() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("install");

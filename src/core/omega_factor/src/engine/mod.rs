@@ -254,6 +254,23 @@ pub async fn run_job(
             .validate_against_filelist(&req, filelist_snapshot.as_ref().map(|s| s.text.as_str()))
             .map_err(OmegaError::Config)?;
     }
+    // A filtered repair cannot promote an entire depot to a different build.
+    // Check under the lease before replacing the previous job or journal.
+    if req.verify && filelist_snapshot.is_some() {
+        let installed = DepotConfig::load_in(root.config())?;
+        for spec in &req.depots {
+            if let Some(info) = installed.depots.get(&spec.depot_id) {
+                if (info.manifest_id != 0 && info.manifest_id != spec.manifest_id)
+                    || info.installing.is_some_and(|gid| gid != spec.manifest_id)
+                {
+                    return Err(OmegaError::Config(format!(
+                        "selective repair cannot change depot {} from manifest {} to {}; run a full update and verify",
+                        spec.depot_id, info.manifest_id, spec.manifest_id
+                    )));
+                }
+            }
+        }
+    }
     // The staged intent's worker_job_id (null/absent on fresh staging, or
     // the previous attempt's when restaged) is never trusted as an
     // override: bind the intent to THIS run's generated job_id.
