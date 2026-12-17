@@ -66,6 +66,28 @@ REFRESH_481 = [
 
 
 class VerifyRefreshWiringTests(unittest.TestCase):
+    def test_smart_repair_does_not_retry_identical_or_unrelated_key(self):
+        from unittest.mock import MagicMock
+        from ui.dialogs.library.actions import LibraryActionsMixin
+
+        for replacement, retry in (("AB" * 32, False), ("bad", False), ("cd" * 32, True)):
+            host = MagicMock()
+            host._smart_key_retry_apps = {"480"}
+            host.executor.submit.side_effect = lambda fn: fn()
+            with (patch("utils.main_thread.post_to_main_thread", side_effect=lambda fn, *args: fn(*args)),
+                  patch("core.manifest_provider.get_active_provider_label", return_value="Fixture"),
+                  patch("core.morrenus_api.download_manifest", return_value=("bundle.zip", None)),
+                  patch("core.tasks.process_zip_task.ProcessZipTask"),
+                  patch("managers.depot_key_manager.DepotKeyManager") as manager):
+                manager.return_value.get_depot_keys.side_effect = [
+                    {"481": "ab" * 32}, {"481": replacement, "482": "ef" * 32},
+                ]
+                LibraryActionsMixin._repair_smart_keys(
+                    host, "480", "Game", {}, None, "public", ["481"], require_proxy=False,
+                )
+            self.assertEqual(host._handle_smart_update.call_count, int(retry))
+            self.assertEqual(host._smart_update_failed.call_count, int(not retry))
+
     def test_selector_lua_lookup_imports_only_requested_missing_keys(self):
         from ui.dialogs.depot_selection._mixins.metadata import _refresh_missing_keys
 

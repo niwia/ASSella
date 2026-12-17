@@ -121,6 +121,16 @@ def main() -> int:
     check(r.cached_selected is None, "no cache -> no dialog preselection")
     check(r.auto_skip is False, "no cache -> no auto-skip with 3 depots")
 
+    print("\n=== Smart Update shows new DLC even when only one depot has a key ===")
+    for candidates in ({"1": {}}, {"1": {}, "2": {}}):
+        result = _resolve(mixin, candidates, cache=_cache_of(["1"], ["1"]), auto_skip=True,
+                          parsed_extra={"_smart_saved_depots": ["1"], "_smart_discovered": ["2"]})
+        check(result.should_prompt and not result.auto_skip and result.cached_selected == ["1"],
+              "new DLC reopens selector without selecting it")
+    result = _resolve(mixin, depots, cache=_cache_of(["1", "2"], ["1", "2", "3"]),
+                      parsed_extra={"_smart_saved_depots": ["1"], "_smart_discovered": ["2", "3"]})
+    check(result.selected_depots == ["1"], "per-install scope wins over a different copy's cached selection")
+
     # ---------------------------------------------- smart cache reuse
     print("\n=== smart selection reuses a valid cache ===")
     r = _resolve(mixin, depots, cache=_cache_of(["1", "3"], ["1", "2", "3"]))
