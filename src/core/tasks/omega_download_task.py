@@ -2787,7 +2787,6 @@ class OmegaDownloadTask(QObject):
             now = time.time()
             if wire > self.actual_download_bytes_for_this_job:
                 self.actual_download_bytes_for_this_job = wire
-            if wire > 0:
                 if not self._first_wire_at:
                     self._first_wire_at = now
                 self._last_wire_at = now
@@ -2826,10 +2825,8 @@ class OmegaDownloadTask(QObject):
             # Passive speed-range observation: only the existing wire EMA
             # over fresh wire bytes feeds it (never reuse-derived bytes);
             # eligibility (uncapped/paused/fresh) is decided inside.
-            # Zero-wire-delta samples are gated out entirely so decayed
-            # values can never widen the passive range downward.
-            if wire_ema > 0 and wire > wire_prev:
-                self._note_passive_observation(wire_ema, wire)
+            # A stall ends the active window; never learn the display-only decay.
+            self._note_passive_observation(wire_ema if wire > wire_prev else 0, wire)
             rem_wire = estimate_remaining_wire(wire)
             if wire_ema > 1024:
                 eta = _fmt_eta(rem_wire / wire_ema) if rem_wire is not None else "Calculating..."
