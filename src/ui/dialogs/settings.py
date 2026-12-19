@@ -546,10 +546,12 @@ class SettingsDialog(QDialog):
             sls_detected = config_path.exists() and sls_paths.get("detected", False) and not is_arm64()
 
             if self.experimental_acf_independent_checkbox is not None:
+                self._acf_gate_blocked = False
                 if is_arm64():
                     self.experimental_acf_independent_checkbox.setChecked(False)
                     self.experimental_acf_independent_checkbox.setEnabled(False)
                     self.experimental_acf_independent_checkbox.setToolTip("Disabled: SLSsteam is unavailable on ARM64 architecture.")
+                    self._acf_gate_blocked = True
                 elif not sls_detected:
                     self.experimental_acf_independent_checkbox.setChecked(False)
                     self.experimental_acf_independent_checkbox.setEnabled(False)
@@ -559,6 +561,9 @@ class SettingsDialog(QDialog):
                     elif not sls_paths.get("detected", False):
                         tooltip_msg = "Disabled: SLSsteam installation not detected."
                     self.experimental_acf_independent_checkbox.setToolTip(tooltip_msg)
+                    # The gate may be reacting to a transient detection failure.
+                    # Remember not to persist its forced-off state over the user's choice.
+                    self._acf_gate_blocked = True
                 else:
                     self.experimental_acf_independent_checkbox.setEnabled(True)
         except Exception as e:
@@ -1195,7 +1200,14 @@ class SettingsDialog(QDialog):
                 except Exception as _silent_err:
                     logger.debug("[settings] _save_download_settings: ignored %s", _silent_err, exc_info=False)
 
+        self._save_experimental_acf_setting()
+
+    def _save_experimental_acf_setting(self) -> None:
         if hasattr(self, "experimental_acf_independent_checkbox") and self.experimental_acf_independent_checkbox is not None:
+            if getattr(self, "_acf_gate_blocked", False):
+                # The prerequisite gate disabled/unchecked this control. Don't
+                # overwrite the user's stored preference with the gated value.
+                return
             is_enabled = self.experimental_acf_independent_checkbox.isChecked()
             old_acf = getattr(self, "_original_experimental_acf", None)
             self.settings.setValue("experimental_acf_independent", is_enabled)
