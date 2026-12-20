@@ -1,226 +1,202 @@
 {
-  "updated_at": "2026-12-19T14:11:00+05:30",
+  "updated_at": "2026-12-20T11:05:43+05:30",
   "source": "gg.deals",
   "most_wanted": [
     {
       "rank": 1,
       "name": "The Witcher 4",
       "steam_appid": 5660540,
-      "wishlisted_7d": 12848
+      "wishlisted_7d": 10476
     },
     {
       "rank": 2,
       "name": "BioShock Remake",
       "steam_appid": null,
-      "wishlisted_7d": 9581
+      "wishlisted_7d": 7683
     },
     {
       "rank": 3,
       "name": "STAR WARS: Knights of the Old Republic Remake",
       "steam_appid": 2715540,
-      "wishlisted_7d": 8752
+      "wishlisted_7d": 7037
     },
     {
       "rank": 4,
       "name": "The Simpsons: Hit & Run",
       "steam_appid": 4231510,
-      "wishlisted_7d": 7084
+      "wishlisted_7d": 5782
     },
     {
       "rank": 5,
       "name": "It Takes Another Two",
       "steam_appid": 4377440,
-      "wishlisted_7d": 5095
+      "wishlisted_7d": 4118
     },
     {
       "rank": 6,
       "name": "ARMORED CORE PRISONER'S VIGIL",
       "steam_appid": 4413800,
-      "wishlisted_7d": 4744
+      "wishlisted_7d": 3783
     },
     {
       "rank": 7,
       "name": "Ovates of the Wheel",
       "steam_appid": 5027260,
-      "wishlisted_7d": 4150
+      "wishlisted_7d": 3267
     },
     {
       "rank": 8,
       "name": "C2135",
       "steam_appid": 3204570,
-      "wishlisted_7d": 3409
+      "wishlisted_7d": 2627
     },
     {
       "rank": 9,
       "name": "Judas",
       "steam_appid": 388860,
-      "wishlisted_7d": 3224
+      "wishlisted_7d": 2624
     },
     {
       "rank": 10,
       "name": "Tales of the Abyss Reprise",
       "steam_appid": 2574710,
-      "wishlisted_7d": 3191
+      "wishlisted_7d": 2437
     },
     {
       "rank": 11,
       "name": "LUFONA: Lior's Nocturne",
       "steam_appid": 4924600,
-      "wishlisted_7d": 2826
+      "wishlisted_7d": 2234
     },
     {
       "rank": 12,
       "name": "Warrants: A Ready or Not Story",
       "steam_appid": 5669760,
-      "wishlisted_7d": 2718
+      "wishlisted_7d": 2209
     }
   ],
   "new_releases": [
     {
       "rank": 1,
       "name": "Defilade",
-      "steam_appid": 5246700,
-      "release_date": "2026-12-15"
+      "steam_appid": 5246700
     },
     {
       "rank": 2,
       "name": "Sandcastle",
-      "steam_appid": 3216520,
-      "release_date": "2026-12-15"
+      "steam_appid": 3216520
     },
     {
       "rank": 3,
-      "name": "Sanitarium Enhanced",
-      "steam_appid": 4980620,
-      "release_date": "2026-12-15"
+      "name": "Beatblock",
+      "steam_appid": 3045200
     },
     {
       "rank": 4,
-      "name": "American Truck Simulator - Road Trip: RAM & Dodge",
-      "steam_appid": 3793190,
-      "release_date": "2026-12-15"
+      "name": "Sanitarium Enhanced",
+      "steam_appid": 4980620
     },
     {
       "rank": 5,
-      "name": "Kill The Clock",
-      "steam_appid": 2763470,
-      "release_date": "2026-12-15"
+      "name": "American Truck Simulator - Road Trip: RAM & Dodge",
+      "steam_appid": 3793190
     },
     {
       "rank": 6,
-      "name": "STAGE TOUR",
-      "steam_appid": 4452700,
-      "release_date": "2026-12-10"
+      "name": "Kill The Clock",
+      "steam_appid": 2763470
     },
     {
       "rank": 7,
-      "name": "Attack on Titan 3 / A.O.T. 3",
-      "steam_appid": 2916700,
-      "release_date": "2026-12-10"
+      "name": "Standard Procedures",
+      "steam_appid": 3585490
     },
     {
       "rank": 8,
-      "name": "Citystate Metropolis",
-      "steam_appid": 2828020,
-      "release_date": "2026-12-10"
+      "name": "STAGE TOUR",
+      "steam_appid": 4452700
     },
     {
       "rank": 9,
-      "name": "Abyssal Lapidary",
-      "steam_appid": 3797790,
-      "release_date": "2026-12-10"
+      "name": "Attack on Titan 3 / A.O.T. 3",
+      "steam_appid": 2916700
     },
     {
       "rank": 10,
-      "name": "10 Million Pixels",
-      "steam_appid": 4738100,
-      "release_date": "2026-12-10"
+      "name": "Citystate Metropolis",
+      "steam_appid": 2828020
     },
     {
       "rank": 11,
-      "name": "Hoop Land",
-      "steam_appid": 2453660,
-      "release_date": "2026-12-10"
+      "name": "Abyssal Lapidary",
+      "steam_appid": 3797790
     },
     {
       "rank": 12,
-      "name": "Meltdown Crew",
-      "steam_appid": 4824220,
-      "release_date": "2026-12-10"
+      "name": "10 Million Pixels",
+      "steam_appid": 4738100
     }
   ],
   "upcoming": [
     {
       "rank": 1,
       "name": "World of Anterra",
-      "steam_appid": 2402470,
-      "release_date": "2026"
+      "steam_appid": 2402470
     },
     {
       "rank": 2,
       "name": "Lost Hellden",
-      "steam_appid": 2355020,
-      "release_date": "2026"
+      "steam_appid": 2355020
     },
     {
       "rank": 3,
       "name": "A Simple Life with My Unobtrusive Sister",
-      "steam_appid": 3238940,
-      "release_date": "Q4 2026"
+      "steam_appid": 3238940
     },
     {
       "rank": 4,
-      "name": "Verse Project",
-      "steam_appid": 3135380,
-      "release_date": "2026"
+      "name": "Dumb Ways to Party",
+      "steam_appid": 2852140
     },
     {
       "rank": 5,
-      "name": "Dumb Ways to Party",
-      "steam_appid": 2852140,
-      "release_date": "2026"
+      "name": "Verse Project",
+      "steam_appid": 3135380
     },
     {
       "rank": 6,
       "name": "Emberville",
-      "steam_appid": 2295170,
-      "release_date": "2027-01-07"
+      "steam_appid": 2295170
     },
     {
       "rank": 7,
       "name": "Armatus",
-      "steam_appid": 3660710,
-      "release_date": "2027-01-07"
+      "steam_appid": 3660710
     },
     {
       "rank": 8,
       "name": "Ember and Blade",
-      "steam_appid": 3470500,
-      "release_date": "2027-01-08"
+      "steam_appid": 3470500
     },
     {
       "rank": 9,
       "name": "To Kill a God",
-      "steam_appid": 3015820,
-      "release_date": "2027-01-12"
+      "steam_appid": 3015820
     },
     {
       "rank": 10,
       "name": "High Roller Penny",
-      "steam_appid": 4944410,
-      "release_date": "2027-01-12"
+      "steam_appid": 4944410
     },
     {
       "rank": 11,
       "name": "Danganronpa 2x2",
-      "steam_appid": 3751230,
-      "release_date": "2027-01-13"
+      "steam_appid": 3751230
     },
     {
       "rank": 12,
       "name": "BLIGHTEN",
-      "steam_appid": 4462580,
-      "release_date": "2027-01-13"
+      "steam_appid": 4462580
     }
   ]
 }
