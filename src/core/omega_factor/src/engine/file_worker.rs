@@ -561,6 +561,7 @@ async fn fetch_and_write_chunks(
         .send(OmegaEvent::FilePlan {
             depot_id: task.shared.depot_id,
             filename: task.norm_name.clone(),
+            total_bytes: task.file.size,
             fetch_chunks: fetch_indices.len() as u64,
             fetch_wire_bytes,
             reused_bytes,
@@ -599,6 +600,7 @@ async fn fetch_and_write_chunks(
             let shared = task.shared.clone();
             let depot_cancel = task.shared.depot_cancel.clone();
             let scope = task.scope.clone();
+            let filename = &task.norm_name;
 
             chunk_futs.push(async move {
                 if depot_cancel.is_cancelled() {
@@ -636,6 +638,7 @@ async fn fetch_and_write_chunks(
                 let _ = events
                     .send(OmegaEvent::ChunkCompleted {
                         depot_id,
+                        filename: filename.clone(),
                         bytes: written,
                         wire_bytes_total: fetcher.wire_bytes(),
                         useful_wire_bytes: chunk_wire,

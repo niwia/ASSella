@@ -292,6 +292,24 @@ async fn downloads_fresh_depot_end_to_end() {
     for (name, content) in &expected {
         let got = std::fs::read(out_dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(&got, content, "file {name} mismatch");
+        let mut planned = None;
+        let mut written = 0u64;
+        for event in &events {
+            match event {
+                OmegaEvent::FilePlan { depot_id, filename, total_bytes, .. }
+                    if *depot_id == DEPOT_ID && filename == name => {
+                    planned = Some(*total_bytes);
+                }
+                OmegaEvent::ChunkCompleted { depot_id, filename, bytes, .. }
+                    if *depot_id == DEPOT_ID && filename == name => {
+                    assert!(planned.is_some(), "chunk before plan for {name}");
+                    written += bytes;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(planned, Some(content.len() as u64), "{name}");
+        assert_eq!(written, content.len() as u64, "{name}");
     }
 
     let (records, _) = journal::replay(&out_dir.join(".omega/journal.log")).unwrap();

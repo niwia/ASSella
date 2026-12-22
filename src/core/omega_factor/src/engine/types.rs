@@ -273,11 +273,12 @@ pub enum OmegaEvent {
         filename: String,
         phase: String,
     },
-    /// Per-file plan known once reuse decisions are made: exact network
-    /// bytes this file will fetch. Sum over files = exact depot wire total.
+    /// Per-file assembly and planned transfer sizes after reuse decisions.
     FilePlan {
         depot_id: u32,
         filename: String,
+        /// Uncompressed file size, including reused bytes.
+        total_bytes: u64,
         fetch_chunks: u64,
         fetch_wire_bytes: u64,
         reused_bytes: u64,
@@ -332,6 +333,8 @@ pub enum OmegaEvent {
     },
     ChunkCompleted {
         depot_id: u32,
+        /// Normalized path matching FilePlan within this depot.
+        filename: String,
         bytes: u64,
         wire_bytes_total: u64,
         #[serde(default)]
