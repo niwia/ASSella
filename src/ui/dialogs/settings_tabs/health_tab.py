@@ -704,7 +704,7 @@ def create_health_tab(dialog) -> QWidget:
 
     dialog.twp_chk_sls_api = QCheckBox()
     dialog.twp_chk_sls_api.setChecked(dialog.settings.value("experimental_acf_independent", False, type=bool))
-    dialog.twp_chk_sls_api.toggled.connect(lambda: on_rec_setting_toggled(dialog))
+    dialog.twp_chk_sls_api.toggled.connect(lambda checked: _on_rec_toggle(dialog, "sls_api", checked))
     rec_layout.addWidget(create_rec_setting_row(
         "SLSsteam Native API",
         "Registers games with Steam automatically.",
@@ -713,7 +713,7 @@ def create_health_tab(dialog) -> QWidget:
 
     dialog.twp_chk_achievements = QCheckBox()
     dialog.twp_chk_achievements.setChecked(not dialog.settings.value("generate_achievements", True, type=bool))
-    dialog.twp_chk_achievements.toggled.connect(lambda: on_rec_setting_toggled(dialog))
+    dialog.twp_chk_achievements.toggled.connect(lambda checked: _on_rec_toggle(dialog, "achievements", checked))
     rec_layout.addWidget(create_rec_setting_row(
         "Skip achievement generation",
         "Faster downloads.",
@@ -722,7 +722,7 @@ def create_health_tab(dialog) -> QWidget:
 
     dialog.twp_chk_macos = QCheckBox()
     dialog.twp_chk_macos.setChecked(dialog.settings.value("hide_macos_depots", False, type=bool))
-    dialog.twp_chk_macos.toggled.connect(lambda: on_rec_setting_toggled(dialog))
+    dialog.twp_chk_macos.toggled.connect(lambda checked: _on_rec_toggle(dialog, "platform", checked))
     rec_layout.addWidget(create_rec_setting_row(
         "Hide platform clutter",
         "Hides macOS and Android depots.",
@@ -941,6 +941,59 @@ def on_rec_setting_toggled(dialog) -> None:
     update_rec_score_badge(dialog)
 
 
+def _on_rec_toggle(dialog, which: str, checked: bool) -> None:
+    """Persist a Recommended Settings checkbox immediately and sync the SLS tab."""
+    try:
+        if which == "gateway":
+            mode = "auto" if checked else "disabled"
+            dialog.settings.setValue("isp_bypass_mode", mode)
+            dialog.settings.setValue("isp_bypass_hubcap", checked)
+            combo = getattr(dialog, "isp_gateway_combo", None)
+            if combo is not None:
+                idx = combo.findData(mode)
+                if idx >= 0:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(idx)
+                    combo.blockSignals(False)
+        elif which == "sls_api":
+            cb = getattr(dialog, "experimental_acf_independent_checkbox", None)
+            is_enabled = cb.isEnabled() if (cb is not None and hasattr(cb, "isEnabled")) else True
+            if checked and (getattr(dialog, "_acf_gate_blocked", False) or not is_enabled):
+                chk = getattr(dialog, "twp_chk_sls_api", None)
+                if chk is not None:
+                    chk.blockSignals(True)
+                    chk.setChecked(False)
+                    chk.blockSignals(False)
+                update_rec_score_badge(dialog)
+                return
+            dialog.settings.setValue("experimental_acf_independent", checked)
+            dialog.settings.setValue("sls_config_management", checked)
+            if cb is not None and cb.isChecked() != checked:
+                cb.setChecked(checked)
+            if checked:
+                try:
+                    from utils.yaml_config_manager import ensure_slssteam_prerequisites
+                    ensure_slssteam_prerequisites()
+                except Exception as exc:
+                    logger.warning("Failed to ensure SLS prerequisites from Health tab: %s", exc)
+        elif which == "achievements":
+            dialog.settings.setValue("generate_achievements", not checked)
+            cb = getattr(dialog, "achievements_checkbox", None)
+            if cb is not None and cb.isChecked() != (not checked):
+                cb.setChecked(not checked)
+        elif which == "platform":
+            dialog.settings.setValue("hide_macos_depots", checked)
+            dialog.settings.setValue("hide_android_depots", checked)
+            for attr in ("hide_macos_depots_checkbox", "hide_android_depots_checkbox"):
+                cb = getattr(dialog, attr, None)
+                if cb is not None and cb.isChecked() != checked:
+                    cb.setChecked(checked)
+        dialog.settings.sync()
+    except Exception as exc:
+        logger.debug("Could not persist recommended setting %s: %s", which, exc)
+    update_rec_score_badge(dialog)
+
+
 def update_rec_score_badge(dialog) -> None:
     if not hasattr(dialog, "rec_score_badge") or not dialog.rec_score_badge:
         return
@@ -982,14 +1035,12 @@ def update_rec_score_badge(dialog) -> None:
 
 
 def apply_health_recommended_settings(dialog) -> None:
-    if hasattr(dialog, "twp_chk_gateway") and dialog.twp_chk_gateway:
-        dialog.twp_chk_gateway.setChecked(True)
-    if hasattr(dialog, "twp_chk_sls_api") and dialog.twp_chk_sls_api:
-        dialog.twp_chk_sls_api.setChecked(True)
-    if hasattr(dialog, "twp_chk_achievements") and dialog.twp_chk_achievements:
-        dialog.twp_chk_achievements.setChecked(True)
-    if hasattr(dialog, "twp_chk_macos") and dialog.twp_chk_macos:
-        dialog.twp_chk_macos.setChecked(True)
+    for attr in ("twp_chk_gateway", "twp_chk_sls_api", "twp_chk_achievements", "twp_chk_macos"):
+        chk = getattr(dialog, attr, None)
+        if chk is not None:
+            chk.blockSignals(True)
+            chk.setChecked(True)
+            chk.blockSignals(False)
 
     dialog.settings.setValue("smart_depot_selection", True)
 

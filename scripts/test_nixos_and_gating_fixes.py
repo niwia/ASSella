@@ -38,6 +38,166 @@ class TestNixOSAndGatingFixes(unittest.TestCase):
                 self.assertFalse(add_launch_option(cfg, "999", '"echo hi"'))
                 self.assertFalse(add_fake_app_id(cfg, "999", "Test", "480"))
 
+    def test_get_sls_paths_detects_nix_store_so_from_ld_audit(self):
+        from ui.dialogs import settings_sls
+
+        with tempfile.TemporaryDirectory() as tmp:
+            so_file = Path(tmp) / "SLSsteam.so"
+            so_file.write_bytes(b"ELF")
+            old_cache = dict(settings_sls._NIX_SLS_CACHE)
+            try:
+                settings_sls._NIX_SLS_CACHE.update({"path": "", "failed_at": 0.0})
+                with patch.dict(os.environ, {"HOME": tmp, "LD_AUDIT": str(so_file)}), \
+                     patch("pathlib.Path.home", return_value=Path(tmp)):
+                    paths = settings_sls.get_sls_paths()
+                self.assertTrue(paths["detected"])
+                self.assertEqual(paths["so_path"], str(so_file))
+                self.assertEqual(paths["version_file"], "")
+            finally:
+                settings_sls._NIX_SLS_CACHE.clear()
+                settings_sls._NIX_SLS_CACHE.update(old_cache)
+
+    def test_nix_store_scan_finds_slssteam_package(self):
+        from ui.dialogs import settings_sls
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "store"
+            pkg = store / "abc123-SLSsteam-deadbeef"
+            pkg.mkdir(parents=True)
+            so_file = pkg / "SLSsteam.so"
+            so_file.write_bytes(b"ELF")
+            self.assertEqual(settings_sls._scan_nix_store_for_slssteam(str(store)), str(so_file))
+
+    def test_settings_gate_blocked_does_not_overwrite_stored_acf_pref(self):
+        from types import SimpleNamespace
+        from ui.dialogs.settings import SettingsDialog
+
+        class _Checkbox:
+            checked = True
+            enabled = True
+            tooltip = ""
+
+            def isChecked(self):
+                return self.checked
+
+            def setChecked(self, value):
+                self.checked = value
+
+            def setEnabled(self, value):
+                self.enabled = value
+
+            def isEnabled(self):
+                return self.enabled
+
+            def setToolTip(self, value):
+                self.tooltip = value
+
+        class _Settings:
+            def __init__(self):
+                self.values = {"experimental_acf_independent": True}
+
+            def setValue(self, key, value):
+                self.values[key] = value
+
+        checkbox = _Checkbox()
+        fake = SimpleNamespace(
+            experimental_acf_independent_checkbox=checkbox,
+            settings=_Settings(),
+            _acf_gate_done=False,
+        )
+        with patch("utils.yaml_config_manager.get_user_config_path", return_value=Path(__file__)), \
+             patch("ui.dialogs.settings_sls.get_sls_paths", return_value={"detected": False}), \
+             patch("utils.helpers.is_arm64", return_value=False), \
+             patch.object(SettingsDialog, "_on_experimental_acf_toggled"):
+            SettingsDialog._after_page_built(fake, "SLS")
+            self.assertTrue(fake._acf_gate_blocked)
+            self.assertFalse(checkbox.isChecked())
+            self.assertFalse(checkbox.isEnabled())
+            SettingsDialog._save_experimental_acf_setting(fake)
+        self.assertTrue(fake.settings.values["experimental_acf_independent"])
+
+    def test_health_recommended_sls_toggle_persists_and_syncs_sls_switch(self):
+        from types import SimpleNamespace
+        from ui.dialogs.settings_tabs import health_tab
+
+        class _Checkbox:
+            def __init__(self, checked=False):
+                self.checked = checked
+
+            def isChecked(self):
+                return self.checked
+
+            def setChecked(self, value):
+                self.checked = value
+
+        class _Settings:
+            def __init__(self):
+                self.values = {"experimental_acf_independent": False}
+
+            def setValue(self, key, value):
+                self.values[key] = value
+
+            def sync(self):
+                pass
+
+        sls_checkbox = _Checkbox(False)
+        fake = SimpleNamespace(
+            settings=_Settings(),
+            experimental_acf_independent_checkbox=sls_checkbox,
+        )
+        with patch("utils.yaml_config_manager.ensure_slssteam_prerequisites"):
+            health_tab._on_rec_toggle(fake, "sls_api", True)
+        self.assertTrue(fake.settings.values["experimental_acf_independent"])
+        self.assertTrue(fake.settings.values["sls_config_management"])
+        self.assertTrue(sls_checkbox.isChecked())
+
+    def test_health_recommended_sls_toggle_respects_gate_blocked(self):
+        from types import SimpleNamespace
+        from ui.dialogs.settings_tabs import health_tab
+
+        class _Checkbox:
+            def __init__(self, checked=False, enabled=True):
+                self.checked = checked
+                self.enabled = enabled
+
+            def isChecked(self):
+                return self.checked
+
+            def setChecked(self, value):
+                self.checked = value
+
+            def isEnabled(self):
+                return self.enabled
+
+            def blockSignals(self, _):
+                pass
+
+        class _Settings:
+            def __init__(self):
+                self.values = {"experimental_acf_independent": False}
+
+            def setValue(self, key, value):
+                self.values[key] = value
+
+            def sync(self):
+                pass
+
+        sls_checkbox = _Checkbox(False, enabled=False)
+        twp_checkbox = _Checkbox(True, enabled=True)
+        fake = SimpleNamespace(
+            settings=_Settings(),
+            experimental_acf_independent_checkbox=sls_checkbox,
+            twp_chk_sls_api=twp_checkbox,
+            _acf_gate_blocked=True,
+        )
+        with patch("utils.yaml_config_manager.ensure_slssteam_prerequisites") as ensure_mock:
+            health_tab._on_rec_toggle(fake, "sls_api", True)
+            ensure_mock.assert_not_called()
+        self.assertFalse(fake.settings.values["experimental_acf_independent"])
+        self.assertNotIn("sls_config_management", fake.settings.values)
+        self.assertFalse(sls_checkbox.isChecked())
+        self.assertFalse(twp_checkbox.isChecked())
+
     def test_nix_store_mtime_skips_github_and_reports_up_to_date(self):
         from utils import slssteam_integration as sls
 

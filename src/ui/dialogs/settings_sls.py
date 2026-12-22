@@ -1,8 +1,10 @@
 import logging
 import os
+import re
 import sys
 import subprocess
 import json
+import time
 from typing import Optional
 
 from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot
@@ -30,6 +32,149 @@ SLS_DIR = os.path.expanduser("~/.local/share/SLSsteam")
 SLS_VERSION_FILE = os.path.join(SLS_DIR, "version")
 SLS_SO_PATH = os.path.join(SLS_DIR, "SLSsteam.so")
 SLS_INJECT_PATH = os.path.join(SLS_DIR, "library-inject.so")
+
+# NixOS installs SLSsteam into the read-only /nix/store and injects it via
+# LD_AUDIT/LD_PRELOAD (the flake's wrapped.nix) instead of ~/.local/share.
+_NIX_SLS_CACHE: dict = {"path": "", "failed_at": 0.0}
+_NIX_SLS_NEGATIVE_TTL = 5.0
+_STEAM_PROCESS_COMMS = {
+    "steam",
+    ".steam-wrapped",
+    "steam-wrapped",
+    "steam-original",
+    "steam.sh",
+    "steamwebhelper",
+    "bwrap",
+}
+
+
+def _is_slssteam_so(path: str) -> bool:
+    if not path:
+        return False
+    try:
+        return os.path.basename(path) == "SLSsteam.so" and os.path.isfile(path)
+    except OSError as exc:
+        logger.debug("SLSsteam detection: failed to inspect %s: %s", path, exc)
+        return False
+
+
+def _first_slssteam_so_in_value(value: str) -> Optional[str]:
+    """Return the first existing SLSsteam.so from a colon/space-separated list."""
+    for part in re.split(r"[:\s]+", value or ""):
+        part = os.path.expandvars(os.path.expanduser(part.strip().strip("'\"")))
+        if part and _is_slssteam_so(part):
+            return part
+    return None
+
+
+def _find_slssteam_so_from_env() -> Optional[str]:
+    for var in ("LD_AUDIT", "LD_PRELOAD", "SLSSTEAM_SO"):
+        found = _first_slssteam_so_in_value(os.environ.get(var, ""))
+        if found:
+            return found
+    return None
+
+
+def _find_slssteam_so_from_steam_processes() -> Optional[str]:
+    """Read LD_AUDIT/LD_PRELOAD or /proc/<pid>/maps from running Steam."""
+    try:
+        entries = os.listdir("/proc")
+    except OSError as exc:
+        logger.debug("SLSsteam detection: could not list /proc: %s", exc)
+        return None
+    for pid in entries:
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore") as f:
+                comm = f.read().strip()
+        except OSError as exc:
+            logger.debug("SLSsteam detection: could not read comm for pid %s: %s", pid, exc)
+            continue
+        if comm not in _STEAM_PROCESS_COMMS:
+            continue
+        if comm == "bwrap":
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    if b"steam" not in f.read():
+                        continue
+            except OSError as exc:
+                logger.debug("SLSsteam detection: could not read cmdline for pid %s: %s", pid, exc)
+                continue
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                environ = f.read(128 * 1024)
+            for entry in environ.split(b"\x00"):
+                if entry.startswith((b"LD_AUDIT=", b"LD_PRELOAD=", b"SLSSTEAM_SO=")):
+                    value = entry.split(b"=", 1)[1].decode("utf-8", errors="ignore")
+                    found = _first_slssteam_so_in_value(value)
+                    if found:
+                        return found
+        except OSError as exc:
+            logger.debug("SLSsteam detection: could not read environ for pid %s: %s", pid, exc)
+        try:
+            with open(f"/proc/{pid}/maps", "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if "SLSsteam.so" not in line:
+                        continue
+                    parts = line.strip().split(None, 5)
+                    if len(parts) == 6 and _is_slssteam_so(parts[5]):
+                        return parts[5]
+        except OSError as exc:
+            logger.debug("SLSsteam detection: could not read maps for pid %s: %s", pid, exc)
+    return None
+
+
+def _scan_nix_store_for_slssteam(store: str = "/nix/store") -> Optional[str]:
+    if not os.path.isdir(store):
+        return None
+    matches = []
+    try:
+        with os.scandir(store) as it:
+            for entry in it:
+                name = entry.name.lower()
+                if "slssteam" not in name and "sls-steam" not in name:
+                    continue
+                so_path = os.path.join(entry.path, "SLSsteam.so")
+                if _is_slssteam_so(so_path):
+                    try:
+                        mtime = os.path.getmtime(so_path)
+                    except OSError:
+                        mtime = 0.0
+                    matches.append((mtime, so_path))
+    except OSError as exc:
+        logger.debug("SLSsteam detection: could not scan %s: %s", store, exc)
+        return None
+    if not matches:
+        return None
+    matches.sort(reverse=True)
+    return matches[0][1]
+
+
+def _detect_nix_slssteam_so() -> Optional[str]:
+    cached = _NIX_SLS_CACHE.get("path", "")
+    if cached:
+        if _is_slssteam_so(cached):
+            return cached
+        _NIX_SLS_CACHE["path"] = ""
+        _NIX_SLS_CACHE["failed_at"] = 0.0
+    now = time.time()
+    if (now - _NIX_SLS_CACHE.get("failed_at", 0.0)) < _NIX_SLS_NEGATIVE_TTL:
+        return None
+
+    found = _find_slssteam_so_from_env()
+    if not found and os.path.isdir("/nix/store"):
+        found = _find_slssteam_so_from_steam_processes()
+        if not found:
+            found = _scan_nix_store_for_slssteam()
+
+    if found:
+        _NIX_SLS_CACHE["path"] = found
+        _NIX_SLS_CACHE["failed_at"] = 0.0
+        logger.debug("SLSsteam detected via Nix store: %s", found)
+    else:
+        _NIX_SLS_CACHE["failed_at"] = now
+    return found
 
 
 def get_sls_paths() -> dict:
@@ -77,6 +222,18 @@ def get_sls_paths() -> dict:
                 "is_system_wide": cand["system"],
                 "detected": True
             }
+
+    nix_so = _detect_nix_slssteam_so()
+    if nix_so:
+        nix_dir = os.path.dirname(nix_so)
+        return {
+            "dir": nix_dir,
+            "so_path": nix_so,
+            "inject_path": os.path.join(nix_dir, "library-inject.so"),
+            "version_file": "",
+            "is_system_wide": False,
+            "detected": True
+        }
 
     # Fallback/Default: Check if Flatpak Steam directory exists
     flatpak_steam_home = os.path.expanduser("~/.var/app/com.valvesoftware.Steam")
