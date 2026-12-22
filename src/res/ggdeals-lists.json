@@ -1,78 +1,78 @@
 {
-  "updated_at": "2026-12-20T11:05:43+05:30",
+  "updated_at": "2026-12-22T11:05:12+05:30",
   "source": "gg.deals",
   "most_wanted": [
     {
       "rank": 1,
       "name": "The Witcher 4",
       "steam_appid": 5660540,
-      "wishlisted_7d": 10476
+      "wishlisted_7d": 4735
     },
     {
       "rank": 2,
       "name": "BioShock Remake",
       "steam_appid": null,
-      "wishlisted_7d": 7683
+      "wishlisted_7d": 3491
     },
     {
       "rank": 3,
       "name": "STAR WARS: Knights of the Old Republic Remake",
       "steam_appid": 2715540,
-      "wishlisted_7d": 7037
+      "wishlisted_7d": 3071
     },
     {
       "rank": 4,
       "name": "The Simpsons: Hit & Run",
       "steam_appid": 4231510,
-      "wishlisted_7d": 5782
+      "wishlisted_7d": 2436
     },
     {
       "rank": 5,
       "name": "It Takes Another Two",
       "steam_appid": 4377440,
-      "wishlisted_7d": 4118
+      "wishlisted_7d": 1847
     },
     {
       "rank": 6,
-      "name": "ARMORED CORE PRISONER'S VIGIL",
-      "steam_appid": 4413800,
-      "wishlisted_7d": 3783
+      "name": "Defilade",
+      "steam_appid": 5246700,
+      "wishlisted_7d": 1666
     },
     {
       "rank": 7,
-      "name": "Ovates of the Wheel",
-      "steam_appid": 5027260,
-      "wishlisted_7d": 3267
+      "name": "Drunken Goddess Reflux",
+      "steam_appid": 4150720,
+      "wishlisted_7d": 1599
     },
     {
       "rank": 8,
-      "name": "C2135",
-      "steam_appid": 3204570,
-      "wishlisted_7d": 2627
+      "name": "ARMORED CORE PRISONER'S VIGIL",
+      "steam_appid": 4413800,
+      "wishlisted_7d": 1553
     },
     {
       "rank": 9,
       "name": "Judas",
       "steam_appid": 388860,
-      "wishlisted_7d": 2624
+      "wishlisted_7d": 1288
     },
     {
       "rank": 10,
-      "name": "Tales of the Abyss Reprise",
-      "steam_appid": 2574710,
-      "wishlisted_7d": 2437
+      "name": "Queen's Domain",
+      "steam_appid": 1799840,
+      "wishlisted_7d": 1283
     },
     {
       "rank": 11,
-      "name": "LUFONA: Lior's Nocturne",
-      "steam_appid": 4924600,
-      "wishlisted_7d": 2234
+      "name": "Ovates of the Wheel",
+      "steam_appid": 5027260,
+      "wishlisted_7d": 1269
     },
     {
       "rank": 12,
-      "name": "Warrants: A Ready or Not Story",
-      "steam_appid": 5669760,
-      "wishlisted_7d": 2209
+      "name": "C2135",
+      "steam_appid": 3204570,
+      "wishlisted_7d": 1068
     }
   ],
   "new_releases": [
@@ -155,48 +155,48 @@
     },
     {
       "rank": 4,
-      "name": "Dumb Ways to Party",
-      "steam_appid": 2852140
-    },
-    {
-      "rank": 5,
       "name": "Verse Project",
       "steam_appid": 3135380
     },
     {
-      "rank": 6,
+      "rank": 5,
       "name": "Emberville",
       "steam_appid": 2295170
     },
     {
-      "rank": 7,
+      "rank": 6,
       "name": "Armatus",
       "steam_appid": 3660710
     },
     {
-      "rank": 8,
+      "rank": 7,
       "name": "Ember and Blade",
       "steam_appid": 3470500
     },
     {
-      "rank": 9,
+      "rank": 8,
       "name": "To Kill a God",
       "steam_appid": 3015820
     },
     {
-      "rank": 10,
+      "rank": 9,
       "name": "High Roller Penny",
       "steam_appid": 4944410
     },
     {
-      "rank": 11,
+      "rank": 10,
       "name": "Danganronpa 2x2",
       "steam_appid": 3751230
     },
     {
-      "rank": 12,
+      "rank": 11,
       "name": "BLIGHTEN",
       "steam_appid": 4462580
+    },
+    {
+      "rank": 12,
+      "name": "13Z: The Zodiac Trials",
+      "steam_appid": 2348250
     }
   ]
 }
