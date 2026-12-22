@@ -1,0 +1,3 @@
+{
+  "install": "bash -euo pipefail -c 'pkgs=(libgl1 libegl1 libxkbcommon-x11-0 libdbus-1-3); missing=(); for p in \"${pkgs[@]}\"; do dpkg -s \"$p\" >/dev/null 2>&1 || missing+=(\"$p\"); done; if [ \"${#missing[@]}\" -gt 0 ] && command -v apt-get >/dev/null 2>&1; then sudo env DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \"${missing[@]}\"; fi; if command -v uv >/dev/null 2>&1; then uv pip install --python \"$(command -v python3)\" -r requirements.txt \"ty==0.0.86\"; else python3 -m pip install --no-input -r requirements.txt \"ty==0.0.86\"; fi; command -v ruff >/dev/null 2>&1 || python3 -m pip install --no-input ruff; command -v pyenv >/dev/null 2>&1 && pyenv rehash || true'"
+}
