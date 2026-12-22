@@ -3,8 +3,12 @@ name: CI - Code Health & Syntax
 on:
   push:
     branches: [ main, beta, canary, arm64 ]
+    paths-ignore:
+      - 'src/res/ggdeals-lists.json'
   pull_request:
     branches: [ main, beta, canary, arm64 ]
+    paths-ignore:
+      - 'src/res/ggdeals-lists.json'
   workflow_dispatch:
 
 jobs:
