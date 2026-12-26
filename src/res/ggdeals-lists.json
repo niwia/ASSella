@@ -4,73 +4,73 @@
       "name": "The Witcher 4",
       "rank": 1,
       "steam_appid": 5660540,
-      "wishlisted_7d": 3819
+      "wishlisted_7d": 3697
     },
     {
       "name": "BioShock Remake",
       "rank": 2,
       "steam_appid": null,
-      "wishlisted_7d": 2843
+      "wishlisted_7d": 2771
     },
     {
       "name": "STAR WARS: Knights of the Old Republic Remake",
       "rank": 3,
       "steam_appid": 2715540,
-      "wishlisted_7d": 2523
+      "wishlisted_7d": 2439
     },
     {
       "name": "The Simpsons: Hit & Run",
       "rank": 4,
       "steam_appid": 4231510,
-      "wishlisted_7d": 1955
+      "wishlisted_7d": 1867
     },
     {
       "name": "Defilade",
       "rank": 5,
       "steam_appid": 5246700,
-      "wishlisted_7d": 1762
+      "wishlisted_7d": 1554
     },
     {
       "name": "It Takes Another Two",
       "rank": 6,
       "steam_appid": 4377440,
-      "wishlisted_7d": 1515
+      "wishlisted_7d": 1503
     },
     {
       "name": "Queen's Domain",
       "rank": 7,
       "steam_appid": 1799840,
-      "wishlisted_7d": 1382
-    },
-    {
-      "name": "Drunken Goddess Reflux",
-      "rank": 8,
-      "steam_appid": 4150720,
-      "wishlisted_7d": 1324
+      "wishlisted_7d": 1365
     },
     {
       "name": "ARMORED CORE PRISONER'S VIGIL",
-      "rank": 9,
+      "rank": 8,
       "steam_appid": 4413800,
-      "wishlisted_7d": 1291
+      "wishlisted_7d": 1236
+    },
+    {
+      "name": "Drunken Goddess Reflux",
+      "rank": 9,
+      "steam_appid": 4150720,
+      "wishlisted_7d": 1197
     },
     {
       "name": "Judas",
       "rank": 10,
       "steam_appid": 388860,
-      "wishlisted_7d": 1131
-    },
-    {
-      "name": "Ovates of the Wheel",
-      "rank": 11,
-      "steam_appid": 5027260,
-      "wishlisted_7d": 1024
+      "wishlisted_7d": 1121
     },
     {
       "name": "Atomic Heart: The CUBE",
-      "rank": 12,
+      "rank": 11,
       "steam_appid": 3230430,
-      "wishlisted_7d": 1010
+      "wishlisted_7d": 1014
+    },
+    {
+      "name": "Ovates of the Wheel",
+      "rank": 12,
+      "steam_appid": 5027260,
+      "wishlisted_7d": 967
     }
   ],
   "new_releases": [
@@ -173,30 +173,30 @@
       "steam_appid": 3015820
     },
     {
-      "name": "High Roller Penny",
+      "name": "Paper Shredder",
       "rank": 8,
+      "steam_appid": 4894750
+    },
+    {
+      "name": "High Roller Penny",
+      "rank": 9,
       "steam_appid": 4944410
     },
     {
       "name": "Danganronpa 2x2",
-      "rank": 9,
+      "rank": 10,
       "steam_appid": 3751230
     },
     {
       "name": "BLIGHTEN",
-      "rank": 10,
+      "rank": 11,
       "steam_appid": 4462580
     },
     {
       "name": "13Z: The Zodiac Trials",
-      "rank": 11,
-      "steam_appid": 2348250
-    },
-    {
-      "name": "Terranigma",
       "rank": 12,
-      "steam_appid": 4193690
+      "steam_appid": 2348250
     }
   ],
-  "updated_at": "2026-12-25T11:05:25+05:30"
+  "updated_at": "2026-12-26T11:07:01+05:30"
 }
