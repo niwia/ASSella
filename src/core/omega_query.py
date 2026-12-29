@@ -461,7 +461,8 @@ def _token_payload(access_tokens) -> dict:
         app_id = int(key)
         try:
             token = int(str(value).strip())
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as e:
+            logger.debug(f"[omega_pics] Skipping unparseable access token for app {app_id}: {e}")
             continue
         if token < 0:
             continue

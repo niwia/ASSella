@@ -206,8 +206,8 @@ class _SteamClientWorker(threading.Thread):
         if self.client:
             try:
                 self.client.disconnect()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"[SteamAPI] Ignoring disconnect error while resetting client: {e}")
         self.client = SteamClient()
 
         def _on_disconnect(*args):
