@@ -770,6 +770,27 @@ class TestDLCOnlyUX(unittest.TestCase):
         ) == "native"
         print("  [PASS] DLC mode detection order (Escape regression) verified")
 
+    def test_13_explicit_dlc_flag_precedence(self):
+        """explicit_dlc_only_flag: any-True wins, explicit False blocks settings."""
+        from unittest.mock import patch
+
+        from utils.game_modes import TIER_DLC_ONLY, explicit_dlc_only_flag, resolve_game_tier
+
+        assert explicit_dlc_only_flag({}) is None
+        assert explicit_dlc_only_flag({"is_dlc_only": False}) is False
+        # Transient force-on override beats a persisted False (manual DLC enable).
+        assert explicit_dlc_only_flag({"is_dlc_only": False, "_dlc_only": True}) is True
+        assert explicit_dlc_only_flag({"is_dlc_only": True, "_dlc_only": False}) is True
+        assert explicit_dlc_only_flag({"dlc_only": True}) is True
+
+        with patch("utils.dlc_helpers.is_dlc_only_mode", return_value=True):
+            # Explicit False must not be resurrected by the settings fallback.
+            assert resolve_game_tier({"appid": "123", "is_dlc_only": False}) != TIER_DLC_ONLY
+            assert resolve_game_tier({"appid": "123", "_dlc_only": True}) == TIER_DLC_ONLY
+            # No explicit flag at all: settings fallback still applies.
+            assert resolve_game_tier({"appid": "123"}) == TIER_DLC_ONLY
+        print("  [PASS] explicit DLC flag precedence verified")
+
 
 if __name__ == "__main__":
     suite = unittest.TestLoader().loadTestsFromTestCase(TestDLCOnlyUX)

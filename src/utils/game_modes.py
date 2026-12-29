@@ -185,17 +185,20 @@ _DLC_ONLY_FLAG_KEYS = ("is_dlc_only", "dlc_only", "_dlc_only")
 def explicit_dlc_only_flag(game: Any) -> Optional[bool]:
     """The record's own DLC-only verdict, or None when it carries none.
 
-    An explicit False must outrank the shared QSettings fallback — a stale
-    ``dlc_only_mode/{appid}`` must not resurrect DLC-only mode for a game
-    whose scan already resolved it as a full install.
+    Any flag set True wins: ``_dlc_only`` is a transient force-on override
+    stamped on record copies (manual DLC-mode enable, scoped verify), so it
+    must outrank a persisted ``is_dlc_only=False`` — same any-true contract
+    as ``is_dlc_only_context``. With no True flag, an explicit False on any
+    key is the verdict and must outrank the shared QSettings fallback — a
+    stale ``dlc_only_mode/{appid}`` must not resurrect DLC-only mode for a
+    game whose scan already resolved it as a full install.
     """
     if not isinstance(game, dict):
         return None
-    for key in _DLC_ONLY_FLAG_KEYS:
-        value = game.get(key)
-        if value is not None:
-            return bool(value)
-    return None
+    seen = [bool(game.get(key)) for key in _DLC_ONLY_FLAG_KEYS if game.get(key) is not None]
+    if any(seen):
+        return True
+    return False if seen else None
 
 
 def resolve_game_tier(game: Any) -> str:
