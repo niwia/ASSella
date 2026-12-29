@@ -889,8 +889,9 @@ class GameItemWidget(QWidget):
 
     def _dlc_mode_applied(self) -> bool:
         """True when this game is tracked through DLC-only mode."""
-        if self.game_data.get("is_dlc_only"):
-            return True
+        flag = self.game_data.get("is_dlc_only")
+        if flag is not None:
+            return bool(flag)
         appid = str(self.game_data.get("appid", "") or "")
         if not appid:
             return False

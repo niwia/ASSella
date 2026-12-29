@@ -272,8 +272,6 @@ def group_depots(
             tag = "owned"
         elif kind == "unreleased" or "[Unreleased]" in cfg:
             tag = "unreleased"
-        elif kind == "dlc_base_locked":
-            tag = "base locked"
         elif kind == "missing":
             tag = "no key"
         elif kind == "hidden_depot":

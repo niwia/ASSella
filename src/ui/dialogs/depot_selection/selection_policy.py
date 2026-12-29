@@ -247,20 +247,36 @@ def edition_menu(
     platforms: Sequence[str],
     editions_by_platform: Dict[str, List[dict]],
     current_selection: Iterable[str],
+    *,
+    covered_ids: Optional[Iterable[str]] = None,
 ) -> Tuple[EditionMenuGroup, ...]:
     """The shape of the edition menu: a group per platform, and what is ticked.
 
     More than one platform gives each its own submenu; a single platform leaves
     the entries at the top level, with no label to explain what is obvious.
+
+    When ``covered_ids`` is given (e.g. owned/base depots already satisfied in
+    DLC-Only mode), an edition is ticked when ``current`` matches its unowned
+    subset (and that subset is non-empty).
     """
     current = {str(d) for d in current_selection}
+    covered = {str(d) for d in (covered_ids or ())}
+
+    def _is_checked(ed: dict) -> bool:
+        ed_ids = {str(d) for d in ed.get("depot_ids", set())}
+        if not ed_ids:
+            return False
+        if covered:
+            expected = ed_ids - covered
+            return bool(expected) and expected == current
+        return ed_ids == current
 
     def choices_for(platform: str) -> Tuple[EditionChoice, ...]:
         return tuple(
             EditionChoice(
                 name=ed["name"],
                 edition=ed,
-                checked={str(d) for d in ed.get("depot_ids", set())} == current,
+                checked=_is_checked(ed),
             )
             for ed in editions_by_platform.get(platform, [])
         )

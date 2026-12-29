@@ -322,12 +322,15 @@ def _make_table(columns: List[str], accent_color: str) -> QTableWidget:
 
 
 def _set_table_height(tbl: QTableWidget, row_count: int) -> None:
-    """Set exact height to display all rows without internal scrollbar or clipping."""
-    header_h = 32
-    row_h = 32
-    padding = 8
-    total_h = header_h + (max(1, row_count) * row_h) + padding
-    tbl.setFixedHeight(total_h)
+    """Set exact height to display all rows without internal scrollbar or trailing gap."""
+    hdr = tbl.horizontalHeader()
+    header_h = max(hdr.height(), hdr.sizeHint().height()) if (hdr and hdr.isVisible()) or hdr else 32
+    if row_count <= 0:
+        rows_h = tbl.verticalHeader().defaultSectionSize()
+    else:
+        rows_h = sum(max(1, tbl.rowHeight(r)) for r in range(row_count))
+    frame_h = max(2, tbl.frameWidth() * 2)
+    tbl.setFixedHeight(header_h + rows_h + frame_h)
 
 
 def _make_bulk_toggle_bar(

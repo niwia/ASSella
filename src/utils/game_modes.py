@@ -179,6 +179,25 @@ TIER_DLC_ONLY = "dlc_only"  # base game is Steam's; only DLC depots are register
 TIER_CATALOG = "catalog"    # unmanaged Steam catalogue entry
 
 
+_DLC_ONLY_FLAG_KEYS = ("is_dlc_only", "dlc_only", "_dlc_only")
+
+
+def explicit_dlc_only_flag(game: Any) -> Optional[bool]:
+    """The record's own DLC-only verdict, or None when it carries none.
+
+    An explicit False must outrank the shared QSettings fallback — a stale
+    ``dlc_only_mode/{appid}`` must not resurrect DLC-only mode for a game
+    whose scan already resolved it as a full install.
+    """
+    if not isinstance(game, dict):
+        return None
+    for key in _DLC_ONLY_FLAG_KEYS:
+        value = game.get(key)
+        if value is not None:
+            return bool(value)
+    return None
+
+
 def resolve_game_tier(game: Any) -> str:
     """Resolve which set of Game Details actions a game record may expose.
 
@@ -190,10 +209,9 @@ def resolve_game_tier(game: Any) -> str:
         return TIER_CATALOG
 
     appid = str(game.get("appid") or game.get("app_id") or "").strip()
-    dlc_only = bool(
-        game.get("is_dlc_only") or game.get("dlc_only") or game.get("_dlc_only")
-    )
-    if not dlc_only and appid and appid not in ("0", "N/A", "unknown"):
+    explicit_dlc = explicit_dlc_only_flag(game)
+    dlc_only = bool(explicit_dlc)
+    if explicit_dlc is None and appid and appid not in ("0", "N/A", "unknown"):
         try:
             from utils.dlc_helpers import is_dlc_only_mode
 

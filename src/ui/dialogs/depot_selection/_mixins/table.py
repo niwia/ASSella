@@ -480,6 +480,30 @@ class DepotTableMixin:
         steam_owned = getattr(self, "_steam_owned_dlcs", set()) or set()
         injected_dlcs = getattr(self, "_injected_dlcs", set()) or set()
 
+        def _classify_row(depot_id, depot_data, desc):
+            is_dlc = is_dlc_depot(depot_id, desc=desc, base_appid=str(self.app_id), depot_meta=depot_data)
+            dlc_cand = str(depot_data.get("dlcappid") or ("" if not is_dlc else depot_id)).strip()
+            if dlc_cand == str(self.app_id):
+                dlc_cand = ""
+            is_base = is_base_game_main_depot(depot_id, desc, str(self.app_id)) or (not is_dlc and not dlc_cand)
+            is_dlc_base = bool(is_dlc_mode and is_base)
+            is_steam_owned = (
+                is_dlc_base
+                or (is_base_owned and is_base)
+                or (dlc_cand and dlc_cand in steam_owned)
+                or (str(depot_id) in steam_owned)
+            )
+            is_injected = (
+                (dlc_cand and dlc_cand in injected_dlcs)
+                or (str(depot_id) in injected_dlcs)
+            )
+            is_depot_unreleased = (
+                str(depot_data.get("releasestate") or "").lower() == "prerelease"
+                or gate.is_unreleased(str(depot_id))
+                or bool(dlc_cand and gate.is_unreleased(dlc_cand, is_dlc_app=True))
+            )
+            return dlc_cand, is_base, is_dlc_base, is_steam_owned, is_injected, is_depot_unreleased
+
         # 1. Tier 0: Populate Active Depots
         for depot_id, depot_data in active_depots:
             config_text = self._build_config_text(depot_id, depot_data, is_first=is_first_depot)
@@ -503,42 +527,21 @@ class DepotTableMixin:
             elif depot_data.get("size_str"):
                 size_str = depot_data["size_str"]
 
-            is_dlc = is_dlc_depot(depot_id, desc=config_text, base_appid=str(self.app_id), depot_meta=depot_data)
-            dlc_cand = str(depot_data.get("dlcappid") or ("" if not is_dlc else depot_id)).strip()
-            if dlc_cand == str(self.app_id):
-                dlc_cand = ""
-            is_base = is_base_game_main_depot(depot_id, config_text, str(self.app_id)) or (not is_dlc and not dlc_cand)
-
-            is_dlc_base = bool(is_dlc_mode and is_base)
             is_base_owned = getattr(self, "_is_base_owned", False)
-            is_steam_owned = (
-                (is_base_owned and is_base)
-                or (dlc_cand and dlc_cand in steam_owned)
-                or (str(depot_id) in steam_owned)
-            )
-            is_injected = (
-                (dlc_cand and dlc_cand in injected_dlcs)
-                or (str(depot_id) in injected_dlcs)
-            )
-
-            is_depot_unreleased = (
-                str(depot_data.get("releasestate") or "").lower() == "prerelease"
-                or gate.is_unreleased(str(depot_id))
-                or bool(dlc_cand and gate.is_unreleased(dlc_cand, is_dlc_app=True))
+            dlc_cand, is_base, is_dlc_base, is_steam_owned, is_injected, is_depot_unreleased = _classify_row(
+                depot_id, depot_data, config_text
             )
 
             id_val = int(depot_id) if str(depot_id).isdigit() else 0
             id_item = NumericTableWidgetItem(str(depot_id), id_val, tier=0)
             id_item.setData(Qt.ItemDataRole.UserRole, str(depot_id))
             id_item.setData(Qt.ItemDataRole.UserRole + 1, dlc_cand if dlc_cand else str(depot_id))
-            id_item.setData(Qt.ItemDataRole.UserRole + 2, "dlc_base_locked" if is_dlc_base else "normal")
+            id_item.setData(Qt.ItemDataRole.UserRole + 2, "normal")
             id_item.setData(Qt.ItemDataRole.UserRole + 21, False)
             id_item.setData(Qt.ItemDataRole.UserRole + 22, [str(depot_id)])
 
             if is_depot_unreleased:
                 status_key = "unreleased"
-            elif is_dlc_base:
-                status_key = "dlc_base_locked"
             elif is_steam_owned:
                 status_key = "owned"
             elif is_injected:
@@ -547,16 +550,18 @@ class DepotTableMixin:
                 status_key = "missing"
             id_item.setData(Qt.ItemDataRole.UserRole + 20, status_key)
 
+            owned_tip = (
+                "ASSella suspects this depot is part of the base game (excluded by default in DLC-Only Mode). "
+                "Toggle only if you do not own it on Steam."
+                if is_dlc_base
+                else "ASSella suspects this depot is owned on Steam. Toggle only if you do not own it on Steam."
+            )
+
             if is_depot_unreleased:
                 id_item.setCheckState(Qt.CheckState.Unchecked)
                 id_item.setFlags(Qt.ItemFlag.NoItemFlags)
                 id_item.setForeground(darker_grey)
                 id_item.setToolTip(unreleased_tooltip(str(depot_id)))
-            elif is_dlc_base:
-                id_item.setCheckState(Qt.CheckState.Unchecked)
-                id_item.setFlags(Qt.ItemFlag.NoItemFlags)
-                id_item.setForeground(darker_grey)
-                id_item.setToolTip("Base game is excluded in DLC-Only Mode.")
             elif is_steam_owned:
                 id_item.setData(Qt.ItemDataRole.UserRole + 25, True)
                 is_checked = bool(
@@ -566,9 +571,7 @@ class DepotTableMixin:
                 id_item.setCheckState(Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
                 id_item.setFlags(id_item.flags() & ~Qt.ItemFlag.ItemIsEditable & ~Qt.ItemFlag.ItemIsUserCheckable)
                 id_item.setForeground(darker_grey)
-                id_item.setToolTip(
-                    "ASSella suspects this depot is owned on Steam. Toggle only if you do not own it on Steam."
-                )
+                id_item.setToolTip(owned_tip)
             else:
                 is_checked = True if self.is_single_depot else (str(depot_id) in pre_selected_set)
                 id_item.setCheckState(Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
@@ -584,8 +587,6 @@ class DepotTableMixin:
 
             if is_depot_unreleased and not config_text.startswith("[Unreleased]"):
                 config_text = f"[Unreleased]  {config_text}"
-            elif is_dlc_base and not config_text.startswith("[DLC-Only"):
-                config_text = f"[Base Excluded]  {config_text}"
             elif is_steam_owned and not config_text.startswith("[Steam Owned]"):
                 config_text = f"[Steam Owned]  {config_text}"
 
@@ -597,16 +598,10 @@ class DepotTableMixin:
                 u_cfg_font.setItalic(True)
                 config_item.setFont(u_cfg_font)
                 config_item.setToolTip(unreleased_tooltip(str(depot_id)))
-            elif is_dlc_base:
-                config_item.setFlags(Qt.ItemFlag.NoItemFlags)
-                config_item.setForeground(darker_grey)
-                config_item.setToolTip("Base game is excluded in DLC-Only Mode.")
             elif is_steam_owned:
                 config_item.setFlags(config_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 config_item.setForeground(darker_grey)
-                config_item.setToolTip(
-                    "ASSella suspects this depot is owned on Steam. Toggle only if you do not own it on Steam."
-                )
+                config_item.setToolTip(owned_tip)
                 from utils.depot_tag_helpers import get_os_icon
                 os_ic = get_os_icon(depot_data.get("oslist"), tint_color=darker_grey)
                 if os_ic:
@@ -627,9 +622,6 @@ class DepotTableMixin:
                 sz_f = size_item.font()
                 sz_f.setItalic(True)
                 size_item.setFont(sz_f)
-            elif is_dlc_base:
-                size_item.setFlags(Qt.ItemFlag.NoItemFlags)
-                size_item.setForeground(darker_grey)
             elif is_steam_owned:
                 size_item.setFlags(size_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 size_item.setForeground(darker_grey)
@@ -856,6 +848,7 @@ class DepotTableMixin:
             row_idx += 1
 
             # Hidden depot rows (Tier 3)
+            is_base_owned = getattr(self, "_is_base_owned", False)
             for depot_id, depot_data in hidden_depots:
                 hconfig_text = self._build_config_text(depot_id, depot_data, is_first=False)
                 hsize_str = ""
@@ -868,29 +861,91 @@ class DepotTableMixin:
                 elif depot_data.get("size_str"):
                     hsize_str = depot_data["size_str"]
 
+                h_dlc_cand, _h_base, h_dlc_base, h_steam_owned, h_injected, h_unreleased = _classify_row(
+                    depot_id, depot_data, hconfig_text
+                )
+                h_owned_tip = (
+                    "ASSella suspects this depot is part of the base game (excluded by default in DLC-Only Mode). "
+                    "Toggle only if you do not own it on Steam."
+                    if h_dlc_base
+                    else "ASSella suspects this depot is owned on Steam. Toggle only if you do not own it on Steam."
+                )
+
                 hid_val = int(depot_id) if str(depot_id).isdigit() else 0
                 hid_item = NumericTableWidgetItem(str(depot_id), hid_val, tier=3)
                 hid_item.setData(Qt.ItemDataRole.UserRole, str(depot_id))
-                hid_item.setData(Qt.ItemDataRole.UserRole + 1, str(depot_id))
-                hid_item.setData(Qt.ItemDataRole.UserRole + 2, "hidden_depot")
-                hid_item.setData(Qt.ItemDataRole.UserRole + 20, "missing")
-                is_h_checked = str(depot_id) in pre_selected_set
-                hid_item.setCheckState(Qt.CheckState.Checked if is_h_checked else Qt.CheckState.Unchecked)
-                hid_item.setFlags(hid_item.flags() & ~Qt.ItemFlag.ItemIsEditable & ~Qt.ItemFlag.ItemIsUserCheckable)
-                hid_item.setForeground(brighter_grey)
+                hid_item.setData(Qt.ItemDataRole.UserRole + 1, h_dlc_cand if h_dlc_cand else str(depot_id))
+                hid_item.setData(Qt.ItemDataRole.UserRole + 2, "unreleased" if h_unreleased else "hidden_depot")
+                if h_unreleased:
+                    h_status = "unreleased"
+                elif h_steam_owned:
+                    h_status = "owned"
+                elif h_injected:
+                    h_status = "injected"
+                else:
+                    h_status = "missing"
+                hid_item.setData(Qt.ItemDataRole.UserRole + 20, h_status)
+
+                h_tint = darker_grey if (h_unreleased or h_steam_owned) else brighter_grey
+                if h_unreleased:
+                    hid_item.setCheckState(Qt.CheckState.Unchecked)
+                    hid_item.setFlags(Qt.ItemFlag.NoItemFlags)
+                    hid_item.setForeground(darker_grey)
+                    hid_item.setToolTip(unreleased_tooltip(str(depot_id)))
+                    if not hconfig_text.startswith("[Unreleased]"):
+                        hconfig_text = f"[Unreleased]  {hconfig_text}"
+                elif h_steam_owned:
+                    hid_item.setData(Qt.ItemDataRole.UserRole + 25, True)
+                    is_h_checked = bool(
+                        h_injected
+                        or (self.selected_depots is not None and str(depot_id) in pre_selected_set)
+                    )
+                    hid_item.setCheckState(Qt.CheckState.Checked if is_h_checked else Qt.CheckState.Unchecked)
+                    hid_item.setFlags(hid_item.flags() & ~Qt.ItemFlag.ItemIsEditable & ~Qt.ItemFlag.ItemIsUserCheckable)
+                    hid_item.setForeground(darker_grey)
+                    hid_item.setToolTip(h_owned_tip)
+                    if not hconfig_text.startswith("[Steam Owned]"):
+                        hconfig_text = f"[Steam Owned]  {hconfig_text}"
+                else:
+                    is_h_checked = str(depot_id) in pre_selected_set
+                    hid_item.setCheckState(Qt.CheckState.Checked if is_h_checked else Qt.CheckState.Unchecked)
+                    hid_item.setFlags(hid_item.flags() & ~Qt.ItemFlag.ItemIsEditable & ~Qt.ItemFlag.ItemIsUserCheckable)
+                    hid_item.setForeground(brighter_grey)
 
                 hconfig_item = ConfigTableWidgetItem(hconfig_text, tier=3)
                 from utils.depot_tag_helpers import get_os_icon
-                h_ic = get_os_icon(depot_data.get("oslist"), tint_color=brighter_grey)
+                h_ic = get_os_icon(depot_data.get("oslist"), tint_color=h_tint)
                 if h_ic:
                     hconfig_item.setIcon(h_ic)
-                hconfig_item.setFlags(hconfig_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                hconfig_item.setForeground(brighter_grey)
+                if h_unreleased:
+                    hconfig_item.setFlags(Qt.ItemFlag.NoItemFlags)
+                    hconfig_item.setForeground(darker_grey)
+                    hu_f = hconfig_item.font()
+                    hu_f.setItalic(True)
+                    hconfig_item.setFont(hu_f)
+                    hconfig_item.setToolTip(unreleased_tooltip(str(depot_id)))
+                elif h_steam_owned:
+                    hconfig_item.setFlags(hconfig_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    hconfig_item.setForeground(darker_grey)
+                    hconfig_item.setToolTip(h_owned_tip)
+                else:
+                    hconfig_item.setFlags(hconfig_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    hconfig_item.setForeground(brighter_grey)
 
                 hraw_size = int(depot_data.get("size") or 0)
                 hsize_item = NumericTableWidgetItem(hsize_str, hraw_size, tier=3)
-                hsize_item.setFlags(hsize_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                hsize_item.setForeground(brighter_grey)
+                if h_unreleased:
+                    hsize_item.setFlags(Qt.ItemFlag.NoItemFlags)
+                    hsize_item.setForeground(darker_grey)
+                    hsz_f = hsize_item.font()
+                    hsz_f.setItalic(True)
+                    hsize_item.setFont(hsz_f)
+                elif h_steam_owned:
+                    hsize_item.setFlags(hsize_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    hsize_item.setForeground(darker_grey)
+                else:
+                    hsize_item.setFlags(hsize_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    hsize_item.setForeground(brighter_grey)
 
                 self.table_widget.setItem(row_idx, 0, hid_item)
                 self.table_widget.setItem(row_idx, 1, hconfig_item)

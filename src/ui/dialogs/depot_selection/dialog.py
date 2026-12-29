@@ -277,7 +277,7 @@ class DepotSelectionDialog(
             if id_item.checkState() != Qt.CheckState.Checked:
                 continue
             role = id_item.data(Qt.ItemDataRole.UserRole + 2)
-            if role in ("missing", "expander", "unreleased", "dlc_base_locked"):
+            if role in ("missing", "expander", "unreleased"):
                 continue
 
             is_depotless = bool(id_item.data(Qt.ItemDataRole.UserRole + 21))

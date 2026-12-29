@@ -408,14 +408,17 @@ class ManifestCheckTask(QObject):
             for game in valid_games:
                 appid = game.get("appid")
                 
-                # Check for DLC-only mode state
-                is_dlc_mode = False
-                try:
-                    from utils.settings import get_settings
-                    _s = get_settings()
-                    is_dlc_mode = _s.value(f"dlc_only_mode/{appid}", False, type=bool)
-                except Exception:
-                    pass
+                # Check for DLC-only mode state (honor explicit game record flag)
+                from utils.game_modes import explicit_dlc_only_flag
+
+                is_dlc_mode = explicit_dlc_only_flag(game)
+                if is_dlc_mode is None:
+                    try:
+                        from utils.settings import get_settings
+                        _s = get_settings()
+                        is_dlc_mode = _s.value(f"dlc_only_mode/{appid}", False, type=bool)
+                    except Exception:
+                        pass
 
                 depot_file = Path(get_base_path()) / "depots" / f"{appid}.depot"
                 if depot_file.exists():
@@ -884,7 +887,12 @@ class ManifestCheckTask(QObject):
             # Read Steam API data
             steam_client_data = batched_results.get(appid, {})
             from utils.dlc_helpers import is_dlc_only_mode
-            is_dlc_mode = is_dlc_only_mode(appid)
+            from utils.game_modes import explicit_dlc_only_flag
+
+            _explicit_dlc = explicit_dlc_only_flag(game_data)
+            is_dlc_mode = (
+                _explicit_dlc if _explicit_dlc is not None else is_dlc_only_mode(appid)
+            )
 
             # Resolve branch and build IDs for diagnostic logging only.
             # The depot manifest comparison below is the authoritative update signal.

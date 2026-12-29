@@ -70,7 +70,7 @@ class SelectionMixin:
             if id_item is None:
                 continue
             role = id_item.data(Qt.ItemDataRole.UserRole + 2)
-            if role in ("missing", "expander", "unreleased", "dlc_base_locked"):
+            if role in ("missing", "expander", "unreleased"):
                 continue
             # Exclude depotless DlcData items from download queue
             is_depotless = bool(id_item.data(Qt.ItemDataRole.UserRole + 21))
@@ -119,7 +119,7 @@ class SelectionMixin:
             if not id_item:
                 continue
             role = id_item.data(Qt.ItemDataRole.UserRole + 2)
-            if role in ("missing", "expander", "unreleased", "dlc_base_locked"):
+            if role in ("missing", "expander", "unreleased"):
                 continue
             depot_id = str(id_item.data(Qt.ItemDataRole.UserRole))
             data = selection_policy.depot_data(self.depots, depot_id)
@@ -151,7 +151,7 @@ class SelectionMixin:
             if id_item is None:
                 continue
             role = id_item.data(Qt.ItemDataRole.UserRole + 2)
-            if role in ("missing", "expander", "unreleased", "dlc_base_locked"):
+            if role in ("missing", "expander", "unreleased"):
                 continue
             if id_item.data(Qt.ItemDataRole.UserRole + 25):
                 # Suspected Steam-owned: untouched by auto-presets; user toggles explicitly
@@ -180,7 +180,7 @@ class SelectionMixin:
             return
 
         role = id_item.data(Qt.ItemDataRole.UserRole + 2)
-        if role in ("missing", "unreleased", "dlc_base_locked"):
+        if role in ("missing", "unreleased"):
             return
 
         is_owned = bool(id_item.data(Qt.ItemDataRole.UserRole + 25))
@@ -303,7 +303,7 @@ class SelectionMixin:
             if id_item is None:
                 continue
             role = id_item.data(Qt.ItemDataRole.UserRole + 2)
-            if role in ("missing", "expander", "unreleased", "dlc_base_locked"):
+            if role in ("missing", "expander", "unreleased"):
                 continue
             if not (id_item.flags() & Qt.ItemFlag.ItemIsEnabled):
                 continue
@@ -406,6 +406,19 @@ class SelectionMixin:
             preserve_hidden_checked=preserve_hidden_checked,
         )
 
+    def _covered_depot_ids(self) -> set:
+        """Depot IDs already owned/excluded (e.g. Steam-owned base or DLC rows)."""
+        covered = set()
+        for i in range(self.table_widget.rowCount()):
+            id_item = self.table_widget.item(i, 0)
+            if id_item is None:
+                continue
+            if id_item.data(Qt.ItemDataRole.UserRole + 25):
+                did = str(id_item.data(Qt.ItemDataRole.UserRole) or "").strip()
+                if did:
+                    covered.add(did)
+        return covered
+
     def _show_edition_menu(self):
         """Displays drop-up/down menu of available editions grouped by OS if multiple exist."""
         from utils.edition_helpers import (
@@ -423,10 +436,12 @@ class SelectionMixin:
             )
         self._start_edition_prefetch()
 
+        covered = self._covered_depot_ids() if getattr(self, "_dlc_only_mode", False) else None
         groups = selection_policy.edition_menu(
             self._available_platforms,
             self._multi_platform_editions,
             self.get_selected_depots(),
+            covered_ids=covered,
         )
 
         from ui.dialogs.depot_selection.edition_popup import EditionPopup
@@ -504,8 +519,11 @@ class SelectionMixin:
         target_ids = {str(d) for d in edition.get("depot_ids", set())}
         if getattr(self, "_dlc_only_mode", False):
             from utils.dlc_helpers import is_dlc_depot, is_base_game_main_depot
+            covered = self._covered_depot_ids()
             filtered = set()
             for did in target_ids:
+                if did in covered:
+                    continue
                 d_data = self.depots.get(did) or self.depots.get(int(did) if did.isdigit() else 0) or {}
                 desc = str(d_data.get("desc") or d_data.get("name") or "")
                 if is_dlc_depot(did, desc=desc, base_appid=str(self.app_id), depot_meta=d_data) and not is_base_game_main_depot(did, desc, str(self.app_id)):

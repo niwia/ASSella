@@ -196,6 +196,17 @@ def main() -> int:
     check(sp.edition_menu([], editions, [])[0].label is None,
           "an unknown platform list still leaves a usable menu")
 
+    dlc_covered = sp.edition_menu(
+        ["linux"],
+        {"linux": editions["linux"]},
+        ["401"],
+        covered_ids={"400"},
+    )
+    check(dlc_covered[0].choices[0].checked is True,
+          "in DLC-only mode, Full/Complete Edition is ticked when all unowned depots are selected")
+    check(dlc_covered[0].choices[1].checked is False,
+          "an edition with zero unowned depots is not ticked as active")
+
     # --------------------------------------------- which rows select-all counts
     print("=== which rows the select-all click may tick ===")
     check(sp.counts_toward_select_all("", False) is True,

@@ -984,11 +984,14 @@ class GameManagerScanningMixin:
                             depots_map = app_info.get("depots", {})
                             all_depots_dlc = True
                             for did in valid_depots:
+                                if did not in depots_map:
+                                    all_depots_dlc = False
+                                    break
                                 d_meta = depots_map.get(did, {})
                                 desc = str(
                                     d_meta.get("desc") or d_meta.get("name") or ""
                                 )
-                                if did in depots_map and not is_dlc_depot(
+                                if not is_dlc_depot(
                                     did, desc=desc, base_appid=appid, depot_meta=d_meta
                                 ):
                                     all_depots_dlc = False

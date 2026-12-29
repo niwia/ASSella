@@ -280,10 +280,23 @@ class TestOwnedOverrideAndSvgUi(unittest.TestCase):
                 show_storage=False,
             )
 
-        # Row 0: Base Content in DLC-only mode MUST remain locked (`dlc_base_locked`, Unchecked)
+        # Row 0: Base Content in DLC-only mode is suspected owned (`UserRole + 25`),
+        # starts unchecked, and requires confirmation before enabling (base AppID stays
+        # excluded from AdditionalApps in DepotsTab).
         row0 = dlg.table_widget.item(0, 0)
-        self.assertEqual(row0.data(Qt.ItemDataRole.UserRole + 2), "dlc_base_locked")
-        self.assertEqual(row0.flags(), Qt.ItemFlag.NoItemFlags)
+        self.assertTrue(row0.data(Qt.ItemDataRole.UserRole + 25))
+        self.assertNotEqual(row0.flags(), Qt.ItemFlag.NoItemFlags)
+        self.assertEqual(row0.checkState(), Qt.CheckState.Unchecked)
+        with patch("ui.dialogs.themed_message_box.confirm_steam_owned_override", return_value=False) as m_b0:
+            dlg.on_depot_cell_clicked(0, 0)
+            self.assertEqual(m_b0.call_count, 1)
+            self.assertEqual(row0.checkState(), Qt.CheckState.Unchecked)
+        with patch("ui.dialogs.themed_message_box.confirm_steam_owned_override", return_value=True) as m_b1:
+            dlg.on_depot_cell_clicked(0, 0)
+            self.assertEqual(m_b1.call_count, 1)
+            self.assertEqual(row0.checkState(), Qt.CheckState.Checked)
+        # Uncheck so subsequent assertions see clean state
+        dlg.on_depot_cell_clicked(0, 0)
         self.assertEqual(row0.checkState(), Qt.CheckState.Unchecked)
 
         # Row 1: Suspected Steam-owned DLC MUST start unchecked and be interactive
@@ -317,6 +330,33 @@ class TestOwnedOverrideAndSvgUi(unittest.TestCase):
             dlg._toggle_group("880010")
             self.assertEqual(m_grp.call_count, 1)
             self.assertEqual(row1.checkState(), Qt.CheckState.Checked)
+
+        # Hidden/other-OS depots of owned base or owned DLC must ALSO be marked owned
+        depots_os = {
+            "880001": {"name": "Base Windows", "size": 2_000_000, "oslist": "windows"},
+            "880003": {"name": "Base macOS", "size": 2_000_000, "oslist": "macos"},
+            "880004": {"name": "Owned DLC macOS", "dlcappid": "880010", "size": 1_000_000, "oslist": "macos"},
+            "880005": {"name": "Unowned DLC macOS", "dlcappid": "880020", "size": 1_000_000, "oslist": "macos"},
+        }
+        with patch("managers.db_manager.DatabaseManager", FakeDB), \
+             patch("core.steam_helpers.get_owned_steam_appids", return_value={"880000", "880010"}), \
+             patch("utils.dlc_helpers.get_owned_dlcs_from_steam", return_value={"880010"}):
+            dlg_os = ContentDepotSelectionDialog(
+                app_id="880000",
+                game_name="Owned Cross-OS Test",
+                depots=depots_os,
+                dlc_catalog={"880010": "Owned DLC", "880020": "Unowned DLC"},
+                dlc_only_mode=True,
+                show_storage=False,
+            )
+        by_id = {}
+        for r in range(dlg_os.table_widget.rowCount()):
+            it = dlg_os.table_widget.item(r, 0)
+            if it:
+                by_id[str(it.data(Qt.ItemDataRole.UserRole))] = (r, it)
+        self.assertTrue(by_id["880003"][1].data(Qt.ItemDataRole.UserRole + 25), "macOS base depot must be owned")
+        self.assertTrue(by_id["880004"][1].data(Qt.ItemDataRole.UserRole + 25), "macOS owned DLC depot must be owned")
+        self.assertFalse(bool(by_id["880005"][1].data(Qt.ItemDataRole.UserRole + 25)), "macOS unowned DLC depot stays selectable")
 
     def test_05_bottom_titlebar_github_button_accent_and_svg_logo(self):
         """BottomTitleBar puts GitHub icon right of Discord in accent color and blinks version_label."""
