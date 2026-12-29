@@ -1466,9 +1466,12 @@ def _fetch_with_steam_client(
                     ):
                         app_data = candidate
                 if app_data is None:
+                    missing = (res.data.get("missing_tokens") or []) if isinstance(res.data, dict) else []
+                    unknown = (res.data.get("unknown_apps") or []) if isinstance(res.data, dict) else []
                     logger.debug(
                         f"[SteamAPI] omega pics miss for app {int_app_id} "
-                        f"kind={res.error_kind} detail={res.detail}; "
+                        f"ok={res.ok} kind={res.error_kind} detail={res.detail} "
+                        f"missing_tokens={missing} unknown_apps={unknown}; "
                         "falling back to Python PICS."
                     )
 
