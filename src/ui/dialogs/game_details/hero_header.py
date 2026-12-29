@@ -254,19 +254,53 @@ def _dialog_tier(dialog):
         return None
 
 
+def _dlc_injection_source(dialog) -> str:
+    """Return 'native', 'assella', or '' for a dialog's DLC-only injection source."""
+    if _dialog_tier(dialog) != "dlc_only":
+        return ""
+    if _is_atom_game(dialog):
+        return "native"
+    appid = str(getattr(dialog, "appid", "") or "").strip()
+    settings = getattr(dialog, "settings", None)
+    if settings is None:
+        try:
+            from utils.settings import get_settings
+
+            settings = get_settings()
+        except Exception:
+            settings = None
+    if settings is not None and appid:
+        try:
+            src = str(settings.value(f"dlc_mode_source/{appid}", "", type=str) or "").strip().lower()
+            if src in ("native", "assella"):
+                return src
+        except Exception as exc:
+            logger.debug("[hero_header] Could not read dlc_mode_source for %s: %s", appid, exc)
+    return "assella"
+
+
 def refresh_status_line(dialog, status_text=None) -> None:
     """Hero status line under the title: update state · installed size.
 
-    Steam-owned installs (catalog / DLC-only / AT0-M) always read as Steam
-    managed — an ASSella update state must never contradict the tier banner.
+    Steam-owned installs (catalog / AT0-M / AT0-M DLC-only) read as Steam
+    managed; ASSella DLC-only installs identify ASSella DLC management so
+    the header matches the scoped Verify / Update buttons.
     """
     lbl = getattr(dialog, "_status_lbl", None)
     if lbl is None:
         return
     tier = _dialog_tier(dialog)
-    if _is_atom_game(dialog) or tier == "dlc_only":
-        status_text = "Managed by Steam (DLC-Only)" if tier == "dlc_only" and not _is_atom_game(dialog) else "Managed by Steam"
-    elif tier == "catalog":
+    if tier == "dlc_only":
+        src = _dlc_injection_source(dialog)
+        if src == "native":
+            status_text = "Managed by Steam (AT0-M DLC-Only)"
+        elif status_text is None:
+            status_text = {
+                "up_to_date": "Up to date",
+                "update_available": "Update available",
+                "checking": "Checking…",
+            }.get(str(dialog.game_data.get("update_status") or ""), "DLC-Only")
+    elif _is_atom_game(dialog) or tier == "catalog":
         status_text = "Managed by Steam"
     elif status_text is None:
         status_text = {
@@ -592,13 +626,21 @@ def init_hero_v2(dialog, root) -> None:
 
     dialog.mode_logo_lbl = QLabel()
     dialog.mode_logo_lbl.setStyleSheet("background: transparent;")
-    _steam_logo = is_atom or _dialog_tier(dialog) not in (None, "managed")
+    _tier_hdr = _dialog_tier(dialog)
+    _dlc_src = _dlc_injection_source(dialog)
+    _steam_logo = is_atom or _tier_hdr == "catalog" or (_tier_hdr == "dlc_only" and _dlc_src == "native")
     px = _mode_logo_pixmap(_steam_logo, dpr=max(1.0, dialog.devicePixelRatioF()))
     if not px.isNull():
         dialog.mode_logo_lbl.setPixmap(px)
     dialog.mode_logo_lbl.setToolTip(
-        "AT0-M: installed and updated by the Steam client" if is_atom
-        else "Managed by Steam" if _steam_logo
+        "AT0-M DLC-Only: base game and DLC updates managed by Steam"
+        if (_tier_hdr == "dlc_only" and _dlc_src == "native")
+        else "ASSella DLC-Only: base game by Steam, DLC depots by ASSella"
+        if _tier_hdr == "dlc_only"
+        else "AT0-M: installed and updated by the Steam client"
+        if is_atom
+        else "Managed by Steam"
+        if _steam_logo
         else "Managed by ASSella"
     )
 

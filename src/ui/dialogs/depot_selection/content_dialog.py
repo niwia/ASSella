@@ -76,7 +76,6 @@ TAG_COLORS = {
     "other OS": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.55)"),
     "shared": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.55)"),
     "license": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.55)"),
-    "base locked": ("rgba(255,255,255,0.06)", "rgba(255,255,255,0.45)"),
     "windows": ("rgba(80,140,255,0.16)", "#7FB0FF"),
     "linux": ("rgba(245,158,11,0.16)", "#FBBF24"),
     "macos": ("rgba(255,255,255,0.10)", "#E5E7EB"),
@@ -552,6 +551,32 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         tail.setObjectName("csSub")
         self._header_sub_label = tail
         sub.addWidget(tail)
+        if getattr(self, "_dlc_only_mode", False):
+            is_atom_dlc = bool(getattr(self, "_is_atom_mode", False))
+            mode_text = "AT0-M" if is_atom_dlc else "ASSella"
+            mode_tip = (
+                "AT0-M DLC mode: Steam manages the base game and DLC updates/verification."
+                if is_atom_dlc
+                else "ASSella DLC mode: base game stays on Steam, selected DLC depots are managed by ASSella."
+            )
+            t_hdr = self._cs_tokens()
+            mode_pill = QLabel(mode_text)
+            mode_pill.setToolTip(mode_tip)
+            mode_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            if is_atom_dlc:
+                pill_bg, pill_fg, pill_border = t_hdr["tint"], t_hdr["muted"], t_hdr["border"]
+            else:
+                ac_hdr = QColor(t_hdr["accent"])
+                pill_bg = f"rgba({ac_hdr.red()}, {ac_hdr.green()}, {ac_hdr.blue()}, 0.16)"
+                pill_fg = t_hdr["accent"]
+                pill_border = f"rgba({ac_hdr.red()}, {ac_hdr.green()}, {ac_hdr.blue()}, 0.45)"
+            mode_pill.setStyleSheet(
+                f"background: {pill_bg}; color: {pill_fg};"
+                f" border: 1px solid {pill_border}; border-radius: 6px;"
+                " padding: 1px 7px; font-size: 7.5pt; font-weight: 700;"
+            )
+            self._dlc_mode_badge = mode_pill
+            sub.addWidget(mode_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         sub.addStretch(1)
         title_col.addLayout(sub)
 
@@ -926,8 +951,6 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
             return "No key / missing manifest"
         if d.tag == "license":
             return "DLC data (no depot content)"
-        if d.tag == "base locked":
-            return "Base game excluded in DLC-Only mode"
         if d.kind == "hidden_depot":
             return f"Hidden depot ({self._cs_platforms_text(d.platforms)})"
         if d.tag == "shared":
@@ -985,8 +1008,11 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         if getattr(self, "_is_atom_mode", False):
             return "Your AT0-M registration"
         op = self._cs_operation_label()
-        if op.lower() == "download":
+        low = op.lower()
+        if low == "download":
             return "Your download"
+        if low == "apply changes":
+            return "Your DLC selection" if getattr(self, "_dlc_only_mode", False) else "Your changes"
         return "Your " + op[0].lower() + op[1:]
 
     def _cs_build_platform_bar(self) -> QHBoxLayout:
@@ -1225,7 +1251,11 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         return panel
 
     def _cs_add_secondary_actions(self, layout: QVBoxLayout) -> None:
-        """DLC-only actions (inject / AT0-M) stay one click away in the panel."""
+        """DLC-only actions (inject / AT0-M) stay one click away in the panel.
+
+        Update checking and Verify & Repair live in Game Details (matching
+        full ASSella-managed games), keeping this depot picker uncluttered.
+        """
         if not getattr(self, "_dlc_only_mode", False):
             return
         hide_atom = bool(getattr(self, "_is_atom_mode", False)) or bool(getattr(self, "lock_dlc_only", False))
@@ -1679,13 +1709,16 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         cb.setFixedSize(self.ROW_CHECKBOX_SIZE, self.ROW_CHECKBOX_SIZE)
         return cb
 
-    def _row_style(self, checked: bool) -> str:
+    def _row_style(self, checked: bool, *, muted: bool = False) -> str:
         # Borderless rows: tonal separation only, checked rows get an accent wash.
         t = self._cs_theme_tokens
         ac = QColor(t["accent"])
         if checked:
             bg = f"rgba({ac.red()}, {ac.green()}, {ac.blue()}, 0.14)"
             hover = f"rgba({ac.red()}, {ac.green()}, {ac.blue()}, 0.20)"
+        elif muted:
+            bg = f"rgba({t['overlay']}, 0.025)"
+            hover = f"rgba({t['overlay']}, 0.05)"
         else:
             bg, hover = t["tint"], t["tint_hover"]
         return (
@@ -1779,11 +1812,13 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
 
         w = QFrame()
         w.setObjectName("csRow")
-        w.setStyleSheet(self._row_style(d.checked))
+        owned_muted = d.tag == "owned" and not d.checked
+        w.setStyleSheet(self._row_style(d.checked, muted=owned_muted))
         lay = QHBoxLayout(w)
         lay.setContentsMargins(4, 4, 12, 4)
         lay.setSpacing(10)
 
+        t = self._cs_theme_tokens
         tip = self._cs_depot_tooltip(d)
         display_name = self._cs_clean_row_name(d.name)
         cb = self._make_row_checkbox()
@@ -1801,6 +1836,8 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
         name = _ElideLabel(display_name, Qt.TextElideMode.ElideRight)
         name.setObjectName("csRowName")
         name.setToolTip(tip)
+        if owned_muted:
+            name.setStyleSheet(f"color: {t['faint']}; font-weight: 500;")
         col.addWidget(name)
         meta = [f"Depot {d.depot_id}"]
         if d.arch:
@@ -1809,19 +1846,21 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
             meta.append(d.language)
         if d.steamdeck:
             meta.append("Steam Deck")
-        sub = QLabel(" · ".join(meta))
+        sub = _ElideLabel(" · ".join(meta), Qt.TextElideMode.ElideRight)
         sub.setObjectName("csRowSub")
         sub.setToolTip(tip)
+        if owned_muted:
+            sub.setStyleSheet(f"color: {t['faint']};")
         col.addWidget(sub)
         lay.addLayout(col, 1)
 
-        surface = self._cs_theme_tokens["surface"]
-        if d.tag in ("owned", "unreleased", "no key", "license", "shared", "base locked"):
+        surface = t["surface"]
+        if d.tag in ("owned", "unreleased", "no key", "license", "shared"):
             pill = _tag(d.tag, surface)
             pill.setToolTip(tip)
             lay.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
         for badge in self._cs_os_badges(d):
-            key = {"Windows": "windows", "Linux": "linux", "macOS": "macos",
+            key = "owned" if owned_muted else {"Windows": "windows", "Linux": "linux", "macOS": "macos",
                    "Android": "android", "Shared": "shared", "Other OS": "other OS"}.get(badge, badge.lower())
             pill = _tag(badge, surface, key=key)
             pill.setToolTip(tip)
@@ -1830,6 +1869,8 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
             sz = QLabel(d.size_text)
             sz.setObjectName("csRowSize")
             sz.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if owned_muted:
+                sz.setStyleSheet(f"color: {t['faint']};")
             lay.addWidget(sz, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._group_list.setItemWidget(item, w)
@@ -2001,7 +2042,8 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
     def _make_group_row(self, g: Group) -> QWidget:
         w = QFrame()
         w.setObjectName("csRow")
-        w.setStyleSheet(self._row_style(g.checked_count > 0))
+        is_owned_muted = bool(g.depots) and all(d.tag == "owned" for d in g.depots) and g.checked_count == 0
+        w.setStyleSheet(self._row_style(g.checked_count > 0, muted=is_owned_muted))
         lay = QHBoxLayout(w)
         lay.setContentsMargins(4, 4, 12, 4)
         lay.setSpacing(10)
@@ -2021,12 +2063,15 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
             cb.setEnabled(False)
         lay.addWidget(cb, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        t = self._cs_theme_tokens
         col = QVBoxLayout()
         col.setSpacing(0)
         name = _ElideLabel(g.name, Qt.TextElideMode.ElideRight)
         group_tip = self._cs_group_tooltip(g)
         name.setToolTip(group_tip)
         name.setObjectName("csRowName")
+        if is_owned_muted:
+            name.setStyleSheet(f"color: {t['faint']}; font-weight: 500;")
         col.addWidget(name)
         count = len(g.depots)
         specific: List[str] = []
@@ -2057,19 +2102,22 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
                 sub_parts.append(next(iter(values)))
         if any(d.steamdeck for d in g.depots):
             sub_parts.append("Steam Deck")
-        sub = QLabel(" · ".join(sub_parts))
+        sub = _ElideLabel(" · ".join(sub_parts), Qt.TextElideMode.ElideRight)
         sub.setObjectName("csRowSub")
         sub.setToolTip(group_tip)
+        if is_owned_muted:
+            sub.setStyleSheet(f"color: {t['faint']};")
         col.addWidget(sub)
         lay.addLayout(col, 1)
 
-        surface = self._cs_theme_tokens["surface"]
+        surface = t["surface"]
         for p in specific:
-            pill = _tag(self._PLATFORM_LABELS.get(p, p.capitalize()), surface, key=p)
+            pill_key = "owned" if is_owned_muted else p
+            pill = _tag(self._PLATFORM_LABELS.get(p, p.capitalize()), surface, key=pill_key)
             pill.setToolTip(group_tip)
             lay.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
         if unknown_os and not specific:
-            pill = _tag("Other OS", surface, key="other OS")
+            pill = _tag("Other OS", surface, key="owned" if is_owned_muted else "other OS")
             pill.setToolTip(group_tip)
             lay.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
         if sel:
@@ -2082,6 +2130,8 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
                 sz = QLabel(_fmt_size(total))
                 sz.setObjectName("csRowSize")
                 sz.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if is_owned_muted:
+                    sz.setStyleSheet(f"color: {t['faint']};")
                 lay.addWidget(sz, 0, Qt.AlignmentFlag.AlignVCenter)
         else:
             lay.addWidget(_tag(g.status, surface), 0, Qt.AlignmentFlag.AlignVCenter)
@@ -2121,16 +2171,17 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
             id_item.setFlags(Qt.ItemFlag.ItemIsEnabled | (Qt.ItemFlag.ItemIsUserCheckable if d.selectable else Qt.ItemFlag.NoItemFlags))
             id_item.setCheckState(Qt.CheckState.Checked if d.checked else Qt.CheckState.Unchecked)
             id_item.setData(ROLE, d.row)
-            id_item.setForeground(QColor(t["muted"]))
+            owned_muted = d.tag == "owned" and not d.checked
+            id_item.setForeground(QColor(t["faint"] if owned_muted else t["muted"]))
             name_item = QTableWidgetItem(d.name)
-            name_item.setForeground(QColor(t["ink"]))
+            name_item.setForeground(QColor(t["faint"] if owned_muted else t["ink"]))
             if not icon.isNull():
                 name_item.setIcon(icon)
             name_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             size_item = QTableWidgetItem(d.size_text)
             size_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
             size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            size_item.setForeground(QColor(t["muted"]))
+            size_item.setForeground(QColor(t["faint"] if owned_muted else t["muted"]))
             tip = self._cs_depot_tooltip(d)
             for itm in (id_item, name_item, size_item):
                 itm.setToolTip(tip)
@@ -2155,14 +2206,15 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
                     hl.addWidget(ic, 0, Qt.AlignmentFlag.AlignVCenter)
                 lbl = _ElideLabel(self._cs_clean_row_name(d.name), Qt.TextElideMode.ElideMiddle)
                 lbl.setToolTip(tip)
-                lbl.setStyleSheet(f"color: {t['ink'] if d.selectable else t['muted']}; background: transparent;")
+                row_ink = t["faint"] if owned_muted else (t["ink"] if d.selectable else t["muted"])
+                lbl.setStyleSheet(f"color: {row_ink}; background: transparent;")
                 hl.addWidget(lbl, 1, Qt.AlignmentFlag.AlignVCenter)
-                if d.tag in ("owned", "unreleased", "no key", "license", "shared", "base locked"):
+                if d.tag in ("owned", "unreleased", "no key", "license", "shared"):
                     pill = _tag(d.tag, t["surface"])
                     pill.setToolTip(tip)
                     hl.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
                 for badge in badges:
-                    key = {"Windows": "windows", "Linux": "linux", "macOS": "macos",
+                    key = "owned" if owned_muted else {"Windows": "windows", "Linux": "linux", "macOS": "macos",
                            "Android": "android", "Shared": "shared", "Other OS": "other OS"}.get(badge, badge.lower())
                     pill = _tag(badge, t["surface"], key=key)
                     pill.setToolTip(tip)
@@ -2263,7 +2315,13 @@ class ContentDepotSelectionDialog(CoverScrollMixin, DepotSelectionDialog):
             d for g in self._groups.values() for d in g.depots
             if d.checked and d.selectable and d.tag != "license"
         ]
-        summary.setText(_fmt_size(sum(d.size for d in picked)))
+        total_bytes = sum(d.size for d in picked)
+        if picked and total_bytes == 0:
+            summary.setText("Unknown size")
+            summary.setToolTip("Steam metadata does not report a download size for the selected depot(s).")
+        else:
+            summary.setText(_fmt_size(total_bytes))
+            summary.setToolTip("")
         sub = getattr(self, "_summary_sub", None)
         if sub is not None:
             n = len(picked)

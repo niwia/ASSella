@@ -299,6 +299,40 @@ class TestDLCOnlyUX(unittest.TestCase):
             {"appid": "990004", "game_name": "Atom", "is_atom": True}
         ) == TIER_MANAGED, "AT0-M installs stay managed"
 
+        # Explicit is_dlc_only=False must win over a stale dlc_only_mode QSettings entry
+        # (e.g. Two Point Museum 2185060 scanned as an unowned ACCELA install).
+        from utils.settings import get_settings
+        _s = get_settings()
+        _s.setValue("dlc_only_mode/990006", True)
+        try:
+            assert resolve_game_tier(
+                {"appid": "990006", "game_name": "Unowned ACCELA", "is_accela_install": True, "is_dlc_only": False}
+            ) == TIER_MANAGED, "Explicit is_dlc_only=False must not fall back to stale QSettings"
+        finally:
+            _s.remove("dlc_only_mode/990006")
+
+        # Scoped Verify/Update is allowed for ASSella DLC-only games with an install
+        # folder and selected depots, but never for AT0-M/native DLC-only games.
+        from ui.dialogs.game_details.info_tab import _can_verify_dlc_only
+        install_dir = Path(_DLC_UX_ROOT) / "dlc_verify_dir"
+        install_dir.mkdir(exist_ok=True)
+        assella_dlc = SimpleNamespace(
+            appid="990007",
+            game_data={
+                "appid": "990007",
+                "is_dlc_only": True,
+                "install_path": str(install_dir),
+                "selected_depots": ["990071"],
+            },
+            settings=_s,
+        )
+        assert _can_verify_dlc_only(assella_dlc) is True
+        _s.setValue("dlc_mode_source/990007", "native")
+        try:
+            assert _can_verify_dlc_only(assella_dlc) is False
+        finally:
+            _s.remove("dlc_mode_source/990007")
+
         # Game Details opened without a library row (updates panel/terminal)
         # must still land on the catalog tier and not offer install/verify.
         class _Btn:

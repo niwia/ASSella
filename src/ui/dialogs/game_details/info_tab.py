@@ -318,6 +318,50 @@ def _refresh_branch_visibility(dialog) -> None:
     )
 
 
+def _can_verify_dlc_only(dialog) -> bool:
+    """True when an ASSella-mode DLC-only game has selected depots to verify/update.
+
+    AT0-M/native DLC-only games stay owned by Steam. ASSella DLC-only games
+    with an existing install folder and selected depots expose Verify / Repair
+    / Update scoped strictly to those DLC depots (never the base game).
+    """
+    from utils.game_modes import TIER_DLC_ONLY
+
+    if _game_tier(dialog) != TIER_DLC_ONLY:
+        return False
+    if _is_vapor_mode(dialog):
+        return False
+    appid = str(getattr(dialog, "appid", "") or "").strip()
+    if not appid or appid in ("0", "N/A", "unknown"):
+        return False
+    from ui.dialogs.game_details.hero_header import _dlc_injection_source
+
+    if _dlc_injection_source(dialog) == "native":
+        return False
+    gd = getattr(dialog, "game_data", None) or {}
+    install_path = _ensure_dialog_install_path(dialog)
+    if not install_path or not os.path.isdir(install_path):
+        return False
+    selected = gd.get("selected_depots")
+    if isinstance(selected, (list, tuple, set, frozenset)) and len(selected) > 0:
+        return True
+    try:
+        from utils.depot_selection_store import load_depot_selection
+
+        stored = load_depot_selection(appid)
+        if stored and stored.get("selected"):
+            return True
+    except Exception as e:
+        logger.debug(f"[InfoTab] Could not load saved depot selection for {appid}: {e}")
+    try:
+        depot_file = get_base_path() / "depots" / f"{appid}.depot"
+        if depot_file.is_file() and depot_file.read_text(encoding="utf-8", errors="ignore").strip():
+            return True
+    except OSError as e:
+        logger.debug(f"[InfoTab] Could not read depot file for {appid}: {e}")
+    return False
+
+
 def _require_managed_tier(dialog, action_label: str) -> bool:
     """Refuse an ASSella-managed action on a Steam-owned install, with a reason."""
     from utils.game_modes import TIER_DLC_ONLY, TIER_MANAGED
@@ -671,14 +715,18 @@ def init_info_tab(dialog) -> None:
         if dialog.date_val_lbl.isHidden():
             _date_row.setVisible(False)
     from utils.game_modes import TIER_DLC_ONLY as _TIER_DLC_ONLY, TIER_MANAGED as _TIER_MANAGED
+    from ui.dialogs.game_details.hero_header import _dlc_injection_source
 
     _tier_now = _game_tier(dialog)
-    if _is_vapor_mode(dialog):
+    _dlc_src_now = _dlc_injection_source(dialog) if _tier_now == _TIER_DLC_ONLY else ""
+    if _tier_now == _TIER_DLC_ONLY and _dlc_src_now == "native":
+        _mode_label, _mode_tip = "<b>AT0-M</b>", "The base game and DLC depots are managed by Steam (AT0-M)."
+    elif _tier_now == _TIER_DLC_ONLY:
+        _mode_label, _mode_tip = "<b>ASSella</b>", "The base game belongs to Steam; ASSella manages DLC depots only."
+    elif _is_vapor_mode(dialog):
         _mode_label, _mode_tip = "<b>AT0-M</b>", "Steam handles updates for AT0-M games."
     elif _tier_now == _TIER_MANAGED:
         _mode_label, _mode_tip = "<b>ASSella</b>", "Updates come from ASSella."
-    elif _tier_now == _TIER_DLC_ONLY:
-        _mode_label, _mode_tip = "Steam (DLC-Only)", "The base game belongs to Steam; ASSella manages DLC depots only."
     else:
         _mode_label, _mode_tip = "Steam", "Steam manages this installation."
     _mode_text = QLabel(_mode_label)
@@ -693,6 +741,16 @@ def init_info_tab(dialog) -> None:
     if hasattr(dialog, "mode_logo_lbl"):
         _adopt(_mode_value_layout, dialog.mode_logo_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
     _mode_value_layout.addWidget(_mode_text, 0, Qt.AlignmentFlag.AlignVCenter)
+    if _tier_now == _TIER_DLC_ONLY:
+        _dlc_badge = QLabel("DLC")
+        _dlc_badge.setToolTip(_mode_tip)
+        _dlc_badge.setStyleSheet(
+            f"background: {_at['tint']}; color: {_at['ink']};"
+            f" border: 1px solid {_at['border']}; border-radius: 6px;"
+            " padding: 1px 6px; font-size: 7.5pt; font-weight: 700;"
+        )
+        dialog._managed_by_dlc_badge = _dlc_badge
+        _mode_value_layout.addWidget(_dlc_badge, 0, Qt.AlignmentFlag.AlignVCenter)
     _dl_row("Managed by", _mode_value)
 
     # Explicit status check (existing check path, tier gating unchanged:
@@ -820,7 +878,8 @@ def init_info_tab(dialog) -> None:
     dialog._validate_operation = (
         ValidateOperation.VERIFY_BUILD if is_vapor_mode else ValidateOperation.VERIFY_REPAIR
     )
-    if is_vapor_mode or is_steam_owned:
+    can_verify_dlc = _can_verify_dlc_only(dialog)
+    if (is_vapor_mode or is_steam_owned) and not can_verify_dlc:
         dialog.validate_btn.setEnabled(False)
         if tier == TIER_DLC_ONLY:
             dialog.validate_btn.setToolTip("DLC-Only mode: the base game stays managed by Steam.")
@@ -837,6 +896,10 @@ def init_info_tab(dialog) -> None:
         )
     else:
         dialog.validate_btn.setEnabled(True)
+        if can_verify_dlc:
+            dialog.validate_btn.setToolTip(
+                "Verify, repair, or update the selected DLC depots only (base game stays managed by Steam)."
+            )
         _style_header_button(
             dialog.validate_btn,
             background="rgba(255, 255, 255, 0.047)", color="rgba(255, 255, 255, 0.294)",
@@ -845,14 +908,40 @@ def init_info_tab(dialog) -> None:
     _add_title_action(dialog.check_updates_btn)
     _add_title_action(dialog.validate_btn)
 
+    _show_steam_managed_pill = (
+        (is_vapor_mode or tier != TIER_MANAGED)
+        and not can_verify_dlc
+    )
+    if _show_steam_managed_pill:
+        dialog.check_updates_btn.setVisible(False)
+        dialog.validate_btn.setVisible(False)
+        _managed_pill = QLabel("Managed by Steam")
+        _managed_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        _managed_pill.setFixedHeight(36)
+        _managed_pill.setToolTip(
+            "Steam manages updates and file verification for this installation."
+        )
+        _managed_pill.setStyleSheet(
+            f"background: {_at['tint']}; color: {_at['ink_muted']};"
+            f" border: 1px solid {_at['border']}; border-radius: 8px;"
+            " padding: 0 14px; font-size: 9pt; font-weight: 600;"
+        )
+        dialog._steam_managed_pill = _managed_pill
+        _add_title_action(_managed_pill)
+
     if is_vapor_mode or is_steam_owned:
         # Steam owns branch, updates and verification for AT0-M, DLC-only and
-        # unmanaged Steam installs alike.
+        # unmanaged Steam installs alike (except ASSella DLC-only games with
+        # selected depots, which expose scoped Verify/Update for those depots).
         dialog.branch_combo.setVisible(False)
-        dialog.validate_btn.setVisible(False)
+        if not can_verify_dlc:
+            dialog.validate_btn.setVisible(False)
         if tier == TIER_DLC_ONLY:
             note_text = (
-                "DLC-Only mode: the base game and its files belong to Steam. "
+                "DLC-Only mode: the base game stays managed by Steam. "
+                "Verify / Update applies only to your selected DLC depots."
+                if can_verify_dlc
+                else "DLC-Only mode: the base game and its files belong to Steam. "
                 "DLC depots are configured from the library's Manage DLCs action."
             )
         elif is_vapor_mode:
@@ -1416,7 +1505,8 @@ def update_validate_button(dialog) -> None:
 
     from utils.game_modes import TIER_MANAGED
 
-    if _game_tier(dialog) != TIER_MANAGED:
+    can_verify_dlc = _can_verify_dlc_only(dialog)
+    if _game_tier(dialog) != TIER_MANAGED and not can_verify_dlc:
         dialog._validate_operation = ValidateOperation.NONE
         dialog.validate_btn.setEnabled(False)
         return
@@ -1528,10 +1618,10 @@ def update_validate_button(dialog) -> None:
     )
     operation = decide_validate_operation(
         is_installed=is_installed,
-        pinned=pinned,
+        pinned=False if can_verify_dlc else pinned,
         has_cache=has_cache,
         has_keys=has_keys,
-        same_branch=same_branch,
+        same_branch=True if can_verify_dlc else same_branch,
         update_available=dialog.game_data.get("update_status") == "update_available",
     )
     dialog._validate_operation = operation
@@ -1540,6 +1630,10 @@ def update_validate_button(dialog) -> None:
             operation, branch=sel_branch, branch_bid=branch_bid, latest_bid=latest_bid
         )
     )
+    if can_verify_dlc:
+        dialog.validate_btn.setToolTip(
+            "Verify, repair, or update the selected DLC depots only (base game stays managed by Steam)."
+        )
     set_btn_style(accent_hex)
 
 
@@ -1549,10 +1643,11 @@ def on_validate_btn_clicked(dialog) -> None:
         logger.warning(f"parent_window._fetch_game_manifest unavailable for AppID {dialog.appid}")
         return
 
-    if not _require_managed_tier(dialog, "install or verify"):
+    can_verify_dlc = _can_verify_dlc_only(dialog)
+    if not can_verify_dlc and not _require_managed_tier(dialog, "install or verify"):
         return
 
-    sel_branch = dialog.branch_combo.currentData() or "public" if hasattr(dialog, "branch_combo") else "public"
+    sel_branch = "public" if can_verify_dlc else (dialog.branch_combo.currentData() or "public" if hasattr(dialog, "branch_combo") else "public")
 
     # Explicit operation recorded by update_validate_button; the button's
     # current wording is display-only and never inspected here.
@@ -1599,6 +1694,9 @@ def on_validate_btn_clicked(dialog) -> None:
                 local_path_override = str(specific_zip)
 
             g_data = dict(dialog.game_data)
+            if can_verify_dlc:
+                g_data["_dlc_only"] = True
+                g_data["_lock_dlc_only"] = True
             if is_verify_action:
                 g_data["_is_verify"] = True
 
@@ -2110,8 +2208,8 @@ def update_eos_btn_state(dialog) -> None:
             dialog.sls_input.setEnabled(False)
         return
 
-    from utils.dlc_helpers import is_dlc_only_mode
-    if is_dlc_only_mode(dialog.appid):
+    from utils.game_modes import TIER_DLC_ONLY
+    if _game_tier(dialog) == TIER_DLC_ONLY:
         if hasattr(dialog, "eos_tile") and dialog.eos_tile:
             dialog.eos_tile.setEnabled(False)
             dialog.eos_tile.setToolTip("Not available in DLC-Only mode")
@@ -2547,8 +2645,8 @@ def init_slsonline_logic(dialog) -> None:
             dialog.eos_exp_tile.setEnabled(False)
             dialog.eos_exp_tile.setToolTip(stand_tip)
     else:
-        from utils.dlc_helpers import is_dlc_only_mode
-        if is_dlc_only_mode(dialog.appid):
+        from utils.game_modes import TIER_DLC_ONLY
+        if _game_tier(dialog) == TIER_DLC_ONLY:
             dialog.sls_tile.setEnabled(False)
             dialog.sls_tile.setToolTip("Not available in DLC-Only mode")
             dialog.sls_input.setEnabled(False)
@@ -2706,8 +2804,8 @@ def on_status_changed(dialog, changed_appid, new_status) -> None:
 
 
 def on_pin_build_toggled(dialog, pinned: bool) -> None:
-    from utils.dlc_helpers import is_dlc_only_mode
-    if pinned and is_dlc_only_mode(dialog.appid):
+    from utils.game_modes import TIER_DLC_ONLY
+    if pinned and _game_tier(dialog) == TIER_DLC_ONLY:
         res = ThemedMessageBox.warning(
             dialog,
             "Pin Build Warning",
