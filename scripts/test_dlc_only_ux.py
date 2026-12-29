@@ -327,6 +327,34 @@ class TestDLCOnlyUX(unittest.TestCase):
             settings=_s,
         )
         assert _can_verify_dlc_only(assella_dlc) is True
+        # Real scanned records carry selected_depots_list, not selected_depots.
+        assella_dlc_list = SimpleNamespace(
+            appid="990008",
+            game_data={
+                "appid": "990008",
+                "is_dlc_only": True,
+                "install_path": str(install_dir),
+                "selected_depots_list": ["990081"],
+            },
+            settings=_s,
+        )
+        assert _can_verify_dlc_only(assella_dlc_list) is True
+        # QSettings depot selection alone must satisfy the gate (no .depot file).
+        from utils.depot_selection_store import save_depot_selection
+        save_depot_selection("990009", ["990091"], {"990091": {"desc": "DLC"}}, _s)
+        try:
+            assella_stored = SimpleNamespace(
+                appid="990009",
+                game_data={
+                    "appid": "990009",
+                    "is_dlc_only": True,
+                    "install_path": str(install_dir),
+                },
+                settings=_s,
+            )
+            assert _can_verify_dlc_only(assella_stored) is True
+        finally:
+            _s.remove("depot_selection/990009")
         _s.setValue("dlc_mode_source/990007", "native")
         try:
             assert _can_verify_dlc_only(assella_dlc) is False
@@ -607,6 +635,42 @@ class TestDLCOnlyUX(unittest.TestCase):
             finally:
                 dlg.close()
                 dlg.deleteLater()
+
+        # ASSella DLC-only with selected depots exposes scoped Verify/Update;
+        # the AT0-M/native source keeps them hidden behind the Steam pill.
+        dlc_dir = Path(_DLC_UX_ROOT) / "dlc_details_dir"
+        dlc_dir.mkdir(exist_ok=True)
+        base_dlc = {
+            "appid": "991110",
+            "game_name": "DLC Scoped",
+            "is_dlc_only": True,
+            "is_installed": True,
+            "install_path": str(dlc_dir),
+            "selected_depots_list": ["9911101"],
+        }
+        dlg = GameDetailsDialogV2(None, dict(base_dlc))
+        try:
+            dlg.branches_loaded.emit({"public": {"buildid": "111"}})
+            assert not dlg.validate_btn.isHidden(), "ASSella DLC-only Verify must be visible"
+            assert not dlg.check_updates_btn.isHidden(), "ASSella DLC-only Check Updates must be visible"
+            assert dlg.validate_btn.isEnabled(), "ASSella DLC-only Verify must be enabled"
+            assert dlg.check_updates_btn.isEnabled(), "ASSella DLC-only Check Updates must be enabled"
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+        native_dlc = dict(base_dlc, appid="991111", is_atom=True, source="at0-m")
+        get_settings().setValue("dlc_mode_source/991111", "native")
+        try:
+            dlg = GameDetailsDialogV2(None, native_dlc)
+            try:
+                assert dlg.validate_btn.isHidden(), "Native DLC-only Verify must stay hidden"
+                assert dlg.check_updates_btn.isHidden(), "Native DLC-only Check Updates must stay hidden"
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+        finally:
+            get_settings().remove("dlc_mode_source/991111")
         print("  [PASS] Game Details gating verified for catalog, DLC-only and managed")
 
     def test_10_dlc_only_content_dialog_locked_storage_and_atom_button_hidden(self):

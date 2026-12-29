@@ -342,14 +342,14 @@ def _can_verify_dlc_only(dialog) -> bool:
     install_path = _ensure_dialog_install_path(dialog)
     if not install_path or not os.path.isdir(install_path):
         return False
-    selected = gd.get("selected_depots")
-    if isinstance(selected, (list, tuple, set, frozenset)) and len(selected) > 0:
-        return True
+    for key in ("selected_depots", "selected_depots_list"):
+        selected = gd.get(key)
+        if isinstance(selected, (list, tuple, set, frozenset)) and len(selected) > 0:
+            return True
     try:
         from utils.depot_selection_store import load_depot_selection
 
-        stored = load_depot_selection(appid)
-        if stored and stored.get("selected"):
+        if load_depot_selection(appid).selected:
             return True
     except Exception as e:
         logger.debug(f"[InfoTab] Could not load saved depot selection for {appid}: {e}")
