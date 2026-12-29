@@ -16,6 +16,7 @@ use std::io::{BufRead, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use omega_factor::cdn::Server;
 use omega_factor::engine::{DepotSpec, JobRequest, OmegaEvent, ServerSource, NON_ATOMIC_REJECTED};
@@ -26,7 +27,8 @@ use omega_factor::inspect::{
     VerifyReport,
 };
 use omega_factor::manifest_fetch::{fetch_manifests, ManifestDest, ManifestFetchOptions};
-use omega_factor::pics::{fetch_pics_request, parse_app_ids, PicsOptions};
+use omega_factor::pics::{fetch_pics_request, fetch_pics_with_session, parse_app_ids, PicsOptions};
+use omega_factor::session::AnonymousCmSession;
 use omega_factor::workshop::{fetch_workshop_info, parse_pubfile_ids, WorkshopOptions};
 use omega_factor::{list_manifest, run_job};
 use tokio_util::sync::CancellationToken;
@@ -40,6 +42,7 @@ USAGE:
                -depotkeys <file> -dir <outdir> [options]
   omega_factor list -depot <id> -manifestfile <file> -depotkeys <file> [--json]
   omega_factor pics -app <id>[,<id> ...] [-package <id>[,<id> ...]] [--tokens-stdin] [-proxy <url>] [-cellid <n>] [-loginid <n>] [--machine] [--ignore-stdin-eof] [-no-depotfromapp]
+  omega_factor pics-worker [-proxy <url>] [-cellid <n>] [-loginid <n>]
   omega_factor workshop-info -pubfile <id>[,<id> ...] [-pubfile <id> ...] [-proxy <url>] [-cellid <n>] [-loginid <n>] [--machine] [--ignore-stdin-eof]
   omega_factor manifest -app <id> -depot <id> -manifest <gid> [-depot <id> -manifest <gid> ...] [-out <path>|-dir <outdir>] [-depotkeys <file>|-depotkey <hex>] [-proxy <url>] [-cellid <n>] [-loginid <n>] [-branch <name>] [-cdn-server <addr> ...] [-use-lancache] [--machine] [--ignore-stdin-eof]
   omega_factor diff -old <file> -new <file> [-filelist <path>] [-depotkeys <file>|-depotkey <hex>]
@@ -409,6 +412,7 @@ fn is_subcommand(s: &str) -> bool {
             | "list"
             | "servers"
             | "pics"
+            | "pics-worker"
             | "workshop-info"
             | "manifest"
             | "diff"
@@ -761,6 +765,113 @@ async fn cmd_pics(cli: &Cli) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+struct PicsWorkerRequest {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    app_ids: Vec<u32>,
+    #[serde(default)]
+    package_ids: Vec<u32>,
+    #[serde(default)]
+    app_tokens: HashMap<u32, u64>,
+    #[serde(default = "default_follow_depotfromapp")]
+    follow_depotfromapp: bool,
+}
+
+fn default_follow_depotfromapp() -> bool {
+    true
+}
+
+fn parse_pics_worker_request(line: &str) -> Result<PicsWorkerRequest, String> {
+    serde_json::from_str(line).map_err(|e| format!("invalid pics-worker request: {e}"))
+}
+
+/// Persistent PICS worker: one anonymous CM session serves sequential NDJSON
+/// requests from stdin until EOF, idle timeout, or parent cancellation.
+async fn cmd_pics_worker(cli: &Cli) -> ExitCode {
+    use std::io::Write;
+    use tokio::io::AsyncBufReadExt;
+
+    let login_id = match &cli.loginid {
+        Some(s) => match s.parse::<u32>() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("error: invalid value for -loginid: '{s}' ({e})");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(8);
+    let cancel = CancellationToken::new();
+    let reader_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    if tx.send(line).await.is_err() {
+                        break;
+                    }
+                }
+                _ => {
+                    reader_cancel.cancel();
+                    break;
+                }
+            }
+        }
+    });
+    let mut session = AnonymousCmSession::new(cli.cell_id, login_id);
+    session.with_proxy(cli.proxy.clone());
+    session.with_cancel(cancel.clone());
+    let mut out = std::io::stdout().lock();
+    loop {
+        let line = match tokio::time::timeout(Duration::from_secs(300), rx.recv()).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(_) => break,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request = match parse_pics_worker_request(line.trim()) {
+            Ok(request) => request,
+            Err(error) => {
+                let response = serde_json::json!({
+                    "id": null,
+                    "ok": false,
+                    "error": error,
+                });
+                if writeln!(out, "{response}").is_err() || out.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let id = request.id;
+        let result = fetch_pics_with_session(
+            &session,
+            &request.app_ids,
+            &request.package_ids,
+            &request.app_tokens,
+            request.follow_depotfromapp,
+        )
+        .await;
+        let response = match result {
+            Ok(value) => serde_json::json!({"id": id, "ok": true, "result": value}),
+            Err(error) => serde_json::json!({"id": id, "ok": false, "error": error}),
+        };
+        if writeln!(out, "{response}").is_err() || out.flush().is_err() {
+            break;
+        }
+        if cancel.is_cancelled() {
+            break;
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 async fn cmd_workshop_info(cli: &Cli) -> ExitCode {
@@ -1724,6 +1835,7 @@ async fn main() -> ExitCode {
     match cli.subcommand.as_str() {
         "servers" => cmd_servers(&cli).await,
         "pics" => cmd_pics(&cli).await,
+        "pics-worker" => cmd_pics_worker(&cli).await,
         "workshop-info" => cmd_workshop_info(&cli).await,
         "manifest" => cmd_manifest(&cli).await,
         "diff" => cmd_diff(&cli).await,
@@ -1930,6 +2042,30 @@ mod tests {
             let err = parse_app_tokens(bad).unwrap_err();
             assert!(!err.contains("secret-token"), "token leaked: {err}");
         }
+    }
+
+    #[test]
+    fn parses_pics_worker_subcommand_and_request() {
+        let cli = parse_cli_from(vec![
+            "pics-worker".to_owned(),
+            "-proxy".to_owned(),
+            "socks5h://127.0.0.1:1080".to_owned(),
+        ])
+        .expect("pics-worker flags must parse");
+        assert_eq!(cli.subcommand, "pics-worker");
+        let request =
+            parse_pics_worker_request(r#"{"id":7,"app_ids":[480],"app_tokens":{"480":9}}"#)
+                .unwrap();
+        assert_eq!(request.id, Some(7));
+        assert_eq!(request.app_ids, vec![480]);
+        assert_eq!(request.app_tokens, HashMap::from([(480, 9)]));
+        assert!(request.follow_depotfromapp);
+        let request =
+            parse_pics_worker_request(r#"{"package_ids":[1001],"follow_depotfromapp":false}"#)
+                .unwrap();
+        assert!(request.id.is_none());
+        assert!(!request.follow_depotfromapp);
+        assert!(parse_pics_worker_request("{").is_err());
     }
 
     #[test]

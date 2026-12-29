@@ -487,6 +487,28 @@ pub async fn fetch_pics_request(
         validate_proxy_url(proxy_url, true)?;
     }
 
+    let mut session = AnonymousCmSession::new(opts.cell_id, opts.login_id);
+    session.with_proxy(opts.proxy.clone());
+    session.with_cancel(opts.cancel.clone());
+    fetch_pics_with_session(
+        &session,
+        app_ids,
+        package_ids,
+        supplied_app_tokens,
+        opts.follow_depotfromapp,
+    )
+    .await
+}
+
+/// Fetch PICS product info over an already-created anonymous CM session.
+/// The caller owns session lifetime and reuse across requests.
+pub async fn fetch_pics_with_session(
+    session: &AnonymousCmSession,
+    app_ids: &[u32],
+    package_ids: &[u32],
+    supplied_app_tokens: &HashMap<u32, u64>,
+    follow_depotfromapp: bool,
+) -> Result<Value, String> {
     let requested = dedup_ids(app_ids);
     let requested_packages = dedup_ids(package_ids);
     if requested.is_empty() && requested_packages.is_empty() {
@@ -498,15 +520,11 @@ pub async fn fetch_pics_request(
         }));
     }
 
-    let mut session = AnonymousCmSession::new(opts.cell_id, opts.login_id);
-    session.with_proxy(opts.proxy.clone());
-    session.with_cancel(opts.cancel.clone());
-
     let mut apps = Map::new();
     let mut missing_tokens = Vec::new();
     let mut unknown_apps = Vec::new();
     if !requested.is_empty() {
-        let round1 = fetch_apps(&session, &requested, supplied_app_tokens).await?;
+        let round1 = fetch_apps(session, &requested, supplied_app_tokens).await?;
         missing_tokens = round1.missing_tokens;
         unknown_apps = requested
             .iter()
@@ -515,13 +533,13 @@ pub async fn fetch_pics_request(
             .collect();
         apps = round1.apps;
 
-        if opts.follow_depotfromapp {
+        if follow_depotfromapp {
             let mut already: HashSet<u32> = requested.iter().copied().collect();
             already.extend(round1.returned_ids.iter().copied());
             let refs = collect_depotfromapp_refs(&apps, &already, MAX_FOLLOWUP_APPS);
             if !refs.is_empty() {
                 // One hop only: refs found in follow-up apps are not chased.
-                let round2 = fetch_apps(&session, &refs, supplied_app_tokens).await?;
+                let round2 = fetch_apps(session, &refs, supplied_app_tokens).await?;
                 for (id, obj) in round2.apps {
                     apps.entry(id).or_insert(obj);
                 }
@@ -532,7 +550,7 @@ pub async fn fetch_pics_request(
     let packages = if requested_packages.is_empty() {
         Map::new()
     } else {
-        fetch_packages(&session, &requested_packages).await?
+        fetch_packages(session, &requested_packages).await?
     };
 
     Ok(json!({
