@@ -26,7 +26,7 @@
   },
   "version": 1,
   "description": "ASSella Recommended & Tested Game Builds (Voices)",
-  "updated_at": "2026-12-09",
+  "updated_at": "2026-12-30",
   "games": {
     "2161700": {
       "game_name": "Persona 3 Reload",
@@ -258,29 +258,26 @@
     "3321460": {
       "game_name": "Crimson Desert",
       "aliases": [
-        "crimson dessert"
+        "crimson dessert",
+        "crimson desert enhanced"
       ],
-      "recommended_build_id": "24236217",
+      "recommended_build_id": "27471360",
       "reason": "Known stable and compatible build",
       "depots": [],
       "manifest_overrides": {
-        "3321461": "3181503578355214830"
-      }
-    },
-    "3764200": {
-      "game_name": "Resident Evil Requiem",
-      "aliases": [
-        "re: requiem",
-        "re requiem"
-      ],
-      "recommended_build_id": "22277314",
-      "reason": "Known stable and compatible build",
-      "depots": [],
-      "manifest_overrides": {
-        "3764201": "9166256367562763038",
-        "3764202": "5539348548467948364",
-        "3764203": "651754783565368360",
-        "3764204": "2766110070372859116"
+        "3321461": "131567423428803613",
+        "3321462": "3226983618206849087",
+        "3321463": "3006173213158267549",
+        "3321464": "5322163738716871296",
+        "3321465": "2567021046604684713",
+        "3321466": "6215243820910227248",
+        "3321467": "340842387153671366",
+        "4024621": "3406154210960412705",
+        "4024622": "1612568606163796922",
+        "4024623": "6526598753623920456",
+        "4024624": "6815819881057619686",
+        "4024625": "3392505641107158763",
+        "5001841": "2267214087229508435"
       }
     },
     "3751950": {
@@ -445,6 +442,72 @@
       "depots": [],
       "manifest_overrides": {
         "3259781": "4382455441785374673"
+      }
+    },
+    "2288340": {
+      "game_name": "ACE COMBAT 8: WINGS OF THEVE",
+      "aliases": [
+        "ace combat 8",
+        "ac8",
+        "wings of theve"
+      ],
+      "recommended_build_id": "27524536",
+      "reason": "Known stable and compatible build",
+      "depots": [],
+      "manifest_overrides": {
+        "2288341": "807435781324918240",
+        "3635880": "4345338250405797126"
+      }
+    },
+    "1761390": {
+      "game_name": "Hatsune Miku: Project DIVA Mega Mix+",
+      "aliases": [
+        "hatsune miku",
+        "project diva",
+        "project diva mega mix",
+        "mega mix+"
+      ],
+      "recommended_build_id": "11004484",
+      "reason": "Known stable and compatible build",
+      "depots": [],
+      "manifest_overrides": {
+        "1761391": "4232859259494611954",
+        "1761392": "2790283740545487649",
+        "1761393": "54992195187667300",
+        "1761394": "4280363553513963279",
+        "1887030": "3785652973440637976",
+        "1887031": "5494193333052898626",
+        "1887032": "6082831898246119726"
+      }
+    },
+    "1875830": {
+      "game_name": "Shin Megami Tensei V: Vengeance",
+      "aliases": [
+        "smt v",
+        "smt 5",
+        "smtv",
+        "shin megami tensei 5",
+        "vengeance"
+      ],
+      "recommended_build_id": "17140961",
+      "reason": "Known stable and compatible build",
+      "depots": [],
+      "manifest_overrides": {
+        "1875831": "8413283349420914473"
+      }
+    },
+    "1222730": {
+      "game_name": "STAR WARS\u2122: Squadrons",
+      "aliases": [
+        "star wars squadrons",
+        "squadrons",
+        "sw squadrons"
+      ],
+      "recommended_build_id": "27245789",
+      "reason": "Known stable and compatible build",
+      "depots": [],
+      "manifest_overrides": {
+        "1222731": "3576898104208173736"
       }
     }
   },
