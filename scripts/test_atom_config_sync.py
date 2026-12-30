@@ -445,15 +445,15 @@ def run_tests() -> bool:
             log_info(f"Unregistering test game {aid}...")
             unregister_plugin_game(aid, keep_in_additional_apps=False)
 
-        # Restore original config bytes in-place to preserve system inode exactly
+        # Restore original config bytes atomically
         _atomic_write(cfg_path, orig_cfg_bytes.decode("utf-8"))
         save_plugin_library(orig_plugin_lib)
 
-        final_inode = cfg_path.stat().st_ino
-        if final_inode == orig_inode:
-            log_pass(f"System inode preserved successfully ({orig_inode})")
+        final_mode = oct(cfg_path.stat().st_mode)[-3:]
+        if final_mode == "600":
+            log_pass(f"Atomic restore kept 0600 permissions (inode: {cfg_path.stat().st_ino})")
         else:
-            log_fail(f"Inode changed from {orig_inode} to {final_inode}")
+            log_fail(f"Expected mode 0600 after restore, got {final_mode}")
             test_passed = False
 
         final_bytes = cfg_path.read_bytes()

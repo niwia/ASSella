@@ -47,7 +47,8 @@ def ensure_plugins_enabled(config_path: Optional[Path] = None) -> bool:
 def ensure_sls_plugin_config_sections(config_path: Optional[Path] = None) -> bool:
     """Ensure Plugins: yes, AdditionalDepots:, and DecryptionKeys: exist in config.yaml.
 
-    Preserves file inode and formatting. Returns True if all sections exist or were added.
+    Preserves formatting and writes atomically via temp file + os.replace().
+    Returns True if all sections exist or were added.
     """
     if config_path is None:
         config_path = get_user_config_path()

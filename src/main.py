@@ -217,7 +217,11 @@ def main():
             logger.info("SLSsteam config backup created at startup")
 
         if config_path.exists():
-            ensure_slssteam_prerequisites(config_path)
+            # Apply API, LogLevels Once flag, Plugins, and DisableUpdates in a
+            # single atomic write so SLSsteam reloads at most once at startup.
+            ensure_slssteam_prerequisites(
+                config_path, extra_booleans={"DisableUpdates": True}
+            )
 
             # config.yaml holds every depot decryption key the user owns.
             # Older versions left it world-readable; tighten existing installs.
@@ -235,15 +239,6 @@ def main():
 
             # "All games online" lives in config.yaml (FakeAppIds 0: 480) and is
             # read from there; it is no longer re-applied from ASSella's settings.
-
-            # A Steam update would replace the files SLSsteam patches, so the
-            # config keeps DisableUpdates set. The writer memoises "already
-            # correct", so this costs nothing once the file agrees.
-            try:
-                from utils.yaml_config_manager import update_yaml_boolean_value
-                update_yaml_boolean_value(config_path, "DisableUpdates", True)
-            except Exception as ex:
-                logger.debug(f"Failed to ensure DisableUpdates in the SLSsteam config: {ex}")
     except OSError as e:
         logger.error(f"Startup I/O error (Config/Backup): {e}")
 

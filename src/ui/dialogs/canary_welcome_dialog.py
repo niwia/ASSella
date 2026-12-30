@@ -1188,8 +1188,10 @@ class CanaryWelcomeDialog(QDialog):
                 d.rmdir()
         cfg_path, data = snap["config"]
         if cfg_path.is_file():
-            with open(cfg_path, "wb") as f:  # in place: SLSsteam watches this inode
-                f.write(data)
+            from utils.yaml.core import _atomic_write
+
+            if not _atomic_write(cfg_path, data.decode("utf-8", errors="replace")):
+                raise RuntimeError(f"Could not atomically restore {cfg_path}")
         self._at0m_snapshot = None
 
     def _on_at0m_toggled(self, checked: bool) -> None:

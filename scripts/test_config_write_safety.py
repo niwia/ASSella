@@ -185,19 +185,22 @@ def test_concurrent_batch_edits_keep_every_entry():
         shutil.rmtree(td)
 
 
-def test_batch_edit_preserves_inode_and_outside_edits():
-    print("=== batch edit keeps the inode and outside edits ===")
+def test_batch_edit_atomic_replace_and_outside_edits():
+    print("=== batch edit replaces atomically and keeps outside edits ===")
     td, path = with_file("Plugins: yes\n")
     try:
-        inode = path.stat().st_ino
+        before_inode = path.stat().st_ino
         with open(path, "a", encoding="utf-8") as f:
             f.write("FakeName: External\n")
         with batch_config_edit(path) as editor:
             editor.add_app(400, "Portal")
         text = path.read_text(encoding="utf-8")
-        check(path.stat().st_ino == inode, "inode preserved (SLSsteam watcher follows it)")
+        check(path.stat().st_ino != before_inode, "atomic replace swaps in a new inode (no in-place truncation)")
+        check(oct(path.stat().st_mode)[-3:] == "600", f"replaced config stays 0600 (got {oct(path.stat().st_mode)[-3:]})")
         check("FakeName: External" in text, "edit made outside the editor survived")
         check("- 400" in text, "batch entry written")
+        leftover_tmps = list(path.parent.glob(f".{path.name}.*.tmp"))
+        check(not leftover_tmps, f"no leftover temp files ({leftover_tmps})")
     finally:
         shutil.rmtree(td)
 
@@ -229,20 +232,28 @@ def test_prerequisites_is_one_write():
         slssteam_module.is_slssteam_mode_enabled = lambda: True
         slssteam_module.is_slssteam_config_management_enabled = lambda: True
 
-        inode = path.stat().st_ino
-        changed = slssteam_module.ensure_slssteam_prerequisites(path)
+        before_inode = path.stat().st_ino
+        changed = slssteam_module.ensure_slssteam_prerequisites(
+            path, extra_booleans={"DisableUpdates": True}
+        )
         text = path.read_text(encoding="utf-8")
         check(changed is True, "prerequisites reported a change")
-        check(calls["write"] == 1, f"three prerequisites cost one write (got {calls['write']})")
+        check(calls["write"] == 1, f"four prerequisites cost one write (got {calls['write']})")
         # The backup is once per session per file, so assert at most one.
         check(calls["backup"] <= 1, f"at most one backup taken (got {calls['backup']})")
-        check(path.stat().st_ino == inode, "inode preserved")
+        check(path.stat().st_ino != before_inode, "atomic replace swapped inode cleanly")
         check(get_yaml_boolean_value(path, "API") is True, "API: yes written")
         check(get_yaml_boolean_value(path, "Plugins") is True, "Plugins: yes written")
+        check(get_yaml_boolean_value(path, "DisableUpdates") is True, "DisableUpdates: yes written")
         check("LogLevels: 0x6" in text, f"Once flag OR-ed into LogLevels ({text.strip()!r})")
 
         calls.update(write=0, backup=0)
-        check(slssteam_module.ensure_slssteam_prerequisites(path) is False, "already-correct config reports no change")
+        check(
+            slssteam_module.ensure_slssteam_prerequisites(
+                path, extra_booleans={"DisableUpdates": True}
+            ) is False,
+            "already-correct config reports no change",
+        )
         check(calls["write"] == 0, f"already-correct config is not rewritten (got {calls['write']} writes)")
         check(calls["backup"] == 0, "no backup for a no-op")
     finally:
@@ -250,6 +261,48 @@ def test_prerequisites_is_one_write():
         yaml_core._create_backup = real_backup
         slssteam_module.is_slssteam_mode_enabled = real_mode
         slssteam_module.is_slssteam_config_management_enabled = real_manage
+        shutil.rmtree(td)
+
+
+def test_startup_backup_skips_unchanged():
+    print("=== startup backup skips an identical existing .bak ===")
+    import os
+    from utils.yaml import core as yaml_core
+
+    td, path = with_file("API: yes\n")
+    try:
+        bak = td / "config.yaml.bak"
+        key = str(path.resolve())
+        yaml_core._BACKED_UP_THIS_SESSION.discard(key)
+        check(yaml_core._create_backup(path) is True, "first backup written")
+        os.utime(bak, ns=(1, 1))
+        yaml_core._BACKED_UP_THIS_SESSION.discard(key)
+        check(yaml_core._create_backup(path) is False, "identical backup skipped")
+        check(bak.stat().st_mtime_ns == 1, "existing backup file left untouched")
+        path.write_text("API: yes\n# changed\n", encoding="utf-8")
+        yaml_core._BACKED_UP_THIS_SESSION.discard(key)
+        check(yaml_core._create_backup(path) is True, "changed config refreshes backup")
+        check("# changed" in bak.read_text(encoding="utf-8"), "backup has new content")
+    finally:
+        yaml_core._BACKED_UP_THIS_SESSION.discard(str(path.resolve()))
+        shutil.rmtree(td)
+
+
+def test_boolean_cache_invalidates_on_inode_swap():
+    print("=== boolean memo key notices atomic inode replacement ===")
+    import os
+    from utils.yaml import core as yaml_core, yaml_values
+
+    td, path = with_file("Plugins: yes\n")
+    try:
+        before_key = yaml_values._cache_key(path, "Plugins", True)
+        st = path.stat()
+        check(yaml_core._atomic_write(path, "Plugins: yes\n") is True, "atomic rewrite succeeded")
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        after_key = yaml_values._cache_key(path, "Plugins", True)
+        check(path.stat().st_size == st.st_size, "same byte size kept")
+        check(before_key != after_key, "cache key changes when only the inode changed")
+    finally:
         shutil.rmtree(td)
 
 
@@ -484,8 +537,10 @@ def main() -> int:
     test_sls_setting_nested_append()
     test_validator_rejects_nested_duplicates()
     test_concurrent_batch_edits_keep_every_entry()
-    test_batch_edit_preserves_inode_and_outside_edits()
+    test_batch_edit_atomic_replace_and_outside_edits()
     test_prerequisites_is_one_write()
+    test_startup_backup_skips_unchanged()
+    test_boolean_cache_invalidates_on_inode_swap()
     test_backup_rotation_is_capped()
     test_boot_template_is_reused()
     test_section_bounds_keep_the_next_section_intact()

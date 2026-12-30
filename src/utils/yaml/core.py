@@ -18,7 +18,7 @@ import-cycle free.
 import logging
 
 # --- imports ---------------------------------------------------------
-import os, re, shutil, sys, threading, time
+import os, re, shutil, sys, tempfile, threading, time
 from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
@@ -320,6 +320,19 @@ def _create_backup(config_path: Path) -> bool:
             return False
 
         backup_path = config_path.with_name(config_path.name + BACKUP_SUFFIX)
+        # Skip a fresh process startup rewrites an identical backup: the .bak
+        # sits in the watched config directory, so rewriting it wakes SLSsteam.
+        if backup_path.exists():
+            try:
+                if (
+                    backup_path.stat().st_size == new_size
+                    and backup_path.read_bytes() == config_path.read_bytes()
+                ):
+                    _BACKED_UP_THIS_SESSION.add(session_key)
+                    logger.debug(f"Backup already current for {config_path}: {backup_path}")
+                    return False
+            except OSError as e:
+                logger.debug(f"Could not compare existing backup {backup_path}: {e}")
         shutil.copy2(config_path, backup_path)
         _BACKED_UP_THIS_SESSION.add(session_key)
         logger.info(f"Created backup: {backup_path}")
@@ -342,35 +355,61 @@ def _restrict_config_permissions(config_path: Path) -> bool:
         return False
 
 def _atomic_write(config_path: Path, content: str) -> bool:
-    """Write content to config file in-place to preserve inode and trigger inotify FileWatcher without empty-file window.
+    """Atomically replace config file via temp file + fsync + os.replace().
 
-    config.yaml holds every depot decryption key the user owns, so it is forced
-    to owner-only (0600) on every write. SLSsteam reads it as the same user, so
-    this does not affect the running plugin. Best-effort: filesystems without
-    POSIX modes are left alone rather than failing the write.
+    Writing to a same-directory temp file, fsyncing, restricting permissions to
+    owner-only (0600), and calling ``os.replace()`` eliminates both the
+    mid-write partial-read window (issue #60 / SLSsteam watcher reload) and
+    crash-truncation risk. SLSsteam watches the parent directory with
+    IN_CLOSE_WRITE | IN_MOVED_TO, so the replacement still reloads it.
     """
     if not _validate_yaml_content(content):
         logger.error(f"Refusing to write invalid YAML content to {config_path}")
         return False
 
+    target = config_path
     try:
-        if config_path.exists():
-            with open(config_path, "r+", encoding="utf-8") as f:
-                f.seek(0)
-                f.write(content)
-                f.truncate()
-                f.flush()
-                os.fsync(f.fileno())
-        else:
-            with open(config_path, "w", encoding="utf-8") as f:
-                f.write(content)
-                f.flush()
-                os.fsync(f.fileno())
-        _restrict_config_permissions(config_path)
+        if config_path.is_symlink():
+            target = config_path.resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        logger.error(f"Failed to prepare directory for {config_path}: {e}", exc_info=True)
+        return False
+
+    tmp_path: Optional[Path] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        _restrict_config_permissions(tmp_path)
+        os.replace(tmp_path, target)
+        tmp_path = None
+        # Best-effort directory fsync so the rename itself is durable.
+        try:
+            dir_fd = os.open(str(target.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as dir_err:
+            logger.debug(f"Could not fsync parent directory for {target}: {dir_err}")
         return True
     except OSError as e:
         logger.error(f"Failed to write {config_path}: {e}", exc_info=True)
         return False
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as unlink_err:
+                logger.debug(f"Could not remove temp config file {tmp_path}: {unlink_err}")
 
 _write_in_place = _atomic_write
 

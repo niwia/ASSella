@@ -453,50 +453,123 @@ local function insertSectionBlocks(currentLines, blocks)
 	return table.concat(out, "\n") .. "\n"
 end
 
--- Write text in-place (preserves inode for SLSsteam's inotify watcher).
--- Same approach as SpaceBunny's sbWriteInPlace.
+local function shellQuote(value)
+	return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
+end
+
+-- Resolve symlinks so replacing a stow/NixOS-style config.yaml keeps the link.
+local function resolveTarget(path)
+	local ok, resolved = pcall(function()
+		local ffi = require("ffi")
+		ffi.cdef([[
+			char *realpath(const char*, char*);
+		]])
+		local buf = ffi.new("char[4096]")
+		local res = ffi.C.realpath(path, buf)
+		if res ~= nil then
+			return ffi.string(res)
+		end
+		return path
+	end)
+	if ok and type(resolved) == "string" and resolved ~= "" then
+		return resolved
+	end
+	local probeOk, probe = pcall(function()
+		local pipe = io.popen("readlink -f -- " .. shellQuote(path) .. " 2>/dev/null")
+		if not pipe then return path end
+		local out = pipe:read("*l")
+		pipe:close()
+		if out and out ~= "" then return out end
+		return path
+	end)
+	if probeOk and type(probe) == "string" and probe ~= "" then
+		return probe
+	end
+	return path
+end
+
+local function chmod0600(path)
+	local ok = pcall(function()
+		local ffi = require("ffi")
+		ffi.cdef([[
+			int chmod(const char*, unsigned int);
+		]])
+		if ffi.C.chmod(path, 384) ~= 0 then
+			error("chmod failed")
+		end
+	end)
+	if ok then return true end
+	local status = os.execute("chmod 600 -- " .. shellQuote(path))
+	return status == true or status == 0
+end
+
+-- Atomically replace text via temp file + fsync + os.rename().
+-- Avoids mid-write partial reads by SLSsteam's config file watcher (issue #60).
 local function writeInPlace(path, text)
+	local target = resolveTarget(path)
+	local tmpPath = target .. ".lobster-tmp-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
 	local ok, err = pcall(function()
 		local ffi = require("ffi")
 		ffi.cdef([[
 			int open(const char*, int, int);
 			long write(int, const void*, unsigned long);
-			int ftruncate(int, long);
+			int fchmod(int, unsigned int);
 			int fsync(int);
 			int close(int);
 		]])
-		local O_RDWR = 2
+		local O_WRONLY = 1
+		local O_CREAT = 64
+		local O_TRUNC = 512
 		local mode = 384  -- 0600
-		local fd = ffi.C.open(path, O_RDWR, mode)
+		local fd = ffi.C.open(tmpPath, O_WRONLY + O_CREAT + O_TRUNC, mode)
 		if fd < 0 then
-			error("open failed")
+			error("open temp failed")
 		end
 		local buf = ffi.new("char[?]", #text + 1, text)
-		local written = ffi.C.write(fd, buf, #text)
-		if written ~= #text then
-			ffi.C.close(fd)
-			error("short write")
+		local offset = 0
+		while offset < #text do
+			local written = ffi.C.write(fd, buf + offset, #text - offset)
+			if written <= 0 then
+				ffi.C.close(fd)
+				error("short write")
+			end
+			offset = offset + written
 		end
-		ffi.C.ftruncate(fd, #text)
-		ffi.C.fsync(fd)
+		if ffi.C.fchmod(fd, mode) ~= 0 then
+			ffi.C.close(fd)
+			error("fchmod failed")
+		end
+		if ffi.C.fsync(fd) ~= 0 then
+			ffi.C.close(fd)
+			error("fsync failed")
+		end
 		ffi.C.close(fd)
 	end)
-	if ok then
-		return true, nil
+	if not ok then
+		os.remove(tmpPath)
+		-- Fallback: plain io temp write (still renamed atomically)
+		local f = io.open(tmpPath, "wb")
+		if f == nil then
+			return false, "cannot open temp file " .. tmpPath .. " (" .. tostring(err) .. ")"
+		end
+		local ok2, err2 = pcall(function()
+			f:write(text)
+			f:flush()
+		end)
+		f:close()
+		if not ok2 then
+			os.remove(tmpPath)
+			return false, tostring(err2)
+		end
+		if not chmod0600(tmpPath) then
+			os.remove(tmpPath)
+			return false, "cannot restrict temp file permissions to 0600"
+		end
 	end
-	-- Fallback: plain io write
-	local f = io.open(path, "r+")
-	if f == nil then
-		return false, "cannot open " .. path
-	end
-	local ok2, err2 = pcall(function()
-		f:seek("set", 0)
-		f:write(text)
-		f:flush()
-	end)
-	f:close()
-	if not ok2 then
-		return false, tostring(err2)
+	local renamed, renameErr = os.rename(tmpPath, target)
+	if not renamed then
+		os.remove(tmpPath)
+		return false, "rename failed: " .. tostring(renameErr)
 	end
 	return true, nil
 end

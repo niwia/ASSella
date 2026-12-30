@@ -115,8 +115,8 @@ def _spellings_to_bool(value: str) -> Optional[bool]:
 
 # Memo of "this key is already correct in this file", so the guard that runs
 # before every config mutation does not re-read and re-parse a 34 KB file two
-# hundred times per library scan. Invalidated by mtime + size, so an external
-# edit still takes effect on the next call.
+# hundred times per library scan. Invalidated by mtime + size + inode, so an
+# external edit or atomic replace still takes effect on the next call.
 _ALREADY_CORRECT: set = set()
 
 
@@ -125,7 +125,7 @@ def _cache_key(config_path: Path, key: str, value: bool) -> Optional[tuple]:
         st = config_path.stat()
     except OSError:
         return None
-    return (str(config_path), st.st_mtime_ns, st.st_size, key, value)
+    return (str(config_path), st.st_mtime_ns, st.st_ino, st.st_size, key, value)
 
 
 def get_yaml_boolean_value(config_path: Path, key: str, default: bool = False) -> bool:

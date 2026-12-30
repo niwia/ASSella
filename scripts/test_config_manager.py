@@ -83,7 +83,7 @@ def main() -> int:
     before = cfg.stat().st_ino
     check(not m._atomic_write(cfg, "key: [unclosed\n"), "invalid YAML is refused")
     check("Extra: 1" in cfg.read_text(), "refused write left the file intact")
-    check(cfg.stat().st_ino == before, "inode preserved (inotify watcher still fires)")
+    check(cfg.stat().st_ino == before, "refused write did not replace the file")
     check(oct(cfg.stat().st_mode)[-3:] == "600",
           f"config is 0600 (got {oct(cfg.stat().st_mode)[-3:]})")
 

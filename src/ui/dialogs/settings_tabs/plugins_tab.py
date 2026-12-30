@@ -317,10 +317,31 @@ def create_plugins_tab(dialog, add_to_dialog: bool = False) -> QWidget:
     lob_enable_cb.setStyleSheet(STYLE_CHECKBOX)
     lob_layout.addWidget(lob_enable_cb)
 
+    lob_auto_recover_cb = QCheckBox(
+        "Auto-recover config.yaml (uncheck for log-only mode)"
+    )
+    lob_auto_recover_cb.setChecked(lob_cfg.get("auto_recover", True))
+    lob_auto_recover_cb.setStyleSheet(STYLE_CHECKBOX)
+    lob_layout.addWidget(lob_auto_recover_cb)
+
     lob_notify_cb = QCheckBox("Show Desktop Notifications on Config Recovery")
     lob_notify_cb.setChecked(lob_cfg.get("notify", True))
     lob_notify_cb.setStyleSheet(STYLE_CHECKBOX)
     lob_layout.addWidget(lob_notify_cb)
+
+    try:
+        from utils.sls_lua_config import get_lobster_conf_path
+
+        lob_override_path = get_lobster_conf_path()
+        if lob_override_path.exists():
+            lob_override_lbl = QLabel(
+                f"Note: {lob_override_path} exists and overrides these Lobster settings."
+            )
+            lob_override_lbl.setStyleSheet("color: #FFD54F; font-size: 8pt;")
+            lob_override_lbl.setWordWrap(True)
+            lob_layout.addWidget(lob_override_lbl)
+    except Exception as exc:
+        logger.debug(f"[PluginsTab] Could not check lobster.conf.lua override: {exc}")
 
     layout.addWidget(lob_card)
 
@@ -449,7 +470,7 @@ def create_plugins_tab(dialog, add_to_dialog: bool = False) -> QWidget:
             },
             "lobster": {
                 "enabled": lob_enable_cb.isChecked(),
-                "auto_recover": lob_enable_cb.isChecked(),
+                "auto_recover": lob_auto_recover_cb.isChecked(),
                 "notify": lob_notify_cb.isChecked(),
             },
         }
@@ -480,6 +501,7 @@ def create_plugins_tab(dialog, add_to_dialog: bool = False) -> QWidget:
             styx_mode_combo.setCurrentIndex(idx_sm)
 
         lob_enable_cb.setChecked(d["lobster"]["enabled"])
+        lob_auto_recover_cb.setChecked(d["lobster"].get("auto_recover", True))
         lob_notify_cb.setChecked(d["lobster"]["notify"])
 
         proxy_wurl_input.setText("")

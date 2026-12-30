@@ -198,7 +198,7 @@ class TestOmegaDlcRecoveryScope(unittest.TestCase):
             self.assertNotIn(DEPOT_STALE, keys)
             self.assertNotIn(PARENT, keys)
             self.assertEqual(keys.get("9991"), "d" * 64)
-            self.assertEqual(self.config.stat().st_ino, self.inode)
+            self.assertEqual(oct(self.config.stat().st_mode)[-3:], "600")
         text = self.config.read_text(encoding="utf-8")
         self.assertNotIn("FakeAppIds:\n  480:", text)
         self.assertNotIn("netsock.so", text)
@@ -220,7 +220,7 @@ class TestOmegaDlcRecoveryScope(unittest.TestCase):
             self.assertEqual(self._depots(), {"9991"})
             self.assertNotIn(PARENT, self._keys())
             self.assertNotIn(DEPOT_STALE, self._keys())
-            self.assertEqual(self.config.stat().st_ino, self.inode)
+            self.assertEqual(oct(self.config.stat().st_mode)[-3:], "600")
 
     def test_direct_kwargs_override_and_purge_contract(self):
         from utils.dlc_helpers import (

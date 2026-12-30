@@ -1525,7 +1525,7 @@ def migrate_game_to_atom(
     - Full game entitlements (all depots and keys from Hubcap bundle without smart depot filtering)
     - Reverting Goldberg emulator to genuine Steam binaries
     - Reverting EOS proxy to genuine DLL
-    - In-place atomic config.yaml updates (preserving inode)
+    - Atomic config.yaml updates (temp file + os.replace)
     - Removal of stale appmanifest ACF without calling SLSsteam install API pipe
     - Depotcache manifest pre-seeding
     - Removal of .DepotDownloader / .ACCELA markers

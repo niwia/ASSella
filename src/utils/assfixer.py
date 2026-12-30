@@ -1363,9 +1363,9 @@ def restore_latest_backup(config_path: Path) -> tuple[bool, str, Optional[Path]]
         if not bak_path:
             return False, "No backup file found to restore.", None
 
-        # Overwrite the file in place rather than shutil.copy2: copy2 creates a
-        # new inode, and SLSsteam's watcher follows the old one, so the running
-        # plugin would keep reading the file it already had open.
+        # Use the shared atomic writer rather than shutil.copy2 so SLSsteam's
+        # watcher (parent-dir IN_CLOSE_WRITE | IN_MOVED_TO) reloads a complete
+        # document instead of an in-place truncation.
         from utils.yaml.core import _atomic_write
 
         content = bak_path.read_text(encoding="utf-8", errors="replace")
@@ -1620,11 +1620,10 @@ def repair_and_sync_config(
         merged = merge_config(template_yaml, old_data, key_types)
         bak_path = make_backup_with_rotation(config_path)
 
-        # Same writer ASSella uses everywhere else: in place (same inode, so
-        # SLSsteam's file watcher sees one change and never an empty file),
-        # fsync'd, 0600, and refused outright if the merge is not valid YAML.
-        # The previous open(..., "w") truncated the file first, so the watcher
-        # could reload a half-written config.
+        # Same writer ASSella uses everywhere else: atomic replace via temp
+        # file + fsync + 0600 + os.replace(), refused outright if the merge is
+        # not valid YAML. The previous open(..., "w") truncated the file first,
+        # so the watcher could reload a half-written config.
         from utils.yaml.core import _atomic_write
 
         if not _atomic_write(config_path, merged):
@@ -1978,7 +1977,6 @@ def main() -> None:
     from utils.yaml.core import _atomic_write
 
     if out_path == config_path:
-        # In place: same inode, so SLSsteam's watcher picks the change up.
         if not _atomic_write(out_path, merged):
             error("Merged config did not validate; nothing was written.")
             return

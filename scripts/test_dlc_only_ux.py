@@ -243,10 +243,9 @@ class TestDLCOnlyUX(unittest.TestCase):
             self.assertIn("900000", dlc_data)
             self.assertNotIn(test_appid, dlc_data, "Base AppID must NEVER be a DLC in DlcData")
 
-        # Inode preservation check
-        new_inode = self.cfg_path.stat().st_ino
-        self.assertEqual(self.orig_inode, new_inode, "System inode was not preserved!")
-        print("  [PASS] Invariants verified: Base AppID excluded, AdditionalApps (<64) and DlcData (>=64) correct, inode preserved")
+        # Atomic write permissions check
+        self.assertEqual(oct(self.cfg_path.stat().st_mode)[-3:], "600", "Config permissions must stay 0600!")
+        print("  [PASS] Invariants verified: Base AppID excluded, AdditionalApps (<64) and DlcData (>=64) correct, permissions 0600")
 
     def test_05_depot_selection_dialog_dlc_mode_properties(self):
         """Verify DepotSelectionDialog in DLC mode: is_atom_mode sets button text to 'Register to AT0-M'."""

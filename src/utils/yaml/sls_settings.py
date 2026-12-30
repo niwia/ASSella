@@ -12,8 +12,8 @@ Writing follows the rest of the YAML package:
   their parent block only.
 * The new content must parse, must have no duplicate top-level keys, and must
   read back as exactly the value that was asked for, or nothing is written.
-* The write goes through ``_atomic_write``: in place (same inode, so SLSsteam's
-  file watcher sees one change and never an empty file), fsync'd, 0600.
+* The write goes through ``_atomic_write``: temp file + fsync + chmod 0600 +
+  ``os.replace()`` (never exposes a partial/truncated file to SLSsteam's watcher).
 * A missing key is appended at the end, after a blank line, never duplicated.
 * The session backup (config.yaml.bak) is taken before the first change.
 """

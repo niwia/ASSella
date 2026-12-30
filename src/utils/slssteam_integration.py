@@ -6,7 +6,7 @@ When experimental_acf_independent is enabled, ASSella delegates all ACF
 manifest management to Steam natively via SLSsteam's API pipe.
 
 Flow for install/update:
-  1. Write appid to config.yaml in-place (preserves inode → inotify fires)
+  1. Write appid to config.yaml atomically (temp file + os.replace → inotify fires)
   2. Wait for SLSsteam to acknowledge (log polling, capped fallback)
   3. Send install|appid|0 to /tmp/SLSsteam.API
   4. Optionally verify ACF creation (non-blocking)

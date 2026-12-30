@@ -46,7 +46,7 @@ def ensure_slssteam_logging_enabled(config_path: Path) -> bool:
       - New SLS bitmask format (LogLevels): ensures bit 1 (0x2 / Once) is set via bitwise OR.
       - Old SLS enum format (LogLevel): ensures level is 0 (Once).
 
-    Preserves indentation, surrounding lines, comments, and file inode.
+    Preserves indentation, surrounding lines, and comments; writes atomically.
     """
     if not is_slssteam_mode_enabled():
         logger.debug("Steam integration is disabled, skipping logging enable check")
@@ -214,18 +214,23 @@ def _enable_once_flag(content: str) -> Optional[str]:
     return None
 
 
-def ensure_slssteam_prerequisites(config_path: Optional[Path] = None) -> bool:
+def ensure_slssteam_prerequisites(
+    config_path: Optional[Path] = None,
+    *,
+    extra_booleans: Optional[dict[str, bool]] = None,
+) -> bool:
     """Silently ensure all SLSsteam configuration prerequisites are met.
 
     Specifically ensures:
       1. API: yes (for communication via /tmp/SLSsteam.API)
       2. LogLevels has 0x2 / Once flag enabled (or old LogLevel: 0)
       3. Plugins: yes (for library-inject plugin loader)
+      4. Any caller-supplied ``extra_booleans`` (e.g. ``{"DisableUpdates": True}``)
 
-    All three are applied to one in-memory copy and committed as a single
-    in-place write, so SLSsteam's file watcher reloads once instead of up to
-    three times. Creates a backup before applying any modification and never
-    shows disruptive UI popups - logs actions at INFO/DEBUG level.
+    All changes are applied to one in-memory copy and committed as a single
+    atomic replace (one write instead of up to four). Creates a backup before
+    applying any modification and never shows disruptive UI popups - logs
+    actions at INFO/DEBUG level.
     """
     if config_path is None:
         config_path = get_user_config_path()
@@ -257,6 +262,12 @@ def ensure_slssteam_prerequisites(config_path: Optional[Path] = None) -> bool:
             if new_content is not None:
                 content = new_content
                 changed.append("Plugins: yes")
+
+            for key, val in (extra_booleans or {}).items():
+                new_content = set_yaml_boolean_content(content, key, bool(val))
+                if new_content is not None:
+                    content = new_content
+                    changed.append(f"{key}: {'yes' if val else 'no'}")
 
             if changed:
                 # Snapshot the original before this session's first write, the

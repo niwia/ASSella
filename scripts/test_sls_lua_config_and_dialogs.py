@@ -158,6 +158,29 @@ class TestSlsLuaConfigAndDialogs(unittest.TestCase):
                 settings.setValue("morrenus_api_key", orig_key)
                 settings.setValue("morrenus_api_key_timestamp", orig_ts)
 
+    def test_plugins_tab_shows_lobster_override_notice(self):
+        """lobster.conf.lua overrides saved UI settings and must be called out."""
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QFrame, QLabel, QVBoxLayout
+        from ui.dialogs.settings_tabs.plugins_tab import create_plugins_tab
+
+        override = Path(self._tmp_dir.name) / "lobster.conf.lua"
+        override.write_text("return { auto_recover = false }\n", encoding="utf-8")
+
+        class _FakeDialog:
+            def _create_card_frame(self, _title):
+                frame = QFrame()
+                return frame, QVBoxLayout(frame)
+
+        with patch("utils.sls_lua_config.get_lobster_conf_path", return_value=override):
+            tab = create_plugins_tab(_FakeDialog())
+        labels = [w.text() for w in tab.findChildren(QLabel)]
+        self.assertTrue(
+            any("overrides these Lobster settings" in text for text in labels),
+            f"override notice missing from labels: {labels}",
+        )
+        tab.deleteLater()
+
     def test_settings_dialog_tabs_initialization(self):
         """Ensure SettingsDialog loads all tabs without runtime import crashes and without touching live host config."""
         from unittest.mock import patch
