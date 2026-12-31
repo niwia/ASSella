@@ -4,49 +4,49 @@
       "name": "The Witcher 4",
       "rank": 1,
       "steam_appid": 5660540,
-      "wishlisted_7d": 2223
+      "wishlisted_7d": 1895
     },
     {
       "name": "BioShock Remake",
       "rank": 2,
       "steam_appid": null,
-      "wishlisted_7d": 1643
+      "wishlisted_7d": 1416
     },
     {
       "name": "STAR WARS: Knights of the Old Republic Remake",
       "rank": 3,
       "steam_appid": 2715540,
-      "wishlisted_7d": 1514
+      "wishlisted_7d": 1310
     },
     {
       "name": "Queen's Domain",
       "rank": 4,
       "steam_appid": 1799840,
-      "wishlisted_7d": 1109
-    },
-    {
-      "name": "The Simpsons: Hit & Run",
-      "rank": 5,
-      "steam_appid": 4231510,
-      "wishlisted_7d": 1077
+      "wishlisted_7d": 1146
     },
     {
       "name": "Defilade",
-      "rank": 6,
+      "rank": 5,
       "steam_appid": 5246700,
-      "wishlisted_7d": 971
+      "wishlisted_7d": 951
+    },
+    {
+      "name": "The Simpsons: Hit & Run",
+      "rank": 6,
+      "steam_appid": 4231510,
+      "wishlisted_7d": 892
     },
     {
       "name": "It Takes Another Two",
       "rank": 7,
       "steam_appid": 4377440,
-      "wishlisted_7d": 952
+      "wishlisted_7d": 833
     },
     {
       "name": "ANANTA",
       "rank": 8,
       "steam_appid": 4814120,
-      "wishlisted_7d": 781
+      "wishlisted_7d": 787
     },
     {
       "name": "Touhou Koumakyou: New Classic - the Embodiment of Scarlet Devil",
@@ -55,148 +55,148 @@
       "wishlisted_7d": 777
     },
     {
-      "name": "ARMORED CORE PRISONER'S VIGIL",
-      "rank": 10,
-      "steam_appid": 4413800,
-      "wishlisted_7d": 716
-    },
-    {
       "name": "Phantom Blade Zero",
-      "rank": 11,
+      "rank": 10,
       "steam_appid": 4115450,
-      "wishlisted_7d": 691
+      "wishlisted_7d": 689
     },
     {
-      "name": "Drunken Goddess Reflux",
+      "name": "The Blood of Dawnwalker",
+      "rank": 11,
+      "steam_appid": 3751260,
+      "wishlisted_7d": 679
+    },
+    {
+      "name": "Atomic Heart: The CUBE",
       "rank": 12,
-      "steam_appid": 4150720,
-      "wishlisted_7d": 682
+      "steam_appid": 3230430,
+      "wishlisted_7d": 637
     }
   ],
   "new_releases": [
     {
-      "name": "Defilade",
+      "name": "Lost Hellden",
       "rank": 1,
+      "steam_appid": 2355020
+    },
+    {
+      "name": "Verse Project",
+      "rank": 2,
+      "steam_appid": 3135380
+    },
+    {
+      "name": "Defilade",
+      "rank": 3,
       "steam_appid": 5246700
     },
     {
       "name": "Sandcastle",
-      "rank": 2,
+      "rank": 4,
       "steam_appid": 3216520
     },
     {
       "name": "Sanitarium Enhanced",
-      "rank": 3,
+      "rank": 5,
       "steam_appid": 4980620
     },
     {
       "name": "Beatblock",
-      "rank": 4,
+      "rank": 6,
       "steam_appid": 3045200
     },
     {
       "name": "American Truck Simulator - Road Trip: RAM & Dodge",
-      "rank": 5,
+      "rank": 7,
       "steam_appid": 3793190
     },
     {
       "name": "Kill The Clock",
-      "rank": 6,
+      "rank": 8,
       "steam_appid": 2763470
     },
     {
       "name": "Standard Procedures",
-      "rank": 7,
+      "rank": 9,
       "steam_appid": 3585490
     },
     {
       "name": "STAGE TOUR",
-      "rank": 8,
+      "rank": 10,
       "steam_appid": 4452700
     },
     {
       "name": "Attack on Titan 3 / A.O.T. 3",
-      "rank": 9,
+      "rank": 11,
       "steam_appid": 2916700
     },
     {
       "name": "Citystate Metropolis",
-      "rank": 10,
-      "steam_appid": 2828020
-    },
-    {
-      "name": "Abyssal Lapidary",
-      "rank": 11,
-      "steam_appid": 3797790
-    },
-    {
-      "name": "10 Million Pixels",
       "rank": 12,
-      "steam_appid": 4738100
+      "steam_appid": 2828020
     }
   ],
   "source": "gg.deals",
   "upcoming": [
     {
-      "name": "World of Anterra",
-      "rank": 1,
-      "steam_appid": 2402470
-    },
-    {
-      "name": "Lost Hellden",
-      "rank": 2,
-      "steam_appid": 2355020
-    },
-    {
-      "name": "Verse Project",
-      "rank": 3,
-      "steam_appid": 3135380
-    },
-    {
       "name": "Emberville",
-      "rank": 4,
+      "rank": 1,
       "steam_appid": 2295170
     },
     {
       "name": "Armatus",
-      "rank": 5,
+      "rank": 2,
       "steam_appid": 3660710
     },
     {
       "name": "Ember and Blade",
-      "rank": 6,
+      "rank": 3,
       "steam_appid": 3470500
     },
     {
       "name": "To Kill a God",
-      "rank": 7,
+      "rank": 4,
       "steam_appid": 3015820
     },
     {
       "name": "Paper Shredder",
-      "rank": 8,
+      "rank": 5,
       "steam_appid": 4894750
     },
     {
       "name": "High Roller Penny",
-      "rank": 9,
+      "rank": 6,
       "steam_appid": 4944410
     },
     {
       "name": "Danganronpa 2x2",
-      "rank": 10,
+      "rank": 7,
       "steam_appid": 3751230
     },
     {
       "name": "BLIGHTEN",
-      "rank": 11,
+      "rank": 8,
       "steam_appid": 4462580
     },
     {
       "name": "Untangle The Internet",
-      "rank": 12,
+      "rank": 9,
       "steam_appid": 5577160
+    },
+    {
+      "name": "13Z: The Zodiac Trials",
+      "rank": 10,
+      "steam_appid": 2348250
+    },
+    {
+      "name": "Terranigma",
+      "rank": 11,
+      "steam_appid": 4193690
+    },
+    {
+      "name": "Half Grip",
+      "rank": 12,
+      "steam_appid": 4163270
     }
   ],
-  "updated_at": "2026-12-30T11:04:46+05:30"
+  "updated_at": "2026-12-31T11:06:16+05:30"
 }
