@@ -4,135 +4,135 @@
       "name": "The Witcher 4",
       "rank": 1,
       "steam_appid": 5660540,
-      "wishlisted_7d": 1525
-    },
-    {
-      "name": "BioShock Remake",
-      "rank": 2,
-      "steam_appid": null,
-      "wishlisted_7d": 1134
+      "wishlisted_7d": 1203
     },
     {
       "name": "Queen's Domain",
-      "rank": 3,
+      "rank": 2,
       "steam_appid": 1799840,
-      "wishlisted_7d": 1109
+      "wishlisted_7d": 1129
     },
     {
       "name": "STAR WARS: Knights of the Old Republic Remake",
-      "rank": 4,
+      "rank": 3,
       "steam_appid": 2715540,
-      "wishlisted_7d": 1077
+      "wishlisted_7d": 902
+    },
+    {
+      "name": "BioShock Remake",
+      "rank": 4,
+      "steam_appid": null,
+      "wishlisted_7d": 889
     },
     {
       "name": "Defilade",
       "rank": 5,
       "steam_appid": 5246700,
-      "wishlisted_7d": 886
+      "wishlisted_7d": 849
     },
     {
       "name": "Touhou Koumakyou: New Classic - the Embodiment of Scarlet Devil",
       "rank": 6,
       "steam_appid": null,
-      "wishlisted_7d": 779
+      "wishlisted_7d": 783
     },
     {
       "name": "ANANTA",
       "rank": 7,
       "steam_appid": 4814120,
-      "wishlisted_7d": 751
-    },
-    {
-      "name": "It Takes Another Two",
-      "rank": 8,
-      "steam_appid": 4377440,
-      "wishlisted_7d": 693
-    },
-    {
-      "name": "The Simpsons: Hit & Run",
-      "rank": 9,
-      "steam_appid": 4231510,
-      "wishlisted_7d": 687
-    },
-    {
-      "name": "The Blood of Dawnwalker",
-      "rank": 10,
-      "steam_appid": 3751260,
-      "wishlisted_7d": 687
+      "wishlisted_7d": 725
     },
     {
       "name": "Phantom Blade Zero",
-      "rank": 11,
+      "rank": 8,
       "steam_appid": 4115450,
-      "wishlisted_7d": 675
+      "wishlisted_7d": 657
+    },
+    {
+      "name": "The Blood of Dawnwalker",
+      "rank": 9,
+      "steam_appid": 3751260,
+      "wishlisted_7d": 656
+    },
+    {
+      "name": "It Takes Another Two",
+      "rank": 10,
+      "steam_appid": 4377440,
+      "wishlisted_7d": 573
+    },
+    {
+      "name": "Drunken Goddess Reflux",
+      "rank": 11,
+      "steam_appid": 4150720,
+      "wishlisted_7d": 542
     },
     {
       "name": "Atomic Heart: The CUBE",
       "rank": 12,
       "steam_appid": 3230430,
-      "wishlisted_7d": 596
+      "wishlisted_7d": 540
     }
   ],
   "new_releases": [
     {
-      "name": "Defilade",
+      "name": "Rolled Out!",
       "rank": 1,
+      "steam_appid": 873270
+    },
+    {
+      "name": "Defilade",
+      "rank": 2,
       "steam_appid": 5246700
     },
     {
       "name": "Sandcastle",
-      "rank": 2,
+      "rank": 3,
       "steam_appid": 3216520
     },
     {
       "name": "Sanitarium Enhanced",
-      "rank": 3,
+      "rank": 4,
       "steam_appid": 4980620
     },
     {
       "name": "Beatblock",
-      "rank": 4,
+      "rank": 5,
       "steam_appid": 3045200
     },
     {
       "name": "American Truck Simulator - Road Trip: RAM & Dodge",
-      "rank": 5,
+      "rank": 6,
       "steam_appid": 3793190
     },
     {
       "name": "Kill The Clock",
-      "rank": 6,
+      "rank": 7,
       "steam_appid": 2763470
     },
     {
       "name": "Standard Procedures",
-      "rank": 7,
+      "rank": 8,
       "steam_appid": 3585490
     },
     {
       "name": "STAGE TOUR",
-      "rank": 8,
+      "rank": 9,
       "steam_appid": 4452700
     },
     {
       "name": "Attack on Titan 3 / A.O.T. 3",
-      "rank": 9,
+      "rank": 10,
       "steam_appid": 2916700
     },
     {
       "name": "Citystate Metropolis",
-      "rank": 10,
+      "rank": 11,
       "steam_appid": 2828020
     },
     {
       "name": "Abyssal Lapidary",
-      "rank": 11,
-      "steam_appid": 3797790
-    },
-    {
-      "name": "10 Million Pixels",
       "rank": 12,
-      "steam_appid": 4738100
+      "steam_appid": 3797790
     }
   ],
   "source": "gg.deals",
@@ -198,5 +198,5 @@
       "steam_appid": 4163270
     }
   ],
-  "updated_at": "2027-01-01T11:04:52+05:30"
+  "updated_at": "2027-01-02T11:05:26+05:30"
 }
